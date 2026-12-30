@@ -116,6 +116,35 @@ pub(crate) enum Outcome {
 }
 
 impl Outcome {
+    fn disclosure_text(&self) -> crate::ability_use::release::mail::CommandText {
+        use crate::ability_use::release::mail::CommandText;
+        match self {
+            #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+            Self::TextMayRemain { outcome, .. } => CommandText {
+                signature_may_remain: true,
+                ..outcome.disclosure_text()
+            },
+            #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+            Self::AfterRestart(outcome) | Self::Copied { outcome, .. } => outcome.disclosure_text(),
+            #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+            Self::DraftUncertain => CommandText {
+                sentence: Some("A draft may exist in Apple Mail."),
+                ..Default::default()
+            },
+            #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+            Self::SendUncertain => CommandText {
+                sentence: Some(crate::mail_rule_save::MAY_HAVE_GONE),
+                ..Default::default()
+            },
+            #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+            Self::MailRefused(refusal) => CommandText {
+                sentence: refusal.disclosure_sentence(),
+                ..Default::default()
+            },
+            _ => CommandText::default(),
+        }
+    }
+
     fn code(&self) -> &'static str {
         match self {
             Self::Created => "created",
@@ -370,12 +399,15 @@ where
             let outcome = temporary.end(outcome);
             guard.end(outcome.code());
             activity.finish(Code::new(outcome.code()), &[]);
-            outcome.reply()
+            (outcome.disclosure_text(), outcome.reply())
         })
         .await;
     #[allow(unused_mut, reason = "only a build with the Mail worker changes it")]
     let mut reply = match reply {
-        Ok(reply) => reply,
+        Ok((text, reply)) => {
+            audit.command_text = text;
+            reply
+        }
         // A failed worker cannot say a write never happened after it marked
         // the witness. Report the unknown effect.
         Err(_) if call.gate.witness().committed() => Outcome::Uncertain.reply(),

@@ -67,7 +67,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use subc_protocol::{Frame, FrameType, Principal};
 
+use crate::ability_grants::mail_limit::{RecordedMail, SafeReply};
+use crate::ability_use::release::mail::Policy as MailReplyPolicy;
 use crate::ability_use::KeptGrant;
+#[cfg(test)]
+mod mail_reply_tests;
 
 mod browser_resume;
 mod late;
@@ -572,6 +576,24 @@ struct RetainedReply {
 }
 
 impl CachedReply {
+    fn for_mail(template: Frame, safe: &SafeReply, outcome: Option<String>) -> Self {
+        let mut frame = template;
+        frame.header.ty = FrameType::Response;
+        crate::egress::replace_body(
+            &mut frame,
+            serde_json::to_vec(safe.body()).expect("typed reply"),
+        );
+        Self(Arc::new(RetainedReply {
+            frame,
+            action: None,
+            release: crate::grant_enforcement::reply_release::Release::ProviderMetadata,
+            outcome,
+            input_posted: None,
+            #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
+            picture_text_original_len: None,
+        }))
+    }
+
     pub(crate) fn action(&self) -> Option<&ReplayAction> {
         self.0.action.as_ref()
     }
@@ -927,6 +949,7 @@ pub enum Begin {
     /// The first call replied, and its reply is held: send it again.
     Replay(CachedReply),
     AbilityReplay(CachedReply, Option<KeptGrant>),
+    MailReplay(Box<MailReplay>),
     /// The recorded call does not belong to this caller and tool.
     ReplayRefused,
     /// The first call replied, and its body is no longer held.
@@ -940,6 +963,23 @@ pub enum Begin {
     /// No record can be written, so the call is not run: it could not be
     /// protected against a resend.
     Unavailable(CallRecordError),
+}
+
+/// No payload is returned by `begin_tool` for an admitted Mail call.
+#[derive(Debug)]
+pub struct MailReplay {
+    pub(crate) mail: RecordedMail,
+    pub(crate) action: ReplayAction,
+    pub(crate) outcome: Option<String>,
+    pub(crate) kept: Option<KeptGrant>,
+    pub(crate) policy: MailReplyPolicy,
+    pub(crate) found_at: tokio::time::Instant,
+}
+
+pub(crate) enum MailPayload {
+    Full(CachedReply),
+    Safe(SafeReply),
+    Missing,
 }
 
 pub(crate) enum CallScope {
@@ -1051,6 +1091,8 @@ struct Entry {
     replay_tool: Option<ReplayTool>,
     ability_grant: Option<KeptGrant>,
     mail_admission: Option<crate::ability_grants::mail_limit::RecordedMail>,
+    mail_reply_policy: Option<MailReplyPolicy>,
+    mail_unheld_success: bool,
     /// See [`CallRecords::never_hold_success`].
     success_unheld: bool,
     /// The permission of an ability call ended before its reply left.
@@ -1212,6 +1254,90 @@ impl CallRecords {
                 entry.mail_admission = Some(mail);
             }
         }
+    }
+
+    pub(crate) fn bind_mail_reply_policy(
+        &self,
+        key: &Key,
+        mail: &RecordedMail,
+        policy: MailReplyPolicy,
+    ) {
+        if let Some(entry) = self.lock().entries.get_mut(key) {
+            if entry
+                .mail_admission
+                .as_ref()
+                .is_some_and(|original| original.same_call(mail))
+            {
+                entry.mail_reply_policy = Some(policy);
+            }
+        }
+    }
+
+    /// Fetch only after acquiring a replay hold, or when the choice is known
+    /// to be safe. Key reuse and reply eviction can happen after lookup.
+    pub(crate) fn mail_payload(&self, key: &Key, mail: &RecordedMail, held: bool) -> MailPayload {
+        let mut inner = self.lock();
+        Self::expire_reply(&mut inner, key);
+        let Some(entry) = inner.entries.get(key).filter(|entry| {
+            entry
+                .mail_admission
+                .as_ref()
+                .is_some_and(|original| original.same_call(mail))
+        }) else {
+            return MailPayload::Missing;
+        };
+        if entry.reply.is_some() || entry.mail_unheld_success {
+            if let Some(safe) = mail.safe_reply() {
+                return MailPayload::Safe(safe);
+            }
+        }
+        match (&entry.reply, held) {
+            (Some(full), true) => MailPayload::Full(full.clone()),
+            _ => MailPayload::Missing,
+        }
+    }
+
+    pub(crate) fn keep_safe_mail_reply(&self, key: &Key, mail: &RecordedMail, template: Frame) {
+        let Some(safe) = mail.safe_reply() else {
+            return;
+        };
+        let mut inner = self.lock();
+        Self::expire_reply(&mut inner, key);
+        let Some(entry) = inner.entries.get_mut(key).filter(|entry| {
+            entry.record.settled_at_ms.is_some()
+                && entry
+                    .mail_admission
+                    .as_ref()
+                    .is_some_and(|original| original.same_call(mail))
+        }) else {
+            // Settlement reads the call's choice as well. If the key was reused,
+            // nothing about the old delivery belongs to the newer entry.
+            return;
+        };
+        let had_reply = entry.reply.is_some();
+        if !had_reply && !std::mem::take(&mut entry.mail_unheld_success) {
+            return;
+        }
+        let mut safe = CachedReply::for_mail(template, &safe, entry.record.outcome.clone());
+        Arc::make_mut(&mut safe.0).action =
+            entry.replay_tool.as_ref().map(|tool| tool.action.clone());
+        let size = safe.0.frame.body.len();
+        entry.reply = None;
+        let freed = std::mem::take(&mut entry.reply_bytes);
+        let mut added = 0;
+        if size <= CACHE_MAX_REPLY_BYTES {
+            entry.reply = Some(safe);
+            entry.reply_bytes = size;
+            if !had_reply {
+                entry.cached_at = Some(Instant::now());
+            }
+            added = size;
+        }
+        if added != 0 && !had_reply {
+            inner.cached.push_back(key.clone());
+        }
+        inner.cached_bytes = inner.cached_bytes - freed + added;
+        Self::trim_reply_cache(&mut inner);
     }
 
     pub(crate) fn bind_ability_grant(&self, principal: String, key: String, grant: KeptGrant) {
@@ -1566,6 +1692,21 @@ impl CallRecords {
         }
     }
 
+    fn trim_reply_cache(inner: &mut Inner) {
+        while inner.cached.len() > CACHE_MAX_REPLIES || inner.cached_bytes > CACHE_MAX_BYTES {
+            let Some(oldest) = inner.cached.pop_front() else {
+                break;
+            };
+            if let Some(entry) = inner.entries.get_mut(&oldest) {
+                entry.reply = None;
+                entry.mail_unheld_success = false;
+                entry.cached_at = None;
+                let freed = std::mem::take(&mut entry.reply_bytes);
+                inner.cached_bytes -= freed;
+            }
+        }
+    }
+
     /// Decide what to do with a call carrying `call_key` from `principal`.
     ///
     /// For a key not seen before, the `started` record is synced to disk
@@ -1679,6 +1820,22 @@ impl CallRecords {
             if !matches_caller {
                 return Begin::ReplayRefused;
             }
+            if let Some(mail) = &entry.mail_admission {
+                let replay = entry.reply.is_some()
+                    || (entry.mail_unheld_success && mail.safe_reply().is_some());
+                if entry.record.settled_at_ms.is_some() && replay {
+                    if let Some(tool) = &entry.replay_tool {
+                        return Begin::MailReplay(Box::new(MailReplay {
+                            mail: mail.clone(),
+                            action: tool.action.clone(),
+                            outcome: entry.record.outcome.clone(),
+                            kept: entry.ability_grant.clone(),
+                            policy: entry.mail_reply_policy.clone().unwrap_or_default(),
+                            found_at: tokio::time::Instant::now(),
+                        }));
+                    }
+                }
+            }
             return match entry.record.state {
                 CallState::Started | CallState::Asked if entry.record.settled_at_ms.is_none() => {
                     Begin::InFlight
@@ -1690,14 +1847,15 @@ impl CallRecords {
                 | CallState::Asked
                 | CallState::Unknown => match &entry.reply {
                     Some(reply)
-                        if replay_tool
-                            .as_ref()
-                            .is_some_and(ReplayTool::runs_under_grant) =>
+                        if entry.mail_admission.is_none()
+                            && replay_tool
+                                .as_ref()
+                                .is_some_and(ReplayTool::runs_under_grant) =>
                     {
                         Begin::AbilityReplay(reply.clone(), entry.ability_grant.clone())
                     }
-                    Some(reply) => Begin::Replay(reply.clone()),
-                    None => Begin::NotRetained {
+                    Some(reply) if entry.mail_admission.is_none() => Begin::Replay(reply.clone()),
+                    _ => Begin::NotRetained {
                         outcome: entry.record.outcome.clone(),
                     },
                 },
@@ -1724,6 +1882,8 @@ impl CallRecords {
             replay_tool,
             ability_grant: None,
             mail_admission: None,
+            mail_reply_policy: None,
+            mail_unheld_success: false,
             success_unheld: false,
             ability_withheld: false,
             browser_resume: None,
@@ -1787,8 +1947,22 @@ impl CallRecords {
         }
         // Every refusal and every error names an outcome.
         let unheld_success = entry.success_unheld && settlement.outcome.is_none();
-        if unheld_success {
+        let safe = entry
+            .mail_admission
+            .as_ref()
+            .and_then(RecordedMail::safe_reply);
+        if let (Some(safe), Some(reply)) = (&safe, settlement.reply.as_mut()) {
+            *reply = CachedReply::for_mail(
+                Frame {
+                    header: reply.0.frame.header,
+                    body: Vec::new(),
+                },
+                safe,
+                settlement.outcome.clone(),
+            );
+        } else if unheld_success {
             settlement.reply = None;
+            entry.mail_unheld_success = entry.mail_admission.is_some();
         }
         // A read leaves no evidence of having acted, which counts as "unknown"
         // otherwise. Once its reply is no longer held, a resend would hear that
@@ -1839,17 +2013,7 @@ impl CallRecords {
                 inner.cached_bytes += size;
                 inner.cached.push_back(ticket.key);
             }
-            while inner.cached.len() > CACHE_MAX_REPLIES || inner.cached_bytes > CACHE_MAX_BYTES {
-                let Some(oldest) = inner.cached.pop_front() else {
-                    break;
-                };
-                if let Some(entry) = inner.entries.get_mut(&oldest) {
-                    entry.reply = None;
-                    entry.cached_at = None;
-                    let freed = std::mem::take(&mut entry.reply_bytes);
-                    inner.cached_bytes -= freed;
-                }
-            }
+            Self::trim_reply_cache(inner);
         }
     }
 

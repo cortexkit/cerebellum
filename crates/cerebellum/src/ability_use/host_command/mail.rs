@@ -222,6 +222,17 @@ impl Refusal {
         }
         reply
     }
+
+    pub(super) fn disclosure_sentence(&self) -> Option<&'static str> {
+        match self.code {
+            "rule_not_saved" => Some(mail_rule_save::NOT_SAVED),
+            "save_unconfirmed" => Some(mail_rule_save::UNCONFIRMED),
+            "mail_failed" if self.residual.is_none() => {
+                Some("No draft was created and no email was sent in Apple Mail.")
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -82,6 +82,7 @@ pub(crate) struct InvocationGuard {
 }
 
 impl InvocationGuard {
+    #[cfg(any(test, feature = "desk-probe"))]
     pub(crate) fn bind(
         store: &Arc<AbilityGrants>,
         row: &GrantRow,

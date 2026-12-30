@@ -109,8 +109,17 @@ async fn catalog_row(f: &Fixture, channel: u16) -> Option<Value> {
 
 #[cfg(mail_address_reviewed)]
 pub(in super::super) async fn incoming_notice(f: &Fixture) -> Value {
+    incoming_notice_with_key(f, None).await
+}
+
+#[cfg(mail_address_reviewed)]
+pub(in super::super) async fn incoming_notice_with_key(f: &Fixture, key: Option<&str>) -> Value {
     bind_flow(f, FLOW, flow_stamp(Some(AGENT), true)).await;
-    let (ty, reply) = send(f, FLOW, &json!({"name": NAME, "arguments": {}})).await;
+    let mut request = json!({"name": NAME, "arguments": {}});
+    if let Some(key) = key {
+        request["call_key"] = json!(key);
+    }
+    let (ty, reply) = send(f, FLOW, &request).await;
     assert_eq!(ty, FrameType::Response);
     reply
 }

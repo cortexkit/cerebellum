@@ -31,7 +31,7 @@ mod guide;
 mod list_samples;
 mod notice;
 #[cfg(mail_address_reviewed)]
-pub(super) use notice::incoming_notice;
+pub(super) use notice::{incoming_notice, incoming_notice_with_key};
 #[cfg(mail_address_reviewed)]
 mod reply;
 

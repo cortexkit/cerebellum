@@ -56,6 +56,33 @@ impl Rig {
 }
 
 #[tokio::test]
+async fn mail_release_replay_uses_its_own_deadline_long_after_the_first_reply() {
+    use tokio::time::{self, Duration, Instant};
+    let Some(rig) = automation().await else {
+        return;
+    };
+    let input = rig.cursor_before_two_new_mails().await;
+    let original_deadline = Instant::now() + Duration::from_secs(4);
+    let original = crate::call_context::CALL_DEADLINE
+        .scope(original_deadline, rig.ask(input.clone(), Some(KEY)))
+        .await;
+    assert_eq!(original["count"], 2);
+    let questions = rig.mail.questions();
+    time::pause();
+    time::advance(Duration::from_secs(60)).await;
+    time::resume();
+    assert!(Instant::now() > original_deadline);
+    let replay = crate::call_context::CALL_DEADLINE
+        .scope(
+            Instant::now() + Duration::from_secs(4),
+            rig.ask(input, Some(KEY)),
+        )
+        .await;
+    assert_eq!(original, replay);
+    assert_eq!(rig.mail.questions(), questions);
+}
+
+#[tokio::test]
 async fn a_resend_gets_the_same_count_and_cursor_in_the_declared_format() {
     for declared_first in [false, true] {
         let Some(rig) = automation().await else {

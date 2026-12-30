@@ -134,6 +134,10 @@ impl KeptGrant {
 }
 
 impl KeptGrant {
+    pub(crate) fn release_stamp(&self) -> (&str, Stamp) {
+        (&self.ability, self.stamp)
+    }
+
     pub(crate) fn new(ability: &str, stamp: Stamp) -> Self {
         Self {
             ability: ability.to_owned(),
@@ -287,11 +291,13 @@ pub(super) async fn handle<'a, 'services>(
     };
     let mut audit = Audit::default();
     let mut result = call.run(arguments, &mut audit).await;
+    let ready = Instant::now();
     // What a built-in ability read must not leave after its permission ended.
     // Check before the audit row is written too, so the row names the refusal.
     // An installed ability made the same check when its program finished, and
     // every reply is checked once more as it is sent.
-    let read = matches!(&result, Ok(reply)
+    let read = audit.mail.is_none()
+        && matches!(&result, Ok(reply)
         if audit.command.is_none() && reply["ability"].as_str().is_some_and(reconcile::builtin));
     if read {
         result = Box::pin(call.recheck(result, audit.grant.as_ref())).await;
@@ -309,7 +315,8 @@ pub(super) async fn handle<'a, 'services>(
     };
     #[cfg(test)]
     let _ = AROUND_AUDIT_ROW.try_with(|at| at(false));
-    if !audit.worker_owns {
+    let deferred_audit = audit.mail.is_some() && audit.command.is_none();
+    if !audit.worker_owns && !deferred_audit {
         let count = result
             .as_ref()
             .ok()
@@ -344,8 +351,32 @@ pub(super) async fn handle<'a, 'services>(
                 .is_none()
     };
     if suppress {
+        if deferred_audit {
+            activity::note(
+                planes.activity,
+                facts,
+                audit.label(),
+                audit.place(),
+                "stopped",
+                None,
+            );
+        }
         return Ok(());
     }
+    let mail_audit = deferred_audit.then(|| {
+        let count = result
+            .as_ref()
+            .ok()
+            .and_then(|body| activity::item_count(&body["result"]));
+        release::mail::Activity::new(
+            planes.activity,
+            activity::who(facts),
+            audit.label(),
+            audit.place(),
+            outcome,
+            count,
+        )
+    });
     if read {
         result = Box::pin(call.recheck(result, audit.grant.as_ref())).await;
     }
@@ -400,6 +431,48 @@ pub(super) async fn handle<'a, 'services>(
     }
     let h = &frame.header;
     let address = (h.ver, h.channel, h.epoch, h.corr);
+    if let Some(mail) = audit.mail {
+        let store = planes
+            .lookup
+            .abilities
+            .ability_grants
+            .as_ref()
+            .expect("admitted Mail store");
+        let call_facts = mail.recorded();
+        let command = audit.command.map(|_| {
+            #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+            let rule = Some(call.gate.rule_save());
+            #[cfg(not(any(mail_command_worker, all(test, mail_reviewed))))]
+            let rule = None;
+            release::mail::CommandSummary::from_typed_reply(&reply, audit.command_text, rule)
+        });
+        let policy =
+            release::mail::Policy::ability(audit.progress, command).preserves_refusal(&reply);
+        let record = key.map(|key| (Arc::clone(planes.calls), (principal, key)));
+        if let Some((calls, key)) = &record {
+            calls.bind_mail_reply_policy(key, &call_facts, policy.clone());
+        }
+        let grant = kept
+            .filter(|grant| !grant.command)
+            .map(|grant| (grant.ability, grant.stamp));
+        let reply = crate::tool_response_frame(h.ver, h.channel, h.epoch, h.corr, reply)?;
+        return (planes.send_stored)(crate::egress::StoredReply {
+            frame: reply,
+            check: crate::egress::Disclosure::Mail(Box::new(release::mail::Delivery {
+                store: Arc::clone(store),
+                call: call_facts,
+                cutoff: release::mail::cutoff(ready, call.deadline, policy.is_command()),
+                policy,
+                grant,
+                record,
+                activity: mail_audit,
+                admission: Some(mail),
+                replay: None,
+                content_v1: release::mail::content_v1(),
+            })),
+        })
+        .await;
+    }
     // Only these replies can hold what was read. The other refusals are fixed
     // texts, and tell more than that the permission ended.
     let may_hold_a_reading = !refused || reply["outcome"] == "ability_failed";
@@ -632,6 +705,11 @@ impl Call<'_, '_> {
                     mail.recorded(),
                 );
             }
+            if audit.command.is_some() && self.arbitrated {
+                if let Some(terminal) = crate::TerminalArbiter::current() {
+                    terminal.track_mail_command(Arc::clone(&mail));
+                }
+            }
             audit.mail = Some(mail);
         }
         let row = grant
@@ -713,20 +791,7 @@ impl Call<'_, '_> {
                 audit.setup_feature = Some(call.setup_feature());
             }
         }
-        let result = Box::pin(self.invoke(prepared, operation, selected, &guard, audit)).await;
-        // Until the connection's outgoing queue checks the Mail admission,
-        // only fixed local refusals may leave a call made with registry authority.
-        if let Some(mail) = &audit.mail {
-            if !matches!(&result, Err(Failure::Stopped))
-                && !matches!(&result, Err(Failure::Reply(body)) if body["outcome"].as_str().is_some_and(GuardRefusal::is_mail_code)
-                    || body["outcome"] == GuardRefusal::Deadline.code()
-                    || body["outcome"] == GuardRefusal::GrantChanged.code()
-                    || body["outcome"] == GuardRefusal::StoreUnavailable.code())
-            {
-                mail.refuse_unwired(store)?;
-            }
-        }
-        let result = result?;
+        let result = Box::pin(self.invoke(prepared, operation, selected, &guard, audit)).await?;
         if audit.command.is_none() {
             values::check_output(package, action, &result, self.deadline)?;
             return Ok(
@@ -1019,6 +1084,7 @@ struct Audit {
     operation: Option<String>,
     /// The command to another app that this call is, by its name.
     command: Option<&'static str>,
+    command_text: release::mail::CommandText,
     worker_owns: bool,
     progress: Progress,
     /// Set once a covering grant is found and the ability is about to run.

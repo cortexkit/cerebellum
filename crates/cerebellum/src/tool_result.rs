@@ -558,7 +558,7 @@ pub(crate) fn encode(reply: Value) -> Result<Vec<u8>, ModuleError> {
     encode_with_held(reply, None)
 }
 
-fn route_negotiates_tool_result(planes: &Planes, request: &Frame) -> bool {
+pub(crate) fn route_negotiates_tool_result(planes: &Planes, request: &Frame) -> bool {
     let Ok(request_body) = serde_json::from_slice::<Value>(&request.body) else {
         return false;
     };

@@ -288,6 +288,8 @@ pub struct TerminalArbiter {
     pub(crate) fronting_domain: std::sync::atomic::AtomicUsize,
     pub(crate) route_namespace: std::sync::atomic::AtomicUsize,
     host_command: std::sync::atomic::AtomicBool,
+    admitted_mail_command:
+        std::sync::Mutex<Option<Arc<crate::ability_grants::mail_limit::AdmittedCall>>>,
     /// Whether this call's Mail card saved a rule, which its reply must say.
     #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
     pub(crate) rule_save: crate::mail_rule_save::RuleSave,
@@ -439,6 +441,7 @@ impl TerminalArbiter {
             fronting_domain: std::sync::atomic::AtomicUsize::new(0),
             route_namespace: std::sync::atomic::AtomicUsize::new(0),
             host_command: std::sync::atomic::AtomicBool::new(false),
+            admitted_mail_command: Default::default(),
             #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
             rule_save: Default::default(),
             #[cfg(test)]
@@ -1181,6 +1184,9 @@ pub(crate) async fn run_arbitrated_route(
             };
             let _ = tokio::time::timeout_at(cleanup_end, cleanup).await;
         }
+        // A stop can select a Mail command's reply before the worker hands its
+        // reply to the proxy. The stop still has the original call identity.
+        let mail_command = terminal.admitted_mail_command.lock().unwrap().take();
         while let Ok(out) = outgoing.try_recv() {
             if terminal_frame(&out, request) {
                 terminal.preserve_stop_refusal(out);
@@ -1337,6 +1343,17 @@ pub(crate) async fn run_arbitrated_route(
                 }
             }
         } else {
+            if disclosure.is_none() {
+                if let Some(admission) = mail_command {
+                    disclosure = terminal.stopped_mail_reply(
+                        &planes,
+                        &chosen,
+                        admission,
+                        envelope_end,
+                        pending.as_ref(),
+                    );
+                }
+            }
             #[cfg(test)]
             terminal
                 .picture_text_boundary_bytes_for_test

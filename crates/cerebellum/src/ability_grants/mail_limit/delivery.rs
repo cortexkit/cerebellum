@@ -1,16 +1,212 @@
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
+use tokio::time::Instant;
+
+use super::{admission::left, AbilityGrants, Flight, GuardRefusal, Permit, RecordedMail};
+use crate::ability_grants::{Pair, Stamp};
 
 /// The reply prepared for use if the original payload is no longer authorized.
-#[allow(
-    dead_code,
-    reason = "the reply handoff will choose typed withholding or redaction"
-)]
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum SafeReply {
     Withheld(Value),
     Redacted(Value),
+}
+
+impl SafeReply {
+    pub(crate) fn body(&self) -> &Value {
+        match self {
+            Self::Redacted(body) | Self::Withheld(body) => body,
+        }
+    }
+}
+
+impl RecordedMail {
+    #[cfg(test)]
+    pub(crate) fn flights_for_test(&self) -> usize {
+        self.0.permit.generation.in_flight_for_test()
+    }
+
+    pub(crate) fn owner(&self) -> &str {
+        &self.0.permit.owner
+    }
+
+    pub(crate) fn choose_reply(&self, safe: SafeReply) -> SafeReply {
+        self.0.decision.choose(safe)
+    }
+
+    pub(crate) fn safe_reply(&self) -> Option<SafeReply> {
+        self.0.decision.safe()
+    }
+
+    pub(crate) fn saw_new_marker(&self, store: &AbilityGrants) -> bool {
+        store.grants.try_lock().is_some_and(|state| {
+            let watch = state.mail.watch.as_ref().map(|watch| *watch.borrow());
+            self.0.permit.watch != watch
+        })
+    }
+}
+
+pub(crate) enum ReleaseStep<T> {
+    Sent(T),
+    Busy,
+    RefreshWatch,
+    RefreshFiles,
+    Safe,
+}
+
+impl AbilityGrants {
+    #[cfg(test)]
+    pub(crate) fn try_mail_release<T, R>(
+        &self,
+        call: &super::AdmittedCall,
+        fresh: &Permit,
+        full: T,
+        enqueue: impl FnOnce(Result<T, &SafeReply>) -> R,
+    ) -> Result<Option<R>, GuardRefusal> {
+        let recorded = call.recorded();
+        let mut enqueue = Some(enqueue);
+        match self.try_recorded_mail_release(&recorded, fresh, None, call.cutoff, true, || {
+            enqueue.take().unwrap()(Ok(full))
+        })? {
+            ReleaseStep::Sent(result) => Ok(Some(result)),
+            ReleaseStep::Busy => Ok(None),
+            ReleaseStep::Safe => Ok(Some(enqueue.take().unwrap()(Err(&recorded
+                .safe_reply()
+                .expect("chosen Mail reply"))))),
+            ReleaseStep::RefreshFiles | ReleaseStep::RefreshWatch => {
+                Err(self.mail_refusal(recorded.owner()))
+            }
+        }
+    }
+
+    /// Take a hold before asking the journal for a retained payload. The
+    /// generation can't gain new work after a decision has retired it.
+    pub(crate) async fn hold_mail_replay(
+        self: &Arc<Self>,
+        call: &RecordedMail,
+        cutoff: Instant,
+    ) -> Result<Option<Flight>, GuardRefusal> {
+        if call.safe_reply().is_some() {
+            return Ok(None);
+        }
+        let store = Arc::clone(self);
+        let replay = call.clone();
+        let pending = tokio::task::spawn_blocking(move || {
+            let owner = replay.owner();
+            let Some(state) = store.grants.lock_within(left(cutoff)) else {
+                return Err(store.mail_refusal(owner));
+            };
+            if state.ended(owner) {
+                return Err(GuardRefusal::GrantChanged);
+            }
+            if Instant::now() >= cutoff {
+                return Err(state.mail.refusal(owner));
+            }
+            state.mail.still_same_call(&replay.0.permit)?;
+            Ok(replay.0.decision.enqueue((), |result| {
+                result.ok().map(|()| replay.0.permit.generation.hold())
+            }))
+        });
+        tokio::time::timeout_at(cutoff, pending)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_else(|| Err(self.mail_refusal(call.owner())))
+    }
+
+    /// Wait off the async runtime and without a queue place. The caller must
+    /// reserve again and check again, as the lock is not handed back to it.
+    pub(crate) async fn wait_mail_release_lock(self: &Arc<Self>, cutoff: Instant) {
+        let store = Arc::clone(self);
+        let pending = tokio::task::spawn_blocking(move || {
+            drop(store.grants.lock_within(left(cutoff)));
+        });
+        let _ = tokio::time::timeout_at(cutoff, pending).await;
+    }
+
+    pub(crate) async fn renew_release_files(
+        self: &Arc<Self>,
+        call: &RecordedMail,
+        answer: &mut Permit,
+        cutoff: Instant,
+    ) -> Result<(), GuardRefusal> {
+        answer.disk = Some(self.refresh_read_proof(call.owner(), cutoff).await?);
+        Ok(())
+    }
+
+    pub(crate) async fn mail_release_answer(
+        &self,
+        call: &RecordedMail,
+        cutoff: Instant,
+        renew_watch: bool,
+    ) -> Result<Permit, GuardRefusal> {
+        let answer = self.fresh_mail_answer(call.owner(), cutoff);
+        let Some(mut watch) = (!renew_watch)
+            .then(|| {
+                self.grants
+                    .try_lock()
+                    .and_then(|state| state.mail.watch.clone())
+            })
+            .flatten()
+        else {
+            return answer.await;
+        };
+        tokio::select! {
+            biased;
+            _ = watch.wait_for(|stamp| Some(*stamp) != call.0.permit.watch) => Err(self.mail_refusal(call.owner())),
+            result = answer => result,
+        }
+    }
+
+    /// Called only with a queue place ready. The grant check and Mail check
+    /// both linearize before enqueue, while the call's choice is still open.
+    pub(crate) fn try_recorded_mail_release<T>(
+        &self,
+        call: &RecordedMail,
+        fresh: &Permit,
+        grant: Option<(&str, Stamp)>,
+        cutoff: Instant,
+        renew_watch: bool,
+        enqueue: impl FnOnce() -> T,
+    ) -> Result<ReleaseStep<T>, GuardRefusal> {
+        let Some(state) = self.grants.try_lock() else {
+            return Ok(ReleaseStep::Busy);
+        };
+        let owner = call.owner();
+        if state.ended(owner) {
+            return Err(GuardRefusal::GrantChanged);
+        }
+        state.mail.check_observation(owner, &call.0.permit)?;
+        state.mail.check_observation(owner, fresh)?;
+        let watch = state.mail.watch.as_ref().map(|watch| watch.borrow());
+        let current = watch.as_deref().copied();
+        if call.0.permit.watch.map(|stamp| stamp.hard_end) != current.map(|stamp| stamp.hard_end)
+            || current.is_some_and(|stamp| !stamp.open)
+            || (!renew_watch && call.0.permit.watch != current)
+        {
+            return Err(state.mail.refusal(owner));
+        }
+        if fresh.watch != current {
+            return Ok(ReleaseStep::RefreshWatch);
+        }
+        if state.mail.disk.proof(owner) != fresh.disk
+            || (fresh.disk.is_none() && !state.mail.fixture(owner))
+        {
+            return Ok(ReleaseStep::RefreshFiles);
+        }
+        if let Some((ability, stamp)) = grant {
+            let pair = Pair::new(owner, ability);
+            if state.stamp(&pair) != stamp || !state.row_counts(&pair) {
+                return Err(GuardRefusal::GrantChanged);
+            }
+        }
+        call.0.decision.enqueue((), |choice| match choice {
+            Err(_) => Ok(ReleaseStep::Safe),
+            Ok(()) if Instant::now() >= cutoff => Err(state.mail.refusal(owner)),
+            Ok(()) => Ok(ReleaseStep::Sent(enqueue())),
+        })
+    }
 }
 
 #[derive(Default)]

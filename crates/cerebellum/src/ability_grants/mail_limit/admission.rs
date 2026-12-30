@@ -129,7 +129,7 @@ impl Limits {
         Ok(())
     }
 
-    fn read_proof(&self, permit: &Permit) -> Result<ReadProof, GuardRefusal> {
+    pub(super) fn read_proof(&self, permit: &Permit) -> Result<ReadProof, GuardRefusal> {
         self.still_same_call(permit)?;
         let owner = &permit.owner;
         let watch: Option<WatchStamp> = self.watch.as_ref().map(|watch| *watch.borrow());
@@ -197,10 +197,6 @@ fn fixture_may_use_unwired_mail_paths(permit: &Permit) -> bool {
 }
 
 impl RecordedMail {
-    #[allow(
-        dead_code,
-        reason = "the stored reply handoff will take the recorded call"
-    )]
     pub(crate) fn same_call(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
