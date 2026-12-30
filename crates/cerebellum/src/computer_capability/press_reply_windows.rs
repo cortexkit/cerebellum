@@ -8,7 +8,7 @@ use cerebellum_computer::app_state::source::AppStateSource;
 use cerebellum_computer::platform::ProcessGrant;
 use serde_json::Value;
 
-use crate::browser::state_text::STATE_TEXT_FIELD;
+use cerebellum_core::reply_notes::STATE_TEXT_FIELD;
 
 fn quiet_since(source: &dyn AppStateSource, grant: &ProcessGrant, at: Instant) -> bool {
     matches!(source.hardware_input(grant),

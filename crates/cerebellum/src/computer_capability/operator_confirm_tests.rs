@@ -14,10 +14,10 @@ async fn app_use_keeps_its_missing_channel_remedy() {
     approval.observe(Some(AppUse::Foreground));
     let cancel = crate::CancelHandle::pending();
     let note = std::cell::RefCell::new(None);
-    crate::tool_result::APP_USE_NOTE
+    crate::computer_capability::picture_slot::APP_USE_NOTE
         .scope(note, async {
             assert_eq!(resolve(&approval, AppUse::Foreground, &cancel).await, AppUse::Background);
-            crate::tool_result::APP_USE_NOTE.with(|note| {
+            crate::computer_capability::picture_slot::APP_USE_NOTE.with(|note| {
                 assert_eq!(
                     note.borrow().as_deref(),
                     Some("Using background mode: operator confirmation is unsupported on this connection.")
@@ -146,7 +146,7 @@ mod daemon {
     use super::*;
     use crate::agent_grants::app_use_approval::operator_confirm::{confirm, Cause, Wire};
     use crate::computer_capability::app_use::{LiveAppUse, SUMMARY};
-    use crate::settings::LiveSettings;
+    use crate::computer_capability::AppUseSettings;
     use cerebellum_core::config::AppUse;
     use cortexkit_test_support::ScratchDir;
     use std::{fs, path::Path, time::Duration};
@@ -219,10 +219,9 @@ mod daemon {
 
     fn unstamped_foreground() -> LiveAppUse {
         let live = LiveAppUse::default();
-        live.apply(LiveSettings {
+        live.apply(AppUseSettings {
             app_use: AppUse::Foreground,
             approved: false,
-            ..Default::default()
         });
         live
     }
@@ -445,7 +444,7 @@ mod daemon {
             live: &LiveAppUse,
             cancel: &crate::CancelHandle,
         ) -> (AppUse, Option<String>) {
-            crate::tool_result::APP_USE_NOTE
+            crate::computer_capability::picture_slot::APP_USE_NOTE
                 .scope(
                     std::cell::RefCell::new(None),
                     scope(self.call_on(self.route), async {
@@ -453,7 +452,8 @@ mod daemon {
                         let mode = live.approved_mode(mode, cancel).await;
                         (
                             mode,
-                            crate::tool_result::APP_USE_NOTE.with(|note| note.borrow().clone()),
+                            crate::computer_capability::picture_slot::APP_USE_NOTE
+                                .with(|note| note.borrow().clone()),
                         )
                     }),
                 )
@@ -513,10 +513,9 @@ mod daemon {
         assert_eq!(f.mode(&live, &cancel).await, (AppUse::Foreground, None));
         assert_eq!(f.prompts(), 1, "approval is reused by the second call");
         let deliver = |app_use| {
-            live.apply(LiveSettings {
+            live.apply(AppUseSettings {
                 app_use,
                 approved: false,
-                ..Default::default()
             })
         };
         deliver(AppUse::Foreground);
@@ -549,19 +548,19 @@ mod daemon {
         };
 
         for status in [ConfigStatus::Active, ConfigStatus::Pending] {
-            live.apply(foreground(status));
+            live.apply(foreground(status).app_use_settings());
             assert_eq!(f.mode(&live, &cancel).await, (AppUse::Foreground, None));
             assert_eq!(f.prompts(), 0);
-            live.apply(LiveSettings::default());
+            live.apply(AppUseSettings::default());
             assert_eq!(f.mode(&live, &cancel).await, (AppUse::Background, None));
         }
 
-        live.apply(foreground(ConfigStatus::Unstamped));
+        live.apply(foreground(ConfigStatus::Unstamped).app_use_settings());
         assert_eq!(f.mode(&live, &cancel).await, (AppUse::Foreground, None));
         assert_eq!(f.prompts(), 1);
 
         let restarted = LiveAppUse::default();
-        restarted.apply(foreground(ConfigStatus::Unstamped));
+        restarted.apply(foreground(ConfigStatus::Unstamped).app_use_settings());
         assert_eq!(
             f.mode(&restarted, &cancel).await,
             (AppUse::Foreground, None)
@@ -570,7 +569,7 @@ mod daemon {
 
         let f = Fixture::start("decline\n").await;
         let live = LiveAppUse::default();
-        live.apply(foreground(ConfigStatus::Unstamped));
+        live.apply(foreground(ConfigStatus::Unstamped).app_use_settings());
         let (mode, note) = f.mode(&live, &cancel).await;
         assert_eq!(mode, AppUse::Background);
         assert!(note.unwrap().contains("declined"));

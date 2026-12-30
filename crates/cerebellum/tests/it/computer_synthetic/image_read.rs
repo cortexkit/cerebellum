@@ -248,7 +248,7 @@ async fn read_with_app_grant(
                     cancel: cerebellum::CancelHandle::pending(),
                     grantee: GRANTEE,
                     identity: identity(),
-                    management: &management,
+                    apps: &management.apps,
                     consent,
                     clock: &clock,
                     now_ms: 10,

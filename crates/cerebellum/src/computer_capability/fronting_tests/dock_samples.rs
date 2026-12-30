@@ -188,7 +188,7 @@ struct Taken {
 
 async fn take(scene: Scene) -> Taken {
     let screen = Screen::new(&mail_desk());
-    let cancel = crate::CancelHandle::pending();
+    let cancel = cerebellum_permissions::cancel_handle::CancelHandle::pending();
     if scene.cancelled_after_restore {
         let (screen_then, cancel) = (screen.clone(), cancel.clone());
         screen.state().after_picture_bracket = Some(support::DeskHook(Arc::new(move || {
@@ -421,16 +421,16 @@ async fn a_served_read_says_in_its_text_to_close_the_notifications() {
         "target": support::TARGET_BUNDLE_ID, "include_image": true, "bring_to_front": true,
     });
     let who = Who::fixture();
-    let encoded: Value = crate::tool_result::APP_USE_NOTE
+    let encoded: Value = crate::computer_capability::picture_slot::APP_USE_NOTE
         .scope(std::cell::RefCell::new(None), async {
             let serve = Box::pin(plane.serve(
                 servable("computer.read_state").unwrap(),
                 &arguments,
                 ServeContext {
-                    cancel: crate::CancelHandle::pending(),
+                    cancel: cerebellum_permissions::cancel_handle::CancelHandle::pending(),
                     grantee: support::GRANTEE,
                     identity: who.identity.clone(),
-                    management: &management,
+                    apps: &management.apps,
                     consent: who.consent(),
                     clock: &clock,
                     now_ms: 10,

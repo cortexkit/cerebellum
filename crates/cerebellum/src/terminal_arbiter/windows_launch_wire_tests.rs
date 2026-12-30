@@ -59,7 +59,9 @@ async fn resume_result(
         let mut reply = match native {
             Ok(()) => json!({"outcome":"launched_no_window","pid":1,"has_window":false}),
             Err(WindowsResumeFailure::NotResumed) => windows_launch::resume_failure_reply(),
-            Err(WindowsResumeFailure::AlreadyRunnable) => unknown_open_app_dispatch_reply(),
+            Err(WindowsResumeFailure::AlreadyRunnable) => {
+                crate::computer_capability::stop_reply::unknown_open_app_dispatch_reply()
+            }
         };
         windows_launch::apply_open_app_resume_evidence(
             &mut reply,

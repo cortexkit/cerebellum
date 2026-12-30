@@ -1644,7 +1644,7 @@ impl Rig {
                     cancel,
                     grantee: support::GRANTEE,
                     identity: who.identity.clone(),
-                    management: &self.management,
+                    apps: &self.management.apps,
                     consent: who.consent(),
                     clock: &clock,
                     now_ms: 10,

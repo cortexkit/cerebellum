@@ -25,7 +25,7 @@ pub(super) struct ImageReadTrace {
 #[derive(Default)]
 pub(super) struct ImageReadPlan {
     pub bring_to_front: bool,
-    pub cancel: Option<crate::CancelHandle>,
+    pub cancel: Option<cerebellum_permissions::cancel_handle::CancelHandle>,
     pub now_ms: u64,
     /// The call's dispatch gate. Fronting the target is a mutation, so it
     /// must still be open immediately before the bracket.
@@ -180,7 +180,7 @@ pub(super) fn capture<B: CaptureBackend, D: PlatformDriver>(
                     check_visibility(freshness, grant, trace, None, false)
                 };
                 #[cfg(all(feature = "desk-probe", target_os = "macos"))]
-                crate::desk_probe::observe_picture_overlap(before_picture, cutoff, &fence)?;
+                super::probe_observations::observe_picture_overlap(before_picture, cutoff, &fence)?;
                 #[cfg(all(target_os = "macos", not(feature = "desk-probe")))]
                 let mut before_picture = before_picture;
                 #[cfg(not(all(feature = "desk-probe", target_os = "macos")))]
@@ -243,7 +243,7 @@ pub(super) fn capture<B: CaptureBackend, D: PlatformDriver>(
     after_fronting();
     let report = bracket.map_err(|_| ImageUnavailable::FrontingUnavailable)?;
     #[cfg(all(feature = "desk-probe", target_os = "macos"))]
-    crate::desk_probe::note_picture_bracket_probe(|probe| {
+    super::probe_observations::note_picture_bracket_probe(|probe| {
         probe.bracket = Some(report.clone());
         if let Some(gate) = hooks.cutoff() {
             probe.cutoff = gate.reserve_start();
@@ -357,7 +357,7 @@ fn record_visibility(
 ) -> Result<(), ImageUnavailable> {
     #[cfg(all(feature = "desk-probe", target_os = "macos"))]
     if !allow_covered_repainting {
-        crate::desk_probe::note_picture_bracket_probe(|probe| {
+        super::probe_observations::note_picture_bracket_probe(|probe| {
             if matches!(stage, ImageWithholding::AfterCapture) {
                 probe.after_capture = Some(_decision);
             } else {

@@ -91,11 +91,13 @@ use cerebellum_computer::platform::PlatformDriver;
 use cerebellum_core::clock::MonotonicClock;
 
 use super::{Servable, ServeContext, Served};
-use crate::agent_grants::GrantHolder;
 use crate::computer_capability::apps::AppRefusal;
-use crate::computer_grants::{ConsentContext, GrantAdmission, GrantCaller, GrantNeed};
-use crate::management::ManagementPlane;
-use crate::CancelHandle;
+use crate::computer_capability::apps::Apps;
+use cerebellum_permissions::agent_grants::GrantHolder;
+use cerebellum_permissions::cancel_handle::CancelHandle;
+use cerebellum_permissions::computer_grants::{
+    ConsentContext, GrantAdmission, GrantCaller, GrantNeed,
+};
 
 /// The `reason` an operator-app refusal carries, beside the outcome
 /// `authorization_denied`.
@@ -414,16 +416,16 @@ pub(crate) fn drives_development_builds(caller: &GrantCaller) -> bool {
 /// the team its designated requirement names, or satisfying the release
 /// signing requirement. An unsigned process, or one whose signature cannot
 /// be read, is refused too, since it might be the released app.
-fn signed_as_development_build(management: &ManagementPlane, grant: &ProcessGrant) -> bool {
-    development_signature_check(management, grant).is_ok()
+fn signed_as_development_build(app_services: &Apps, grant: &ProcessGrant) -> bool {
+    development_signature_check(app_services, grant).is_ok()
 }
 
 fn failed_check(condition: &str) -> Value {
     json!({ "condition": condition })
 }
 
-fn signature_error(error: crate::computer_grants::AppIdentityUnreadable) -> Value {
-    use crate::computer_grants::AppIdentityUnreadable;
+fn signature_error(error: cerebellum_permissions::computer_grants::AppIdentityUnreadable) -> Value {
+    use cerebellum_permissions::computer_grants::AppIdentityUnreadable;
     let (kind, message) = match error {
         AppIdentityUnreadable::NoReader => ("NoReader", "no code-signing reader".to_string()),
         AppIdentityUnreadable::Unsigned => (
@@ -443,17 +445,12 @@ fn short_error(error: &str) -> String {
     error.chars().take(240).collect()
 }
 
-fn development_signature_check(
-    management: &ManagementPlane,
-    grant: &ProcessGrant,
-) -> Result<(), Value> {
+fn development_signature_check(app_services: &Apps, grant: &ProcessGrant) -> Result<(), Value> {
     let GrantNeed::App { code, .. } =
-        management
-            .apps
-            .app_need(&grant.bundle_identity, grant, String::new())
+        app_services.app_need(&grant.bundle_identity, grant, String::new())
     else {
         return Err(signature_error(
-            crate::computer_grants::AppIdentityUnreadable::NoReader,
+            cerebellum_permissions::computer_grants::AppIdentityUnreadable::NoReader,
         ));
     };
     let identity = code.identity().map_err(signature_error)?;
@@ -484,8 +481,8 @@ fn development_signature_check(
 /// reading fails, so a host probe can distinguish the failing checks. It does not
 /// attest a caller or establish that the caller may drive development builds.
 #[doc(hidden)]
-pub fn development_build_snapshot(management: &ManagementPlane, grant: &ProcessGrant) -> Value {
-    use crate::computer_grants::AppIdentityUnreadable;
+pub fn development_build_snapshot(app_services: &Apps, grant: &ProcessGrant) -> Value {
+    use cerebellum_permissions::computer_grants::AppIdentityUnreadable;
 
     fn error(error: AppIdentityUnreadable) -> Value {
         let detail = match &error {
@@ -512,9 +509,7 @@ pub fn development_build_snapshot(management: &ManagementPlane, grant: &ProcessG
         "release_requirement": release_requirement,
     });
     let GrantNeed::App { code, .. } =
-        management
-            .apps
-            .app_need(&grant.bundle_identity, grant, String::new())
+        app_services.app_need(&grant.bundle_identity, grant, String::new())
     else {
         snapshot["app_need_is_app"] = json!(false);
         return snapshot;
@@ -654,7 +649,7 @@ fn readable(identity: &str) -> Option<String> {
 /// process acted on is the one checked, whatever was checked when the call
 /// arrived.
 pub(super) fn admits_development_build(
-    management: &ManagementPlane,
+    app_services: &Apps,
     caller: &GrantCaller,
     executable: &ExecutableReader,
     grant: &ProcessGrant,
@@ -667,7 +662,7 @@ pub(super) fn admits_development_build(
         }
         .verdict()
             == Verdict::DevelopmentBuild
-        && signed_as_development_build(management, grant)
+        && signed_as_development_build(app_services, grant)
 }
 
 const OPERATOR_APP_REMEDY: &str =
@@ -841,7 +836,7 @@ pub(crate) fn native_executable(grant: &ProcessGrant) -> Result<String, ProgramL
 /// Everything a lookup needs, owned so it can run on a blocking worker.
 #[derive(Clone)]
 pub(super) struct Lookup {
-    pub(super) management: Arc<ManagementPlane>,
+    pub(super) app_services: Arc<Apps>,
     pub(super) source: Arc<dyn AppStateSource>,
     pub(super) executable: ExecutableReader,
     target_syntax: super::TargetSyntax,
@@ -956,7 +951,7 @@ impl Lookup {
         };
         let mut name_unread = false;
         if sighting.bundle_identity.is_none() || sighting.executable.is_none() {
-            let names = self.management.apps.names_to_check(grant);
+            let names = self.app_services.names_to_check(grant);
             name_unread = names.listed_unreadable;
             titles.extend(names.names);
             if let Ok(Some(window)) = self.source.focused_window(grant) {
@@ -990,7 +985,7 @@ impl Lookup {
                 if !self.drives_development_builds {
                     return Some(self.refusal(failed_check("caller")));
                 }
-                development_signature_check(&self.management, grant)
+                development_signature_check(&self.app_services, grant)
                     .err()
                     .map(|check| self.refusal(check))
             }
@@ -1019,7 +1014,7 @@ impl Lookup {
                 })
             })
             .map(|app| app_name_or_identity(&app.name, &app.bundle_identity))
-            .unwrap_or_else(|| self.management.apps.application_name(grant));
+            .unwrap_or_else(|| self.app_services.application_name(grant));
         reply["remedy"] = json!(format!(
             "The pointer is over {name}, which agents may not use because it confirms the person's own actions. Nothing was read or done in it, and nobody was asked. Move the pointer to the intended application's window, then retry; to use {name}, ask the person to act in the app themselves."
         ));
@@ -1039,7 +1034,7 @@ impl Lookup {
         else {
             return None;
         };
-        let grant = self.management.apps.process_for_pid(pid)?;
+        let grant = self.app_services.process_for_pid(pid)?;
         self.pointer_refusal(&grant, "the app under the pointer")
     }
 
@@ -1085,7 +1080,7 @@ impl Lookup {
                             "error": error,
                         })));
                     }
-                    return (pointer && self.management.apps.has_listed_names())
+                    return (pointer && self.app_services.has_listed_names())
                         .then(|| self.unread_name_refusal("", None, &error));
                 }
             };
@@ -1111,7 +1106,7 @@ impl Lookup {
                 ),
             );
         }
-        match self.management.apps.resolve_process(&bundle_identity) {
+        match self.app_services.resolve_process(&bundle_identity) {
             Ok(grant) => self.process_refusal(&grant, titles, pointer),
             // The process could not be identified, so its executable cannot
             // be read.
@@ -1124,9 +1119,9 @@ impl Lookup {
                     .filter(|app| app.bundle_identity.eq_ignore_ascii_case(&bundle_identity))
                     .collect();
                 // With no process to ask about, the listed name is unread too.
-                let mut unread = running.is_empty() && self.management.apps.has_listed_names();
+                let mut unread = running.is_empty() && self.app_services.has_listed_names();
                 for app in &running {
-                    let names = self.management.apps.names_to_check(&entry_process(app));
+                    let names = self.app_services.names_to_check(&entry_process(app));
                     titles.push(app.name.clone());
                     titles.extend(names.names);
                     unread |= names.listed_unreadable || names.no_listed_window;
@@ -1161,12 +1156,12 @@ impl Lookup {
     /// no window of an application whose bundle identity is unreadable too.
     pub(super) fn frontmost_refusal(&self) -> Option<Value> {
         let pid = self.source.frontmost_pid()?;
-        if let Some(grant) = self.management.apps.process_for_pid(pid) {
+        if let Some(grant) = self.app_services.process_for_pid(pid) {
             let mut reply = self.process_refusal(&grant, Vec::new(), true)?;
             name_checked_app(&mut reply, "the frontmost app", &grant.bundle_identity);
             return Some(reply);
         }
-        if self.management.apps.is_operator_app(pid) {
+        if self.app_services.is_operator_app(pid) {
             return Some(self.refusal(failed_check("not_a_development_build")));
         }
         // The process could not be identified by its start time; its entry in
@@ -1187,7 +1182,7 @@ impl Lookup {
         let mut reply = if identity_blocked(&app.bundle_identity) {
             self.unresolved("", Some(pid), error)
         } else {
-            let names = self.management.apps.names_to_check(&entry_process(&app));
+            let names = self.app_services.names_to_check(&entry_process(&app));
             if std::iter::once(&app.name)
                 .chain(&names.names)
                 .any(|name| title_names_operator_app(name))
@@ -1221,13 +1216,9 @@ where
     B: CaptureBackend + Send + 'static,
     D: PlatformDriver + 'static,
 {
-    pub(super) fn operator_lookup(
-        &self,
-        management: &Arc<ManagementPlane>,
-        caller: &GrantCaller,
-    ) -> Lookup {
+    pub(super) fn operator_lookup(&self, app_services: &Arc<Apps>, caller: &GrantCaller) -> Lookup {
         Lookup {
-            management: Arc::clone(management),
+            app_services: Arc::clone(app_services),
             source: Arc::clone(&self.app_state_source),
             executable: Arc::clone(&self.process_executable),
             target_syntax: self.target_syntax(),
@@ -1236,12 +1227,12 @@ where
     }
 
     /// Resolve an application and hold its app grant, as
-    /// [`ManagementPlane::admit_app`] does, except that a development build
+    /// [`Apps::admit_app`] does, except that a development build
     /// the caller may drive is admitted at once: as if an "always" app grant
     /// were held, so nobody is asked and nothing is stored.
     pub(super) async fn admit_app(
         &self,
-        management: &ManagementPlane,
+        app_services: &Apps,
         bundle_identity: &str,
         consent: &ConsentContext,
         cancel: &CancelHandle,
@@ -1249,13 +1240,13 @@ where
         #[cfg(target_os = "linux")]
         if let Some(session) = &self.linux_session {
             return session
-                .admit_named(management, bundle_identity, consent, cancel)
+                .admit_named(app_services, bundle_identity, consent, cancel)
                 .await;
         }
         if drives_development_builds(&consent.caller) {
-            if let Ok(grant) = management.apps.resolve_process(bundle_identity) {
+            if let Ok(grant) = app_services.resolve_process(bundle_identity) {
                 if admits_development_build(
-                    management,
+                    app_services,
                     &consent.caller,
                     &self.process_executable,
                     &grant,
@@ -1267,7 +1258,7 @@ where
                 }
             }
         }
-        Box::pin(management.apps.admit_app(bundle_identity, consent, cancel)).await
+        Box::pin(app_services.admit_app(bundle_identity, consent, cancel)).await
     }
 
     /// The refusal for a call aimed at an operator app, or `None` when the
@@ -1288,7 +1279,7 @@ where
         context: &ServeContext<'_, C>,
     ) -> Option<Value> {
         let conversation = &context.identity.conversation_key;
-        let sessions = context.management.apps.app_state_sessions();
+        let sessions = context.apps.app_state_sessions();
         let text = |field: &str| {
             arguments
                 .get(field)
@@ -1367,7 +1358,7 @@ where
         } else {
             "the image's app"
         };
-        let lookup = self.operator_lookup(context.management, &context.consent.caller);
+        let lookup = self.operator_lookup(context.apps, &context.consent.caller);
         tokio::task::spawn_blocking(move || {
             if let Some(refused) = named.iter().find_map(|target| {
                 let mut reply = lookup.named_refusal(target, pointer)?;
@@ -1414,7 +1405,7 @@ impl Lookup {
         if sighting.bundle_identity.is_none() || sighting.executable.is_none() {
             sighting
                 .titles
-                .extend(self.management.apps.listed_name_to_check(&entry));
+                .extend(self.app_services.listed_name_to_check(&entry));
         }
         match sighting.verdict() {
             Verdict::Ordinary => false,
@@ -1422,8 +1413,7 @@ impl Lookup {
             Verdict::DevelopmentBuild => {
                 !(self.drives_development_builds
                     && self
-                        .management
-                        .apps
+                        .app_services
                         .process_for_pid(app.pid)
                         .filter(|process| process.bundle_identity == app.bundle_identity)
                         .is_some_and(|process| {

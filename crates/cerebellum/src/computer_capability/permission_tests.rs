@@ -263,7 +263,7 @@ async fn missing_startup_input_permissions_recover_on_a_later_call() {
                     origin: Default::default(),
                     computer_order: None,
                 },
-                management: &management,
+                apps: &management.apps,
                 consent: crate::computer_grants::ConsentContext::without_carrier(
                     crate::computer_grants::GrantCaller::new(
                         "conversation-1".into(),

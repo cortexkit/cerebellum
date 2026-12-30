@@ -325,8 +325,8 @@ impl Planes {
     }
 
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-    pub(crate) fn computer_arrival_inputs(&self) -> computer_capability::ArrivalInputs<'_> {
-        computer_capability::ArrivalInputs {
+    pub(crate) fn computer_arrival_inputs(&self) -> crate::computer_order::ArrivalInputs<'_> {
+        crate::computer_order::ArrivalInputs {
             routes: &self.routes,
             computer: self.computer.as_deref().ok(),
             #[cfg(not(target_os = "linux"))]

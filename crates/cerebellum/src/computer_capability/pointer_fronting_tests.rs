@@ -927,7 +927,7 @@ async fn a_scroll_allowed_once_posts_nothing_after_its_fonso_was_deleted() {
                 cancel: cancel.clone(),
                 grantee: support::GRANTEE,
                 identity: support::identity(),
-                management: &rig.management,
+                apps: &rig.management.apps,
                 consent: support::relayed(&carrier),
                 clock: &clock,
                 now_ms: 10,

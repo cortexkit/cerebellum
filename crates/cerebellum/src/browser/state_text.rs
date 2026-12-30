@@ -30,7 +30,7 @@ use crate::snapshot_store::{
 /// The reply field that carries the rendered page. The supervising module lifts a
 /// top-level string of this name into a native text part, so the page reaches
 /// the model as text rather than as an escaped JSON string.
-pub const STATE_TEXT_FIELD: &str = "state_text";
+pub use cerebellum_core::reply_notes::STATE_TEXT_FIELD;
 
 pub(crate) const ROOT_ONLY_NOTICE: &str = "Chrome exposed no page content beyond the document root. This may be an empty or still-loading page; read again before assuming controls are absent.";
 

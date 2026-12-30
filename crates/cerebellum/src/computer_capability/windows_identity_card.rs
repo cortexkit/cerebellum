@@ -11,13 +11,13 @@
 //! Any other program writes its description itself, and anyone can write a
 //! shortcut's title. Its card names the signer Windows checked and the program.
 
-use crate::computer_grants::AppProvenance;
 use cerebellum_ability::label::{
     app_name_or_identity, clean_app_description, clean_app_name, is_colon, is_word_sign,
     marked_if_changed, replace_word_signs, without_stray_marks, MAX_APP_IDENTIFIER_BYTES,
     MAX_APP_NAME_BYTES,
 };
 use cerebellum_computer::platform::windows_principal::{shared_runtime, Principal};
+use cerebellum_permissions::computer_grants::AppProvenance;
 use sha2::{Digest, Sha256};
 
 /// A signer's name on the card, which leaves room for the longest words behind

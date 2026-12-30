@@ -19,10 +19,7 @@ use subc_protocol::Frame;
 use super::{daemon::DaemonBackend, Backend as _, Error, Permission};
 use crate::Planes;
 
-/// Shown when we can't promise that the restart comes by itself.
-pub(crate) const HAS_TO_RESTART: &str =
-    "You have already allowed this. Browser and Computer Use has to \
-    restart before it can use it. Tell the person and don't repeat the action until it restarts.";
+use crate::computer_capability::permissions::HAS_TO_RESTART;
 const RESTARTS_NOW: &str = "You have already allowed this. Browser and Computer Use restarts now. \
     Try again in ten seconds.";
 const RESTARTS_LATER: &str = "You have already allowed this. Browser and Computer Use takes it up \
@@ -40,16 +37,7 @@ const BUSY: &str = "busy";
 const FOLDER: &str = "permission-restart";
 const FILE: &str = "asked.json";
 
-/// What is known about a permission of this process.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Seen {
-    /// This process can use it.
-    Usable,
-    /// A fresh copy of the program could use it, but this process can't.
-    Pending,
-    /// A fresh copy can't use it either.
-    Off,
-}
+pub(crate) use crate::computer_capability::permissions::Seen;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Document {

@@ -213,7 +213,7 @@ async fn linux_serve_and_dispatch_future_sizes() {
             origin: Default::default(),
             computer_order: None,
         },
-        management: &planes.management,
+        apps: &planes.management.apps,
         consent: computer_grants::ConsentContext::without_carrier(
             computer_grants::GrantCaller::new(
                 "fixture-session".into(),

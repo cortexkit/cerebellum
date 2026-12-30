@@ -4,7 +4,9 @@ use super::{
     supplement_released_picture, CancelHandle, PictureTextJobTest, PictureTextTestRecorder,
     ReleasedImage, MAX_RECOGNITION_TIME,
 };
-use crate::tool_result::{PictureTextSlot, PictureTextSupplement, PICTURE_TEXT};
+use crate::computer_capability::picture_slot::{
+    PictureTextSlot, PictureTextSupplement, PICTURE_TEXT,
+};
 use cerebellum_computer::app_state::image::ImageMapping;
 use cerebellum_computer::app_state::picture_text::{render_picture_text_suffix, OutlinePass, Pass};
 use std::sync::{Arc, Mutex};

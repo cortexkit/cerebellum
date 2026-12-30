@@ -1,9 +1,7 @@
 //! Release attestations and vocabulary pins captured at build time.
 
-use crate::computer;
-pub use crate::computer::platform::ImmutableReleaseInputs as ComputerReleaseInputs;
-
-pub use crate::ability_catalog::reconcile::ABILITY_PACKAGE_HOST_REVIEW_REVISION;
+use cerebellum_computer as computer;
+pub use cerebellum_computer::platform::ImmutableReleaseInputs as ComputerReleaseInputs;
 
 /// Collect the release attestations supplied to the compiler and derive the
 /// vocabulary mirrors from their independent checked-in sources.
@@ -232,7 +230,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_app_identity_binding_only_removes_the_reader_gate() {
-        use crate::computer::platform::{StartupCapabilityProbe, WindowsElevation};
+        use cerebellum_computer::platform::{StartupCapabilityProbe, WindowsElevation};
 
         // Only the app identity key comes from the build. Bind every other
         // Windows desktop key independently so an unrelated gate cannot hide

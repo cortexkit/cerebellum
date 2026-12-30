@@ -118,6 +118,8 @@ pub mod cingulate_client;
 mod cingulate_daemon;
 mod codemode;
 pub mod computer_capability;
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+mod computer_order;
 pub mod connector_evidence;
 pub mod consent_drain;
 #[cfg(any(unix, all(windows, windows_agent_browser_reviewed)))]
@@ -193,7 +195,10 @@ pub use computer_capability::keyboard_layout::{
 };
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
-pub use permission_setup::restart::{preflight_entry, screen_request_entry};
+pub use computer_capability::permission_probe::preflight_entry;
+#[cfg(target_os = "macos")]
+#[doc(hidden)]
+pub use permission_setup::restart::screen_request_entry;
 mod permissions;
 mod photoshop_export;
 mod private_content;
@@ -204,7 +209,8 @@ pub mod profile;
 pub mod profile_custody;
 mod registration;
 mod request_cancellations;
-pub use runtime::release::{ComputerReleaseInputs, ABILITY_PACKAGE_HOST_REVIEW_REVISION};
+pub use ability_catalog::reconcile::ABILITY_PACKAGE_HOST_REVIEW_REVISION;
+pub use runtime::release::ComputerReleaseInputs;
 mod restored;
 #[cfg(test)]
 mod result_negotiation_tests;
@@ -239,7 +245,7 @@ mod website_access_tests;
 pub mod wire;
 
 use std::collections::BTreeMap;
-#[cfg(target_os = "macos")]
+#[cfg(all(test, target_os = "macos"))]
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -1308,43 +1314,6 @@ fn dispatchable_tool_with_browser(name: &str, browser_configured: bool) -> Optio
     (browser || computer || name == flat_tools::ABILITY_USE).then_some(name)
 }
 
-/// What this system reports about the permissions the computer plane needs, and
-/// which process it attributes them to.
-///
-/// Empty where there is nothing to ask. An empty reading resolves every service
-/// to unknown rather than to denied, which is the honest answer: a host that
-/// cannot be asked has not refused.
-/// The probe thread panicked before reporting. Distinct from an empty reading
-/// because the two mean different things to whoever reads the manifest: an
-/// empty reading describes grants nobody could see, a panic describes a fault
-/// in this module. Substituting an empty reading here would send an operator
-/// to System Settings to fix a crash.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct PermissionProbePanicked;
-
-#[cfg(target_os = "macos")]
-fn computer_permission_readings(
-) -> Result<(Vec<PermissionProbeResult>, Option<String>), PermissionProbePanicked> {
-    // A reading taken on the event-loop main thread is discarded as unreliable,
-    // so startup probes run on a spawned thread, joined before building the
-    // manifest. Tests run off-main even with --test-threads=1, so no test catches
-    // removing the spawned thread: its caller would already be off-main in tests.
-    std::thread::spawn(|| {
-        (
-            computer::platform::native::probe_permissions(),
-            computer::platform::native::responsible_process(),
-        )
-    })
-    .join()
-    .map_err(|_| PermissionProbePanicked)
-}
-
-#[cfg(not(target_os = "macos"))]
-fn computer_permission_readings(
-) -> Result<(Vec<PermissionProbeResult>, Option<String>), PermissionProbePanicked> {
-    Ok((Vec::new(), None))
-}
-
 /// Whether the build carries an attestation that release evidence reports as
 /// passing. An empty value or a stand-in such as "placeholder" binds nothing,
 /// exactly as the release gate reports it.
@@ -1415,65 +1384,7 @@ fn preview_capture_admitted(inputs: &ComputerReleaseInputs) -> bool {
     )
 }
 
-/// The computer-plane context for the HELLO message the module sends the daemon.
-///
-/// Public so that a test can check the manifest this module really sends,
-/// rather than one assembled to look like it.
-///
-/// Startup permission readings serve diagnostics and call-time admission, not
-/// advertisement. On Linux the startup report is empty; call admission reads
-/// the desktop session instead. Neither check requests a grant.
-pub fn default_computer_context() -> ComputerCapabilityAdvertisementContext {
-    default_computer_startup().0.clone()
-}
-
-fn default_computer_startup() -> &'static (ComputerCapabilityAdvertisementContext, Option<String>) {
-    static STARTUP: std::sync::OnceLock<(ComputerCapabilityAdvertisementContext, Option<String>)> =
-        std::sync::OnceLock::new();
-    STARTUP.get_or_init(probe_computer_context)
-}
-
-fn probe_computer_context() -> (ComputerCapabilityAdvertisementContext, Option<String>) {
-    let inputs = compiled_release_inputs();
-    let readings = computer_permission_readings();
-    let probe_panicked = readings.is_err();
-    // A panicked probe contributes no readings; the report below is then
-    // replaced wholesale so every service names the crash rather than an
-    // absent grant.
-    let (permission_results, responsible_process) = readings.unwrap_or((Vec::new(), None));
-    #[cfg(target_os = "macos")]
-    let mut startup = StartupCapabilityProbe::run(&StartupProbeInput {
-        os_major: computer::platform::MACOS_MAJOR_VERSION,
-        private_envelope_revision: None,
-        resolved_private_symbols: BTreeSet::new(),
-        permission_results,
-        responsible_process: responsible_process.clone(),
-    });
-    #[cfg(not(target_os = "macos"))]
-    let mut startup = StartupCapabilityProbe {
-        permissions: PermissionLivenessReport::from_results(permission_results),
-        ..Default::default()
-    };
-    #[cfg(target_os = "windows")]
-    {
-        startup.windows_elevation = computer::platform::WindowsElevation::read_current_process();
-        startup.permissions = computer::platform::windows::picture::startup_permissions(
-            &inputs,
-            startup.windows_elevation,
-        );
-    }
-    if probe_panicked {
-        startup.permissions = PermissionLivenessReport::probe_failed();
-    }
-    (
-        ComputerCapabilityAdvertisementContext {
-            inputs,
-            permissions: startup.permissions.clone(),
-            startup,
-        },
-        responsible_process,
-    )
-}
+pub use computer_capability::default_computer_context;
 
 /// Watch one session scope whose route closed until the daemon says, one way
 /// or the other, whether it ended. Runs on its own task, never on the frame
@@ -2398,12 +2309,13 @@ fn prepare_module(
     };
     if let Some(cursor) = planes_cursor(&planes) {
         #[cfg(target_os = "macos")]
-        cursor.set_avatars(Arc::new(
-            computer_capability::cursor::avatar::Avatars::supervised(
+        cursor.set_avatars(Arc::new(computer_capability::cursor::avatar::Avatars::new(
+            Arc::new(login_capture::vault::ClaustrumVault::management(
                 config.connection_file_path.clone(),
                 config.module_id.clone(),
-            ),
-        ));
+                "entorhinal",
+            )),
+        )));
         cursor.enable(config.agent_cursor);
     }
     browser_choice::publish_startup(&planes, config.browser.timing, real_module);
@@ -2815,10 +2727,11 @@ where
         }));
     #[cfg(target_os = "macos")]
     if let Some(cursor) = planes_cursor(&planes) {
-        cursor.listen_for_turn_hints(Arc::new(turn_hints::LiveTransport::new(
+        let transport = Arc::new(turn_hints::LiveTransport::new(
             config.connection_file_path.clone(),
             config.module_id.clone(),
-        )));
+        ));
+        cursor.listen_for_turn_hints(|idle, receive| turn_hints::listen(transport, idle, receive));
     }
     watch_retained_consent_scopes(&planes, &writer);
 
@@ -3445,7 +3358,7 @@ async fn handle_frame(
             ));
             #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
             let computer_arrival =
-                computer_capability::computer_arrival(&frame, &planes.computer_arrival_inputs());
+                computer_order::arrive(&frame, &planes.computer_arrival_inputs());
             let browser_arrival = browser_queue::arrive(&frame, planes);
             let guard = Arc::new(planes.health.enter_request());
             let writer = writer.clone();
@@ -4470,13 +4383,13 @@ pub async fn handle_tool_request_for_test_with_planes_scoped(
             facts.with_scope(Some(stamp)),
         );
     }
-    Box::pin(tool_result::RESULT_BIND.scope(
+    Box::pin(cerebellum_core::reply_notes::RESULT_BIND.scope(
         None,
         tool_result::SETTLEMENT_NOTE_OMITTED.scope(
             std::cell::Cell::new(false),
             tool_result::IMAGE_HANDLE_NOTE.scope(
                 std::cell::RefCell::new(None),
-                tool_result::APP_USE_NOTE.scope(
+                crate::computer_capability::picture_slot::APP_USE_NOTE.scope(
                     std::cell::RefCell::new(None),
                     handle_tool_request_for_test_with_existing_planes(frame, writer, planes),
                 ),

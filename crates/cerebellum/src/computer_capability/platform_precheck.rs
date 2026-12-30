@@ -28,7 +28,7 @@ where
         &self,
         capability: Servable,
         arguments: &Value,
-        cancel: &crate::CancelHandle,
+        cancel: &cerebellum_permissions::cancel_handle::CancelHandle,
         drain: &tokio::sync::watch::Receiver<bool>,
     ) -> Option<Value> {
         #[cfg(windows)]

@@ -3,8 +3,8 @@
 
 use super::{creation::CreateError, resume_admitted, LaunchPermit};
 use crate::computer_capability::call::DesktopCall;
-use crate::{grant_enforcement::LaunchGrantWitness, CancelHandle};
 use cerebellum_computer::app_state::{source::WindowsResumeFailure, LaunchLatch};
+use cerebellum_permissions::{cancel_handle::CancelHandle, grant_enforcement::LaunchGrantWitness};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 

@@ -21,14 +21,12 @@ use cerebellum_computer::app_state::session::ElementResolution;
 use cerebellum_computer::app_state::source::HitScope;
 use cerebellum_computer::capture::CaptureBackend;
 use cerebellum_computer::platform::{PlatformDriver, SyntheticPoint};
+use cerebellum_core::call_queue::{ConversationPosition, ConversationQueue, LaneGuard, Registry};
 use cerebellum_core::clock::MonotonicClock;
-#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-use cerebellum_core::journal::message_position_from_request_member;
 use serde_json::Value;
 
 use super::{ComputerPlane, Servable, ServeContext, Served};
-use crate::call_queue::{ConversationPosition, ConversationQueue, LaneGuard, Registry};
-use crate::computer_grants::ConsentRefusal;
+use cerebellum_permissions::computer_grants::ConsentRefusal;
 
 const RESOLUTION_LIMIT: Duration = Duration::from_secs(2);
 
@@ -36,7 +34,7 @@ const RESOLUTION_LIMIT: Duration = Duration::from_secs(2);
 // launch budget (at most 120s) opening an app. Include the 2s target-resolution
 // window. One arrival-based deadline covers both queues so moving from the
 // conversation lane to the app FIFO cannot restart the wait budget.
-const QUEUE_WAIT_LIMIT: Duration = crate::computer_grants::CONSENT_PARK_LIMIT
+const QUEUE_WAIT_LIMIT: Duration = cerebellum_permissions::computer_grants::CONSENT_PARK_LIMIT
     .saturating_add(Duration::from_millis(crate::open_app_history::CEILING_MS))
     .saturating_add(RESOLUTION_LIMIT);
 
@@ -44,7 +42,7 @@ pub(super) struct Serializer {
     conversations: ConversationQueue,
     registry: Arc<Registry>,
     /// The plane's blocking-worker capacity.
-    pub(super) permits: crate::blocking_permits::PermitPool,
+    pub(super) permits: cerebellum_core::blocking_permits::PermitPool,
     /// Workers still running after their call was answered, by application.
     pub(super) quarantine: Arc<super::quarantine::ExecutionQuarantine>,
     #[cfg(test)]
@@ -56,7 +54,7 @@ impl Default for Serializer {
         Self {
             conversations: ConversationQueue::default(),
             registry: Arc::default(),
-            permits: crate::blocking_permits::PermitPool::new(
+            permits: cerebellum_core::blocking_permits::PermitPool::new(
                 crate::computer_capability::budgets::MAX_BLOCKING_WORKERS_COMPUTER,
             ),
             quarantine: Arc::default(),
@@ -160,108 +158,35 @@ pub(super) fn take_position() -> Option<ConversationPosition> {
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-pub(crate) struct ArrivalInputs<'a> {
-    pub(crate) routes: &'a crate::RouteBindings,
-    pub(crate) computer: Option<&'a super::RunningComputerPlane>,
-    #[cfg(not(target_os = "linux"))]
-    pub(crate) computer_admitted: &'a std::collections::BTreeSet<String>,
-    #[cfg(all(test, target_os = "macos"))]
-    pub(crate) computer_for_test: Option<&'a super::ScriptedComputerPlane>,
-}
-
-#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-fn arrival_candidate(
-    frame: &subc_protocol::Frame,
-    planes: &ArrivalInputs<'_>,
-) -> Option<(
-    Servable,
-    String,
-    Option<subc_protocol::tool_call::MessagePosition>,
-)> {
-    let body: Value = serde_json::from_slice(&frame.body).ok()?;
-    let name = body.get("name")?.as_str()?;
-    let arguments = body.get("arguments")?;
-    let translated;
-    let (capability, arguments) = if name == crate::flat_tools::COMPUTER_USE {
-        translated = crate::flat_tools::translate_computer(arguments).ok()?;
-        match &translated {
-            crate::flat_tools::FlatDispatch::Computer {
-                capability,
-                arguments,
-            } => (super::servable(capability)?, arguments),
-            _ => return None,
+impl super::RunningComputerPlane {
+    pub(crate) fn reserve_arrival(
+        &self,
+        capability: Servable,
+        conversation: String,
+        position: Option<subc_protocol::tool_call::MessagePosition>,
+        #[cfg(all(test, target_os = "macos"))] computer_for_test: Option<
+            &super::ScriptedComputerPlane,
+        >,
+    ) -> Option<ConversationPosition> {
+        #[cfg(windows)]
+        if super::permissions::refusal(capability.capability(), self.permissions.startup_report())
+            .is_some()
+        {
+            return None;
         }
-    } else {
-        (super::servable(name)?, arguments)
-    };
-    let position = message_position_from_request_member(body.get("origin"));
-    if (matches!(capability.served(), Served::ListApps) && position.is_none())
-        || valid_request(capability, arguments).is_err()
-    {
-        return None;
+        // Only a plane with a desktop session checks it in the call's own task.
+        #[cfg(target_os = "linux")]
+        self.linux_session.as_ref()?;
+        // On macOS a negative startup reading can recover, and on Linux the session
+        // is only read in the call's own task. Reserve the position now so the call
+        // keeps its message order if its check passes there.
+        #[cfg(not(windows))]
+        let _ = capability;
+        let serializer = &self.serializer;
+        #[cfg(all(test, target_os = "macos"))]
+        let serializer = computer_for_test.map_or(serializer, |plane| &plane.serializer);
+        Some(serializer.arrive(conversation, position))
     }
-    #[cfg(not(target_os = "linux"))]
-    if !planes
-        .computer_admitted
-        .contains(capability.capability().capability_id())
-    {
-        return None;
-    }
-    let facts = planes
-        .routes
-        .get(frame.header.channel, frame.header.epoch)?;
-    #[cfg(not(target_os = "linux"))]
-    let declared = crate::dispatchable_tool(name)?;
-    #[cfg(target_os = "linux")]
-    let declared = name;
-    if !facts.admits_session_calls()
-        || crate::session_flow_refusal(&facts).is_some()
-        || !facts.allows_capability(declared)
-        || (facts.flow_id.is_some()
-            && (!facts.acts_as_agent
-                || matches!(
-                    capability.served(),
-                    Served::TakeoverMove
-                        | Served::TakeoverClick
-                        | Served::TakeoverDrag
-                        | Served::TakeoverScroll
-                )))
-    {
-        return None;
-    }
-    Some((capability, facts.identity.conversation_key, position))
-}
-
-/// Register an arrival without resolving a target or waiting for a predecessor.
-/// This runs on the frame loop, so it must never wait for the platform.
-/// Refused calls still use the normal reply handler.
-#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-pub(crate) fn arrive(
-    frame: &subc_protocol::Frame,
-    planes: &ArrivalInputs<'_>,
-) -> Option<ConversationPosition> {
-    let (capability, conversation, position) = arrival_candidate(frame, planes)?;
-    let plane = planes.computer?;
-    #[cfg(windows)]
-    if super::permissions::refusal(capability.capability(), plane.permissions.startup_report())
-        .is_some()
-    {
-        return None;
-    }
-    // Only a plane with a desktop session checks it in the call's own task.
-    #[cfg(target_os = "linux")]
-    plane.linux_session.as_ref()?;
-    // On macOS a negative startup reading can recover, and on Linux the session
-    // is only read in the call's own task. Reserve the position now so the call
-    // keeps its message order if its check passes there.
-    #[cfg(not(windows))]
-    let _ = capability;
-    let serializer = &plane.serializer;
-    #[cfg(all(test, target_os = "macos"))]
-    let serializer = planes
-        .computer_for_test
-        .map_or(serializer, |plane| &plane.serializer);
-    Some(serializer.arrive(conversation, position))
 }
 
 impl<B, D> ComputerPlane<B, D>
@@ -330,7 +255,7 @@ where
                     capability,
                     arguments,
                     &context.identity.conversation_key,
-                    context.management,
+                    context.apps,
                     hold,
                 ),
             )
@@ -374,10 +299,10 @@ where
         capability: Servable,
         arguments: &Value,
         conversation: &str,
-        management: &Arc<crate::management::ManagementPlane>,
+        app_services: &Arc<crate::computer_capability::apps::Apps>,
         hold: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
     ) -> Option<String> {
-        let sessions = management.apps.app_state_sessions();
+        let sessions = app_services.app_state_sessions();
         match capability.served() {
             Served::ListApps => None,
             Served::PressElement | Served::WriteText => {
@@ -417,13 +342,10 @@ where
                 let (x, y) = image.mapping.pixel_to_desktop(x as f64, y as f64);
                 let point = SyntheticPoint { x, y };
                 let source = self.app_state_source.clone();
-                let management = management.clone();
+                let app_services = app_services.clone();
                 tokio::task::spawn_blocking(move || {
                     let _permit = hold;
-                    let current = management
-                        .apps
-                        .resolve_process(&image.bundle_identity)
-                        .ok()?;
+                    let current = app_services.resolve_process(&image.bundle_identity).ok()?;
                     if current.pid != image.pid
                         || current.process_generation_evidence != image.process_generation
                     {
@@ -442,8 +364,7 @@ where
                     if owner == image.pid {
                         Some(image.bundle_identity)
                     } else {
-                        management
-                            .apps
+                        app_services
                             .process_for_pid(owner)
                             .map(|grant| grant.bundle_identity)
                     }
@@ -509,7 +430,7 @@ where
 pub(super) async fn wait_for_lane<T>(
     deadline: tokio::time::Instant,
     enter: impl Future<Output = T>,
-    cancel: crate::CancelHandle,
+    cancel: cerebellum_permissions::cancel_handle::CancelHandle,
     mut drain: tokio::sync::watch::Receiver<bool>,
 ) -> Result<T, ConsentRefusal> {
     tokio::select! {
@@ -601,7 +522,7 @@ pub(super) fn queued_refusal(
     refused_in_queue(capability, reply)
 }
 
-fn valid_request(capability: Servable, arguments: &Value) -> Result<(), Value> {
+pub(crate) fn valid_request(capability: Servable, arguments: &Value) -> Result<(), Value> {
     match capability.served() {
         Served::ReadState => super::parse_read_state_request(arguments).map(|_| ()),
         Served::ListApps => super::parse_list_apps_request(arguments).map(|_| ()),
@@ -623,7 +544,6 @@ fn valid_request(capability: Servable, arguments: &Value) -> Result<(), Value> {
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
-    use crate::call_queue::GAP_LIMIT;
     use crate::test_support::HANG_GUARD;
     use crate::*;
     use cerebellum_computer::app_state::source::{
@@ -632,6 +552,7 @@ mod tests {
         RunningApp,
     };
     use cerebellum_computer::platform::{ProcessGrant, TargetResolution};
+    use cerebellum_core::call_queue::GAP_LIMIT;
     use cerebellum_core::journal::{ComputerOrderRecord, ComputerOrdering};
     use std::collections::HashSet;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1047,7 +968,7 @@ mod tests {
             Some(&serde_json::json!({"agentProjectId": "fixture-project", "sessionKind": "primary", "effectiveCapabilityScope": ["*"]})),
             Some(&["elicitation".to_string()]),
             &subc_protocol::RouteTarget::ToolProvider { module_id: "cerebellum".into() },
-        ).with_scope(Some(crate::computer_grants::tests::stamp("fixture-project"))));
+        ).with_scope(Some(cerebellum_permissions::computer_grants::tests::stamp("fixture-project"))));
     }
     struct SlowDispatch {
         armed: Arc<AtomicBool>,
@@ -2354,7 +2275,7 @@ mod deadline_tests {
             let queued = tokio::spawn(wait_for_lane(
                 deadline,
                 enter,
-                crate::CancelHandle::pending(),
+                cerebellum_permissions::cancel_handle::CancelHandle::pending(),
                 drain,
             ));
             tokio::task::yield_now().await;
@@ -2398,11 +2319,11 @@ mod deadline_tests {
         let queued = tokio::spawn(wait_for_lane(
             tokio::time::Instant::now() + QUEUE_WAIT_LIMIT,
             async move { Some(ticket.acquire().await) },
-            crate::CancelHandle::pending(),
+            cerebellum_permissions::cancel_handle::CancelHandle::pending(),
             drain,
         ));
         tokio::task::yield_now().await;
-        tokio::time::advance(crate::computer_grants::CONSENT_PARK_LIMIT).await;
+        tokio::time::advance(cerebellum_permissions::computer_grants::CONSENT_PARK_LIMIT).await;
         assert!(
             !queued.is_finished(),
             "normal consent must not expire the successor"

@@ -142,7 +142,7 @@ pub(crate) struct Timing {
     started: Mutex<Option<tokio::time::Instant>>,
     waits: Arc<PersonWaitCounter>,
     queued: Mutex<(Duration, Option<tokio::time::Instant>)>,
-    targets: Mutex<Map<String, Value>>,
+    targets: Arc<Mutex<Map<String, Value>>>,
     records: Weak<Records>,
     local: Key,
 }
@@ -185,7 +185,14 @@ pub(crate) fn scope<F: StdFuture>(
     future: F,
 ) -> impl StdFuture<Output = F::Output> {
     let counter = timing.as_ref().map(|timing| Arc::clone(&timing.waits));
-    ACTIVE.scope(timing, person_wait::scope(counter, future))
+    let targets = timing.as_ref().map(|timing| Arc::clone(&timing.targets));
+    ACTIVE.scope(
+        timing,
+        person_wait::scope(
+            counter,
+            crate::computer_capability::DISPLAY_TARGETS.scope(targets, future),
+        ),
+    )
 }
 
 fn ms(duration: Duration) -> i64 {
@@ -233,20 +240,6 @@ pub(crate) fn started() {
             *timing.started.lock().unwrap() = Some(tokio::time::Instant::now());
         }
     });
-}
-
-pub(crate) fn app(app: &str) {
-    if cortexkit_role_tool_display::schema::validate_app_id(app) {
-        let _ = ACTIVE.try_with(|timing| {
-            if let Some(timing) = timing {
-                timing
-                    .targets
-                    .lock()
-                    .unwrap()
-                    .insert("app".into(), json!(app));
-            }
-        });
-    }
 }
 
 pub(crate) fn site(origin: &str) {
@@ -526,7 +519,7 @@ impl Records {
             started: Mutex::new(None),
             waits: Arc::new(PersonWaitCounter::default()),
             queued: Mutex::new((Duration::ZERO, None)),
-            targets: Mutex::new(Map::new()),
+            targets: Arc::new(Mutex::new(Map::new())),
             records: Arc::downgrade(self),
             local: local.clone(),
         });

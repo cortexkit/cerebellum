@@ -569,7 +569,7 @@ async fn an_ordinary_browser_error_after_commit_still_reports_possible_dispatch(
 #[tokio::test]
 async fn nested_plane_puts_the_first_refusal_and_mutation_in_the_existing_block() {
     use crate::ability_grants::invocation::{
-        commit::{CommitFacts, CommitRefusals, BLOCK_COMMIT},
+        commit::{self, CommitFacts, BLOCK_COMMIT},
         CommitRefused,
     };
 
@@ -592,7 +592,7 @@ async fn nested_plane_puts_the_first_refusal_and_mutation_in_the_existing_block(
             let result = call
                 .dispatch_with(async {
                     facts.identity.witness.mark_committed();
-                    let refusals = CommitRefusals::current();
+                    let refusals = commit::current();
                     tokio::task::spawn_blocking(move || {
                         refusals.record_mutation_commit();
                         refusals.record_before_input(CommitRefused::OutOfReach);
@@ -637,7 +637,7 @@ async fn commit_then_fail_in_browser_worker(origin: &'static str) -> (SeamResult
     let result = call
         .dispatch_with(async {
             facts.identity.witness.mark_committed();
-            let refusals = super::CommitRefusals::current();
+            let refusals = cerebellum_permissions::ability_grants::invocation::commit::current();
             let guard = Arc::clone(&guard);
             tokio::task::spawn_blocking(move || {
                 if let Err(refusal) = guard.check_origin(Some(origin)) {

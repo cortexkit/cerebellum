@@ -1,14 +1,14 @@
 //! Resolve the actual application rather than the name used to order its lane.
 
 use super::*;
-use crate::ability_grants::invocation::AppCall;
-use crate::ability_grants::AppReach;
-use crate::computer_grants::{AppCode, AppIdentity, ExpectedApp, InstalledSigner};
 #[cfg(ability_package_host_reviewed)]
 use cerebellum_computer::app_state::session::{AppStateSessions, ElementResolution};
 use cerebellum_computer::app_state::source::{InstalledApp, InstalledApps};
 use cerebellum_computer::dispatch::MutationGate;
 use cerebellum_computer::platform::ProcessGrant;
+use cerebellum_permissions::ability_grants::invocation::AppCall;
+use cerebellum_permissions::ability_grants::AppReach;
+use cerebellum_permissions::computer_grants::{AppCode, AppIdentity, ExpectedApp, InstalledSigner};
 use std::time::Duration;
 
 #[cfg(all(test, ability_package_host_reviewed))]
@@ -52,16 +52,16 @@ pub(crate) fn parse_served_request(
 pub(super) struct ProcessCheck {
     app: AppCall<ExpectedApp>,
     resolver: Arc<dyn crate::computer_capability::apps::TargetResolver>,
-    refusals: crate::ability_runtime::CommitRefusals,
+    refusals: cerebellum_permissions::ability_grants::invocation::commit::CommitRefusals,
 }
 
 impl ProcessCheck {
-    pub(super) fn new(consent: &ConsentContext, management: &ManagementPlane) -> Option<Arc<Self>> {
+    pub(super) fn new(consent: &ConsentContext, app_services: &Apps) -> Option<Arc<Self>> {
         consent.expects_process().then(|| {
             Arc::new(Self {
                 app: consent.expected_app.clone().expect("process expectation"),
-                resolver: management.apps.target_resolver(),
-                refusals: crate::ability_runtime::CommitRefusals::current(),
+                resolver: app_services.target_resolver(),
+                refusals: cerebellum_permissions::ability_grants::invocation::commit::current(),
             })
         })
     }
@@ -278,13 +278,13 @@ where
     #[cfg(ability_package_host_reviewed)]
     pub(crate) async fn ability_app_target(
         &self,
-        management: &ManagementPlane,
+        app_services: &Apps,
         conversation: &str,
         capability: ComputerCapability,
         arguments: &mut Value,
         picks: &[AppReach],
-    ) -> Result<ReachTarget, crate::ability_grants::OutOfReach> {
-        use crate::ability_grants::OutOfReach;
+    ) -> Result<ReachTarget, cerebellum_permissions::ability_grants::OutOfReach> {
+        use cerebellum_permissions::ability_grants::OutOfReach;
         // Malformed requests are the plane parser's to refuse. In particular,
         // a wait without an app must not become an app-reach failure.
         if let Err(reply) = parse_served_request(capability, arguments) {
@@ -314,8 +314,8 @@ where
         };
         let permit = self.serializer.permits.try_resolution().ok_or(OutOfReach)?;
         let source = self.app_state_source.clone();
-        let resolver = management.apps.target_resolver();
-        let sessions = management.apps.app_state_sessions().clone();
+        let resolver = app_services.target_resolver();
+        let sessions = app_services.app_state_sessions().clone();
         let conversation = conversation.to_owned();
         let picks = picks.to_owned();
         let form = IdentityForm::for_plane(self.uses_linux_semantics());
@@ -364,14 +364,14 @@ where
 
     pub(super) async fn filter_ability_apps(
         &self,
-        management: &ManagementPlane,
+        app_services: &Apps,
         picks: &[AppReach],
         running: &mut Vec<RunningApp>,
         installed: &mut InstalledApps,
     ) {
         let form = IdentityForm::for_plane(self.uses_linux_semantics());
         let source = self.app_state_source.clone();
-        let resolver = management.apps.target_resolver();
+        let resolver = app_services.target_resolver();
         let picks: Arc<[AppReach]> = Arc::from(picks);
         let end = tokio::time::Instant::now() + REACH_BOUND;
         // A running entry omitted for its signer must not reappear as an

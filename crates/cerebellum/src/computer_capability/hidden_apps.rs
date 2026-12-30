@@ -50,7 +50,7 @@ pub(crate) fn app_might_be_open(remedy: &str) -> bool {
 }
 
 pub(crate) fn decorate_grant(
-    admission: &crate::computer_grants::GrantAdmission,
+    admission: &cerebellum_permissions::computer_grants::GrantAdmission,
     reply: &mut serde_json::Value,
 ) {
     #[cfg(target_os = "linux")]
@@ -66,9 +66,9 @@ const NOT_CONFIRMED: &str = "It isn't known whether the desktop's accessibility 
 #[cfg(target_os = "linux")]
 pub(crate) fn note_attempt(
     reply: &mut serde_json::Value,
-    attempt: Option<crate::computer_grants::linux_accessibility::Attempt>,
+    attempt: Option<cerebellum_permissions::computer_grants::linux_accessibility::Attempt>,
 ) {
-    use crate::computer_grants::linux_accessibility::Attempt;
+    use cerebellum_permissions::computer_grants::linux_accessibility::Attempt;
     match attempt {
         Some(Attempt::Off) => append_remedy(reply, STILL_OFF),
         Some(Attempt::Unconfirmed) => append_remedy(reply, NOT_CONFIRMED),

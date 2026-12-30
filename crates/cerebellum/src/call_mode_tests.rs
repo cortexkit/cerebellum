@@ -468,7 +468,7 @@ async fn program_wait_reads_live_detail_and_binding_and_restores_nested_scopes()
         codemode::origin(origin);
         check_origin();
         codemode::with_card_records(Arc::clone(&planes.calls), async {
-            tool_result::RESULT_BIND
+            cerebellum_core::reply_notes::RESULT_BIND
                 .scope(Some(("browser_use".into(), facts)), async {
                     assert!(program::ends_on_card());
                     call_context::CALL_KEY
@@ -661,7 +661,7 @@ async fn codemode_app_consent_detaches_and_standing_grants_short_circuit() {
                     .await
                     .unwrap_err();
                 assert!(matches!(refusal, ConsentRefusal::Pending { .. }));
-                tool_result::RESULT_BIND
+                cerebellum_core::reply_notes::RESULT_BIND
                     .scope(
                         Some(("computer_use".into(), facts.clone())),
                         send_tool_response(

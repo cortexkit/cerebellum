@@ -352,11 +352,12 @@ fn all_fronting_inputs(context: &mut CapabilityAdvertisementContext) {
 fn foreground_without_driver(planes: &mut crate::Planes) {
     let plane = Arc::get_mut(planes.computer.as_mut().expect("fixture plane"))
         .expect("fixture owns its computer plane");
-    plane.app_use.apply(crate::settings::LiveSettings {
-        app_use: cerebellum_core::config::AppUse::Foreground,
-        approved: true,
-        ..Default::default()
-    });
+    plane
+        .app_use
+        .apply(crate::computer_capability::AppUseSettings {
+            app_use: cerebellum_core::config::AppUse::Foreground,
+            approved: true,
+        });
     plane.make_synthetic_driver =
         Arc::new(|| panic!("foreground mode must not construct a driver"));
 }

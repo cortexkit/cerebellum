@@ -26,11 +26,11 @@ use tokio::sync::Semaphore;
 
 use super::{fronting, quarantine::CallWork, ParsedReadState};
 use crate::computer_capability::call::DesktopCall;
-use crate::tool_result::RESULT_BIND;
-use crate::tool_result::{set_picture_text, PICTURE_TEXT};
-use crate::CancelHandle;
+use crate::computer_capability::picture_slot::{set_picture_text, PICTURE_TEXT};
 #[cfg(test)]
 use crate::TerminalArbiter;
+use cerebellum_core::reply_notes::RESULT_BIND;
+use cerebellum_permissions::cancel_handle::CancelHandle;
 
 const MAX_RECOGNITION_TIME: Duration = Duration::from_millis(500);
 const PUBLICATION_MARGIN: Duration = Duration::from_millis(50);
@@ -116,7 +116,7 @@ pub(super) fn route_allows_picture_text(
         && RESULT_BIND
             .try_with(|bind| {
                 bind.as_ref().is_some_and(|(tool, facts)| {
-                    tool == crate::flat_tools::COMPUTER_USE
+                    tool == cerebellum_core::reply_notes::COMPUTER_USE
                         && cortexkit_role_tool_provider::consumer_reads_tool_result_v1(
                             facts.consumer_capabilities(),
                         )
@@ -461,7 +461,7 @@ mod native_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tool_result::{
+    use crate::computer_capability::picture_slot::{
         PictureTextDelivery, PictureTextReceipt, PictureTextReceiptCell, PictureTextSlot,
     };
     use cerebellum_computer::app_state::image::ImageMapping;

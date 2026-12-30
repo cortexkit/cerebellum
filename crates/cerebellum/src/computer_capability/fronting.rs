@@ -90,7 +90,7 @@ impl FrontingLock {
     /// waiting stops at once.
     pub(crate) async fn take(
         &self,
-        cancel: &crate::CancelHandle,
+        cancel: &cerebellum_permissions::cancel_handle::CancelHandle,
     ) -> Result<tokio::sync::OwnedMutexGuard<()>, FrontingStop> {
         #[cfg(test)]
         if self.held() {
@@ -318,7 +318,7 @@ pub(crate) fn normalize_fronting_reply(body: &mut Value) {
 
 #[cfg(windows)]
 pub(super) fn windows_background_restore_admitted() -> bool {
-    let context = crate::default_computer_context();
+    let context = crate::computer_capability::default_computer_context();
     cerebellum_computer::platform::windows::fronting::background_restore_admitted(
         &context.inputs,
         context.startup.windows_elevation,
@@ -1474,9 +1474,9 @@ pub(crate) fn boxed_hooks(hooks: &CellHooks) -> Box<dyn FrontedDispatchHooks> {
 /// temporary one.
 pub(crate) struct FrontCall<'a> {
     pub(crate) grant: &'a ProcessGrant,
-    pub(crate) consent: &'a crate::computer_grants::ConsentContext,
-    pub(crate) cancel: &'a crate::CancelHandle,
-    pub(crate) management: &'a crate::management::ManagementPlane,
+    pub(crate) consent: &'a cerebellum_permissions::computer_grants::ConsentContext,
+    pub(crate) cancel: &'a cerebellum_permissions::cancel_handle::CancelHandle,
+    pub(crate) app_services: &'a crate::computer_capability::apps::Apps,
     pub(crate) conversation_key: &'a str,
     /// The action sends input to the application once it is in front: a
     /// press, keys, typing or a write. Such a front needs something the
@@ -1641,7 +1641,7 @@ where
     /// The fronting admission of the call being served.
     pub(super) fn fronting_admission(
         &self,
-        consent: &crate::computer_grants::ConsentContext,
+        consent: &cerebellum_permissions::computer_grants::ConsentContext,
         takeover_held: bool,
     ) -> Admission {
         Admission {
@@ -1710,7 +1710,7 @@ where
             witness.clone(),
         );
         let source = self.app_state_source.clone();
-        let sessions = call.management.apps.app_state_sessions().clone();
+        let sessions = call.app_services.app_state_sessions().clone();
         let conversation_key = call.conversation_key.to_owned();
         let grant = call.grant.clone();
         let input_follows = call.input_follows;
@@ -1822,10 +1822,13 @@ pub(crate) struct PrepareStop {
 /// waiting for focus ownership.
 enum TemporaryFrontAuthority<'a> {
     AppUse,
-    AppRead(&'a crate::computer_grants::GrantAdmission, bool),
-    Takeover(&'a crate::computer_grants::GrantAdmission),
+    AppRead(
+        &'a cerebellum_permissions::computer_grants::GrantAdmission,
+        bool,
+    ),
+    Takeover(&'a cerebellum_permissions::computer_grants::GrantAdmission),
     #[cfg(windows)]
-    WindowsInput(&'a crate::computer_grants::GrantAdmission),
+    WindowsInput(&'a cerebellum_permissions::computer_grants::GrantAdmission),
 }
 
 impl From<FrontingStop> for PrepareStop {
@@ -1909,7 +1912,7 @@ where
     pub(super) async fn prepare_windows_input_front(
         &self,
         call: FrontCall<'_>,
-        admission: &crate::computer_grants::GrantAdmission,
+        admission: &cerebellum_permissions::computer_grants::GrantAdmission,
     ) -> Result<ObligationParts, PrepareStop> {
         Box::pin(self.prepare_front_with_authority(
             call,
@@ -1924,7 +1927,7 @@ where
     pub(super) async fn prepare_image_front(
         &self,
         call: FrontCall<'_>,
-        admission: &crate::computer_grants::GrantAdmission,
+        admission: &cerebellum_permissions::computer_grants::GrantAdmission,
     ) -> Result<ObligationParts, PrepareStop> {
         Box::pin(self.prepare_front_with_authority(
             call,
@@ -1939,7 +1942,7 @@ where
     pub(super) async fn prepare_windows_image_front(
         &self,
         call: FrontCall<'_>,
-        admission: &crate::computer_grants::GrantAdmission,
+        admission: &cerebellum_permissions::computer_grants::GrantAdmission,
     ) -> Result<ObligationParts, PrepareStop> {
         Box::pin(self.prepare_front_with_authority(
             call,
@@ -1956,7 +1959,7 @@ where
         &self,
         call: FrontCall<'_>,
         purpose: FrontingPurpose,
-        admission: &crate::computer_grants::GrantAdmission,
+        admission: &cerebellum_permissions::computer_grants::GrantAdmission,
     ) -> Result<ObligationParts, PrepareStop> {
         // Preparation contains the lock wait and blocking guard future. Keep
         // that state off the nested wire handler's debug poll stack.
@@ -2017,9 +2020,9 @@ where
                 if !self.fronting_bracket_admitted {
                     return Err(FrontingStop::FrontingNotAdmitted.into());
                 }
-                if !call.management.apps.computer_grants().holds(
+                if !call.app_services.computer_grants().holds(
                     &call.consent.caller,
-                    &crate::computer_grants::GrantNeed::Takeover,
+                    &cerebellum_permissions::computer_grants::GrantNeed::Takeover,
                 ) {
                     return Err(FrontingStop::DispatchGateClosed.into());
                 }
@@ -2053,7 +2056,7 @@ where
         let parts = ObligationParts {
             terminal,
             lock: Some(Box::new(lock)),
-            target_name: call.management.apps.application_name(call.grant),
+            target_name: call.app_services.application_name(call.grant),
             mode: match super::app_use::call_mode().unwrap_or(AppUse::Background) {
                 AppUse::Foreground => FrontingMode::Foreground,
                 AppUse::Background => FrontingMode::Background,
@@ -2069,7 +2072,7 @@ where
             return Err(FrontingStop::HeldInputUnconfirmed.into());
         }
         let source = self.app_state_source.clone();
-        let sessions = call.management.apps.app_state_sessions().clone();
+        let sessions = call.app_services.app_state_sessions().clone();
         let conversation_key = call.conversation_key.to_owned();
         let grant = call.grant.clone();
         tokio::task::spawn_blocking(move || {
@@ -2149,7 +2152,7 @@ fn last_front(mode: AppUse, purpose: Purpose, end: &HookedEnd) -> Fronting {
 /// cleanup, which kept the fronting lock for this decision.
 pub(crate) fn finish_after_release(
     hooks: &CellHooks,
-    held: Option<crate::HeldState>,
+    held: Option<cerebellum_core::call::HeldState>,
     settled_at: Instant,
     bracket: Option<&mut cerebellum_computer::dispatch::BracketReport>,
 ) -> HookedEnd {
@@ -2158,7 +2161,10 @@ pub(crate) fn finish_after_release(
     if let (Some(cell), true) = (&end.cell, deferred) {
         let released = matches!(
             held,
-            None | Some(crate::HeldState::Released | crate::HeldState::NoneHeld)
+            None | Some(
+                cerebellum_core::call::HeldState::Released
+                    | cerebellum_core::call::HeldState::NoneHeld
+            )
         );
         let decided = with_restore_budget(cell, |cell, entered| {
             cell.decide_after_release(released, settled_at, entered)

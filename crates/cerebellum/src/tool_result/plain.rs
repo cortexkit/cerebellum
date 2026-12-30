@@ -704,7 +704,7 @@ pub(super) fn facts(
     }
     let remedy = text(object, "remedy")
         .filter(|remedy| !remedy.trim().is_empty())
-        .filter(|remedy| *remedy != crate::terminal_arbiter::STOPPED_DISPATCH_REMEDY)
+        .filter(|remedy| *remedy != crate::computer_capability::stop_reply::STOPPED_DISPATCH_REMEDY)
         .filter(|remedy| !lines.iter().any(|line| line == *remedy));
     if let Some(remedy) = remedy {
         // Some remedies are only the next call's name, `close`.

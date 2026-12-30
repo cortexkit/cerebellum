@@ -1,5 +1,4 @@
 use super::*;
-use crate::computer_grants::{AppCode, AppIdentity, AppIdentityUnreadable};
 use cerebellum_computer::app_state::{
     image::ImageMapping,
     person::SeenMarks,
@@ -9,6 +8,7 @@ use cerebellum_computer::app_state::{
         RawElement, ReadBounds, TextAttribute, WindowMark,
     },
 };
+use cerebellum_permissions::computer_grants::{AppCode, AppIdentity, AppIdentityUnreadable};
 use std::sync::Mutex;
 
 pub(super) const ROWS: [&str; 3] = [

@@ -2,41 +2,9 @@ use cortexkit_bus_naming::{participant_permissions, AccountNames, Operation};
 
 pub(super) const KEY_HEADER: &str = "Nats-Msg-Id";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Kind {
-    Started,
-    Ended,
-}
-
-impl Kind {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Started => "turn_started",
-            Self::Ended => "turn_ended",
-        }
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct ThalamusNotice {
-    pub(crate) module: &'static str,
-    pub(crate) agent: String,
-    pub(crate) session: String,
-    pub(crate) seq: u64,
-    pub(crate) kind: Kind,
-}
-
-pub(crate) enum Notice {
-    Thalamus(ThalamusNotice),
-    Broca(BrocaNotice),
-}
-
-pub(crate) struct BrocaNotice {
-    pub(crate) session: String,
-    pub(crate) epoch: String,
-    pub(crate) seq: u64,
-    pub(crate) ended: bool,
-}
+pub(super) use crate::computer_capability::cursor::turn_notice::{
+    BrocaNotice, Kind, Notice, ThalamusNotice,
+};
 
 pub(super) enum Delivery {
     Notice(Notice),

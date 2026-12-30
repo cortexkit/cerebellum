@@ -1091,7 +1091,7 @@ pub(crate) fn chord_refusal_reply(
     use super::fronting::ChordRefusal;
     match refusal {
         ChordRefusal::TakeoverNotForFlows => (
-            crate::computer_grants::ConsentRefusal::Unavailable {
+            cerebellum_permissions::computer_grants::ConsentRefusal::Unavailable {
                 reason: "takeover_not_for_flows",
                 remedy: "fronting keys requires an attended session",
             }

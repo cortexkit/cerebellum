@@ -41,13 +41,13 @@ where
             cancel,
             grantee: _,
             identity,
-            management,
+            apps: app_services,
             consent,
             clock: _,
             now_ms: _,
         } = context;
         let (grant, admission) = match self
-            .admit_app(management, &parsed.app, &consent, &cancel)
+            .admit_app(app_services, &parsed.app, &consent, &cancel)
             .await
         {
             Ok(admitted) => admitted,
@@ -66,18 +66,17 @@ where
         {
             let predicate = parsed.predicate;
             // A wait places a reading badge as `read_state` does.
-            self.badges(management.apps.application_name(&grant))
-                .schedule(
-                    cursor::Identity::current(identity.agent_project_id.clone()),
-                    cerebellum_computer::cursor::CursorKind::Reading,
-                    grant.clone(),
-                    cursor::ReadAim {
-                        preferred: None,
-                        focused: None,
-                    },
-                    None,
-                    cursor::WindowChoice::Frontmost,
-                );
+            self.badges(app_services.application_name(&grant)).schedule(
+                cursor::Identity::current(identity.agent_project_id.clone()),
+                cerebellum_computer::cursor::CursorKind::Reading,
+                grant.clone(),
+                cursor::ReadAim {
+                    preferred: None,
+                    focused: None,
+                },
+                None,
+                cursor::WindowChoice::Frontmost,
+            );
             let timeout_ms = parsed.timeout_ms;
             #[cfg(all(test, windows))]
             let windows_app_state = self.windows_app_state_for_test.clone();
@@ -85,7 +84,7 @@ where
                 return busy;
             }
             #[cfg(target_os = "macos")]
-            let check_permission = crate::grant_enforcement::commit_checker();
+            let check_permission = cerebellum_permissions::grant_enforcement::commit_checker();
             match tokio::task::spawn_blocking(move || {
                 let _ax = work.bound_ax();
                 if !work.process_live(&grant) { return None; }

@@ -283,7 +283,7 @@ fn development_snapshot_reports_a_clean_ad_hoc_signature_and_release_mismatch() 
     let desktop = Desktop(apps());
     let grant = desktop.process_for_pid(DEV_PID).unwrap();
     let management = ManagementPlane::new(Arc::new(desktop));
-    let snapshot = super::operator_apps::development_build_snapshot(&management, &grant);
+    let snapshot = super::operator_apps::development_build_snapshot(&management.apps, &grant);
     assert_eq!(snapshot["pid"], DEV_PID);
     assert_eq!(snapshot["bundle_identity"], DEV);
     assert_eq!(snapshot["app_need_is_app"], true);
@@ -313,7 +313,7 @@ fn development_snapshot_preserves_both_signature_errors_even_when_identity_fails
     });
     let grant = process(app);
     let management = ManagementPlane::new(Arc::new(Desktop(fixtures)));
-    let snapshot = super::operator_apps::development_build_snapshot(&management, &grant);
+    let snapshot = super::operator_apps::development_build_snapshot(&management.apps, &grant);
     for field in ["identity", "satisfies_release_requirement"] {
         assert_eq!(snapshot[field]["detail"], detail);
         assert_eq!(
@@ -650,7 +650,7 @@ impl Rig {
                     cancel: crate::CancelHandle::pending(),
                     grantee: support::GRANTEE,
                     identity: support::identity(),
-                    management: &self.management,
+                    apps: &self.management.apps,
                     consent,
                     clock: &clock,
                     now_ms: 10,
@@ -1020,7 +1020,7 @@ fn an_unidentified_app_is_refused_when_either_of_its_names_says_alfonso() {
         let management = Arc::new(ManagementPlane::new(Arc::new(TwoNames { running, listed })));
         let refusal = rig
             .plane
-            .operator_lookup(&management, &head(OTHER_AGENT))
+            .operator_lookup(&management.apps, &head(OTHER_AGENT))
             .process_refusal(&grant, Vec::new(), true);
         assert_eq!(refusal.is_some(), refused, "{running:?} {listed:?}");
         if let Some(reply) = refusal {
@@ -1263,7 +1263,7 @@ fn rig_with(names: &Arc<TwoSources>, executable: Option<&'static str>) -> Rig {
 impl Rig {
     fn lookup(&self) -> operator_apps::Lookup {
         self.plane
-            .operator_lookup(&self.management, &head(OTHER_AGENT))
+            .operator_lookup(&self.management.apps, &head(OTHER_AGENT))
     }
 }
 

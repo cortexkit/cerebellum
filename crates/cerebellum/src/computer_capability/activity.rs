@@ -22,7 +22,7 @@ struct State {
 
 impl Activity {
     pub(super) fn new(log: &ActivityLog, identity: &JournalIdentity, capability: &str) -> Self {
-        let who = crate::tool_result::RESULT_BIND
+        let who = cerebellum_core::reply_notes::RESULT_BIND
             .try_with(|bind| {
                 Who::new(
                     identity,

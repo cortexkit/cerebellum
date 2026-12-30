@@ -687,7 +687,7 @@ async fn serve(
                 cancel: cerebellum::CancelHandle::for_uninterruptible_probe(),
                 grantee: GRANTEE,
                 identity: identity(),
-                management,
+                apps: &management.apps,
                 consent: no_relay(),
                 clock,
                 now_ms: 10,

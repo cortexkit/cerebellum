@@ -339,7 +339,8 @@ async fn arbiter(end: End) -> Value {
             BLOCK_COMMIT
                 .scope(commit.clone(), async {
                     assert!(task_terminal.gate.begin_mutation());
-                    super::super::CommitRefusals::current().record_mutation_commit();
+                    cerebellum_permissions::ability_grants::invocation::commit::current()
+                        .record_mutation_commit();
                 })
                 .await;
         }

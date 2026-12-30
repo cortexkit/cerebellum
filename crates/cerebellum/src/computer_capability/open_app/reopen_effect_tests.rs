@@ -49,7 +49,7 @@ async fn verify_reopen_refused_at_effect(lock: bool) {
             grantee: support::GRANTEE,
             cancel: cancel.clone(),
             identity: support::identity(),
-            management: &management,
+            apps: &management.apps,
             consent: support::relayed(&carrier),
             clock: &FakeClock::new(),
             now_ms: 1,

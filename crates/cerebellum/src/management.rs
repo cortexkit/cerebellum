@@ -111,7 +111,7 @@ pub(crate) use crate::consent_card::offer::{
 
 /// The state a management route needs.
 pub struct ManagementPlane {
-    pub apps: Apps,
+    pub apps: Arc<Apps>,
     pub websites: Websites,
     pub(crate) browser_cards: crate::browser_consent::BrowserCards,
     pub profiles: Profiles,
@@ -123,7 +123,7 @@ impl ManagementPlane {
         // A store without the person's files. With them it was joined before the
         // records were looked at, and that stays.
         grants.fleet.publish_mail_to(&self.abilities.email_rules);
-        self.apps.computer_grants =
+        Arc::make_mut(&mut self.apps).computer_grants =
             Arc::new(ComputerGrants::in_memory().with_agent_grants(Arc::clone(&grants)));
         self.websites.use_agent_grants(grants);
         self
@@ -157,12 +157,12 @@ impl ManagementPlane {
                 #[cfg(any(test, app_commands_test_support))]
                 ability_access_fixture: Default::default(),
             },
-            apps: Apps {
+            apps: Arc::new(Apps {
                 computer_grants,
                 app_state_sessions: Arc::new(AppStateSessions::new()),
                 resolver,
                 names_check: Arc::default(),
-            },
+            }),
             websites: Websites::isolated(),
             browser_cards: crate::browser_consent::BrowserCards::default(),
             profiles: Profiles::new(),

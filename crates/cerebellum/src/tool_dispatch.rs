@@ -337,8 +337,8 @@ pub(super) async fn handle_admitted_keyed_tool_request(
         writer.clone(),
         (frame.header.channel, frame.header.epoch),
     );
-    let request = tool_result::INPUT_POSTED.scope(
-        tool_result::InputPosted::default(),
+    let request = cerebellum_core::reply_notes::INPUT_POSTED.scope(
+        cerebellum_core::reply_notes::InputPosted::default(),
         Box::pin(dispatch_keyed_tool_request(
             frame,
             writer,
@@ -355,19 +355,21 @@ pub(super) async fn handle_admitted_keyed_tool_request(
         // A read fixture may scope its own slot to inspect the receipt from
         // the actual dispatch. Other requests always get a fresh slot.
         #[cfg(test)]
-        let fixture_receipt = tool_result::PICTURE_TEXT_TEST
+        let fixture_receipt = crate::computer_capability::picture_slot::PICTURE_TEXT_TEST
             .try_with(|_| ())
             .ok()
             .and_then(|_| {
-                tool_result::PICTURE_TEXT
+                crate::computer_capability::picture_slot::PICTURE_TEXT
                     .try_with(|slot| Arc::clone(&slot.receipt))
                     .ok()
             });
         #[cfg(not(test))]
-        let fixture_receipt: Option<tool_result::PictureTextReceiptCell> = None;
+        let fixture_receipt: Option<
+            crate::computer_capability::picture_slot::PictureTextReceiptCell,
+        > = None;
         let slot = fixture_receipt
             .is_none()
-            .then(tool_result::PictureTextSlot::default);
+            .then(crate::computer_capability::picture_slot::PictureTextSlot::default);
         if let Some(terminal) = TerminalArbiter::current() {
             let mut state = terminal.state.lock().unwrap();
             if state.chosen.is_none() {
@@ -376,18 +378,22 @@ pub(super) async fn handle_admitted_keyed_tool_request(
             }
         }
         match slot {
-            Some(slot) => tool_result::PICTURE_TEXT.scope(slot, request).await,
+            Some(slot) => {
+                crate::computer_capability::picture_slot::PICTURE_TEXT
+                    .scope(slot, request)
+                    .await
+            }
             None => request.await,
         }
     };
-    tool_result::RESULT_BIND
+    cerebellum_core::reply_notes::RESULT_BIND
         .scope(
             result_bind,
             tool_result::SETTLEMENT_NOTE_OMITTED.scope(
                 std::cell::Cell::new(false),
                 tool_result::IMAGE_HANDLE_NOTE.scope(
                     std::cell::RefCell::new(None),
-                    tool_result::APP_USE_NOTE.scope(
+                    crate::computer_capability::picture_slot::APP_USE_NOTE.scope(
                         std::cell::RefCell::new(None),
                         codemode::with_card_records(
                             Arc::clone(&planes.calls),
@@ -798,7 +804,7 @@ async fn dispatch_keyed_tool_request(
             }
             // A reconnect can change its declared result reader without changing
             // the recorded action. Adapt only the encoding, never execute again.
-            let wants_content = tool_result::RESULT_BIND
+            let wants_content = cerebellum_core::reply_notes::RESULT_BIND
                 .try_with(|binding| {
                     binding.as_ref().is_some_and(|(_, bind)| {
                         cortexkit_role_tool_provider::consumer_reads_tool_result_v1(
@@ -1097,9 +1103,10 @@ async fn send_regenerated_replay(
     let plane = private_content::replay_plane(&reply);
     // This task posted nothing. Whether the first call did decides if an
     // unconfirmed reply is an error, so take that from the recorded reply.
-    let response = tool_result::INPUT_POSTED.sync_scope(cached.input_posted(), || {
-        tool_response_frame(ver, channel, epoch, corr, reply)
-    })?;
+    let response = cerebellum_core::reply_notes::INPUT_POSTED
+        .sync_scope(cached.input_posted(), || {
+            tool_response_frame(ver, channel, epoch, corr, reply)
+        })?;
     let delivered = serde_json::from_slice(&response.body).map_err(ModuleError::Json)?;
     private_content::mark_delivered(planes, facts, plane, &delivered).await;
     if !cached.permits_disclosure() {
@@ -1167,9 +1174,9 @@ pub(super) struct CallObservation {
     pub(super) origin: cerebellum_core::journal::CallOriginRecord,
     pub(super) call_key: Option<String>,
     reply_release: Option<Arc<grant_enforcement::reply_release::Collector>>,
-    input_posted: Option<tool_result::InputPosted>,
+    input_posted: Option<cerebellum_core::reply_notes::InputPosted>,
     #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
-    picture_text_receipt: Option<tool_result::PictureTextReceiptCell>,
+    picture_text_receipt: Option<crate::computer_capability::picture_slot::PictureTextReceiptCell>,
 }
 
 impl CallObservation {
@@ -1207,10 +1214,12 @@ impl CallObservation {
 
     fn with_key(mut self, key: String) -> Self {
         self.call_key = Some(key);
-        self.input_posted = tool_result::INPUT_POSTED.try_with(Arc::clone).ok();
+        self.input_posted = cerebellum_core::reply_notes::INPUT_POSTED
+            .try_with(Arc::clone)
+            .ok();
         #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
         {
-            self.picture_text_receipt = tool_result::PICTURE_TEXT
+            self.picture_text_receipt = crate::computer_capability::picture_slot::PICTURE_TEXT
                 .try_with(|slot| Arc::clone(&slot.receipt))
                 .ok();
         }
@@ -2629,7 +2638,8 @@ async fn serve_browser_with_consent_inner(
                 .check_live_site(&facts.identity, guard, false)
                 .await
             {
-                crate::ability_runtime::CommitRefusals::current().record_before_input(refusal);
+                cerebellum_permissions::ability_grants::invocation::commit::current()
+                    .record_before_input(refusal);
                 return Ok(reply);
             }
         }
@@ -2637,7 +2647,8 @@ async fn serve_browser_with_consent_inner(
         // just the URL the guest supplied. Never ask about an unpicked site.
         for origin in &origins {
             if let Err(refusal) = guard.check_origin(Some(origin)) {
-                crate::ability_runtime::CommitRefusals::current().record_before_input(refusal);
+                cerebellum_permissions::ability_grants::invocation::commit::current()
+                    .record_before_input(refusal);
                 return Ok(reply);
             }
         }
@@ -2775,7 +2786,7 @@ async fn serve_browser_with_consent_inner(
                         .check_live_site(&facts.identity, guard, false)
                         .await
                     {
-                        crate::ability_runtime::CommitRefusals::current()
+                        cerebellum_permissions::ability_grants::invocation::commit::current()
                             .record_before_input(refusal);
                         return Ok(reply);
                     }

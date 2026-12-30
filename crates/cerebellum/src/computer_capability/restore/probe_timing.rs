@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::computer::dispatch::RestoreStatus;
+use cerebellum_computer::dispatch::RestoreStatus;
 
 /// Milliseconds from the front request. Missing values mean the corresponding
 /// confirmation was not observed, not that it took zero milliseconds.
@@ -436,7 +436,7 @@ impl ProbeTiming {
                 state.sampling_running = true;
                 let shared = Arc::clone(&self.0);
                 let sampling = state.sampling;
-                std::thread::spawn(crate::thread_entry::protect(move || {
+                std::thread::spawn(cerebellum_core::thread_entry::protect(move || {
                     sample_restore(&shared, pid, sampler, sampling)
                 }));
             }
@@ -502,7 +502,7 @@ pub(super) fn request_restore(
     timing: &ProbeTiming,
     pid: u32,
     slot: RestoreSlot,
-    check: &mut dyn crate::computer::platform::RestoreWriteCheck,
+    check: &mut dyn cerebellum_computer::platform::RestoreWriteCheck,
 ) -> bool {
     let activate_first = timing.0.lock().unwrap().timing.activate_first;
     let route = route_for(slot, activate_first);
@@ -572,8 +572,8 @@ fn drain(attempts: &Mutex<Vec<Arc<Mutex<State>>>>) -> Vec<FrontingTiming> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::computer::dispatch::{watch_late_activation, HardwareInputSnapshot, LateWatch};
     use crate::computer_capability::restore::{RestoreDecisionHost, RestoreHost};
+    use cerebellum_computer::dispatch::{watch_late_activation, HardwareInputSnapshot, LateWatch};
 
     #[test]
     fn record_format_names_routes_confirmations_and_watch_results() {

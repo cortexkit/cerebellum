@@ -13,10 +13,11 @@ use std::{collections::HashMap, future::Future, pin::Pin, sync::Arc, time::Durat
 
 use tokio::{sync::mpsc, task::JoinHandle, time::Instant};
 
+use crate::computer_capability::cursor::turn_notice::{Activity, Listener};
 #[cfg(target_os = "macos")]
 pub(crate) use live::LiveTransport;
+use notice::Notice;
 use notice::{BrocaNotice, Delivery};
-pub(crate) use notice::{Kind, Notice};
 
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -135,49 +136,20 @@ pub(crate) struct Connection {
     _guard: Box<dyn Send>,
 }
 
-#[derive(Clone)]
-pub(crate) struct Listener {
-    commands: mpsc::UnboundedSender<Activity>,
+pub(crate) fn listen(
+    transport: Arc<dyn Transport>,
     idle: Duration,
-}
-
-enum Activity {
-    Drawn(String, Instant),
-    Ended(String),
-    Shutdown,
-}
-
-impl Listener {
-    pub(crate) fn new(
-        transport: Arc<dyn Transport>,
-        idle: Duration,
-        receive: impl Fn(Notice) -> usize + Send + Sync + 'static,
-    ) -> Self {
-        let (commands, receiver) = mpsc::unbounded_channel();
-        tokio::spawn(run(
-            transport,
-            receiver,
-            receive,
-            &HINT_GAUGES,
-            crate::event_publish::gauges(),
-        ));
-        Self { commands, idle }
-    }
-
-    pub(crate) fn drawn(&self, agent: &str) {
-        let _ = self.commands.send(Activity::Drawn(
-            agent.to_owned(),
-            Instant::now() + self.idle,
-        ));
-    }
-
-    pub(crate) fn ended(&self, agent: &str) {
-        let _ = self.commands.send(Activity::Ended(agent.to_owned()));
-    }
-
-    pub(crate) fn shutdown(&self) {
-        let _ = self.commands.send(Activity::Shutdown);
-    }
+    receive: impl Fn(Notice) -> usize + Send + Sync + 'static,
+) -> Listener {
+    let (commands, receiver) = mpsc::unbounded_channel();
+    tokio::spawn(run(
+        transport,
+        receiver,
+        receive,
+        &HINT_GAUGES,
+        crate::event_publish::gauges(),
+    ));
+    Listener::new(commands, idle)
 }
 
 struct Opening(JoinHandle<Result<Connection, OpenFailure>>);

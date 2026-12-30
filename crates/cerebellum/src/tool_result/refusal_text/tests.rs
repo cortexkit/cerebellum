@@ -155,7 +155,7 @@ fn a_call_stopped_after_its_action_was_sent_doesnt_invite_a_repeat() {
     let reply = json!({
         "outcome":"dispatch_outcome_unknown", "effect_status":"effect_indeterminate",
         "detail":{"dispatched":true,"held_state":"none_held","reason":"cancelled","step":"dispatch"},
-        "remedy":crate::terminal_arbiter::STOPPED_DISPATCH_REMEDY,
+        "remedy":crate::computer_capability::stop_reply::STOPPED_DISPATCH_REMEDY,
     });
     let result: Value =
         serde_json::from_slice(&crate::tool_result::encode(reply.clone()).unwrap()).unwrap();

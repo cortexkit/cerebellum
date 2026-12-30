@@ -534,6 +534,16 @@ pub(crate) struct LiveSettings {
     pub(crate) permission_notices: bool,
 }
 
+#[cfg(any(test, target_os = "macos", windows))]
+impl LiveSettings {
+    pub(crate) fn app_use_settings(self) -> crate::computer_capability::AppUseSettings {
+        crate::computer_capability::AppUseSettings {
+            app_use: self.app_use,
+            approved: self.approved,
+        }
+    }
+}
+
 pub(crate) use crate::computer_grants::ApprovalSettings;
 
 fn approval_settings_from_effective(effective: &Value) -> Result<ApprovalSettings, String> {

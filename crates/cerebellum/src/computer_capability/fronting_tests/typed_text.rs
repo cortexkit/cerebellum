@@ -179,7 +179,7 @@ fn form(role: &str) -> support::Desk {
 
 struct Typing {
     rig: Rig,
-    cancel: crate::CancelHandle,
+    cancel: cerebellum_permissions::cancel_handle::CancelHandle,
 }
 
 impl Typing {
@@ -196,7 +196,7 @@ impl Typing {
             Some(support::DeskHook(Arc::new(move || move_due_focus(&screen))));
         Self {
             rig,
-            cancel: crate::CancelHandle::pending(),
+            cancel: cerebellum_permissions::cancel_handle::CancelHandle::pending(),
         }
     }
 
@@ -242,7 +242,7 @@ fn assert_stopped(reply: &Value, reason: &str, typed: usize, remedy: &str) {
 /// could put it there twice.
 #[tokio::test]
 async fn a_sent_text_that_was_not_seen_says_so_and_asks_for_a_read() {
-    use crate::tool_result::{InputPosted, Posted, INPUT_POSTED};
+    use cerebellum_core::reply_notes::{InputPosted, Posted, INPUT_POSTED};
     let typing = Typing::into("AXTextField").await;
     let posted = InputPosted::default();
     let reply = INPUT_POSTED.scope(posted.clone(), typing.text("abc")).await;

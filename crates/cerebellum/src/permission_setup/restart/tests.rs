@@ -3,10 +3,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::{
-    entry, screen_entry,
-    worker::{read_answer, read_screen_answer, release_verified, try_verified, Probe},
-    Grants, ARG, SCREEN_REQUEST_ARG,
+use super::{read_screen_answer, screen_entry, SCREEN_REQUEST_ARG};
+use crate::computer_capability::permission_probe::{
+    entry,
+    worker::{read_answer, release_verified, try_verified, Probe},
+    Grants, ARG,
 };
 
 #[test]

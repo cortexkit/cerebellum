@@ -1,8 +1,14 @@
 //! The shared interface for an in-flight call.
 
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, OnceLock,
+};
 
 use crate::dispatch_witness::DispatchWitness;
+
+/// A request's channel, epoch, and correlation.
+pub type RequestId = (u16, u32, u64);
 
 tokio::task_local! {
     pub static CURRENT_CALL: Arc<dyn Call>;
@@ -86,4 +92,50 @@ pub trait Call: Send + Sync {
     fn set_release(&self, release: ReleaseJob);
     fn publish_or_close(&self, close: Box<dyn FnOnce() + Send>) -> bool;
     fn witness(&self) -> &DispatchWitness;
+}
+
+pub struct CommitFacts<R> {
+    refusal: OnceLock<R>,
+    mutation_committed: AtomicBool,
+}
+
+impl<R> Default for CommitFacts<R> {
+    fn default() -> Self {
+        Self {
+            refusal: OnceLock::new(),
+            mutation_committed: AtomicBool::new(false),
+        }
+    }
+}
+
+impl<R: Copy> CommitFacts<R> {
+    pub fn refusal(&self) -> Option<R> {
+        self.refusal.get().copied()
+    }
+
+    pub fn mutation_committed(&self) -> bool {
+        self.mutation_committed.load(Ordering::Acquire)
+    }
+}
+
+/// A guarded dispatch's typed refusal, carried into the blocking job that
+/// checks the live target. The plane still returns its normal reply.
+pub struct CommitRefusals<R>(Option<Arc<CommitFacts<R>>>);
+
+impl<R> CommitRefusals<R> {
+    pub fn new(facts: Option<Arc<CommitFacts<R>>>) -> Self {
+        Self(facts)
+    }
+
+    pub fn record_before_input(&self, refusal: R) {
+        if let Some(slot) = &self.0 {
+            let _ = slot.refusal.set(refusal);
+        }
+    }
+
+    pub fn record_mutation_commit(&self) {
+        if let Some(slot) = &self.0 {
+            slot.mutation_committed.store(true, Ordering::Release);
+        }
+    }
 }

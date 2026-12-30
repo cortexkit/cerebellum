@@ -344,7 +344,7 @@ mod macos_probe {
                             cancel: cerebellum::CancelHandle::pending(),
                             grantee: "live-probe",
                             identity: identity(),
-                            management,
+                            apps: &management.apps,
                             consent: consent(),
                             clock,
                             now_ms: 0,

@@ -58,10 +58,10 @@ pub const HANDOFF_DURATION_MS: u64 = 600_000;
 pub const COMPUTER_MAX_PARK_MS: u64 = CONSENT_PARK_LIMIT_MS;
 pub const BROWSER_MAX_PARK_MS: u64 = 3 * USER_CONSENT_MS;
 
-pub const TARGET_CHECK_MS: u64 = 2_000;
-pub const CODE_IDENTITY_MS: u64 = 2_000;
-pub const GRANT_LOOKUP_MS: u64 = 1_000;
-pub const PREFLIGHT_MS: u64 = TARGET_CHECK_MS + CODE_IDENTITY_MS + GRANT_LOOKUP_MS;
+pub(crate) use cerebellum_core::budgets::{budget, lookup};
+pub use cerebellum_core::budgets::{
+    ActionBudget, Phase, CODE_IDENTITY_MS, GRANT_LOOKUP_MS, PREFLIGHT_MS, TARGET_CHECK_MS,
+};
 
 // Admission includes waiting for a record worker and its begin write under one deadline.
 pub const CALL_RECORD_BEGIN_MS: u64 = RECORD_WRITE_MS + RECORD_COMPACT_MS + RECORD_SYNC_MS;
@@ -82,13 +82,6 @@ pub const EGRESS_SEND_MS: u64 = (2 * EGRESS_BUFFER as u64 * MAX_WIRE_FRAME_BYTES
     .div_ceil(EGRESS_MIN_BYTES_PER_S)
     + 2 * EGRESS_FLUSH_MS;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Phase {
-    pub name: &'static str,
-    pub cap_ms: u64,
-    pub count: u64,
-}
-
 // A private-content mark is recorded in memory before a content reply is sent;
 // writing it to disk may delay that reply by at most this phase, which fits
 // inside the existing boundary slack. A write that misses the deadline does not
@@ -100,13 +93,6 @@ pub const PRIVATE_CONTENT_WRITE: Phase = Phase {
     cap_ms: 500,
     count: 1,
 };
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ActionBudget {
-    pub action: &'static str,
-    pub work_ms: u64,
-    pub phases: &'static [Phase],
-}
 
 /// An absolute phase deadline, retained across all iterations of a loop.
 /// Reusing this value cannot grant a fresh phase allowance to a later command.
@@ -129,17 +115,6 @@ impl PhaseDeadline {
             .min(self.call_end)
     }
 }
-
-macro_rules! budget {
-    ($id:ident, $action:expr, [$(($phase:literal, $cap:expr, $count:expr)),+ $(,)?]) => {
-        pub const $id: ActionBudget = ActionBudget {
-            action: $action,
-            work_ms: 0 $(+ $cap * $count)+,
-            phases: &[$($crate::budgets::Phase { name: $phase, cap_ms: $cap, count: $count }),+],
-        };
-    };
-}
-pub(crate) use budget;
 
 budget!(
     MANAGEMENT_WOULD_ASK,
@@ -370,13 +345,6 @@ const fn max_work(actions: &[ActionBudget]) -> u64 {
     result
 }
 
-pub(crate) fn lookup(
-    actions: &'static [ActionBudget],
-    action: &str,
-) -> Option<&'static ActionBudget> {
-    actions.iter().find(|entry| entry.action == action)
-}
-
 pub fn management(method: &str) -> Option<&'static ActionBudget> {
     lookup(&MANAGEMENT_ACTIONS, method)
 }
@@ -449,6 +417,7 @@ pub const MAX_ACTION_WORK_MS: u64 = max(
     max(COMPUTER_MAX_WORK_MS, BROWSER_MAX_WORK_MS),
     max_work(&MANAGEMENT_ACTIONS),
 );
+const _: () = assert!(MAX_ACTION_WORK_MS == cerebellum_core::budgets::UNMANAGED_ACTION_WORK_MS);
 // The in-flight gauge excludes queue waits and parks on the person. Reserve
 // active work and bounded release, then a scheduling margin; reply delivery
 // allowances must not delay detecting an action whose work has stopped.

@@ -273,7 +273,7 @@ pub(crate) fn held(reply: &Value) -> Option<cortexkit_role_tool_provider::result
 pub(crate) fn accepts_held() -> bool {
     active()
         && crate::call_context::current_call_key().is_some()
-        && crate::tool_result::RESULT_BIND
+        && cerebellum_core::reply_notes::RESULT_BIND
             .try_with(|binding| {
                 binding.as_ref().is_some_and(|(tool, bind)| {
                     matches!(
@@ -324,7 +324,7 @@ async fn prepare_consent(
     card_program::CALL_RECORDS
         .try_with(|_| ())
         .map_err(|_| Ending::DeliveryFailed)?;
-    let principal = crate::tool_result::RESULT_BIND.with(|binding| {
+    let principal = cerebellum_core::reply_notes::RESULT_BIND.with(|binding| {
         crate::journal::call_records::principal_label(
             binding.as_ref().unwrap().1.principal.as_ref(),
         )

@@ -142,7 +142,7 @@ async fn serve_with(
                 cancel,
                 grantee: GRANTEE,
                 identity: identity(),
-                management,
+                apps: &management.apps,
                 consent: no_relay(),
                 clock: &clock,
                 now_ms: 10,

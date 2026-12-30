@@ -7,9 +7,9 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use super::budgets;
-use crate::terminal_arbiter::discard_panic;
-use crate::wall_clock_ms;
 use cerebellum_core::call::TerminalCause;
+use cerebellum_core::runtime::clock::wall_clock_ms;
+use cerebellum_core::thread_entry::discard_panic;
 
 mod late_fronting;
 #[cfg(all(feature = "desk-probe", target_os = "macos"))]
@@ -123,7 +123,7 @@ pub trait RestoreHost: Send {
     fn request_front_while(
         &mut self,
         pid: u32,
-        check: &mut dyn crate::computer::platform::RestoreWriteCheck,
+        check: &mut dyn cerebellum_computer::platform::RestoreWriteCheck,
     ) -> bool {
         check.permit() && self.request_front(pid)
     }
@@ -136,7 +136,7 @@ pub trait RestoreHost: Send {
     fn request_front_fallback_while(
         &mut self,
         pid: u32,
-        check: &mut dyn crate::computer::platform::RestoreWriteCheck,
+        check: &mut dyn cerebellum_computer::platform::RestoreWriteCheck,
     ) -> bool {
         check.permit() && self.request_front_fallback(pid)
     }
@@ -145,7 +145,7 @@ pub trait RestoreHost: Send {
     /// as no input seen.
     fn hardware_input_snapshot(
         &mut self,
-    ) -> Option<crate::computer::dispatch::HardwareInputSnapshot>;
+    ) -> Option<cerebellum_computer::dispatch::HardwareInputSnapshot>;
 }
 
 /// The process-wide fronting lock, as a held guard. Dropping it releases the
@@ -208,7 +208,7 @@ pub struct RestoreObligation {
     /// The bracket's gate, which holds the front attempt and the front's
     /// bound. `None` for a front with no bracket gate: the cell then keeps
     /// its own, with no bound.
-    pub gate: Option<Arc<crate::computer::dispatch::CutoffGate>>,
+    pub gate: Option<Arc<cerebellum_computer::dispatch::CutoffGate>>,
 }
 
 /// Registration was refused because the call's terminal reply is already
@@ -219,15 +219,15 @@ pub struct RestoreRegistrationRefused;
 
 impl RestoreRegistrationRefused {
     /// The fronting stop the worker reports, which replies `cancelled`.
-    pub fn stop(self) -> crate::computer::dispatch::FrontingStop {
-        crate::computer::dispatch::FrontingStop::TerminalAlreadyChosen
+    pub fn stop(self) -> cerebellum_computer::dispatch::FrontingStop {
+        cerebellum_computer::dispatch::FrontingStop::TerminalAlreadyChosen
     }
 }
 
 /// The result of a restore obligation's one restore decision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RestoreDecided {
-    pub restore: crate::computer::dispatch::RestoreStatus,
+    pub restore: cerebellum_computer::dispatch::RestoreStatus,
     /// Hardware input arrived after the front.
     pub person_input_during_fronting: bool,
     pub input_coverage_unavailable: bool,
@@ -244,8 +244,9 @@ pub struct RestoreDecided {
 /// The owner's sequence is itself bounded by the front wait and the restore
 /// wait; this only keeps a missing decision from holding the fronting lock
 /// forever.
-pub(crate) const OWNER_GONE_AFTER_MS: u64 =
-    2 * (crate::computer::dispatch::FRONT_WAIT_MS + crate::computer::dispatch::RESTORE_WAIT_MS);
+pub(crate) const OWNER_GONE_AFTER_MS: u64 = 2
+    * (cerebellum_computer::dispatch::FRONT_WAIT_MS
+        + cerebellum_computer::dispatch::RESTORE_WAIT_MS);
 
 /// A registered restore obligation, shared by the worker whose bracket
 /// fronts and the call's terminal cleanup. The worker's bracket thread is its
@@ -254,7 +255,7 @@ pub(crate) const OWNER_GONE_AFTER_MS: u64 =
 /// does not make that decision: it stops a front not yet requested, or waits,
 /// bounded, for the owner ([`RestoreCell::await_owner`]). The late handoff
 /// owns any subsequent focus work. The front attempt and its bound live in the
-/// obligation's [`crate::computer::dispatch::CutoffGate`]. The fronting lock
+/// obligation's [`cerebellum_computer::dispatch::CutoffGate`]. The fronting lock
 /// is released when the decision completes, unless a picture read or the
 /// late watch still needs it.
 pub struct RestoreCell {
@@ -267,7 +268,7 @@ pub struct RestoreCell {
     changed: std::sync::Condvar,
     /// The front attempt and the front's bound; shared with the bracket
     /// when the front runs in one.
-    gate: Arc<crate::computer::dispatch::CutoffGate>,
+    gate: Arc<cerebellum_computer::dispatch::CutoffGate>,
     pending_watch: late_fronting::PendingRegistration,
     #[cfg(all(feature = "desk-probe", target_os = "macos"))]
     probe_timing: probe_timing::ProbeTiming,
@@ -318,7 +319,7 @@ impl RestoreCell {
         obligation: RestoreObligation,
         domain: usize,
         namespace: usize,
-        request: crate::egress::RequestId,
+        request: cerebellum_core::call::RequestId,
     ) -> Self {
         Self {
             previous_pid: obligation.previous_pid,
@@ -349,7 +350,7 @@ impl RestoreCell {
             changed: std::sync::Condvar::new(),
             gate: obligation
                 .gate
-                .unwrap_or_else(|| Arc::new(crate::computer::dispatch::CutoffGate::new())),
+                .unwrap_or_else(|| Arc::new(cerebellum_computer::dispatch::CutoffGate::new())),
             pending_watch: late_fronting::register_pending(
                 domain,
                 obligation.target_pid,
@@ -525,7 +526,7 @@ impl RestoreCell {
         self.hold_read_with_watchdog(lifetime, |watch| {
             std::thread::Builder::new()
                 .name("picture-read-lifetime".into())
-                .spawn(crate::thread_entry::protect(watch))
+                .spawn(cerebellum_core::thread_entry::protect(watch))
                 .is_ok()
         })
     }
@@ -642,7 +643,7 @@ impl RestoreCell {
     /// [`Self::decide`]; `timed` false runs it with no write deadline, for
     /// the restore that follows a release confirmed only after the deadline.
     fn decide_bounded(&self, timed: bool, entered: std::time::Instant) -> RestoreDecided {
-        use crate::computer::dispatch::FrontAttemptState;
+        use cerebellum_computer::dispatch::FrontAttemptState;
         if let Some(decided) = self.decided() {
             return decided;
         }
@@ -687,12 +688,12 @@ impl RestoreCell {
             #[cfg(all(feature = "desk-probe", target_os = "macos"))]
             probe_timing: &self.probe_timing,
         };
-        let outcome = crate::computer::dispatch::restore_after_front_attempt(
+        let outcome = cerebellum_computer::dispatch::restore_after_front_attempt(
             &mut adapter,
             self.previous_pid,
             self.target_pid,
             front_instant_ms,
-            crate::computer::dispatch::RESTORE_WAIT_MS,
+            cerebellum_computer::dispatch::RESTORE_WAIT_MS,
             confirmed,
         );
         // The owner's own restores train the reserve, a refused request too:
@@ -810,7 +811,7 @@ impl RestoreCell {
     /// or a refused request, leaves the host to the late watch.
     fn finish_decision(
         &self,
-        mut outcome: crate::computer::dispatch::RestoreOutcome,
+        mut outcome: cerebellum_computer::dispatch::RestoreOutcome,
         expired: bool,
         confirmed: bool,
         front_instant_ms: u64,
@@ -826,7 +827,7 @@ impl RestoreCell {
         if (expired || !confirmed)
             && !matches!(
                 outcome.restore,
-                crate::computer::dispatch::RestoreStatus::NotNeeded
+                cerebellum_computer::dispatch::RestoreStatus::NotNeeded
             )
         {
             let mut inner = self.inner();
@@ -834,7 +835,7 @@ impl RestoreCell {
             inner.handoff_owed |= expired;
             inner.pending_restored = matches!(
                 outcome.restore,
-                crate::computer::dispatch::RestoreStatus::Restored
+                cerebellum_computer::dispatch::RestoreStatus::Restored
             );
             inner.host = Some(host);
         }
@@ -853,7 +854,7 @@ impl RestoreCell {
     /// A decision that found nothing fronted.
     fn not_needed() -> RestoreDecided {
         RestoreDecided {
-            restore: crate::computer::dispatch::RestoreStatus::NotNeeded,
+            restore: cerebellum_computer::dispatch::RestoreStatus::NotNeeded,
             person_input_during_fronting: false,
             input_coverage_unavailable: false,
             restore_ms: None,
@@ -883,7 +884,7 @@ impl RestoreCell {
         &self,
         mut inner: std::sync::MutexGuard<'_, RestoreCellInner>,
     ) -> RestoreDecided {
-        use crate::computer::dispatch::FrontAttemptState;
+        use cerebellum_computer::dispatch::FrontAttemptState;
         if let Some(decided) = inner.decided {
             return decided;
         }
@@ -904,7 +905,7 @@ impl RestoreCell {
     /// nothing since the front says the person is using it, since the
     /// release may have settled long after the reply.
     fn restore_after_late_release(&self) -> RestoreDecided {
-        use crate::computer::dispatch::FrontAttemptState;
+        use cerebellum_computer::dispatch::FrontAttemptState;
         self.gate.end_front();
         let since = match self.gate.attempt_state() {
             FrontAttemptState::NotStarted => {
@@ -932,13 +933,13 @@ impl RestoreCell {
                 #[cfg(all(feature = "desk-probe", target_os = "macos"))]
                 probe_timing: &self.probe_timing,
             };
-            crate::computer::dispatch::watch_late_activation(
+            cerebellum_computer::dispatch::watch_late_activation(
                 &mut adapter,
                 self.previous_pid,
                 self.target_pid,
                 since,
                 u64::MAX,
-                crate::computer::dispatch::LateWatch::FirstAttempt,
+                cerebellum_computer::dispatch::LateWatch::FirstAttempt,
                 &|| false,
             )
             .0
@@ -983,7 +984,7 @@ impl RestoreCell {
     /// A restore reported failed with the target named as left in front.
     fn failed(&self) -> RestoreDecided {
         RestoreDecided {
-            restore: crate::computer::dispatch::RestoreStatus::Failed {
+            restore: cerebellum_computer::dispatch::RestoreStatus::Failed {
                 left_in_front: Some(self.target_pid),
             },
             person_input_during_fronting: false,
@@ -1033,7 +1034,7 @@ impl RestoreCell {
     /// other outcome, with a remedy naming the application left in front.
     /// The body's `detail` and `effect_status` are kept.
     pub(crate) fn disclose(&self, body: &mut Value, decided: RestoreDecided) {
-        use crate::computer::dispatch::RestoreStatus;
+        use cerebellum_computer::dispatch::RestoreStatus;
         let Some(object) = body.as_object_mut() else {
             return;
         };
@@ -1080,7 +1081,7 @@ impl RestoreCell {
             } else {
                 "the application that was in front before could not be put back; switch back to the application you were using".to_owned()
             };
-            let late_remedy = crate::computer::dispatch::LATE_RESTORE_REMEDY;
+            let late_remedy = cerebellum_computer::dispatch::LATE_RESTORE_REMEDY;
             #[cfg(target_os = "linux")]
             let (late_cleanup, remedy) = if inner.x11_late_pending || inner.x11_remedy.is_some() {
                 // Keep the window names even when lost input coverage makes
@@ -1192,7 +1193,7 @@ struct RestoreDecisionHost<'a> {
     probe_timing: &'a probe_timing::ProbeTiming,
 }
 
-impl crate::computer::dispatch::FrontingBracketHost for RestoreDecisionHost<'_> {
+impl cerebellum_computer::dispatch::FrontingBracketHost for RestoreDecisionHost<'_> {
     type Tap = ();
 
     fn restore_wait_left_ms(&mut self) -> Option<u64> {
@@ -1236,7 +1237,7 @@ impl crate::computer::dispatch::FrontingBracketHost for RestoreDecisionHost<'_> 
         // This host only restores the previous application.
         false
     }
-    fn request_front(&mut self, _pid: u32, _leave: crate::computer::dispatch::MayAct) -> bool {
+    fn request_front(&mut self, _pid: u32, _leave: cerebellum_computer::dispatch::MayAct) -> bool {
         false
     }
     fn return_to_previous(&mut self, pid: u32) -> bool {
@@ -1287,42 +1288,44 @@ impl crate::computer::dispatch::FrontingBracketHost for RestoreDecisionHost<'_> 
     fn create_tap(&mut self) -> Option<()> {
         None
     }
-    fn read_idle(&mut self) -> crate::computer::platform::IdleReading {
-        crate::computer::platform::IdleReading::Unreadable(
-            crate::computer::platform::IdleUnreadable::TableUnavailable,
+    fn read_idle(&mut self) -> cerebellum_computer::platform::IdleReading {
+        cerebellum_computer::platform::IdleReading::Unreadable(
+            cerebellum_computer::platform::IdleUnreadable::TableUnavailable,
         )
     }
-    fn drain(&mut self, _tap: &()) -> Vec<crate::computer::dispatch::SourcedInputEvent> {
+    fn drain(&mut self, _tap: &()) -> Vec<cerebellum_computer::dispatch::SourcedInputEvent> {
         Vec::new()
     }
-    fn post_heartbeat(&mut self) -> crate::computer::dispatch::HeartbeatProbe {
+    fn post_heartbeat(&mut self) -> cerebellum_computer::dispatch::HeartbeatProbe {
         unreachable!("the restore decision posts no heartbeat")
     }
     fn observe_heartbeat(
         &mut self,
         _tap: &(),
-        _probe: crate::computer::dispatch::HeartbeatProbe,
-        _watcher: &mut crate::computer::dispatch::SeizeWatcher,
-    ) -> crate::computer::dispatch::HeartbeatObservation {
-        crate::computer::dispatch::HeartbeatObservation::Missed
+        _probe: cerebellum_computer::dispatch::HeartbeatProbe,
+        _watcher: &mut cerebellum_computer::dispatch::SeizeWatcher,
+    ) -> cerebellum_computer::dispatch::HeartbeatObservation {
+        cerebellum_computer::dispatch::HeartbeatObservation::Missed
     }
     fn post_unit(
         &mut self,
         _index: usize,
-    ) -> Result<crate::computer::dispatch::UnitPosted, crate::computer::platform::SequencePostFailure>
-    {
+    ) -> Result<
+        cerebellum_computer::dispatch::UnitPosted,
+        cerebellum_computer::platform::SequencePostFailure,
+    > {
         unreachable!("the restore decision posts no input")
     }
     fn hardware_input_snapshot(
         &mut self,
-    ) -> Option<crate::computer::dispatch::HardwareInputSnapshot> {
+    ) -> Option<cerebellum_computer::dispatch::HardwareInputSnapshot> {
         self.host.hardware_input_snapshot()
     }
 }
 
 #[cfg(any(test, all(windows, feature = "desk-probe")))]
 pub(crate) type LateWatchObserver =
-    Box<dyn FnOnce(Option<crate::computer::dispatch::LateWatchEnd>) + Send>;
+    Box<dyn FnOnce(Option<cerebellum_computer::dispatch::LateWatchEnd>) + Send>;
 
 /// Terminal cleanup's half of a restore obligation, after held-input
 /// release. It never restores: the bracket's thread owns the decision. A

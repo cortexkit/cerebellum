@@ -52,9 +52,9 @@ use serde_json::{json, Value};
 
 #[cfg(target_os = "linux")]
 use super::{APP_UPDATED, APP_UPDATED_REMEDY};
-use crate::computer_grants::{ConsentRefusal, GrantCaller, TakeoverDispatch};
-use crate::management::ManagementPlane;
-use crate::CancelHandle;
+use crate::computer_capability::apps::Apps;
+use cerebellum_permissions::cancel_handle::CancelHandle;
+use cerebellum_permissions::computer_grants::{ConsentRefusal, GrantCaller, TakeoverDispatch};
 
 /// Every field `computer.takeover_move` accepts; all are required.
 pub(crate) const MOVE_FIELDS: [&str; 2] = ["image_id", "to"];
@@ -297,7 +297,7 @@ fn image_grant(image: &RegisteredImage) -> ProcessGrant {
 /// the same pid is not mistaken for it.
 fn application_under(
     source: &dyn AppStateSource,
-    management: &ManagementPlane,
+    app_services: &Apps,
     image: &RegisteredImage,
     point: SyntheticPoint,
     exact_windows_dispatch: bool,
@@ -321,8 +321,7 @@ fn application_under(
     if owner == image.pid {
         return Ok(image_grant(image));
     }
-    management
-        .apps
+    app_services
         .process_for_pid(owner)
         .ok_or_else(nothing_identifiable_at_point)
 }
@@ -390,22 +389,18 @@ fn windows_scroll_recipient(
 /// an image and a point. The question is raised by `read_state` on the
 /// application, which the remedy names.
 fn require_app_grant(
-    management: &ManagementPlane,
+    app_services: &Apps,
     executable: &super::ExecutableReader,
     caller: &GrantCaller,
     grant: &ProcessGrant,
 ) -> Result<(), Value> {
     // A development build its driver may use counts as holding an "always"
     // app grant; the takeover grant is still required separately.
-    if super::operator_apps::admits_development_build(management, caller, executable, grant) {
+    if super::operator_apps::admits_development_build(app_services, caller, executable, grant) {
         return Ok(());
     }
-    let need =
-        management
-            .apps
-            .app_need(&grant.bundle_identity, grant, grant.bundle_identity.clone());
-    if management
-        .apps
+    let need = app_services.app_need(&grant.bundle_identity, grant, grant.bundle_identity.clone());
+    if app_services
         .computer_grants()
         .holds_for_pointer_dispatch(caller, &need)
     {
@@ -710,7 +705,7 @@ where
             cancel,
             grantee,
             identity,
-            management,
+            apps: app_services,
             consent,
             clock,
             now_ms: _,
@@ -718,7 +713,7 @@ where
 
         if !linux_pointer && self.pointer_fronting_for_takeover() {
             let work = super::quarantine::CallWork::current();
-            let deadline = crate::call_context::CALL_DEADLINE
+            let deadline = cerebellum_core::call_context::CALL_DEADLINE
                 .try_with(|end| end.into_std().min(work.deadline()))
                 .unwrap_or_else(|_| work.deadline())
                 .min(
@@ -738,7 +733,7 @@ where
 
         let (mut target, mut action, mut scroll_window) = match self
             .place(
-                management,
+                app_services,
                 &identity.conversation_key,
                 &consent.caller,
                 &request,
@@ -751,21 +746,19 @@ where
             Err(refusal) => return refusal,
         };
         #[cfg(not(takeover_timed_approval_reviewed))]
-        let admission = management
-            .apps
+        let admission = app_services
             .computer_grants()
             .require_takeover_dispatch(request.action_scope(), &consent, &cancel)
             .await;
         #[cfg(takeover_timed_approval_reviewed)]
-        let admission = management
-            .apps
+        let admission = app_services
             .computer_grants()
             .require_takeover_dispatch_for_process(
                 request.action_scope(),
                 &target,
-                crate::computer_grants::TimedApp {
-                    name: management.apps.application_name(&target),
-                    code: self.app_code(management, &target),
+                cerebellum_permissions::computer_grants::TimedApp {
+                    name: app_services.application_name(&target),
+                    code: self.app_code(app_services, &target),
                 },
                 &consent,
                 &cancel,
@@ -790,7 +783,7 @@ where
             // again rather than acting on what was true before the question.
             match self
                 .place(
-                    management,
+                    app_services,
                     &identity.conversation_key,
                     &consent.caller,
                     &request,
@@ -820,7 +813,7 @@ where
             return busy;
         }
         if let Err(mut unconfirmed) = self
-            .confirm_held_input_released(capability.capability_id(), management, &work)
+            .confirm_held_input_released(capability.capability_id(), app_services, &work)
             .await
         {
             crate::computer_capability::hidden_apps::decorate_grant(&admission, &mut unconfirmed);
@@ -836,7 +829,7 @@ where
                 grantee,
                 cancel,
                 clock,
-                management,
+                app_services,
                 &request,
                 scroll_window,
                 #[cfg(takeover_timed_approval_reviewed)]
@@ -850,19 +843,19 @@ where
     #[cfg(takeover_timed_approval_reviewed)]
     fn app_code(
         &self,
-        management: &ManagementPlane,
+        app_services: &Apps,
         target: &ProcessGrant,
-    ) -> Arc<dyn crate::computer_grants::AppCode> {
+    ) -> Arc<dyn cerebellum_permissions::computer_grants::AppCode> {
         #[cfg(target_os = "linux")]
         if let Some(session) = self.linux_session.as_ref() {
             return session.driver().app_code(target);
         }
-        management.apps.target_resolver().app_code(target)
+        app_services.target_resolver().app_code(target)
     }
 
     fn pointer_guard(
         &self,
-        management: &Arc<ManagementPlane>,
+        app_services: &Arc<Apps>,
         conversation_key: &str,
         request: &TakeoverRequest,
         target: &ProcessGrant,
@@ -884,13 +877,13 @@ where
                     }))
                 }
             };
-            let management = Arc::clone(management);
+            let app_services = Arc::clone(app_services);
             let conversation = conversation_key.to_owned();
             return GlobalPointerGuard(Arc::new(move |deadline| {
                 if std::time::Instant::now() >= deadline {
                     return Err(UNVERIFIABLE);
                 }
-                let images = management.apps.app_state_sessions();
+                let images = app_services.app_state_sessions();
                 let image = images
                     .resolve_image(&conversation, &image_id)
                     .ok_or(UNVERIFIABLE)?;
@@ -927,19 +920,17 @@ where
                 ));
             }
         };
-        let management = Arc::clone(management);
+        let app_services = Arc::clone(app_services);
         let source = Arc::clone(&self.app_state_source);
         let conversation_key = conversation_key.to_owned();
         cerebellum_computer::platform::GlobalPointerGuard(Arc::new(move |deadline| {
-            let Some(image) = management
-                .apps
+            let Some(image) = app_services
                 .app_state_sessions()
                 .resolve_image(&conversation_key, &image_id)
             else {
                 return Err("pointer image unavailable");
             };
-            let Some(window) = management
-                .apps
+            let Some(window) = app_services
                 .app_state_sessions()
                 .image_window(&conversation_key, &image_id)
             else {
@@ -954,12 +945,12 @@ where
                     window,
                     deadline,
                 )?;
-                if application_under(source.as_ref(), &management, &image, point, false).is_ok_and(
-                    |owner| {
+                if application_under(source.as_ref(), &app_services, &image, point, false)
+                    .is_ok_and(|owner| {
                         owner.pid == image.pid
                             && owner.process_generation_evidence == image.process_generation
-                    },
-                ) {
+                    })
+                {
                     Ok(())
                 } else {
                     Err("pointer target application changed")
@@ -971,7 +962,7 @@ where
     /// The containment target of a request and the pointer action to post.
     async fn place(
         &self,
-        management: &Arc<ManagementPlane>,
+        app_services: &Arc<Apps>,
         conversation_key: &str,
         caller: &GrantCaller,
         request: &TakeoverRequest,
@@ -982,7 +973,7 @@ where
             return self
                 .place_x11(
                     session,
-                    management,
+                    app_services,
                     conversation_key,
                     caller,
                     request,
@@ -1000,11 +991,11 @@ where
                 // Named scroll is authorized by the separate takeover grant.
                 // Unlike an image point, it names its recipient in the request
                 // and does not use or inherit an app grant.
-                let grant = management.apps.resolve_process(target)?;
+                let grant = app_services.resolve_process(target)?;
                 #[cfg(windows)]
                 if Self::windows_pointer_for_takeover() {
                     if let Some(refusal) = self
-                        .operator_lookup(management, caller)
+                        .operator_lookup(app_services, caller)
                         .pointer_refusal(&grant, "the scroll target")
                     {
                         return Err(refusal);
@@ -1060,8 +1051,7 @@ where
             TakeoverRequest::Drag { image_id, from, to } => (image_id, vec![*from, *to]),
         };
 
-        let image = management
-            .apps
+        let image = app_services
             .app_state_sessions()
             .resolve_image(conversation_key, image_id)
             .ok_or_else(image_unknown)?;
@@ -1070,15 +1060,14 @@ where
         }
         // An image of a process that has since exited or restarted maps its
         // pixels onto windows that are gone.
-        match management.apps.resolve_process(&image.bundle_identity) {
+        match app_services.resolve_process(&image.bundle_identity) {
             Ok(current)
                 if current.pid == image.pid
                     && current.process_generation_evidence == image.process_generation => {}
             _ => return Err(image_unknown()),
         }
 
-        let window_number = management
-            .apps
+        let window_number = app_services
             .app_state_sessions()
             .image_window(conversation_key, image_id);
         let desktop_points: Vec<SyntheticPoint> =
@@ -1089,12 +1078,12 @@ where
             // front and before every post, including the paired release.
             let grant = image_grant(&image);
             if let Some(refusal) = self
-                .operator_lookup(management, caller)
+                .operator_lookup(app_services, caller)
                 .pointer_refusal(&grant, "the image's app")
             {
                 return Err(refusal);
             }
-            require_app_grant(management, &self.process_executable, caller, &grant)?;
+            require_app_grant(app_services, &self.process_executable, caller, &grant)?;
             if window_number.is_none() {
                 return Err(nothing_identifiable_at_point());
             }
@@ -1135,10 +1124,10 @@ where
             return Ok((grant, action, None));
         }
         let source = self.app_state_source.clone();
-        let hit_management = Arc::clone(management);
+        let hit_apps = Arc::clone(app_services);
         let hit_image = image.clone();
         let hit_points = desktop_points.clone();
-        let lookup = self.operator_lookup(management, caller);
+        let lookup = self.operator_lookup(app_services, caller);
         let work = super::quarantine::CallWork::current();
         let placed = tokio::task::spawn_blocking(move || {
             let _ax = work.bound_ax();
@@ -1181,7 +1170,7 @@ where
                         // looked up.
                         application_under(
                             source.as_ref(),
-                            &hit_management,
+                            &hit_apps,
                             &hit_image,
                             *point,
                             Self::windows_pointer_for_takeover(),
@@ -1205,7 +1194,7 @@ where
             Ok(Some(placed)) => placed,
             Ok(None) => {
                 return Err(super::element_actions::point_in_another_window_reply(
-                    &management.apps.application_name(&image_grant(&image)),
+                    &app_services.application_name(&image_grant(&image)),
                     "nothing was posted",
                 ))
             }
@@ -1215,7 +1204,7 @@ where
         let target = owners
             .next()
             .unwrap_or_else(|| Err(nothing_identifiable_at_point()))?;
-        require_app_grant(management, &self.process_executable, caller, &target)?;
+        require_app_grant(app_services, &self.process_executable, caller, &target)?;
         // After the grant check, because the refusal quotes the item's title.
         if let Some(refusal) = forbidden {
             return Err(refusal);
@@ -1266,7 +1255,7 @@ where
     async fn place_x11(
         &self,
         session: &Arc<super::linux::LinuxSession>,
-        management: &Arc<ManagementPlane>,
+        app_services: &Arc<Apps>,
         conversation_key: &str,
         caller: &GrantCaller,
         request: &TakeoverRequest,
@@ -1297,7 +1286,7 @@ where
                     TakeoverRequest::Drag { image_id, from, to } => (image_id, vec![*from, *to]),
                     TakeoverRequest::Scroll { .. } => unreachable!(),
                 };
-                let images = management.apps.app_state_sessions();
+                let images = app_services.app_state_sessions();
                 let image = images
                     .resolve_image(conversation_key, id)
                     .ok_or_else(image_unknown)?;
@@ -1337,13 +1326,12 @@ where
                 (grant, action, window)
             }
         };
-        let need = crate::computer_grants::GrantNeed::App {
+        let need = cerebellum_permissions::computer_grants::GrantNeed::App {
             bundle_identity: target.bundle_identity.clone(),
             display_name: target.bundle_identity.clone(),
             code: session.driver().app_code(&target),
         };
-        if !management
-            .apps
+        if !app_services
             .computer_grants()
             .holds_for_pointer_dispatch(caller, &need)
         {
@@ -1366,11 +1354,11 @@ where
         grantee: &str,
         cancel: CancelHandle,
         clock: &C,
-        management: &Arc<ManagementPlane>,
+        app_services: &Arc<Apps>,
         takeover_request: &TakeoverRequest,
         scroll_window: Option<u32>,
         #[cfg(takeover_timed_approval_reviewed)] scopes: Option<
-            Arc<dyn crate::computer_grants::TimedScopeLiveness>,
+            Arc<dyn cerebellum_permissions::computer_grants::TimedScopeLiveness>,
         >,
     ) -> Value {
         #[cfg(target_os = "linux")]
@@ -1411,7 +1399,7 @@ where
         } else {
             super::held_input::HeldPress::global(&target, &action)
         };
-        let target_name = management.apps.application_name(&target);
+        let target_name = app_services.application_name(&target);
         let admission = takeover.admission().clone();
         #[cfg(not(takeover_timed_approval_reviewed))]
         let token = takeover.into_token();
@@ -1421,7 +1409,7 @@ where
         let timed = timed.map(|approval| {
             (
                 approval,
-                management.apps.computer_grants().clone(),
+                app_services.computer_grants().clone(),
                 clock.clone(),
             )
         });
@@ -1535,7 +1523,7 @@ where
                 Some(lock),
                 Some({
                     let guard = self.pointer_guard(
-                        management,
+                        app_services,
                         &identity.conversation_key,
                         takeover_request,
                         &target,
@@ -1832,9 +1820,11 @@ mod tests {
 
     #[tokio::test]
     async fn process_approval_selected_for_takeover_is_checked_at_dispatch() {
-        use crate::computer_grants::tests::cards::{writable_code, PROCESS_BUNDLE};
         use crate::computer_grants_wire_tests::process::{
             approve_writable_app, writable_app_planes,
+        };
+        use cerebellum_permissions::computer_grants::tests::cards::{
+            writable_code, PROCESS_BUNDLE,
         };
         use std::sync::atomic::Ordering::Relaxed;
 
@@ -1854,12 +1844,17 @@ mod tests {
             let terminal = Arc::new(crate::TerminalArbiter::new(
                 crate::computer_grants_wire_tests::app_request(99),
             ));
-            let cancel = crate::CancelHandle::pending();
+            let cancel = cerebellum_permissions::cancel_handle::CancelHandle::pending();
             crate::terminal_arbiter::scope_call(
                 terminal.clone(),
-                crate::grant_enforcement::scope(cancel, async {
-                    require_app_grant(&planes.management, &executable, &consent.caller, &target)
-                        .unwrap();
+                cerebellum_permissions::grant_enforcement::scope(cancel, async {
+                    require_app_grant(
+                        &planes.management.apps,
+                        &executable,
+                        &consent.caller,
+                        &target,
+                    )
+                    .unwrap();
                     assert!(terminal.gate.begin_mutation());
                     if let Some(generation) = generation {
                         code.generation.store(generation, Relaxed);

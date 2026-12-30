@@ -667,7 +667,7 @@ async fn an_application_the_person_switches_to_after_the_return_is_not_an_effect
 
 #[tokio::test]
 async fn a_cancel_after_the_return_ends_the_wait() {
-    let cancel = crate::CancelHandle::pending();
+    let cancel = cerebellum_permissions::cancel_handle::CancelHandle::pending();
     let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let (rig, command, _) = help_rig({
         let (cancel, reads) = (cancel.clone(), reads.clone());

@@ -207,7 +207,7 @@ async fn serve(rig: &Rig, name: &str, arguments: &Value, consent: ConsentContext
                 cancel: cerebellum::CancelHandle::pending(),
                 grantee: GRANTEE,
                 identity: identity(),
-                management: &rig.management,
+                apps: &rig.management.apps,
                 consent,
                 clock: &clock,
                 now_ms: 10,

@@ -12,7 +12,7 @@ const BUDGET: Duration = Duration::from_secs(1);
 const REUSE: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
-pub(super) struct Probe(Arc<Mutex<Option<Flight>>>);
+pub(crate) struct Probe(Arc<Mutex<Option<Flight>>>);
 
 struct Flight {
     attribution: String,
@@ -22,7 +22,7 @@ struct Flight {
 }
 
 impl Probe {
-    pub(super) async fn read(
+    pub(crate) async fn read(
         &self,
         attribution: &str,
         caller_deadline: Instant,
@@ -85,7 +85,7 @@ impl Probe {
 
 pub(crate) async fn fresh_grants(attribution: &str) -> Option<Grants> {
     static PROBE: OnceLock<Probe> = OnceLock::new();
-    let deadline = crate::call_context::CALL_DEADLINE
+    let deadline = cerebellum_core::call_context::CALL_DEADLINE
         .try_with(|deadline| deadline.into_std())
         .unwrap_or_else(|_| Instant::now() + BUDGET);
     PROBE
@@ -105,30 +105,7 @@ fn launch_copy(attribution: String, deadline: Instant) -> Option<Grants> {
 }
 
 #[cfg(not(test))]
-pub(crate) async fn request_screen_copy(
-    attribution: String,
-    caller_deadline: tokio::time::Instant,
-    still_wanted: impl Fn() -> bool + Send + 'static,
-) -> Option<bool> {
-    let deadline = caller_deadline
-        .into_std()
-        .min(Instant::now() + Duration::from_secs(5));
-    tokio::task::spawn_blocking(move || {
-        launch_verified_copy(
-            &attribution,
-            super::SCREEN_REQUEST_ARG,
-            deadline,
-            still_wanted,
-            read_screen_answer,
-        )
-        .filter(|_| Instant::now() < deadline)
-    })
-    .await
-    .ok()?
-}
-
-#[cfg(not(test))]
-fn launch_verified_copy<T>(
+pub(crate) fn launch_verified_copy<T>(
     attribution: &str,
     arg: &str,
     deadline: Instant,
@@ -176,7 +153,7 @@ fn launch_verified_copy<T>(
     )
 }
 
-pub(super) fn try_verified<T: Eq, U>(
+pub(crate) fn try_verified<T: Eq, U>(
     deadline: Instant,
     running: impl FnOnce() -> Option<T>,
     installed: impl FnOnce() -> Option<T>,
@@ -194,7 +171,7 @@ pub(super) fn try_verified<T: Eq, U>(
 
 // A replacement can race the on-disk read. The child cannot run its first
 // instruction before its mapped image and responsible process are verified.
-pub(super) fn release_verified<T: Eq, U>(
+pub(crate) fn release_verified<T: Eq, U>(
     running: &T,
     mapped_image: impl FnOnce() -> Option<T>,
     responsible: impl FnOnce() -> bool,
@@ -207,19 +184,11 @@ pub(super) fn release_verified<T: Eq, U>(
     release()
 }
 
-pub(super) fn read_answer(output: impl Read) -> Option<Grants> {
+pub(crate) fn read_answer(output: impl Read) -> Option<Grants> {
     Grants::decode(&read_bounded(output, ANSWER_LEN)?)
 }
 
-pub(super) fn read_screen_answer(output: impl Read) -> Option<bool> {
-    match read_bounded(output, super::SCREEN_ANSWER_LEN)?.as_slice() {
-        b"SR10\n" => Some(false),
-        b"SR11\n" => Some(true),
-        _ => None,
-    }
-}
-
-fn read_bounded(output: impl Read, len: usize) -> Option<Vec<u8>> {
+pub(crate) fn read_bounded(output: impl Read, len: usize) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
     output.take((len + 1) as u64).read_to_end(&mut bytes).ok()?;
     Some(bytes)

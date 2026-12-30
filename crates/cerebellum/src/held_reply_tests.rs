@@ -262,7 +262,7 @@ async fn projected_frame(
     let (tx, mut rx) = mpsc::channel(1);
     let send = codemode::CALL_DETAIL.scope(
         std::cell::RefCell::new(Some(json!({"origin":"https://example.com"}))),
-        tool_result::RESULT_BIND.scope(Some((tool.into(), facts)), async {
+        cerebellum_core::reply_notes::RESULT_BIND.scope(Some((tool.into(), facts)), async {
             send_tool_response(&tx, PROTOCOL_VERSION, 9, 3, 7, body)
                 .await
                 .unwrap();
@@ -1677,7 +1677,7 @@ async fn app_and_takeover_cards_hold_as_consent_without_parking() {
                 with_program_detail(
                     &planes,
                     Some(json!({"action":"read_state"})),
-                    tool_result::RESULT_BIND.scope(
+                    cerebellum_core::reply_notes::RESULT_BIND.scope(
                         Some(("computer_use".into(), facts.clone())),
                         codemode::with_card_records(
                             planes.calls.clone(),

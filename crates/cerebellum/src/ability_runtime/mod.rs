@@ -18,7 +18,6 @@ pub(crate) mod test_guest;
 #[cfg(any(test, ability_package_host_reviewed))]
 pub(crate) mod inner;
 
-pub(crate) use crate::ability_grants::invocation::commit::CommitRefusals;
 #[cfg(test)]
 use plane::PlaneCall;
 #[cfg(any(test, ability_package_host_reviewed))]

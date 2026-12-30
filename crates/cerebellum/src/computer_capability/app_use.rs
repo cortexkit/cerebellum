@@ -8,14 +8,19 @@ use std::sync::{Mutex, MutexGuard};
 
 use cerebellum_core::config::AppUse;
 
-use crate::agent_grants::app_use_approval::Approval;
-use crate::settings::LiveSettings;
+use cerebellum_permissions::agent_grants::app_use_approval::Approval;
 
 pub(super) const SUMMARY: &str = "Let Fonsos bring apps to the front and type into them";
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AppUseSettings {
+    pub(crate) app_use: AppUse,
+    pub(crate) approved: bool,
+}
+
 #[derive(Default)]
 pub(crate) struct LiveAppUse {
-    settings: Mutex<LiveSettings>,
+    settings: Mutex<AppUseSettings>,
     approval: Approval<AppUse>,
 }
 
@@ -23,29 +28,28 @@ impl LiveAppUse {
     #[cfg(test)]
     pub(crate) fn approved_for_test(app_use: AppUse) -> Self {
         let live = Self::default();
-        live.apply(LiveSettings {
+        live.apply(AppUseSettings {
             app_use,
             approved: true,
-            ..Default::default()
         });
         live
     }
 
-    fn lock(&self) -> MutexGuard<'_, LiveSettings> {
+    fn lock(&self) -> MutexGuard<'_, AppUseSettings> {
         self.settings
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     #[cfg(any(test, target_os = "macos", target_os = "windows"))]
-    pub(crate) fn apply(&self, settings: LiveSettings) {
+    pub(crate) fn apply(&self, settings: AppUseSettings) {
         let mut current = self.lock();
         *current = settings;
         self.approval
             .observe((!settings.approved).then_some(settings.app_use));
     }
 
-    pub(crate) fn settings_for_call(&self) -> LiveSettings {
+    pub(crate) fn settings_for_call(&self) -> AppUseSettings {
         let current = self.lock();
         self.approval
             .observe((!current.approved).then_some(current.app_use));
@@ -54,8 +58,8 @@ impl LiveAppUse {
 
     pub(crate) async fn approved_mode(
         &self,
-        settings: LiveSettings,
-        cancel: &crate::CancelHandle,
+        settings: AppUseSettings,
+        cancel: &cerebellum_permissions::cancel_handle::CancelHandle,
     ) -> AppUse {
         if settings.approved {
             settings.app_use
@@ -68,7 +72,7 @@ impl LiveAppUse {
 pub(super) async fn resolve(
     approval: &Approval<AppUse>,
     mode: AppUse,
-    cancel: &crate::CancelHandle,
+    cancel: &cerebellum_permissions::cancel_handle::CancelHandle,
 ) -> AppUse {
     if mode == AppUse::Background {
         return mode;
@@ -76,7 +80,10 @@ pub(super) async fn resolve(
     match approval.confirm(mode, SUMMARY, cancel, || {}).await {
         Ok(()) => AppUse::Foreground,
         Err(reason) => {
-            crate::tool_result::app_use_note(format!("Using background mode: {}.", reason.line()));
+            crate::computer_capability::picture_slot::app_use_note(format!(
+                "Using background mode: {}.",
+                reason.line()
+            ));
             AppUse::Background
         }
     }
@@ -155,7 +162,7 @@ mod serve_tests {
             ),
         ];
         for plane in planes {
-            assert_eq!(plane.app_use.settings_for_call(), LiveSettings::default());
+            assert_eq!(plane.app_use.settings_for_call(), AppUseSettings::default());
         }
     }
 
@@ -183,12 +190,12 @@ mod serve_tests {
                 servable(capability_id).unwrap(),
                 &arguments,
                 ServeContext {
-                    cancel: crate::CancelHandle::for_uninterruptible_probe(),
+                    cancel: cerebellum_permissions::cancel_handle::CancelHandle::for_uninterruptible_probe(),
                     grantee: "project-1",
                     identity: identity(),
-                    management,
-                    consent: crate::computer_grants::ConsentContext::without_carrier(
-                        crate::computer_grants::GrantCaller::new(
+                    apps: &management.apps,
+                    consent: cerebellum_permissions::computer_grants::ConsentContext::without_carrier(
+                        cerebellum_permissions::computer_grants::GrantCaller::new(
                             "conversation-1".into(),
                             "project-1".into(),
                             false,
@@ -220,17 +227,16 @@ mod serve_tests {
     #[tokio::test]
     async fn an_unapproved_foreground_setting_reaches_serve_only_as_background() {
         let live = LiveAppUse::default();
-        live.apply(LiveSettings {
+        live.apply(AppUseSettings {
             app_use: AppUse::Foreground,
             approved: false,
-            ..Default::default()
         });
         let plane = plane(live);
         let management = management();
-        let note = crate::tool_result::APP_USE_NOTE
+        let note = crate::computer_capability::picture_slot::APP_USE_NOTE
             .scope(std::cell::RefCell::new(None), async {
                 serve(&plane, &management, "computer.wait", wait_arguments()).await;
-                crate::tool_result::APP_USE_NOTE
+                crate::computer_capability::picture_slot::APP_USE_NOTE
                     .with(|note| note.borrow().clone())
                     .unwrap()
             })
@@ -252,10 +258,9 @@ mod serve_tests {
 
         serve(&plane, &management, "computer.wait", wait_arguments()).await;
         for app_use in [AppUse::Foreground, AppUse::Background] {
-            plane.app_use.apply(LiveSettings {
+            plane.app_use.apply(AppUseSettings {
                 app_use,
                 approved: true,
-                ..Default::default()
             });
             serve(&plane, &management, "computer.wait", wait_arguments()).await;
         }
@@ -283,9 +288,11 @@ mod serve_tests {
             vec![],
             ConfigStatus::Active,
         );
-        plane
-            .app_use
-            .apply(crate::settings::config_apply(&view).unwrap());
+        plane.app_use.apply(
+            crate::settings::config_apply(&view)
+                .unwrap()
+                .app_use_settings(),
+        );
         serve(&plane, &management, "computer.wait", wait_arguments()).await;
         assert_eq!(
             plane.app_use_seen_for_test.lock().unwrap().as_slice(),

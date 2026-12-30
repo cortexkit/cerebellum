@@ -40,7 +40,7 @@ pub(crate) const TOTAL_BYTES_LIMIT: usize = 64 * 1024 * 1024;
 /// This is the same number the model-call broker's `MAX_REFERENCE_IMAGE_BYTES` holds; this
 /// module may not depend on the broker's crate, so the value is restated here and
 /// a test pins both the arithmetic and the published number.
-pub const IMAGE_HANDLE_MAX_BYTES: usize = 4 * 1024 * 1024 - 64 * 1024;
+pub use cerebellum_core::reply_notes::IMAGE_HANDLE_MAX_BYTES;
 
 /// How the body of a successful resolve is laid out: a big-endian length of the
 /// head JSON, then the head JSON, then the image's own bytes.
@@ -147,7 +147,7 @@ pub(crate) fn mint_reply(
     reply: &mut Value,
 ) {
     #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
-    crate::tool_result::record_picture_mint(None);
+    crate::computer_capability::picture_slot::record_picture_mint(None);
     if reply.get("image").is_none() {
         return;
     }
@@ -185,7 +185,9 @@ pub(crate) fn mint_reply(
     if let Some(handle) = planes.image_handles.mint(reply, &capture) {
         #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
         if let Some(image_id) = reply["image"]["image_id"].as_str() {
-            crate::tool_result::record_picture_mint(Some((image_id, &handle)));
+            crate::computer_capability::picture_slot::record_picture_mint(Some((
+                image_id, &handle,
+            )));
         }
         reply["image_handle"] = json!(handle);
     }

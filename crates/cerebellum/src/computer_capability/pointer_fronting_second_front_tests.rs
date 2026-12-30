@@ -268,7 +268,7 @@ async fn a_timed_approval_that_ended_after_measuring_sends_nothing() {
                     cancel: crate::CancelHandle::pending(),
                     grantee: support::GRANTEE,
                     identity: support::identity(),
-                    management: &rig.management,
+                    apps: &rig.management.apps,
                     consent,
                     clock: &clock,
                     now_ms: 10,

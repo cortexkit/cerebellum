@@ -160,6 +160,8 @@ pub(crate) mod avatar;
 #[cfg(target_os = "macos")]
 mod helper_health;
 mod preview_draw;
+#[cfg(any(target_os = "macos", test))]
+pub(crate) mod turn_notice;
 
 #[cfg(target_os = "macos")]
 pub(crate) fn helper_health() -> serde_json::Value {
@@ -398,7 +400,7 @@ struct State {
     serial: std::sync::atomic::AtomicU64,
     drawn: std::sync::Mutex<Drawn>,
     #[cfg(any(target_os = "macos", test))]
-    turn_hints: OnceLock<crate::turn_hints::Listener>,
+    turn_hints: OnceLock<turn_notice::Listener>,
     /// For each agent whose badge is on screen, the window it rests on.
     follows: std::sync::Mutex<HashMap<String, Follow>>,
     follow_ids: std::sync::atomic::AtomicU64,
@@ -585,16 +587,18 @@ impl RestartLimit {
 
 impl Coordinator {
     #[cfg(any(target_os = "macos", test))]
-    pub(crate) fn listen_for_turn_hints(&self, transport: Arc<dyn crate::turn_hints::Transport>) {
+    pub(crate) fn listen_for_turn_hints(
+        &self,
+        start: impl FnOnce(Duration, turn_notice::Receive) -> turn_notice::Listener,
+    ) {
         self.0.turn_hints.get_or_init(|| {
             let weak = Arc::downgrade(&self.0);
-            crate::turn_hints::Listener::new(
-                transport,
+            start(
                 Duration::from_millis(IDLE_FADE_AFTER_MS + IDLE_FADE_MS),
-                move |notice| {
+                Box::new(move |notice| {
                     weak.upgrade()
                         .map_or(0, |state| Coordinator(state).turn_hint(notice))
-                },
+                }),
             )
         });
     }
@@ -1310,8 +1314,8 @@ impl Coordinator {
     }
 
     #[cfg(any(target_os = "macos", test))]
-    fn turn_hint(&self, notice: crate::turn_hints::Notice) -> usize {
-        use crate::turn_hints::{Kind, Notice};
+    fn turn_hint(&self, notice: turn_notice::Notice) -> usize {
+        use turn_notice::{Kind, Notice};
         if self.0.stopped.load(std::sync::atomic::Ordering::Acquire) {
             return 0;
         }

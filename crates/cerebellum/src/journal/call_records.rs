@@ -495,7 +495,7 @@ struct RetainedReply {
     /// What the call posted with the keyboard. The reply body cannot say so, and
     /// another reader's format words an unconfirmed `keys` or `type` reply by it.
     /// Never written to disk.
-    input_posted: Option<crate::tool_result::Posted>,
+    input_posted: Option<cerebellum_core::reply_notes::Posted>,
     /// Length of the state text before recognised picture text was appended.
     #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
     picture_text_original_len: Option<usize>,
@@ -510,7 +510,7 @@ impl CachedReply {
         self.0.outcome.as_deref()
     }
 
-    pub(crate) fn input_posted(&self) -> crate::tool_result::InputPosted {
+    pub(crate) fn input_posted(&self) -> cerebellum_core::reply_notes::InputPosted {
         let posted = std::sync::OnceLock::new();
         if let Some(what) = self.0.input_posted {
             let _ = posted.set(what);
@@ -651,7 +651,7 @@ impl Settlement {
         frame: &Frame,
         evidence: DispatchEvidence,
         release: crate::grant_enforcement::reply_release::Release,
-        receipt: Option<&crate::tool_result::PictureTextReceipt>,
+        receipt: Option<&crate::computer_capability::picture_slot::PictureTextReceipt>,
     ) -> Self {
         Self::from_reply_inner(frame, evidence, release, receipt)
     }
@@ -661,7 +661,7 @@ impl Settlement {
         evidence: DispatchEvidence,
         release: crate::grant_enforcement::reply_release::Release,
         #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))] receipt: Option<
-            &crate::tool_result::PictureTextReceipt,
+            &crate::computer_capability::picture_slot::PictureTextReceipt,
         >,
     ) -> Self {
         use crate::grant_enforcement::reply_release::Release;
@@ -767,7 +767,10 @@ impl Settlement {
 
     /// Keep with the held reply what the call posted, so a repeat of the call in
     /// another task can word it as the first answer was.
-    pub(crate) fn with_input_posted(mut self, posted: Option<crate::tool_result::Posted>) -> Self {
+    pub(crate) fn with_input_posted(
+        mut self,
+        posted: Option<cerebellum_core::reply_notes::Posted>,
+    ) -> Self {
         if let Some(reply) = &mut self.reply {
             Arc::make_mut(&mut reply.0).input_posted = posted;
         }
@@ -798,7 +801,7 @@ impl Settlement {
 fn picture_text_retention(
     ty: FrameType,
     body: Option<&Value>,
-    receipt: Option<&crate::tool_result::PictureTextReceipt>,
+    receipt: Option<&crate::computer_capability::picture_slot::PictureTextReceipt>,
 ) -> Option<Option<usize>> {
     let Some(receipt) = receipt else {
         return Some(None);
@@ -2282,7 +2285,7 @@ mod tests {
 
     #[test]
     fn a_held_reply_keeps_what_was_posted_until_its_body_is_replaced() {
-        use crate::tool_result::Posted;
+        use cerebellum_core::reply_notes::Posted;
         let frame = reply(json!({"outcome": "delivery_unconfirmed"}));
         for posted in [None, Some(Posted::Keys), Some(Posted::Text)] {
             let records = CallRecords::in_memory();
