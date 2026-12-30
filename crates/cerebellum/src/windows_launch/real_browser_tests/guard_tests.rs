@@ -7,6 +7,28 @@ use super::*;
 
 mod preferences;
 
+/// Start a new copy of Chrome once. Windows examines a program at its first start,
+/// which can take longer than the launch that a test measures may last.
+fn first_start(image: &Path, profile: &Path) {
+    let mut chrome = std::process::Command::new(image)
+        .args(["--headless=new", "--no-first-run", "--dump-dom"])
+        .arg(format!("--user-data-dir={}", profile.display()))
+        .arg("about:blank")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("the copied Chrome starts");
+    let end = std::time::Instant::now() + Duration::from_secs(180);
+    while chrome.try_wait().unwrap().is_none() {
+        if std::time::Instant::now() >= end {
+            chrome.kill().unwrap();
+            chrome.wait().unwrap();
+            panic!("the copied Chrome didn't end its first start");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 #[tokio::test]
 #[ignore = "ci: requires native Chrome copied into a test-owned protected machine root"]
 async fn windows_browser_real_machine_install_bypass_is_recorded_and_the_launch_proceeds() {
@@ -25,6 +47,7 @@ async fn windows_browser_real_machine_install_bypass_is_recorded_and_the_launch_
         (per_user.join("chrome.exe"), true),
         (machine.join("chrome.exe"), false),
     ] {
+        first_start(&image, &images.0.join("first-start"));
         let mut config = explicit_config();
         config.executable_path = Some(image);
         let mut fixture = BrowserFixture::new(TestHome::new(), config, roots(), "primary");
