@@ -239,6 +239,20 @@ func run() -> Int32 {
     case "attach-picture":
         guard args.count == 4 else { return 2 }
         return attachPicture(app, root, args[3]) ? 0 : 1
+    case "shape":
+        // Roles and identifiers only, for a version of Notes that is built differently.
+        var seen = 0
+        _ = walk(children(root, "AXWindows")) { node in
+            seen += 1
+            let id = string(node, "AXIdentifier") ?? ""
+            let role = string(node, "AXRole") ?? "?"
+            if role == "AXWindow" || role == "AXTextArea" || role == "AXWebArea" || role == "AXSheet" || id.hasPrefix("Note") {
+                print("\(role)/\(string(node, "AXSubrole") ?? "-") id=\(id.prefix(80)) units=\(string(node, "AXValue")?.utf16.count ?? -1)")
+            }
+            return false
+        }
+        print("\(seen) elements; focused window \(value(root, "AXFocusedWindow") != nil)")
+        return 0
     case "items": return until(1, { shoppingField(root) != nil }) && describeItems(root) ? 0 : 1
     case "tick-background": return !frontIsNotes() && until(1, { shoppingField(root) != nil }) && tick(root) ? 0 : 1
     case "hide": return !frontIsNotes() && app.hide() && until(2, { app.isHidden }) ? 0 : 1

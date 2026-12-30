@@ -6,7 +6,8 @@ use cerebellum_ability::notes::{
 };
 use cerebellum_macos::apple_notes::{FieldElement, NotesError, NotesProcess};
 use cerebellum_macos::{
-    focused_application_pid, seconds_since_last_deliberate_input, EventSourceStateTable,
+    focused_application_pid, frontmost_process_id, seconds_since_last_deliberate_input,
+    EventSourceStateTable,
 };
 
 pub(super) struct NativeDesk<'a>(pub &'a NotesProcess);
@@ -84,8 +85,19 @@ impl NotesDesk for NativeDesk<'_> {
     }
 
     fn front_idle(&mut self) -> Result<Option<Duration>, DeskError> {
-        let focused = focused_application_pid().map_err(|_| DeskError::Unavailable)?;
-        if focused as u32 != self.0.pid() {
+        // Either reading that names Notes counts. With no focused application,
+        // as on a desktop without a window, the one in front answers alone.
+        let front = frontmost_process_id();
+        let focused = match focused_application_pid() {
+            Ok(pid) => Some(pid),
+            Err(error) if front.is_some() => {
+                eprintln!("no focused application: {error:?}");
+                None
+            }
+            Err(_) => return Err(DeskError::Unavailable),
+        };
+        let notes = i32::try_from(self.0.pid()).map_err(|_| DeskError::Unavailable)?;
+        if ![front, focused].contains(&Some(notes)) {
             return Ok(None);
         }
         let age = seconds_since_last_deliberate_input(EventSourceStateTable::HidSystem).min(
@@ -162,6 +174,7 @@ fn list(prefix: Option<&str>, level: Option<u32>) -> Option<ListItem> {
 }
 
 fn error(error: NotesError) -> DeskError {
+    eprintln!("Notes: {error:?}");
     match error {
         NotesError::Locked => DeskError::Locked,
         NotesError::ProcessChanged => DeskError::FieldChanged,

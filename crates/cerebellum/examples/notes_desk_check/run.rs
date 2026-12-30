@@ -280,7 +280,12 @@ impl Kit {
                     plain.encode_utf16().count(),
                     plain.ends_with('\n')
                 ),
-                Ok(None) => "no field".into(),
+                Ok(None) => format!(
+                    "no field; {}",
+                    ui_answer(&self.ui, &["shape", &notes.pid().to_string()])
+                        .unwrap_or_default()
+                        .replace('\n', " | ")
+                ),
                 Err(error) => format!("{error:?}"),
             },
         );
