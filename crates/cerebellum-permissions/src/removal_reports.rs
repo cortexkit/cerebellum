@@ -295,7 +295,7 @@ enum Half {
 }
 
 impl Half {
-    #[cfg(test)]
+    #[cfg(any(test, permission_fixtures))]
     const ORDER: [Self; 2] = [Self::Given, Self::Removed];
 }
 

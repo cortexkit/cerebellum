@@ -170,6 +170,7 @@ impl FakeFs {
 
     /// Give each profile a real directory as well, and return the capture root
     /// for it. The real launcher writes into a profile before it starts a browser.
+    #[cfg(unix)]
     pub(crate) fn on_disk(&self) -> PathBuf {
         let root = self
             .real_root

@@ -231,7 +231,7 @@ impl Presses {
 
     fn write(&self, bytes: &[u8]) {
         if let Some(path) = &self.path {
-            let _ = crate::private_content::write_atomically(path, bytes);
+            let _ = cerebellum_core::file_replace::write_atomically(path, bytes);
         }
     }
 }
