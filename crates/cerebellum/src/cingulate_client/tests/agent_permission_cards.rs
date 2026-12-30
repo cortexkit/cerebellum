@@ -344,6 +344,8 @@ fn cingulate_single_use_refusal_vectors_match_the_closed_request_checker() {
 
 #[test]
 fn danger_vectors_exercise_the_production_mapper_and_local_verdict() {
+    use crate::cingulate_client::card::fixtures::validate_wire_vector;
+
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/vectors/danger-option-group-v1");
     for name in [
@@ -360,7 +362,7 @@ fn danger_vectors_exercise_the_production_mapper_and_local_verdict() {
         // cerebellum producer emits and the app-control builder refuses. Map
         // them without the family checks so this test still exercises the
         // shared mapper's option-group, default and expiry rules.
-        let mapped = FixtureCard::from_wire_vector(
+        let mapped = validate_wire_vector(
             CardKind::AppControl,
             &json!({"params":params}),
             Duration::from_secs(60),

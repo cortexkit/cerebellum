@@ -1,6 +1,6 @@
 use super::*;
+use crate::cingulate_client::desk::test_support::no_expiry_features as features;
 use crate::cingulate_client::desk::{CardLifecycle, ExecutionReport};
-use crate::cingulate_client::features::CingulateFeatures;
 use crate::cingulate_client::wire::{Execution, ExecutionReason};
 use sha2::{Digest, Sha256};
 
@@ -13,27 +13,6 @@ fn raw(name: &str) -> Vec<u8> {
 }
 fn corpus(name: &str) -> Value {
     serde_json::from_slice(&raw(name)).unwrap()
-}
-fn features(enabled: bool) -> CingulateFeatures {
-    CingulateFeatures {
-        option_group: true,
-        single_use: false,
-        no_expiry: enabled,
-        secret_use_approval: false,
-        card_picks: false,
-        card_pick_layers: false,
-        card_presence: false,
-        transient_preview_once: false,
-        option_presence: false,
-        deny_revoke_check: false,
-        answer_uptime: false,
-        card_check_setting: false,
-        permissions_sign: false,
-        option_grant: false,
-        own_cards: false,
-        history_removals: None,
-        card_words: false,
-    }
 }
 fn saved_card(kind: CardKind) -> RaisedCard {
     RaisedCard {
@@ -592,58 +571,6 @@ async fn a_dead_sessions_report_uses_any_live_call_but_agent_b_cannot_apply_agen
         .take_single_use_approval(live.session(), "login")
         .is_none());
     assert_eq!(peer.methods(), [wire::CONSENT_ANSWERS]);
-}
-
-#[tokio::test(start_paused = true)]
-async fn every_legacy_generic_120_second_give_up_detaches_including_a_hung_await_and_user_browser_hold(
-) {
-    for enabled in [false, true] {
-        for kind in legacy_card_kinds().filter(|kind| *kind != CardKind::SecretUse) {
-            for hangs in [false, true] {
-                let peer = ScriptedCingulate::new();
-                peer.report_features(Some(features(enabled)));
-                peer.then(wire::CONSENT_REQUEST, created())
-                    .then(
-                        wire::CONSENT_AWAIT,
-                        if hangs {
-                            Reply::Hang
-                        } else {
-                            Reply::Result(pending())
-                        },
-                    )
-                    .then(wire::CONSENT_DETACH, Reply::Result(detached()));
-                let desk = ConsentDesk::new(Arc::new(peer.clone()));
-                let (live, _) = live_call("sc_head_alf");
-                let mut session = desk.session(&live).await.unwrap();
-                let id = session
-                    .raise_fixture(vector_card(kind), "subject")
-                    .await
-                    .unwrap();
-                let start = tokio::time::Instant::now();
-                let result = if kind == CardKind::UserBrowserSite {
-                    session
-                        .hold(&id, Duration::from_secs(120), std::future::pending())
-                        .await
-                } else {
-                    session
-                        .park(&id, Duration::from_secs(120), std::future::pending())
-                        .await
-                };
-                assert_eq!(result, InCall::Pending { ask_id: id });
-                assert!(start.elapsed() <= Duration::from_secs(120));
-                assert_eq!(
-                    peer.methods(),
-                    [
-                        wire::CONSENT_REQUEST,
-                        wire::CONSENT_AWAIT,
-                        wire::CONSENT_DETACH
-                    ],
-                    "{kind:?} hangs={hangs}"
-                );
-                assert_eq!(peer.calls()[1].1["timeout_ms"], 120_000);
-            }
-        }
-    }
 }
 
 #[test]

@@ -50,6 +50,10 @@ pub(crate) use own_cards::{writes_permission, Admitted, Gate, OwnPass};
 pub(crate) mod program;
 pub(crate) use program::CardRecords;
 mod saved_write;
+#[cfg(test)]
+pub(crate) mod test_support;
+#[cfg(test)]
+mod tests;
 use program::Waiting;
 pub(crate) use saved_write::{OptionWrite, SavedWrite};
 mod website;

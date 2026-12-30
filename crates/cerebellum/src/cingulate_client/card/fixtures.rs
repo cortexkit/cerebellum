@@ -140,6 +140,17 @@ impl Deref for FixtureCard {
     }
 }
 
+/// Check the shared wire rules without producing a request for the desk.
+pub(crate) fn validate_wire_vector(
+    kind: CardKind,
+    body: &Value,
+    deadline: Duration,
+    reference: Option<&str>,
+    key: Option<&str>,
+) -> Result<(), NotACard> {
+    super::map_wire_vector(kind, body, deadline, reference, key).map(|_| ())
+}
+
 /// Recreate the wire stub used by the reader tests to register a saved offer.
 /// It only carries the option ids needed by the scripted peer.
 pub(crate) fn saved_user_browser_offer(
