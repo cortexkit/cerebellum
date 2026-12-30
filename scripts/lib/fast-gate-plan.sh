@@ -355,6 +355,8 @@ permission_source_origins = {
     "card_recordings/samples/abilities.rs": ("consent_card/samples/abilities.rs",),
     "card_recordings/samples/websites.rs": ("consent_card/samples/websites.rs",),
     "card_recordings/words.rs": ("consent_card/words/tests.rs",),
+    "cingulate_client/desk/test_support.rs": ("cingulate_client/tests.rs", "cingulate_client/tests/no_expiry.rs"),
+    "cingulate_client/desk/tests.rs": ("cingulate_client/tests.rs", "cingulate_client/tests/features.rs", "cingulate_client/tests/no_expiry.rs"),
     "cingulate_client/desk/website/effect.rs": ("browser_consent.rs",),
     "cingulate_client/live_call.rs": ("lib.rs", "browser_consent.rs", "consent_drain.rs"),
     "computer_capability/hidden_apps.rs": ("computer_grants.rs",),

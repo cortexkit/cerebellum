@@ -173,42 +173,6 @@ async fn supporting_cingulate_receives_the_full_card_and_records_danger_answers(
     .await;
 }
 
-#[tokio::test]
-async fn website_and_app_device_checks_keep_their_picks_only_gate() {
-    let peer = ScriptedCingulate::new();
-    peer.report_features(Some(CingulateFeatures {
-        card_picks: true,
-        card_presence: false,
-        ..Default::default()
-    }));
-    let desk = ConsentDesk::new(Arc::new(peer.clone()));
-    let (live, _) = live_call("sc_head_alf");
-    let mut session = desk.session(&live).await.unwrap();
-    for (kind, id) in [
-        (CardKind::WebsiteAccessInCall, "el_website"),
-        (CardKind::AppControl, "el_app"),
-    ] {
-        let mut reply = vector_result("cerebellum-ref-reply.json");
-        reply["elicitation_id"] = json!(id);
-        peer.then(wire::CONSENT_REQUEST, Reply::Result(reply));
-        let raised_id = session
-            .raise_fixture(vector_card(kind).everyday(true), "subject")
-            .await
-            .unwrap();
-        assert_eq!(raised_id, id);
-    }
-    assert_eq!(
-        desk.raised("el_website").unwrap().kind,
-        CardKind::WebsiteAccessInCall
-    );
-    assert_eq!(desk.raised("el_app").unwrap().kind, CardKind::AppControl);
-    assert_eq!(peer.calls().len(), 2);
-    assert!(peer
-        .calls()
-        .iter()
-        .all(|(_, params)| params["require_presence"] == true));
-}
-
 /// The whole request of every kind of card, by what Approvals can do and by
 /// our own older setting. Only an everyday card changes with either.
 #[tokio::test]
@@ -280,32 +244,5 @@ async fn an_everyday_card_waits_until_the_catalog_of_approvals_was_read() {
         }));
         let session = desk.session(&live).await.unwrap();
         assert_eq!(session.everyday_device_check(setting), Ok(setting));
-    }
-}
-
-/// Our setting must not refuse a card over a missing capability that is
-/// needed only when we demand the check ourselves.
-#[tokio::test]
-async fn an_everyday_card_needs_no_other_capability_when_approvals_decides() {
-    for approvals_decides in [false, true] {
-        let service = ScriptedCingulate::new();
-        service.report_features(Some(CingulateFeatures {
-            card_check_setting: approvals_decides,
-            ..Default::default()
-        }));
-        if approvals_decides {
-            service.then(wire::CONSENT_REQUEST, created());
-        }
-        let desk = ConsentDesk::new(Arc::new(service.clone()));
-        let (live, _) = live_call("head-features");
-        let mut session = desk.session(&live).await.unwrap();
-        let raised = session
-            .raise_fixture(vector_card(CardKind::AppControl).everyday(true), "subject")
-            .await;
-        if approvals_decides {
-            raised.unwrap();
-        } else {
-            assert_eq!(raised, Err(Ending::NoCard(NoCard::DeviceCheckUnsupported)));
-        }
     }
 }
