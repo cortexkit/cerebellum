@@ -508,7 +508,7 @@ async fn profile_site_answers_keep_the_row_id_and_bind_worker_choices_before_fil
     let store = Arc::new(
         crate::agent_grants::AgentGrants::in_memory(Some("machine-test".into()))
             .with_clock(clock.clone())
-            .with_lease_clock(uptime.clone()),
+            .with_fixture_clock(uptime.clone()),
     );
     let plane = crate::management::ManagementPlane::new(Arc::new(
         crate::computer_capability::apps::PlatformResolver::new(),
@@ -717,7 +717,9 @@ async fn an_in_call_reply_keeps_the_elapsed_reading_of_its_arrival() {
         );
         let mut desk = ConsentDesk::new(Arc::new(service));
         if clocked {
-            desk = desk.with_receipt_clock(Some(uptime.clone()));
+            let grants = crate::agent_grants::AgentGrants::in_memory(None)
+                .with_fixture_clock(uptime.clone());
+            desk = desk.with_store_clock(&grants);
         }
         let (live, _) = live_call_for_stamp(&stamp("worker-golden", Some("agent-golden")));
         let mut session = desk.session(&live).await.unwrap();

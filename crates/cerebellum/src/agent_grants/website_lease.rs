@@ -379,6 +379,16 @@ impl AgentGrants {
         self.lease_clock.clone()
     }
 
+    #[cfg(test)]
+    pub(crate) fn uses_lease_clock(
+        &self,
+        expected: &Arc<cerebellum_core::clock::SystemClock>,
+    ) -> bool {
+        self.lease_clock.as_ref().is_some_and(|clock| {
+            Arc::as_ptr(clock).cast::<()>() == Arc::as_ptr(expected).cast::<()>()
+        })
+    }
+
     /// One of this computer's temporary website rows. Its lifetime is its
     /// in-memory issuance alone: wall time never selects, keeps, or ends it.
     pub(super) fn temporary_here(&self, row: &AgentGrant) -> bool {

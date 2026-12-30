@@ -1303,9 +1303,19 @@ impl ConsentDesk {
     /// grant store that settles this desk's website answers.
     pub(crate) fn with_receipt_clock(
         mut self,
-        clock: Option<Arc<crate::agent_grants::WebsiteClock>>,
+        clock: Arc<cerebellum_core::clock::SystemClock>,
     ) -> Self {
-        self.receipt_clock = clock;
+        self.receipt_clock = Some(clock);
+        self
+    }
+
+    /// A test store can have a controlled elapsed clock. Use that very
+    /// instance to stamp its replies, without accepting a clock from a caller.
+    #[cfg(test)]
+    pub(crate) fn with_store_clock(mut self, store: &crate::agent_grants::AgentGrants) -> Self {
+        if let Some(clock) = store.website_clock() {
+            self.receipt_clock = Some(clock);
+        }
         self
     }
 

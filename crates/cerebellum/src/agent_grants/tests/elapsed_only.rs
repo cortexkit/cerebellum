@@ -33,7 +33,7 @@ fn store() -> (
     let store = Arc::new(
         AgentGrants::in_memory(Some(MACHINE.into()))
             .with_clock(wall.clone())
-            .with_lease_clock(uptime.clone()),
+            .with_fixture_clock(uptime.clone()),
     );
     (store, wall, uptime)
 }

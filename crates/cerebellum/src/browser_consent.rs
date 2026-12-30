@@ -940,7 +940,7 @@ mod tests {
                         Some("machine-test".into()),
                     )
                     .with_clock(clock.clone())
-                    .with_lease_clock(uptime.clone()),
+                    .with_fixture_clock(uptime.clone()),
                 )),
             );
             planes.browser = Arc::new(

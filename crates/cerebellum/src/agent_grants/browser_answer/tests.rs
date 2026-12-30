@@ -184,7 +184,7 @@ fn unrelated_authorizations_do_not_sample_the_website_clock() {
 
     let clock = Arc::new(CountingClock::default());
     let store =
-        Arc::new(open(&Arc::new(CountedStorage::default())).with_lease_clock(clock.clone()));
+        Arc::new(open(&Arc::new(CountedStorage::default())).attach_lease_clock(clock.clone()));
     let mut site = row(SITE, "el-site");
     site.expires_at_ms = Some(T + THIRTY_MINUTES_MS);
     let holder = site.holder.clone();
@@ -275,7 +275,7 @@ fn a_fresh_answer_replaces_only_the_same_identity_without_extending_expiry() {
     let uptime = crate::agent_grants::TestWebsiteClock::new();
     let store = open(&storage)
         .with_clock(clock.clone())
-        .with_lease_clock(uptime.clone());
+        .with_fixture_clock(uptime.clone());
     let mut domain = row(SITE, "el-domain");
     domain.subject = GrantSubject::Domain("example.com".into());
     let mut agent = row(SITE, "el-agent");
@@ -365,7 +365,7 @@ fn check_replacement_revoke(
     let uptime = crate::agent_grants::TestWebsiteClock::new();
     let store = open(&Arc::new(CountedStorage::default()))
         .with_clock(wall.clone())
-        .with_lease_clock(uptime.clone());
+        .with_fixture_clock(uptime.clone());
     let id = store.upsert(row(SITE, "el-old"), T).unwrap();
     let old = &store.live_rows(None, T).unwrap()[0];
     let request = store.observe_website_time();
@@ -632,7 +632,7 @@ fn multi_site_write_publishes_all_or_none_and_does_not_restore_a_partial_replay(
 fn a_temporary_answer_cannot_write_after_expiry_or_extend_from_delivery() {
     let storage = Arc::new(CountedStorage::default());
     let uptime = crate::agent_grants::TestWebsiteClock::new();
-    let store = open(&storage).with_lease_clock(uptime.clone());
+    let store = open(&storage).with_fixture_clock(uptime.clone());
     let mut temporary = row(SITE, "el-temp");
     let expiry = T + THIRTY_MINUTES_MS;
     let time = store.observe_website_time();
@@ -670,7 +670,7 @@ fn a_temporary_answer_cannot_write_after_expiry_or_extend_from_delivery() {
 fn a_temporary_answer_delivered_at_its_wall_expiry_still_writes_its_elapsed_lease() {
     let storage = Arc::new(CountedStorage::default());
     let uptime = crate::agent_grants::TestWebsiteClock::new();
-    let store = Arc::new(open(&storage).with_lease_clock(uptime.clone()));
+    let store = Arc::new(open(&storage).with_fixture_clock(uptime.clone()));
     let mut temporary = row(SITE, "el-temp");
     let expiry = T + THIRTY_MINUTES_MS;
     temporary.expires_at_ms = Some(expiry);
@@ -712,7 +712,7 @@ fn failed_replacement_and_unrelated_save_leave_existing_website_deadlines_unchan
     let store = Arc::new(
         open(&storage)
             .with_clock(clock.clone())
-            .with_lease_clock(uptime.clone()),
+            .with_fixture_clock(uptime.clone()),
     );
     let mut first = row(SITE, "el-first");
     first.expires_at_ms = Some(T + THIRTY_MINUTES_MS);
@@ -1038,7 +1038,7 @@ fn classification_transferred_from_always_expires_with_the_timed_successor() {
         let store = Arc::new(
             open(&storage)
                 .with_clock(wall.clone())
-                .with_lease_clock(uptime.clone()),
+                .with_fixture_clock(uptime.clone()),
         );
         let old = seed_browse(&store, false, vec![]);
         assert_eq!(old.row().expires_at_ms, None);
@@ -1146,7 +1146,7 @@ fn a_predecessor_that_expires_during_the_durable_save_cannot_hand_off() {
     let store = Arc::new(
         open(&storage)
             .with_clock(wall.clone())
-            .with_lease_clock(uptime.clone()),
+            .with_fixture_clock(uptime.clone()),
     );
     let old = seed_browse(&store, true, vec![]);
     let read = ClassificationUse::new(&old).unwrap();
@@ -1205,7 +1205,7 @@ fn a_timed_answer_that_expires_during_its_save_is_written_but_never_live() {
         let store = Arc::new(
             open(&storage)
                 .with_clock(wall.clone())
-                .with_lease_clock(uptime.clone()),
+                .with_fixture_clock(uptime.clone()),
         );
         let old = seed_browse(&store, false, vec![]);
         assert_eq!(storage.load().unwrap().unwrap().grants.len(), 1);

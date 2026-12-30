@@ -68,7 +68,7 @@ fn the_last_check_before_a_launch_sees_the_elapsed_end_of_a_yes_for_an_app() {
     let store = Arc::new(
         Arc::into_inner(store)
             .unwrap()
-            .with_lease_clock(uptime.clone()),
+            .with_fixture_clock(uptime.clone()),
     );
     let subject = GrantSubject::App("com.example.Editor".into());
     store.seed_grant(row(head(), subject, None), 100).unwrap();
@@ -209,7 +209,7 @@ async fn browser_commit_rechecks_revocation_expiry_tier_and_hazards_of_the_same_
         let store = Arc::new(
             AgentGrants::in_memory(Some("machine".into()))
                 .with_clock(clock.clone())
-                .with_lease_clock(uptime.clone()),
+                .with_fixture_clock(uptime.clone()),
         );
         let mut initial = row(
             head(),

@@ -1440,8 +1440,7 @@ mod tests {
             Reply::Result(json!({"elicitation_id": question.ask_id})),
         );
         let store = websites.unified_agent_grants().unwrap();
-        let desk =
-            ConsentDesk::new(Arc::new(peer.clone())).with_receipt_clock(store.website_clock());
+        let desk = ConsentDesk::new(Arc::new(peer.clone())).with_store_clock(store);
         let live = LiveCall::with_hold_for_test(Some(&head_stamp("head")), Arc::new(Held)).unwrap();
         let subject = question.pending.subject();
         let card = GrantCardRequest::website_access_in_advance(

@@ -12,7 +12,7 @@ fn fixture() -> (
 ) {
     let clock = crate::agent_grants::TestWebsiteClock::new();
     let store = Arc::new(
-        AgentGrants::in_memory(Some("test-machine".into())).with_lease_clock(clock.clone()),
+        AgentGrants::in_memory(Some("test-machine".into())).with_fixture_clock(clock.clone()),
     );
     let fixture = Fixture::with_agent_grants(None, Some(store.clone()));
     (fixture, store, clock)
@@ -713,7 +713,7 @@ async fn covered_screenshot_from_resumed_consent_has_only_a_durable_late_result(
         .advertise_answer_uptime();
     let store = Arc::new(
         AgentGrants::in_memory(Some("test-machine".into()))
-            .with_lease_clock(crate::agent_grants::TestWebsiteClock::new()),
+            .with_fixture_clock(crate::agent_grants::TestWebsiteClock::new()),
     );
     let fixture = Fixture::with_agent_grants(Some(Arc::new(script.clone())), Some(store.clone()));
     fixture.state.lock().unwrap().child_url_override = Some(format!("{CHILD}/secret"));
@@ -857,7 +857,7 @@ async fn late_page_pull_falls_back_to_the_durable_result_after_expiry() {
         .advertise_answer_uptime();
     let clock = crate::agent_grants::TestWebsiteClock::new();
     let store = Arc::new(
-        AgentGrants::in_memory(Some("test-machine".into())).with_lease_clock(clock.clone()),
+        AgentGrants::in_memory(Some("test-machine".into())).with_fixture_clock(clock.clone()),
     );
     let fixture = Fixture::with_agent_grants(Some(Arc::new(script.clone())), Some(store.clone()));
     fixture.state.lock().unwrap().top_level_only = true;

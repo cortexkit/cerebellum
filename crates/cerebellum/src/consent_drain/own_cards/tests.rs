@@ -57,7 +57,7 @@ impl Computer {
         Arc::new(
             AgentGrants::open_filesystem(storage, Some("this-computer".into()))
                 .with_clock(self.wall.clone())
-                .with_lease_clock(self.uptime.clone()),
+                .with_fixture_clock(self.uptime.clone()),
         )
     }
 
