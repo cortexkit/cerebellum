@@ -280,6 +280,13 @@ type PreparedLaunchEnvironment = (Vec<(OsString, OsString)>, Option<CrashReportD
 
 /// The last step on the held profile before a browser starts in it, for every
 /// launch. Refuses the launch if password saving can't be turned off.
+#[cfg_attr(
+    target_os = "macos",
+    allow(
+        clippy::ptr_arg,
+        reason = "Linux adds the argument that names the screen"
+    )
+)]
 pub(super) fn prepare_launch(
     profile_directory: &Path,
     automatic: Option<&automatic::Attempt<'_>>,
