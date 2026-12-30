@@ -1,6 +1,184 @@
 use super::*;
 
 #[test]
+fn first_scan_expiry_boundary() {
+    let items = [item(1)];
+    let deadline = START + BATCH_AGE_MS;
+    let mut just_valid = Harness::new(1);
+    let _ = batch(
+        just_valid.poll(request(1), complete(START, &items), deadline - 1),
+        1,
+        START,
+    );
+
+    let mut expired = Harness::new(1);
+    not_now(
+        expired.poll(request(1), complete(START, &items), deadline),
+        NotNow::PositionReset,
+    );
+    assert!(expired.state.0.pending.is_none());
+    assert!(expired.state.0.admissions.is_empty());
+    assert!(expired.state.0.checked.is_none());
+    assert!(expired.state.0.needs_baseline);
+    assert!(expired.state.0.gap.unwrap().cause == GapCause::History);
+    assert_eq!(expired.warning().to_ms, Some(deadline));
+}
+
+#[test]
+fn expired_follow_up_scan_preserves_acknowledged_progress_without_freezing() {
+    let mut h = Harness::new(1);
+    let original = [item(1)];
+    let (position, _) = batch(
+        h.poll(request(1), complete(START, &original), START),
+        1,
+        START,
+    );
+    nothing(
+        h.poll(ack(1, &position), complete(START, &original), START),
+        Some(&position),
+    );
+    let before = h.state.clone();
+    let deadline = START + BATCH_AGE_MS;
+    not_now(
+        h.poll(request(1), complete(START, &[item(2)]), deadline),
+        NotNow::PositionReset,
+    );
+    assert!(h.state.0.checked == before.0.checked);
+    assert!(h.state.0.accepted == before.0.accepted);
+    assert!(h.state.0.admissions == before.0.admissions);
+    assert!(h.state.0.pending.is_none());
+    assert!(h.state.0.gap.unwrap().cause == GapCause::History);
+    assert_eq!(h.warning().to_ms, Some(deadline));
+}
+
+#[test]
+fn recovery_scan_expiry_boundary_preserves_the_original_gap() {
+    let mut h = Harness::new(1);
+    let items = [item(1)];
+    let _ = batch(h.poll(request(1), complete(START, &items), START), 1, START);
+    let deadline = START + BATCH_AGE_MS;
+    not_now(
+        h.poll(request(1), Observation::Unavailable, deadline),
+        NotNow::PositionReset,
+    );
+    let warning = h.warning();
+    let before = h.state.clone();
+    let stale = || {
+        Observation::Reconciled(Scan {
+            checked_at_ms: START,
+            eligible: &items,
+        })
+    };
+    not_now(h.poll(request(1), stale(), deadline), NotNow::PositionReset);
+    assert!(h.state == before);
+    assert!(h.warning().gap_id == warning.gap_id);
+
+    let mut dismissed = h.clone();
+    let seen = dismissed
+        .state
+        .acknowledge_gap(scope(1), &warning.gap_id)
+        .unwrap()
+        .unwrap();
+    (dismissed.state, ()) = saved(seen);
+    not_now(
+        dismissed.poll(request(1), stale(), deadline),
+        NotNow::PositionReset,
+    );
+    assert!(dismissed.state.warning(scope(1)).unwrap().is_none());
+    assert!(dismissed.state.0.needs_baseline);
+
+    nothing(
+        h.poll(
+            request(1),
+            Observation::Reconciled(Scan {
+                checked_at_ms: START + 1,
+                eligible: &items,
+            }),
+            deadline,
+        ),
+        None,
+    );
+    assert!(!h.state.0.needs_baseline);
+    assert!(h.state.0.pending.is_none());
+    assert!(h.warning().gap_id == warning.gap_id);
+}
+
+#[test]
+fn regressing_scan_cannot_disrupt_a_younger_pending_batch() {
+    let mut h = Harness::new(1);
+    let items = [item(1)];
+    let deadline = START + BATCH_AGE_MS;
+    let (position, _) = batch(
+        h.poll(request(1), complete(START + 1, &items), START + 1),
+        1,
+        START + 1,
+    );
+    let before = h.state.clone();
+    assert!(matches!(
+        h.attempt(ack(1, &position), complete(START, &items), deadline),
+        Err(Refusal::InvalidScan)
+    ));
+    assert!(h.state == before);
+    assert!(h.state.warning(scope(1)).unwrap().is_none());
+    nothing(
+        h.poll(ack(1, &position), complete(deadline, &items), deadline),
+        Some(&position),
+    );
+}
+
+#[test]
+fn dismissed_stale_position_warning_does_not_hide_the_next_gap() {
+    let mut h = Harness::new(1);
+    let items = [item(1)];
+    let (position, _) = batch(h.poll(request(1), complete(START, &items), START), 1, START);
+    not_now(
+        h.poll(
+            ack(1, "first-stale-position"),
+            complete(START + 1, &items),
+            START + 1,
+        ),
+        NotNow::PositionReset,
+    );
+    let old_gap = h.warning().gap_id;
+    let seen = h
+        .state
+        .acknowledge_gap(scope(1), &old_gap)
+        .unwrap()
+        .unwrap();
+    (h.state, ()) = saved(seen);
+    assert!(h.state.warning(scope(1)).unwrap().is_none());
+
+    not_now(
+        h.poll(
+            ack(1, "next-stale-position"),
+            complete(START + 2, &items),
+            START + 2,
+        ),
+        NotNow::PositionReset,
+    );
+    let new_gap = h.warning().gap_id;
+    assert!(old_gap != new_gap);
+    not_now(
+        h.poll(
+            ack(1, "next-stale-position"),
+            Observation::Unavailable,
+            START + 3,
+        ),
+        NotNow::PositionReset,
+    );
+    assert!(h.warning().gap_id == new_gap);
+    assert!(matches!(
+        h.state.acknowledge_gap(scope(1), &old_gap),
+        Err(Refusal::WrongRequest)
+    ));
+    nothing(
+        h.poll(ack(1, &position), complete(START + 4, &items), START + 4),
+        Some(&position),
+    );
+    assert!(h.warning().gap_id == new_gap);
+}
+
+#[test]
 fn bad_position_warns_without_erasing_good_pending_progress() {
     let mut h = Harness::new(1);
     let items = [item(1)];

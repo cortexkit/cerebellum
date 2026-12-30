@@ -162,6 +162,11 @@ impl Progress {
         if !next.admit(&scan, &items)? {
             return self.reset(GapCause::Capacity, now_ms, &mut mint);
         }
+        // Check the age after validating the scan, before acknowledging a
+        // position or freezing a batch from the scan results.
+        if proof_expired(scan.checked_at_ms, now_ms) {
+            return self.reset(GapCause::History, now_ms, &mut mint);
+        }
         next.checked = Some(CheckTimes {
             checked_at_ms: scan.checked_at_ms,
             now_ms,
@@ -196,6 +201,7 @@ impl Progress {
 
     fn reconcile(&self, scan: Scan<'_>, now_ms: u64) -> Result<Handoff, Refusal> {
         if self.0.check_times(&scan, now_ms).is_err()
+            || proof_expired(scan.checked_at_ms, now_ms)
             || self.0.checked.is_some_and(|times| times.now_ms > now_ms)
             || self
                 .0
@@ -344,7 +350,7 @@ impl Image {
             || self
                 .pending
                 .as_ref()
-                .is_some_and(|batch| now_ms.saturating_sub(batch.checked_at_ms) >= BATCH_AGE_MS)
+                .is_some_and(|batch| proof_expired(batch.checked_at_ms, now_ms))
         {
             return Some(GapCause::History);
         }
@@ -357,9 +363,7 @@ impl Image {
         now_ms: u64,
         mint: &mut Mint<impl FnMut() -> Result<Nonce, Refusal>>,
     ) -> Result<(), Refusal> {
-        if cause == GapCause::Position
-            && self.gap.is_some_and(|gap| gap.cause == cause || !gap.seen)
-        {
+        if cause == GapCause::Position && self.gap.is_some_and(|gap| !gap.seen) {
             return Ok(());
         }
         self.needs_baseline |= cause != GapCause::Position;
@@ -516,6 +520,10 @@ impl Frozen {
             checked_at_ms: self.checked_at_ms,
         }
     }
+}
+
+fn proof_expired(checked_at_ms: u64, now_ms: u64) -> bool {
+    now_ms.saturating_sub(checked_at_ms) >= BATCH_AGE_MS
 }
 
 fn scanned_items<'a>(scan: &Scan<'a>) -> Result<Option<HashMap<Fingerprint, &'a Item>>, Refusal> {
