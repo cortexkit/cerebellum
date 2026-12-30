@@ -364,6 +364,7 @@ dependencies = [
  "cortexkit-doctor-conformance",
  "cortexkit-fleet-guard",
  "cortexkit-lease",
+ "cortexkit-mail-source",
  "cortexkit-occipital-lang",
  "cortexkit-occipital-registry",
  "cortexkit-paths",
@@ -979,6 +980,17 @@ dependencies = [
  "regex",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "cortexkit-mail-source"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aaee3f55acac0dc2cee829892507a85ae75de09c695f5e55d8e4983778545fa1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "unicode-normalization",
 ]
 
 [[package]]

@@ -282,3 +282,63 @@ fn a_route_cannot_select_another_fonsos_reader() {
     assert!(definition_for_call(&planes, NAME, true).is_none());
     assert!(!catalog_tools(&planes).iter().any(|tool| tool.name == NAME));
 }
+
+/// Programs resolve a selection against the registration as well as the
+/// caller's catalog. Assignment changes affect only the latter.
+#[test]
+fn the_provider_declares_the_same_schema_before_and_after_assignment() {
+    use subc_protocol::manifest::{ExecutionMode, ModuleManifest, ProviderRole};
+
+    let planes = Planes::with_browser_config_journaling(
+        Arc::new(HealthState::new()),
+        None,
+        JournalPersistence::Isolated,
+    );
+    let run = program(&planes, &head());
+    let params = json!({"tools":ALL,"direct":ALL,"tools_missing":"omit"});
+    for browser in [true, false] {
+        let ordinary = manifest::build_with_browser_config("cerebellum", browser);
+        let declared = |m: &ModuleManifest| {
+            m.provides
+                .iter()
+                .flat_map(|role| match role {
+                    ProviderRole::ToolProvider { tools, .. } => tools.as_slice(),
+                    _ => &[],
+                })
+                .filter(|tool| tool.name == NAME)
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        assert!(declared(&ordinary).is_empty());
+        let provider = manifest::assigned_provider_sample(browser);
+        let bytes = serde_json::to_vec(&provider).unwrap();
+        let read: ModuleManifest = serde_json::from_slice(&bytes).unwrap();
+        let tools = declared(&read);
+        let [tool] = tools.as_slice() else {
+            panic!("expected one assigned reader")
+        };
+        assert_eq!(tool.execution_mode, ExecutionMode::Pure);
+        for owner in [None, Some(AGENT), None] {
+            let reply = sample(&planes, &run, owner, &params);
+            check(&reply, owner.is_some());
+            let answer: CatalogAnswer = serde_json::from_value(reply).unwrap();
+            let selected = answer.tools.iter().find(|t| t.name == tool.name);
+            if owner.is_some() {
+                let selected = selected.unwrap();
+                assert_eq!(selected.input_schema, tool.schema);
+                assert_eq!(selected.schema_digest, schema_digest(&tool.schema).unwrap());
+            } else {
+                assert!(selected.is_none());
+            }
+        }
+        assert_eq!(
+            serde_json::to_vec(&manifest::assigned_provider_sample(browser)).unwrap(),
+            bytes
+        );
+        if !browser {
+            if let Some(path) = std::env::var_os("CEREBELLUM_ASSIGNED_DECLARATION_CAPTURE") {
+                std::fs::write(path, serde_json::to_vec(tool).unwrap()).unwrap();
+            }
+        }
+    }
+}
