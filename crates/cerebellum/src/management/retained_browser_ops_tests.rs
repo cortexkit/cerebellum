@@ -1,57 +1,17 @@
 use super::retained_browser_ops::revoke_rows;
 use crate::agent_grants::{
-    AgentGrant, AgentGrantStoreError, AgentGrants, BrowserTarget, GrantHolder, GrantSubject,
+    older_domains, AgentGrantStoreError, AgentGrants, BrowserTarget, GrantHolder,
 };
 use crate::browser_standing_grants::RevokeTarget;
 use serde_json::json;
 
 #[tokio::test]
 async fn revokes_preserve_holder_target_and_wire_shape() {
-    let store = AgentGrants::in_memory(Some("machine-test".into())).with_test_website_clock();
-    let head = GrantHolder::Head {
+    let store = older_domains::Case::RetainedBrowserRevoke.isolated();
+    let caller = GrantHolder::Worker {
         agent_id: "head".into(),
+        scope_ref: "one".into(),
     };
-    let worker = |scope: &str| GrantHolder::Worker {
-        agent_id: "head".into(),
-        scope_ref: scope.into(),
-    };
-    let caller = worker("one");
-    for (holder, target) in [
-        (head.clone(), BrowserTarget::AgentProfile),
-        (caller.clone(), BrowserTarget::AgentProfile),
-        (worker("two"), BrowserTarget::AgentProfile),
-        (head.clone(), BrowserTarget::UserBrowser),
-        (
-            GrantHolder::Head {
-                agent_id: "other".into(),
-            },
-            BrowserTarget::AgentProfile,
-        ),
-    ] {
-        // One reading of the clock per row: a worker grant may last at most
-        // thirty minutes from its grant time, so reading the clock again for
-        // the expiry can cross a millisecond and make the fixture invalid.
-        let now = store.now_ms();
-        store
-            .seed_grant(
-                AgentGrant {
-                    id: String::new(),
-                    holder,
-                    subject: GrantSubject::Domain("example.com".into()),
-                    browser_target: Some(target),
-                    machine_uuid: "machine-test".into(),
-                    granted_at_ms: now,
-                    expires_at_ms: Some(now + 1_800_000),
-                    card_ref: Some("card".into()),
-                    max_level: 3,
-                    hazards: vec![],
-                    team_id: None,
-                    designated_requirement: None,
-                },
-                now,
-            )
-            .unwrap();
-    }
     let own_browser_rows = |agent: &str| {
         store
             .shown_rows(Some(agent), store.now_ms())

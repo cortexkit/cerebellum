@@ -1997,49 +1997,12 @@ async fn forged_user_browser_all_sites_answers_never_write_a_row() {
 
 #[tokio::test]
 async fn user_revoke_matches_only_the_callers_holder_target_and_subject() {
-    use crate::agent_grants::{AgentGrant, GrantHolder, GrantSubject};
-    let store = AgentGrants::in_memory(Some("test-machine".into())).with_test_website_clock();
-    let worker = |scope: &str| GrantHolder::Worker {
+    use crate::agent_grants::{older_domains, GrantHolder, GrantSubject};
+    let store = older_domains::Case::UserRevokeDomain.isolated();
+    let caller = GrantHolder::Worker {
         agent_id: "head".into(),
-        scope_ref: scope.into(),
+        scope_ref: "one".into(),
     };
-    let caller = worker("one");
-    for (holder, target, domain) in [
-        (caller.clone(), BrowserTarget::UserBrowser, "example.com"),
-        (caller.clone(), BrowserTarget::AgentProfile, "example.com"),
-        (caller.clone(), BrowserTarget::UserBrowser, "example.net"),
-        (worker("two"), BrowserTarget::UserBrowser, "example.com"),
-        (
-            GrantHolder::Head {
-                agent_id: "head".into(),
-            },
-            BrowserTarget::UserBrowser,
-            "example.com",
-        ),
-    ] {
-        // One clock reading: a millisecond tick between two reads would make a
-        // worker grant one millisecond longer than its thirty-minute ceiling.
-        let now = store.now_ms();
-        store
-            .seed_grant(
-                AgentGrant {
-                    id: String::new(),
-                    holder,
-                    subject: GrantSubject::Domain(domain.into()),
-                    browser_target: Some(target),
-                    machine_uuid: "test-machine".into(),
-                    granted_at_ms: now,
-                    expires_at_ms: Some(now + 1_800_000),
-                    card_ref: Some("card".into()),
-                    max_level: 3,
-                    hazards: vec![],
-                    team_id: None,
-                    designated_requirement: None,
-                },
-                now,
-            )
-            .unwrap();
-    }
     let reply = crate::user_browser::agent_enforcement::revoke_access(
         &store,
         Some(caller.clone()),

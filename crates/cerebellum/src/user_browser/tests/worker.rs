@@ -1,19 +1,31 @@
 //! A worker's site approvals store thirty-minute permissions usable only by that worker.
 
 use super::*;
+use crate::agent_grants::{older_domains, GrantHolder};
+use crate::permission_scope_dispatch::test_support::{describe, live_head};
 
 fn worker_fixture() -> Fixture {
     let fixture = Fixture::new();
-    crate::permission_scope_dispatch::test_support::describe(
-        &fixture.planes,
-        crate::permission_scope_dispatch::test_support::live_head(),
-    );
+    bind_worker(&fixture, live_head());
+    fixture
+}
+
+fn bind_worker(fixture: &Fixture, head: Value) {
+    describe(&fixture.planes, head);
     let mut facts = fixture.planes.routes.get(1, 1).unwrap();
     let mut stamp = crate::cingulate_client::worker_vectors::worker_stamp();
     stamp.attributes.agent_id = Some("test-project".into());
     facts = facts.with_scope(Some(stamp));
     fixture.planes.routes.insert(1, 1, facts);
-    fixture
+}
+
+async fn assert_live_worker(fixture: &Fixture, head: Value, expected: &GrantHolder) {
+    let facts = fixture.planes.routes.get(1, 1).unwrap();
+    let worker = crate::permission_scope::resolve_worker(&facts, async |_, _| Some(head))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(worker.inspect_binding().1, expected);
 }
 
 #[tokio::test]
@@ -103,49 +115,22 @@ async fn released_parent_only_worker_cannot_repeat_a_granted_chrome_snapshot() {
     use crate::agent_data::tests::released_admission::{
         release_fixture_agent, worker, worker_head,
     };
-    use crate::agent_grants::{AgentGrant, BrowserTarget, GrantHolder, GrantSubject};
     use subc_protocol::FrameType;
 
     let consent = ScriptedCingulate::new();
-    let fixture = Fixture::scripted(&consent);
+    let store = older_domains::Case::ReleasedWorkerSnapshot.isolated();
+    let fixture = Fixture::with_agent_grants(
+        Some(Arc::new(Arc::clone(&consent))),
+        Some(Arc::clone(&store)),
+    );
     // Populate the claimed-tab state with the fixture's launch-admitted route.
     // The parent-only worker will only ask to read the tab already held there.
     let tab = fixture.claim(1).await;
-    let facts = worker();
-    let scope_ref = facts.scope.as_ref().unwrap().scope_ref.clone();
     let head = worker_head();
-    let agent_id = head["scope"]["attributes"]["agent_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    fixture.planes.routes.insert(1, 1, facts);
-    let (_, descriptions) =
-        crate::permission_scope_dispatch::test_support::describe(&fixture.planes, head);
-
-    let store = fixture.planes.management.agent_grants();
-    let now = store.now_ms();
-    store
-        .seed_grant(
-            AgentGrant {
-                id: String::new(),
-                holder: GrantHolder::Worker {
-                    agent_id,
-                    scope_ref,
-                },
-                subject: GrantSubject::Domain("example.com".into()),
-                browser_target: Some(BrowserTarget::UserBrowser),
-                machine_uuid: store.machine_uuid().unwrap().into(),
-                granted_at_ms: now,
-                expires_at_ms: Some(now + 1_800_000),
-                card_ref: Some("fixture-worker-grant".into()),
-                max_level: 3,
-                hazards: vec![],
-                team_id: None,
-                designated_requirement: None,
-            },
-            now,
-        )
-        .unwrap();
+    fixture.planes.routes.insert(1, 1, worker());
+    let (_, descriptions) = describe(&fixture.planes, head.clone());
+    let rows = store.live_rows(None, store.now_ms()).unwrap();
+    assert_live_worker(&fixture, head, &rows[0].holder).await;
 
     let args = json!({"browser":"user", "action":"snapshot", "tab":tab});
     let before = fixture.state.lock().unwrap().commands.len();
@@ -182,65 +167,18 @@ async fn released_parent_only_worker_cannot_repeat_a_granted_chrome_snapshot() {
 
 #[tokio::test]
 async fn worker_user_revoke_preserves_head_sibling_and_agent_profile_rows() {
-    use crate::agent_grants::{AgentGrant, BrowserTarget, GrantHolder, GrantSubject};
-    let fixture = worker_fixture();
-    let store = fixture.planes.management.agent_grants();
-    let scope = fixture
-        .planes
-        .routes
-        .get(1, 1)
-        .unwrap()
-        .scope
-        .unwrap()
-        .scope_ref;
+    let store = older_domains::Case::WorkerUserRevoke.isolated();
+    let fixture = Fixture::with_agent_grants(None, Some(Arc::clone(&store)));
+    let head = live_head();
+    bind_worker(&fixture, head.clone());
     let now = store.now_ms();
-    for (name, holder) in [
-        (
-            "head",
-            GrantHolder::Head {
-                agent_id: "test-project".into(),
-            },
-        ),
-        (
-            "caller",
-            GrantHolder::Worker {
-                agent_id: "test-project".into(),
-                scope_ref: scope,
-            },
-        ),
-        (
-            "sibling",
-            GrantHolder::Worker {
-                agent_id: "test-project".into(),
-                scope_ref: "another-worker".into(),
-            },
-        ),
-    ] {
-        for (prefix, target) in [
-            ("agent", BrowserTarget::AgentProfile),
-            ("user", BrowserTarget::UserBrowser),
-        ] {
-            store
-                .seed_grant(
-                    AgentGrant {
-                        id: String::new(),
-                        holder: holder.clone(),
-                        subject: GrantSubject::Domain("example.com".into()),
-                        browser_target: Some(target),
-                        machine_uuid: store.machine_uuid().unwrap().into(),
-                        granted_at_ms: now,
-                        expires_at_ms: Some(now + 1_800_000),
-                        card_ref: Some(format!("{prefix}-{name}")),
-                        max_level: 3,
-                        hazards: vec![],
-                        team_id: None,
-                        designated_requirement: None,
-                    },
-                    now,
-                )
-                .unwrap();
-        }
-    }
+    let rows = store.live_rows(None, now).unwrap();
+    let caller = rows
+        .iter()
+        .find(|row| row.card_ref.as_deref() == Some("user-caller"))
+        .unwrap();
+    assert_live_worker(&fixture, head, &caller.holder).await;
+
     let (reply, cards) = fixture
         .call(
             1,
