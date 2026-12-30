@@ -616,12 +616,7 @@ impl Sections {
             else {
                 return Err(PickError::NothingToPick);
             };
-            let kind = match command {
-                AppCommand::MailCreateDraft | AppCommand::MailSend => SectionKind::AppCommands,
-                AppCommand::PhotoshopDocuments | AppCommand::PhotoshopExport => {
-                    SectionKind::PhotoshopCommands
-                }
-            };
+            let kind = SectionKind::for_command(command);
             // One heading names one app. Each built-in ability keeps to one, so refuse
             // any other instead of listing an email command under Photoshop.
             if *heading.get_or_insert(kind) != kind {

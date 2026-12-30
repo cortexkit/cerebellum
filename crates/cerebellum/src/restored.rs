@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::journal::call_records::CallRecords;
+use crate::{causes::Code, journal::call_records::CallRecords};
 
 const NOTE: &str = "restored.json";
 /// Far more than the note of one module can hold.
@@ -25,7 +25,7 @@ const PERMISSIONS: &str = "cerebellum/audit-journal";
 /// letting a restore exchange the only copy when startup could not move it.
 pub(crate) fn here(calls: &CallRecords) -> Value {
     if calls.file_unavailable() {
-        json!({"here_now": [], "refused": {"code": "records_not_moved"}})
+        json!({"here_now": [], "refused": {"code": Code::RecordsNotMoved.cause().code}})
     } else {
         json!({"here_now": []})
     }

@@ -373,11 +373,18 @@ members = ["native-host", "crates/cerebellum-*"]
 
 [features]
 test-support = ["cerebellum-permissions/module-test-support"]
+test-observer = []
 
 [dependencies]
 cerebellum-computer = { path = "crates/cerebellum-computer" }
 cerebellum-core = { path = "crates/cerebellum-core" }
 cerebellum-permissions = { path = "crates/cerebellum-permissions" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+cerebellum-macos = { path = "crates/cerebellum-macos" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+cerebellum-linux = { path = "crates/cerebellum-linux" }
 
 [dev-dependencies]
 cerebellum-computer = { path = "crates/cerebellum-computer", features = ["test-support"] }
@@ -395,6 +402,8 @@ write_module_manifest
 write_crate cerebellum-core $'[features]\ntest-support = []\ntest-support-notes = []'
 write_crate cerebellum-computer $'[features]\ntest-support = []\n\n[dependencies]\ncerebellum-core = { path = "../cerebellum-core" }'
 write_crate cerebellum-permissions $'[features]\ntest-support = []\nmodule-test-support = []\ndesk-probe = []\n\n[dependencies]\ncerebellum-core = { path = "../cerebellum-core" }'
+write_crate cerebellum-macos $'[features]\ntest-support = []'
+write_crate cerebellum-linux $'[features]\natspi-test-support = []\nx11-test-support = []'
 cat > native-host/Cargo.toml <<'EOF'
 [package]
 name = "cerebellum-native-host"
@@ -733,8 +742,11 @@ unplant() {
   git commit -qam 'Remove the planted change'
 }
 normal_dependency='/^\[dependencies\]/,/^\[dev-dependencies\]/'
+platform_features=('cerebellum-linux atspi-test-support' 'cerebellum-linux x11-test-support')
+[[ $OSTYPE != darwin* ]] || platform_features=('cerebellum-macos test-support')
 for planted in 'cerebellum-permissions test-support' 'cerebellum-permissions module-test-support' \
-  'cerebellum-permissions desk-probe' 'cerebellum-core test-support' 'cerebellum-computer test-support'; do
+  'cerebellum-permissions desk-probe' 'cerebellum-core test-support' 'cerebellum-computer test-support' \
+  "${platform_features[@]}"; do
   read -r package feature <<< "$planted"
   plant "${normal_dependency}s|\"crates/$package\"|&, features = [\"$feature\"]|"
   expected="$package has the feature $feature, which must not ship"
@@ -747,6 +759,9 @@ done
 release_arguments=(--check-features)
 plant 's|^test-support = .*|default = ["test-support"]\ntest-support = []|'
 expect_release "cerebellum's own test-support" 1 'cerebellum has the feature test-support, which must not ship' '-vV tree'
+unplant
+plant 's|^test-observer = .*|default = ["test-observer"]\ntest-observer = []|'
+expect_release "cerebellum's own test-observer" 1 'cerebellum has the feature test-observer, which must not ship' '-vV tree'
 unplant
 plant 's|^\[dev-dependencies\]|[build-dependencies]\ncerebellum-core = { path = "crates/cerebellum-core", features = ["test-support"] }\n\n&|'
 expect_release 'a test feature for a build script alone' 1 'cerebellum-core has the feature test-support, which must not ship' '-vV tree'

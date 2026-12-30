@@ -461,11 +461,20 @@ readonly REVIEWED_CARGO_COMMIT=6b5fa4792519f6f5da5af5cc67d7f00ae8170532
 # while cerebellum's own test-support is off.
 readonly TEST_FEATURES=(
   'cerebellum test-support'
+  'cerebellum test-observer'
   'cerebellum-computer test-support'
   'cerebellum-core test-support'
   'cerebellum-permissions test-support'
   'cerebellum-permissions module-test-support'
   'cerebellum-permissions desk-probe'
+)
+# The same for the crates that only one system has: the targets that build them,
+# then the package and the feature.
+readonly PLATFORM_TEST_FEATURES=(
+  '*-apple-darwin* cerebellum-macos test-support'
+  '*-linux-* cerebellum-linux atspi-test-support'
+  '*-linux-* cerebellum-linux x11-test-support'
+  '*-windows-* cerebellum-windows spawn-test-fixtures'
 )
 # Every program with the permission rules' fixtures for tests contains these bytes
 # (FIXTURES_MARKER in crates/cerebellum-permissions/src/lib.rs).
@@ -476,13 +485,19 @@ readonly TEST_SUPPORT_MARKER=CEREBELLUM_PERMISSIONS_TEST_SUPPORT_V1
 # the program. A package can appear more than once, with other features when a
 # build script uses it, so read every entry.
 refuse_test_features() {
-  local tree forbidden package feature features entry found
+  local tree forbidden package feature features entry found targets
+  local -a checked=("${TEST_FEATURES[@]}")
+  for forbidden in "${PLATFORM_TEST_FEATURES[@]}"; do
+    targets=${forbidden%% *}
+    # shellcheck disable=SC2053 # the entry holds a pattern
+    if [[ $1 == $targets ]]; then checked+=("${forbidden#* }"); fi
+  done
   if ! tree=$(cargo tree --locked -p cerebellum --target "$1" --edges normal,build \
     --prefix none --format '{f}|{p}'); then
     echo "error: Cargo can't list the features of the release, so whether test code ships is unknown." >&2
     exit 1
   fi
-  for forbidden in "${TEST_FEATURES[@]}"; do
+  for forbidden in "${checked[@]}"; do
     package=${forbidden%% *}
     feature=${forbidden#* }
     found=no

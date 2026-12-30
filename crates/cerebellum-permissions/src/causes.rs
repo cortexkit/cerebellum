@@ -186,6 +186,8 @@ causes! {
         "This ability has limits that Browser and Computer Use can't enforce on the system of this computer, so it stays off. The person can use it on another computer.",
     ReaderUnverified = "reader_unverified", DEFECT, [STORE]:
         "The program that reads this store isn't the one that belongs to this version, so it isn't started. Updating or installing Browser and Computer Use again may help.",
+    RecordsNotMoved = "records_not_moved", DISK:
+        "The record of recent actions on this computer can't be read or moved, so nothing is brought back from a backup, and everything stays as it is. The person can check that the disk isn't full, restart Browser and Computer Use and try again.",
     RemindersMissing = "reminders_missing", NOT_FOUND:
         "Linux only: there's no task list on this computer that could be read. The person can install Evolution and add one.",
     RemovalNewer = "removal_newer", UPDATE:

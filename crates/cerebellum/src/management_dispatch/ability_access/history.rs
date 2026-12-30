@@ -322,7 +322,14 @@ fn difference(
     for command in source.reach.app_commands.iter().filter(|_| source.acts) {
         if !other.is_some_and(|scope| scope.acts && scope.reach.app_commands.contains(command)) {
             commands_removed = true;
-            counts.add("mail command");
+            let section = AppCommand::ALL
+                .into_iter()
+                .find(|&known| command.matches(known))
+                .map(SectionKind::for_command);
+            counts.add(match section {
+                Some(SectionKind::AppCommands) => "mail command",
+                _ => "command",
+            });
             if let Some(removed) = &mut legacy {
                 let label = if command.matches(AppCommand::MailSend) {
                     Some("Send email".into())
@@ -331,7 +338,7 @@ fn difference(
                 } else {
                     None
                 };
-                removed.add(label, &SectionKind::AppCommands.text().item_noun.english());
+                removed.add(label, "command");
             }
         }
     }
@@ -523,6 +530,20 @@ mod tests {
         });
         let command = change("Mail", None, &next, &saved.picks, None);
         assert_eq!(command.given.as_deref(), Some("Mail: 1 mail command"));
+
+        next.reach.app_commands.clear();
+        for command in [AppCommand::PhotoshopDocuments, AppCommand::PhotoshopExport] {
+            let spec = command.spec();
+            next.reach.app_commands.push(AppCommandReach {
+                platform: spec.platform.into(),
+                app: spec.app.into(),
+                command: spec.command.into(),
+                operation: "synthetic_operation".into(),
+                outside: spec.outside,
+            });
+        }
+        let photoshop = change("Photoshop", None, &next, &saved.picks, None);
+        assert_eq!(photoshop.given.as_deref(), Some("Photoshop: 2 commands"));
     }
 
     #[tokio::test]
