@@ -341,6 +341,7 @@ permission_source_origins = {
     "ability_catalog/reconcile/resolve/packaged.rs": ("ability_catalog/lookup/packaged.rs",),
     "ability_grants/invocation/commit.rs": ("tool_dispatch/plane.rs",),
     "agent_grants/agent_names.rs": ("computer_capability/cursor/agent_names.rs",),
+    "agent_grants/listing.rs": ("permissions/tests.rs", "permissions/tests/app_names.rs", "permissions/tests/labels.rs", "permissions/tests/retained.rs"),
     "agent_grants/app_use_approval.rs": ("computer_capability/operator_confirm.rs", "computer_capability/app_use_approval.rs"),
     "agent_grants/app_use_approval/operator_confirm.rs": ("computer_capability/operator_confirm.rs",),
     "agent_grants/app_use_approval/operator_confirm/tests.rs": ("computer_capability/operator_confirm_tests.rs",),
