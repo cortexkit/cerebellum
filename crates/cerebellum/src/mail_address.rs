@@ -10,6 +10,8 @@
 )]
 
 mod apple;
+#[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+mod assigned;
 pub(crate) mod cursor;
 #[cfg(any(all(feature = "desk-probe", target_os = "macos"), test))]
 pub mod desk;
