@@ -1,6 +1,8 @@
 //! The mail of Apple Mail, read through Mail's own scripting interface.
 
 mod asking;
+#[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+pub(super) mod assigned;
 mod inbox;
 #[cfg(target_os = "macos")]
 mod native;
@@ -129,6 +131,13 @@ fn message_id(facts: &mut Facts) -> Option<Option<String>> {
     Some(message_id.filter(|message_id| !message_id.is_empty()))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QuestionMode {
+    Legacy,
+    #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+    Assigned,
+}
+
 pub(crate) struct AppleMail<R: RawMail> {
     raw: Arc<R>,
     /// The run of Mail that everything below belongs to.
@@ -143,6 +152,8 @@ pub(crate) struct AppleMail<R: RawMail> {
     /// The question for the permission that macOS hasn't answered yet, and the run
     /// of Mail it is about.
     asked_state: Option<(R::Process, mpsc::Receiver<State>)>,
+    #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+    assigned_permission: Option<(R::Process, mpsc::Receiver<State>)>,
     /// Set by a test to let the start of every thread fail, as it does when the
     /// computer has no room for another one.
     #[cfg(test)]
@@ -164,6 +175,8 @@ impl<R: RawMail> AppleMail<R> {
             slow: SlowMails::default(),
             used_up: None,
             asked_state: None,
+            #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+            assigned_permission: None,
             #[cfg(test)]
             no_threads: false,
             #[cfg(test)]
@@ -240,6 +253,7 @@ impl<R: RawMail> AppleMail<R> {
     fn question<T>(
         &mut self,
         deadline: Instant,
+        mode: QuestionMode,
         ask: impl FnOnce(&mut Self, &Asking<'_, R>) -> Result<T, SourceError>,
     ) -> Result<T, SourceError> {
         let raw = Arc::clone(&self.raw);
@@ -267,7 +281,8 @@ impl<R: RawMail> AppleMail<R> {
             EventError::TimedOut => SourceError::Deadline,
             EventError::Unreadable | EventError::Os(_) => SourceError::Internal,
         })?;
-        if self.process != Some(mail) {
+        let legacy = mode == QuestionMode::Legacy;
+        if legacy && self.process != Some(mail) {
             self.process = Some(mail);
             self.inboxes.clear();
             self.page.clear();
@@ -281,7 +296,11 @@ impl<R: RawMail> AppleMail<R> {
             raw: &*raw,
             mail,
             deadline: deadline.checked_sub(ANSWER_RESERVE).unwrap_or(deadline),
-            passed_over: self.slow.passed_over(self.now()),
+            passed_over: if legacy {
+                self.slow.passed_over(self.now())
+            } else {
+                Default::default()
+            },
             unanswered: Cell::new(None),
             slow_mail: RefCell::default(),
             hidden_error: Cell::new(None),
@@ -290,6 +309,9 @@ impl<R: RawMail> AppleMail<R> {
         let unanswered = asking.unanswered.get();
         if unanswered.is_some() && used_up(mail) {
             self.used_up = Some(mail);
+            if !legacy {
+                return Err(SourceError::RestartNeeded);
+            }
             return answer.map_err(|_| SourceError::RestartNeeded);
         }
         let error = answer.as_ref().err().copied();
@@ -305,6 +327,9 @@ impl<R: RawMail> AppleMail<R> {
         // A Mail that quits doesn't answer either. That is no reason to leave the
         // next one alone, and it says nothing about the mail that was asked about.
         if lost && gone(&*raw, mail, deadline) {
+            if !legacy {
+                return Err(SourceError::Restarted);
+            }
             return answer.map_err(|_| SourceError::Restarted);
         }
         if unanswered.is_some_and(|limit| limit >= ENOUGH) {
@@ -312,7 +337,7 @@ impl<R: RawMail> AppleMail<R> {
         } else if error.is_none() {
             self.pause.answered();
         }
-        if let Some((slow, limit)) = asking.slow_mail.take() {
+        if let Some((slow, limit)) = legacy.then(|| asking.slow_mail.take()).flatten() {
             let now = self.now();
             self.slow.unanswered(slow, limit, now);
         }
@@ -639,9 +664,11 @@ impl<R: RawMail> AppleMail<R> {
         ask: impl FnOnce(&mut Self, &Asking<'_, R>) -> Result<Option<T>, ReadError>,
     ) -> Result<Option<T>, ReadError> {
         self.page.clear();
-        self.question(deadline, |source, asking| match ask(source, asking) {
-            Err(ReadError::Source(error)) => Err(error),
-            answer => Ok(answer),
+        self.question(deadline, QuestionMode::Legacy, |source, asking| {
+            match ask(source, asking) {
+                Err(ReadError::Source(error)) => Err(error),
+                answer => Ok(answer),
+            }
         })?
     }
 }
@@ -702,6 +729,24 @@ fn visible_or_silent<R: RawMail>(
 }
 
 impl<R: RawMail> MailSource for AppleMail<R> {
+    #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+    fn assigned_picker(
+        &mut self,
+        loopback: super::assigned::accounts::Loopback,
+        deadline: Instant,
+    ) -> super::assigned::Result<super::assigned::accounts::Inventory> {
+        self.assigned_question(deadline, |session| session.inventory(loopback))
+    }
+
+    #[cfg(test)]
+    fn assigned_check(
+        &mut self,
+        check: super::assigned::Check,
+        deadline: Instant,
+    ) -> super::assigned::Result<usize> {
+        self.assigned_question(deadline, |session| session.check(&check))
+    }
+
     fn start_anew(&mut self) {
         *self = Self::new(Arc::clone(&self.raw), self.pause.counter());
     }
@@ -713,7 +758,9 @@ impl<R: RawMail> MailSource for AppleMail<R> {
 
     fn page(&mut self, query: PageQuery, deadline: Instant) -> Result<Page, SourceError> {
         self.page.clear();
-        self.question(deadline, |source, asking| source.read_page(asking, query))
+        self.question(deadline, QuestionMode::Legacy, |source, asking| {
+            source.read_page(asking, query)
+        })
     }
 
     fn details(
@@ -723,7 +770,7 @@ impl<R: RawMail> MailSource for AppleMail<R> {
         deadline: Instant,
     ) -> Result<Vec<Found<Details>>, SourceError> {
         let mut too_slow = false;
-        let found = self.question(deadline, |source, asking| {
+        let found = self.question(deadline, QuestionMode::Legacy, |source, asking| {
             source.read_details(asking, keys, address, &mut too_slow)
         });
         match found {

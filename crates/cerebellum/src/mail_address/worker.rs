@@ -81,6 +81,30 @@ pub(crate) struct MailWorker {
 }
 
 impl MailWorker {
+    #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+    pub(super) async fn assigned_picker(
+        &self,
+        loopback: super::assigned::accounts::Loopback,
+        deadline: Instant,
+    ) -> Result<super::assigned::Result<super::assigned::accounts::Inventory>, SourceError> {
+        self.run(deadline, true, move |source, deadline| {
+            Ok(source.assigned_picker(loopback, deadline))
+        })
+        .await
+    }
+
+    #[cfg(test)]
+    pub(super) async fn assigned_check(
+        &self,
+        check: super::assigned::Check,
+        deadline: Instant,
+    ) -> Result<super::assigned::Result<usize>, SourceError> {
+        self.run(deadline, true, move |source, deadline| {
+            Ok(source.assigned_check(check, deadline))
+        })
+        .await
+    }
+
     pub(crate) fn start(mut source: impl MailSource) -> Result<Self, SourceError> {
         let (sender, jobs) = mpsc::channel::<Work>();
         thread::Builder::new()

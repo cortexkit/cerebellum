@@ -15,6 +15,7 @@ use serde_json::json;
 
 use super::{
     super::{
+        assigned::accounts::Account,
         cursor::GrantDigest,
         desk::MailOfAddress,
         id::MailId,
@@ -23,7 +24,7 @@ use super::{
         MailWorker,
     },
     asking::TIMED_OUT,
-    raw::Value,
+    raw::{AccountReadError, Value},
     *,
 };
 use crate::test_support::HANG_GUARD;
@@ -31,6 +32,8 @@ use crate::test_support::HANG_GUARD;
 const ADDRESS: &str = "billing@example.com";
 /// So much later than asked for a wait can end on a Mac.
 const LATE: Duration = Duration::from_millis(100);
+
+mod assigned;
 
 #[test]
 fn a_mail_without_a_date_is_reported_without_giving_it_a_position() {
@@ -57,6 +60,7 @@ struct Letter {
     source: Option<&'static str>,
     content: Option<&'static str>,
     headers: &'static str,
+    missing_headers: bool,
 }
 
 fn letter(account: &'static str, number: u64, date: i64) -> Letter {
@@ -72,11 +76,23 @@ fn letter(account: &'static str, number: u64, date: i64) -> Letter {
         source: Some("Subject: Hello\n\nText"),
         content: Some("Shown"),
         headers: "Content-Type: text/plain",
+        missing_headers: false,
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AccountField {
+    Name,
+    Enabled,
+    Addresses,
+    IncomingServer,
+    Kind,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum Event {
+    AccountIds,
+    AccountProperty(String, AccountField),
     Inboxes,
     Numbers(String),
     Dates(String),
@@ -90,6 +106,9 @@ type Hook = Box<dyn FnMut(&Event, &mut Mail) -> Option<EventError> + Send>;
 struct Mail {
     process: u32,
     accounts: Vec<&'static str>,
+    assigned_accounts: Vec<Account>,
+    assigned_places: Option<Vec<Option<&'static str>>>,
+    restart_during_permission: bool,
     letters: Vec<Letter>,
     events: Vec<Event>,
     /// This run of Mail lets everybody wait: an event for all of its time, and
@@ -126,6 +145,9 @@ fn rig(letters: Vec<Letter>) -> Rig {
         mail: Mutex::new(Mail {
             process: 1,
             accounts: accounts.into_iter().collect(),
+            assigned_accounts: Vec::new(),
+            assigned_places: None,
+            restart_during_permission: false,
             letters,
             events: vec![],
             unresponsive: None,
@@ -191,6 +213,24 @@ impl Fake {
         let account = mail.accounts.get(inbox.place as usize - 1)?;
         let letters = mail.letters.iter().filter(|it| it.account == *account);
         Some(letters.map(read).collect())
+    }
+
+    fn assigned_column<T>(
+        mail: &Mail,
+        inbox: &Inbox,
+        read: impl Fn(&Letter) -> T,
+    ) -> Option<Vec<T>> {
+        let Some(places) = &mail.assigned_places else {
+            return Self::column(mail, inbox, read);
+        };
+        let account = (*places.get(inbox.place as usize - 1)?)?;
+        Some(
+            mail.letters
+                .iter()
+                .filter(|letter| letter.account == account)
+                .map(read)
+                .collect(),
+        )
     }
 }
 
@@ -285,6 +325,7 @@ impl RawMail for Fake {
                 Fact::Size => Value::Number(mail.size),
                 Fact::Source => Value::Text(mail.source.map(str::to_owned)),
                 Fact::Content => Value::Text(mail.content.map(str::to_owned)),
+                Fact::Headers if mail.missing_headers => Value::Text(None),
                 Fact::Headers => some_text(mail.headers),
                 Fact::WasRepliedTo => Value::Flag(true),
             })
@@ -305,6 +346,108 @@ impl RawMail for Fake {
 
     fn quotes_original(&self, mail: u32, limit: Duration) -> Result<bool, EventError> {
         self.ask(mail, limit, Event::Quotes, |_| Some(false))
+    }
+
+    fn assigned_permission(&self, process: u32) -> State {
+        let mut mail = self.mail.lock().unwrap();
+        if mail.process != process {
+            return State::NotRunning;
+        }
+        let permission = mail.permission.unwrap_or(State::Unknown);
+        if mail.restart_during_permission {
+            mail.process += 1;
+        }
+        permission
+    }
+
+    fn assigned_accounts(
+        &self,
+        process: u32,
+        deadline: Instant,
+    ) -> Result<Vec<Account>, AccountReadError> {
+        let left = || deadline.saturating_duration_since(Instant::now());
+        let ask_ids = || {
+            self.ask(process, left(), Event::AccountIds, |mail| {
+                Some(
+                    mail.assigned_accounts
+                        .iter()
+                        .map(|account| account.id.clone())
+                        .collect::<Vec<_>>(),
+                )
+            })
+        };
+        let started = Instant::now();
+        let read = || {
+            let first = ask_ids()?;
+            let mut accounts = Vec::new();
+            for id in &first {
+                let property = |field| {
+                    self.ask(
+                        process,
+                        left(),
+                        Event::AccountProperty(id.clone(), field),
+                        |mail| {
+                            mail.assigned_accounts
+                                .iter()
+                                .find(|row| row.id == *id)
+                                .cloned()
+                        },
+                    )
+                };
+                accounts.push(Account {
+                    id: id.clone(),
+                    name: property(AccountField::Name)?.name,
+                    enabled: property(AccountField::Enabled)?.enabled,
+                    addresses: property(AccountField::Addresses)?.addresses,
+                    incoming_server: property(AccountField::IncomingServer)?.incoming_server,
+                    kind: property(AccountField::Kind)?.kind,
+                });
+            }
+            if first != ask_ids()? {
+                return Err(EventError::Unreadable);
+            }
+            Ok(accounts)
+        };
+        read().map_err(|error| AccountReadError {
+            error,
+            charged: started.elapsed(),
+        })
+    }
+
+    fn assigned_inboxes(
+        &self,
+        process: u32,
+        limit: Duration,
+    ) -> Result<Vec<Option<String>>, EventError> {
+        self.ask(process, limit, Event::Inboxes, |mail| {
+            let ids = match &mail.assigned_places {
+                Some(places) => places.iter().map(|id| id.map(str::to_owned)).collect(),
+                None => mail.accounts.iter().map(|id| Some((*id).into())).collect(),
+            };
+            Some(ids)
+        })
+    }
+
+    fn assigned_numbers(
+        &self,
+        process: u32,
+        inbox: &Inbox,
+        limit: Duration,
+    ) -> Result<Vec<u64>, EventError> {
+        self.ask(process, limit, numbered(&inbox.account), |mail| {
+            Self::assigned_column(mail, inbox, |letter| letter.number)
+        })
+    }
+
+    fn assigned_dates(
+        &self,
+        process: u32,
+        inbox: &Inbox,
+        limit: Duration,
+    ) -> Result<Vec<Option<i64>>, EventError> {
+        self.ask(process, limit, dated(&inbox.account), |mail| {
+            Self::assigned_column(mail, inbox, |letter| letter.date)
+        })
     }
 }
 

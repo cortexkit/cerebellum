@@ -256,6 +256,20 @@ pub(crate) enum Lookup {
 /// they are for, an inbox of the same account got in any second. This is a known
 /// limit.
 pub(crate) trait MailSource: Send + 'static {
+    #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+    fn assigned_picker(
+        &mut self,
+        loopback: assigned::accounts::Loopback,
+        deadline: Instant,
+    ) -> assigned::Result<assigned::accounts::Inventory>;
+
+    #[cfg(test)]
+    fn assigned_check(
+        &mut self,
+        check: assigned::Check,
+        deadline: Instant,
+    ) -> assigned::Result<usize>;
+
     /// Forgets everything it knows about Mail. Called after a question panicked,
     /// because that can have left anything half done.
     fn start_anew(&mut self);

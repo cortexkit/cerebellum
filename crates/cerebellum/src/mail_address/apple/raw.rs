@@ -80,6 +80,13 @@ pub(crate) enum EventError {
     Os(i32),
 }
 
+#[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+pub(crate) struct AccountReadError {
+    pub error: EventError,
+    /// Time charged by the native inventory read before reporting a deadline.
+    pub charged: Duration,
+}
+
 /// Each question sends one event and waits for its answer at most `limit`. None
 /// starts Mail, changes anything in it or makes macOS ask the person whether
 /// this program may control it.
@@ -130,4 +137,35 @@ pub(crate) trait RawMail: Send + Sync + 'static {
     ) -> Result<Option<String>, EventError>;
     /// Whether Mail puts the original below a reply, by the person's setting.
     fn quotes_original(&self, mail: Self::Process, limit: Duration) -> Result<bool, EventError>;
+
+    /// Passive permission for exactly this process. Like `state`, it may stall.
+    #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+    fn assigned_permission(&self, mail: Self::Process) -> State;
+    #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+    fn assigned_accounts(
+        &self,
+        mail: Self::Process,
+        deadline: Instant,
+    ) -> Result<Vec<super::super::assigned::accounts::Account>, AccountReadError>;
+    /// Preserve missing entries, including trailing ones, for the pair of list reads.
+    #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+    fn assigned_inboxes(
+        &self,
+        mail: Self::Process,
+        limit: Duration,
+    ) -> Result<Vec<Option<String>>, EventError>;
+    #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+    fn assigned_numbers(
+        &self,
+        mail: Self::Process,
+        inbox: &Inbox,
+        limit: Duration,
+    ) -> Result<Vec<u64>, EventError>;
+    #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+    fn assigned_dates(
+        &self,
+        mail: Self::Process,
+        inbox: &Inbox,
+        limit: Duration,
+    ) -> Result<Vec<Option<i64>>, EventError>;
 }

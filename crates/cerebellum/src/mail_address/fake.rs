@@ -312,6 +312,24 @@ impl MailPermission for FakePermission {
 }
 
 impl MailSource for FakeMail {
+    #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+    fn assigned_picker(
+        &mut self,
+        _: super::assigned::accounts::Loopback,
+        _: Instant,
+    ) -> super::assigned::Result<super::assigned::accounts::Inventory> {
+        Err(super::assigned::Failure::Inventory)
+    }
+
+    #[cfg(test)]
+    fn assigned_check(
+        &mut self,
+        _: super::assigned::Check,
+        _: Instant,
+    ) -> super::assigned::Result<usize> {
+        Err(super::assigned::Failure::Inventory)
+    }
+
     fn start_anew(&mut self) {
         self.0.lock().unwrap().started_anew += 1;
     }
