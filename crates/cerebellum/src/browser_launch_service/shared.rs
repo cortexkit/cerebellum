@@ -9,6 +9,8 @@ use crate::profile::{BindFacts, StampedBindContext};
 
 #[path = "cdp_delegation.rs"]
 pub(crate) mod cdp_delegation;
+#[path = "password_saving.rs"]
+pub(crate) mod password_saving;
 
 #[doc(hidden)]
 pub fn browser_launch_arguments(

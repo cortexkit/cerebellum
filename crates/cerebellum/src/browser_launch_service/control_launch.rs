@@ -148,14 +148,11 @@ impl ProductionLaunchService {
             agent_project_id: accepted.identity.agent_project_id.clone(),
             session_kind: accepted.identity.session_kind,
         };
-        let (environment, crash_reports) = match prepare_launch_environment(
-            &profile_directory,
-            executable.attempt(),
-            &mut arguments,
-        ) {
-            Ok(prepared) => prepared,
-            Err(refusal) => return Err(cleanup_before_spawn(rollback.clone(), refusal)),
-        };
+        let (environment, crash_reports) =
+            match prepare_launch(&profile_directory, executable.attempt(), &mut arguments) {
+                Ok(prepared) => prepared,
+                Err(refusal) => return Err(cleanup_before_spawn(rollback.clone(), refusal)),
+            };
         let (path, verified_executable_identity, pre_spawn_identity_verification) =
             executable.evidence();
         let request = AttestedLaunchRequest {
@@ -281,11 +278,28 @@ impl ProductionLaunchService {
 /// only), which the launch's session cleanup deletes.
 type PreparedLaunchEnvironment = (Vec<(OsString, OsString)>, Option<CrashReportDirectory>);
 
+/// The last step on the held profile before a browser starts in it, for every
+/// launch. Refuses the launch if password saving can't be turned off.
+pub(super) fn prepare_launch(
+    profile_directory: &Path,
+    automatic: Option<&automatic::Attempt<'_>>,
+    arguments: &mut Vec<OsString>,
+) -> Result<PreparedLaunchEnvironment, Value> {
+    let prepared = prepare_launch_environment(profile_directory, automatic, arguments)?;
+    crate::browser_launch_shared::password_saving::turn_off(profile_directory).map_err(|_| {
+        BrowserLaunchOutcome::ProfileStorageUnavailable {
+            reason_code: "profile_opened_directory_unavailable",
+        }
+        .as_json()
+    })?;
+    Ok(prepared)
+}
+
 /// Refuse the launch if no directory safe from backup could be made. The
 /// directory is deleted when the returned value is dropped, so a launch that
 /// fails after this does not leave it behind.
 #[cfg(target_os = "macos")]
-pub(super) fn prepare_launch_environment(
+fn prepare_launch_environment(
     profile_directory: &Path,
     automatic: Option<&automatic::Attempt<'_>>,
     _arguments: &mut [OsString],
@@ -305,7 +319,7 @@ pub(super) fn prepare_launch_environment(
 /// that names the screen, which is known only now. Linux needs no
 /// crash-report directory of its own; see its [`browser_launch_environment`].
 #[cfg(target_os = "linux")]
-pub(super) fn prepare_launch_environment(
+fn prepare_launch_environment(
     profile_directory: &Path,
     automatic: Option<&automatic::Attempt<'_>>,
     arguments: &mut Vec<OsString>,

@@ -8,14 +8,10 @@ use std::path::Path;
 use cerebellum_windows::profile_fs::{
     read_bounded_no_follow, read_directory_entries, replace_file_no_follow, OpenError,
 };
-use serde_json::{Map, Value};
 
-/// Chrome keeps the signed-in profile's settings here, below the profile directory.
-const DEFAULT_PROFILE: &str = "Default";
-const PREFERENCES: &str = "Preferences";
-/// Chrome's Preferences files run to hundreds of kilobytes; refuse anything
-/// far beyond that rather than read an unbounded file.
-const PREFERENCES_LIMIT: u64 = 16 * 1024 * 1024;
+use crate::browser_launch_shared::password_saving::{
+    self, DEFAULT_PROFILE, PREFERENCES, PREFERENCES_LIMIT,
+};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum ProfileGuardError {
@@ -68,44 +64,14 @@ pub(super) fn disable_password_saving(profile: &Path) -> Result<(), ProfileGuard
         .map_err(|_| ProfileGuardError::Io)
 }
 
-/// Return the Preferences bytes with both password-saving settings off, or
-/// `None` when they already are. Refuses a file that is not a JSON object,
-/// rather than overwrite settings it cannot read.
 fn merge_password_settings(existing: Option<&[u8]>) -> Result<Option<Vec<u8>>, ProfileGuardError> {
-    let mut preferences = match existing {
-        None => Map::new(),
-        Some(bytes) => match serde_json::from_slice(bytes) {
-            Ok(Value::Object(preferences)) => preferences,
-            _ => return Err(ProfileGuardError::UnreadablePreferences),
-        },
-    };
-    let mut changed = existing.is_none();
-    let mut turn_off = |settings: &mut Map<String, Value>, key: &str| {
-        if settings.get(key) != Some(&Value::Bool(false)) {
-            settings.insert(key.to_owned(), Value::Bool(false));
-            changed = true;
-        }
-    };
-    turn_off(&mut preferences, "credentials_enable_service");
-    let profile = preferences
-        .entry("profile")
-        .or_insert_with(|| Value::Object(Map::new()));
-    let Value::Object(profile) = profile else {
-        return Err(ProfileGuardError::UnreadablePreferences);
-    };
-    turn_off(profile, "password_manager_enabled");
-    if !changed {
-        return Ok(None);
-    }
-    serde_json::to_vec(&preferences)
-        .map(Some)
-        .map_err(|_| ProfileGuardError::Io)
+    password_saving::merge_settings(existing).map_err(|_| ProfileGuardError::UnreadablePreferences)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use serde_json::{json, Value};
     use std::fs;
     use std::os::windows::fs::{symlink_dir, symlink_file};
     use std::path::PathBuf;
