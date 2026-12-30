@@ -213,7 +213,7 @@ impl GrantCell {
                 Err(TryLockError::Poisoned(_)) => return None,
                 Err(TryLockError::WouldBlock) => {}
             }
-            #[cfg(all(any(test, permission_fixtures), any_app_commands_reviewed))]
+            #[cfg(all(any(test, permission_fixtures), mail_reviewed))]
             if let Some(waits) = self.tell_wait.lock().unwrap().take() {
                 let _ = waits.send(());
             }

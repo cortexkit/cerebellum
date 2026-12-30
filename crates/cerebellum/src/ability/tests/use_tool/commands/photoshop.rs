@@ -69,7 +69,10 @@ impl std::ops::Deref for Desk {
 fn desk(open: &[(i32, &str)]) -> Desk {
     let scratch = ScratchDir::new("pretend-photoshop");
     let stage = Stage::new(scratch.path(), open);
+    #[cfg(app_commands_reviewed)]
     let mail = crate::ability_use::host_command::mail::tests::Fake::default().driver();
+    #[cfg(not(app_commands_reviewed))]
+    let mail: TestAdapter = Arc::new(|_, _| panic!("the Photoshop key does not enable Mail"));
     let mut f = rig();
     with_adapter(&mut f, stage.adapter(mail));
     let manifest = crate::ability::host_builtin(PHOTOSHOP_EXPORT)
