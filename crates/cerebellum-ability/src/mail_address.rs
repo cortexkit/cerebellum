@@ -7,6 +7,7 @@
 //! commands' recipient grammar (`app_command::address_parts`) allows fewer
 //! characters, so not every address valid here can be mailed through them.
 
+pub mod incoming;
 mod reply;
 
 pub use reply::{Content, FullMailItem, Mail, MailItem};

@@ -512,7 +512,7 @@ pub(crate) fn skip_quoted<'a>(chars: &mut std::str::Chars<'a>) -> Option<&'a str
 
 /// The rest of an encoded word (`=?utf-8?Q?Ada?=`) whose first `=` was just
 /// read, or an empty text if this is none.
-fn encoded_word(text: &str) -> &str {
+pub(crate) fn encoded_word(text: &str) -> &str {
     let word = text.split([' ', '\t']).next().unwrap_or_default();
     let mut marks = word.match_indices('?').map(|(at, _)| at);
     let (Some(0), Some(_), Some(content)) = (marks.next(), marks.next(), marks.next()) else {
@@ -521,6 +521,11 @@ fn encoded_word(text: &str) -> &str {
     word[content + 1..]
         .find("?=")
         .map_or("", |length| &word[..content + 1 + length + 2])
+}
+
+/// Estimated encoded-word decoding work for an already bounded address entry.
+pub(crate) fn address_encoded_word_steps(entry: &str) -> usize {
+    fields::encoded_words(entry.as_bytes()).steps
 }
 
 fn addresses(
