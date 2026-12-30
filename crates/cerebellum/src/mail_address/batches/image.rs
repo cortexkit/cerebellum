@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use super::super::LAST_MAIL_MS;
 use super::*;
 
 const MAX_IMAGE_BYTES: usize = 6 * 1024 * 1024;
@@ -69,18 +70,21 @@ impl Image {
         if self.version != VERSION
             || self.admissions.len() > MAX_SEEN
             || self.retired.len() > MAX_RETIRED
-            || self
-                .checked
-                .is_some_and(|times| times.checked_at_ms > times.now_ms)
+            || self.checked.is_some_and(|times| {
+                times.now_ms > LAST_MAIL_MS || times.checked_at_ms > times.now_ms
+            })
             || self.receipt_cutoff_second.is_some_and(|second| {
                 self.checked
                     .is_none_or(|times| second > times.now_ms / MS_PER_SECOND)
             })
             || (self.needs_baseline && self.gap.is_none_or(|gap| gap.cause == GapCause::Position))
             || self.gap.is_some_and(|gap| {
-                gap.from_ms
-                    .zip(gap.to_ms)
-                    .is_some_and(|(from, to)| from > to)
+                gap.from_ms.is_some_and(|from| from > LAST_MAIL_MS)
+                    || gap.to_ms.is_some_and(|to| to > LAST_MAIL_MS)
+                    || gap
+                        .from_ms
+                        .zip(gap.to_ms)
+                        .is_some_and(|(from, to)| from > to)
             })
             || self.gap.is_some_and(|gap| {
                 gap.cause != GapCause::Position

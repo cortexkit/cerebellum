@@ -1,6 +1,60 @@
 use super::*;
 
 #[test]
+fn notice_dates_match_the_automation_clock_range() {
+    let last = 253_402_300_799_999;
+    for now in [0, last] {
+        let mut h = Harness::new(1);
+        let receipt = Item {
+            received_at_ms: now,
+            ..item(1)
+        };
+        let _ = batch(h.poll(request(1), complete(now, &[receipt]), now), 1, now);
+    }
+
+    let mut h = Harness::new(1);
+    let late = last + 1;
+    assert!(matches!(
+        h.attempt(request(1), complete(late, &[item(1)]), late),
+        Err(Refusal::InvalidScan)
+    ));
+    assert!(matches!(
+        Progress::missing(scope(1), late),
+        Err(Refusal::InvalidScan)
+    ));
+    assert_eq!(h.draws, 0);
+}
+
+#[test]
+fn notice_dates_cannot_be_out_of_range_after_restart() {
+    let last = 253_402_300_799_999;
+    let mut h = Harness::new(1);
+    let _ = batch(
+        h.poll(request(1), complete(last, &[item(1)]), last),
+        1,
+        last,
+    );
+    let mut image = h.state.0;
+    let late = last + 1;
+    image.checked.as_mut().unwrap().now_ms = late;
+    let invalid = |image: &Image| {
+        assert!(matches!(
+            Progress::decode(&serde_json::to_vec(image).unwrap(), BINDING),
+            Err(Refusal::InvalidImage)
+        ));
+    };
+    invalid(&image);
+    let (state, ()) = saved(Progress::missing(scope(1), last).unwrap());
+    let mut gap = state.0;
+    gap.gap.as_mut().unwrap().to_ms = Some(late);
+    invalid(&gap);
+    let warning = gap.gap.as_mut().unwrap();
+    warning.to_ms = None;
+    warning.from_ms = Some(late);
+    invalid(&gap);
+}
+
+#[test]
 fn first_scan_expiry_boundary() {
     let items = [item(1)];
     let deadline = START + BATCH_AGE_MS;

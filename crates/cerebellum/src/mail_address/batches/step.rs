@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use super::super::PAGE_SIZE;
+use super::super::{LAST_MAIL_MS, PAGE_SIZE};
 use super::*;
 
 impl Progress {
@@ -25,6 +25,9 @@ impl Progress {
 
     /// If this assignment used progress before, a missing image is not new progress.
     pub(in super::super) fn missing(scope: Scope, now_ms: u64) -> Result<Proposal<()>, Refusal> {
+        if now_ms > LAST_MAIL_MS {
+            return Err(Refusal::InvalidScan);
+        }
         let Self(mut image) = Self::new(scope);
         let mut mint = image.mint(os_nonce);
         image.record_gap(GapCause::History, now_ms, &mut mint)?;
@@ -119,6 +122,11 @@ impl Progress {
             return Err(Refusal::StaleRevision);
         }
         request.validate()?;
+        // After a failed scan, record_gap can save now_ms as the end of the
+        // interval when notices may have been missed. Check it before that write.
+        if now_ms > LAST_MAIL_MS {
+            return Err(Refusal::InvalidScan);
+        }
         let image = &self.0;
         let mut mint = image.mint(entropy);
 

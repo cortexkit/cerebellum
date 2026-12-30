@@ -133,7 +133,7 @@ impl Header<'_> {
     fn validate(&self) -> Result<(), Refusal> {
         if !is_token(self.message_ref, MAX_REF)
             || self.received_at_ms == 0
-            || self.received_at_ms > 253_402_300_799_999
+            || self.received_at_ms > super::LAST_MAIL_MS
             || self.subject.contains(['\n', '\r', '\0'])
             || caps::serialized_string_bytes(self.subject) > caps::FREE_TEXT_BYTES
             || self.from.is_some_and(|sender| {
