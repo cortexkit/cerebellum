@@ -46,13 +46,14 @@ pub enum DeskScript {
 }
 
 /// One script file, or two, after the part that all of them share. Together they
-/// are one function, so that Photoshop keeps nothing of them.
+/// are one function, so that Photoshop keeps nothing of them. The callers write the
+/// `include_str!`, so that the gate can see which file each one reads.
 macro_rules! script {
-    ($($file:literal),+) => {
+    ($($include:tt)+) => {
         concat!(
             "(function (given) {\n",
             include_str!("desk/common.js"),
-            $(include_str!($file),)+
+            $($include)+,
             "})(arguments);\n"
         )
     };
@@ -61,15 +62,27 @@ macro_rules! script {
 impl DeskScript {
     pub(super) fn text(self) -> &'static str {
         match self {
-            Self::Make => script!("desk/make.js"),
-            Self::Open => script!("desk/open.js"),
-            Self::State => script!("desk/state.js"),
-            Self::Front => script!("desk/front.js"),
-            Self::Busy => script!("desk/busy.js"),
-            Self::Close => script!("desk/actions.js", "desk/close.js"),
-            Self::CountActions => script!("desk/actions.js", "desk/count-actions.js"),
-            Self::LoadActions => script!("desk/actions.js", "desk/load-actions.js"),
-            Self::OwnActions => script!("desk/actions.js", "desk/own-actions.js"),
+            Self::Make => script!(include_str!("desk/make.js")),
+            Self::Open => script!(include_str!("desk/open.js")),
+            Self::State => script!(include_str!("desk/state.js")),
+            Self::Front => script!(include_str!("desk/front.js")),
+            Self::Busy => script!(include_str!("desk/busy.js")),
+            Self::Close => script!(
+                include_str!("desk/actions.js"),
+                include_str!("desk/close.js")
+            ),
+            Self::CountActions => script!(
+                include_str!("desk/actions.js"),
+                include_str!("desk/count-actions.js")
+            ),
+            Self::LoadActions => script!(
+                include_str!("desk/actions.js"),
+                include_str!("desk/load-actions.js")
+            ),
+            Self::OwnActions => script!(
+                include_str!("desk/actions.js"),
+                include_str!("desk/own-actions.js")
+            ),
             // Deliberately omit the shared wrapper: it changes displayDialogs.
             Self::CleanupStatus => include_str!("desk/cleanup-status.js"),
         }

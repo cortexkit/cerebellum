@@ -1297,3 +1297,27 @@ It can read, and press, fill and type.",
         }
     }
 }
+
+/// The heading above the commands names one app, so commands of two can't stand
+/// under it.
+#[tokio::test]
+async fn commands_of_two_apps_are_refused_in_any_order() {
+    use crate::ability_grants::turn_on::AbilityVersion;
+    use cerebellum_ability::package::{
+        parse_builtin, HOST_BUILTINS, MAIL_DRAFTS, PHOTOSHOP_EXPORT,
+    };
+
+    let reach = |name| {
+        let builtin = HOST_BUILTINS.iter().find(|builtin| builtin.name == name);
+        AbilityVersion::from_package(&parse_builtin(builtin.unwrap().manifest).unwrap()).reach
+    };
+    let (mail, photoshop) = (reach(MAIL_DRAFTS), reach(PHOTOSHOP_EXPORT));
+    for (mut first, second) in [(mail.clone(), photoshop.clone()), (photoshop, mail)] {
+        first.app_commands.extend(second.app_commands);
+        for surface in [Surface::Card, Surface::Settings] {
+            let no_stores = |_| ready(Ok(vec![]));
+            let offer = build(&first, Platform::MacOs, surface, |_| None, no_stores).await;
+            assert!(matches!(offer, Err(PickError::NothingToPick)));
+        }
+    }
+}

@@ -1,16 +1,24 @@
+//! What the tests of Mail commands share. The Photoshop tests need only [`excludes`],
+//! also in a build without the Mail commands.
+
+#[cfg(any(test, app_commands_test_support))]
 use std::{fs, path::PathBuf};
 
+#[cfg(any(test, app_commands_test_support))]
 use serde_json::Value;
 #[cfg(test)]
 use sha2::{Digest, Sha256};
 
+#[cfg(any(test, app_commands_test_support))]
 pub const SCOPE: &str = "reviewed-only-scope@example.test";
+#[cfg(any(test, app_commands_test_support))]
 pub const MESSAGE: &[&str] = &[
     "test@example.com",
     "other@example.com",
     "private-message-marker",
     "private-body-marker",
 ];
+#[cfg(any(test, app_commands_test_support))]
 pub const ACCOUNT: &[&str] = &[
     "private-account-id",
     "second-account-id",
@@ -18,16 +26,19 @@ pub const ACCOUNT: &[&str] = &[
     "ineligible@example.net",
 ];
 
+#[cfg(any(test, app_commands_test_support))]
 const RECORDINGS: &str = "apple-mail-v1";
 #[cfg(test)]
 const EMAIL_SCOPE: &str = "permissions-email-scope-v1";
 
+#[cfg(any(test, app_commands_test_support))]
 pub(super) fn vectors(set: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/vectors")
         .join(set)
 }
 
+#[cfg(any(test, app_commands_test_support))]
 pub fn recording(name: &str, value: &Value) {
     let bytes = serde_json::to_string_pretty(value).unwrap() + "\n";
     if let Some(output) = std::env::var_os("CEREBELLUM_MAIL_RECORDING_OUTPUT") {

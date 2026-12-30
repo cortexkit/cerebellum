@@ -34,7 +34,7 @@ pub enum LaunchRefusal {
 }
 
 impl LaunchRefusal {
-    pub fn reason(self) -> &'static str {
+    pub fn reason(&self) -> &'static str {
         match self {
             Self::Unsupported => "launch_entry_unsupported",
             Self::Identity(reason) => reason.reason(),

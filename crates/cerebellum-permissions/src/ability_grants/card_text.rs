@@ -65,6 +65,7 @@ pub fn covering_choice(all: &str) -> ScopeChoice {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SectionKind {
     Apps,
     Sites,
