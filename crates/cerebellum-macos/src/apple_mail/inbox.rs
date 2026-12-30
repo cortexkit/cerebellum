@@ -13,7 +13,7 @@ const SIZE: Code = code(b"msze");
 const SOURCE: Code = code(b"raso");
 const WAS_REPLIED_TO: Code = code(b"isrp");
 /// The name of the server that an account gets its mail from.
-const SERVER_NAME: Code = code(b"host");
+pub(super) const SERVER_NAME: Code = code(b"host");
 /// Mail's setting for the original below a reply.
 const QUOTES_ORIGINAL: Code = code(b"inom");
 const REPLY: (Code, Code) = (code(b"emal"), code(b"rpms"));
@@ -72,11 +72,25 @@ impl MailProcess {
 
     /// Mail's number of every mail in the inbox at `place`, counted from 1.
     pub fn inbox_numbers(&self, place: i32, limit: Duration) -> Result<Vec<i32>, MailError> {
-        self.every(place, wire::ID, limit, Desc::as_i32)
+        gone_is_empty(self.inbox_numbers_strict(place, limit))
     }
 
     /// When each of these mails was received, in seconds since 1970.
     pub fn inbox_dates(&self, place: i32, limit: Duration) -> Result<Vec<Option<i64>>, MailError> {
+        gone_is_empty(self.inbox_dates_strict(place, limit))
+    }
+
+    /// Like [`Self::inbox_numbers`], but a missing object is not an empty list.
+    pub fn inbox_numbers_strict(&self, place: i32, limit: Duration) -> Result<Vec<i32>, MailError> {
+        self.every(place, wire::ID, limit, Desc::as_i32)
+    }
+
+    /// Like [`Self::inbox_dates`], but a missing object is not an empty list.
+    pub fn inbox_dates_strict(
+        &self,
+        place: i32,
+        limit: Duration,
+    ) -> Result<Vec<Option<i64>>, MailError> {
         self.every(place, wire::RECEIVED, limit, |date| {
             let second = date.as_unix_second();
             (second.is_some() || date.is_missing()).then_some(second)
@@ -90,16 +104,10 @@ impl MailProcess {
         limit: Duration,
         read: impl Fn(&Desc) -> Option<T>,
     ) -> Result<Vec<T>, MailError> {
-        let reply = match self.read_received(every_event(self.pid, place, property), limit) {
-            // Mail answers for an empty inbox with an empty list. For a list
-            // of objects it can't find, it may also say so.
-            Err(MailError::ObjectGone) => return Ok(Vec::new()),
-            reply => reply?,
-        };
-        reply
-            .items()
-            .and_then(|items| items.map(|item| read(&item?)).collect())
-            .ok_or(MailError::BadReply)
+        inbox_items(
+            self.read_received(every_event(self.pid, place, property), limit),
+            read,
+        )
     }
 
     /// One fact of one mail. Mail also answers when the mail isn't in the inbox
@@ -138,6 +146,24 @@ impl MailProcess {
         let quiet = self.never_asking();
         let reply = quiet.exchange(&mut window, limit, false, event, || Ok(|| Ok(())))?;
         direct(&reply)
+    }
+}
+
+fn inbox_items<T>(
+    reply: Result<Desc, MailError>,
+    read: impl Fn(&Desc) -> Option<T>,
+) -> Result<Vec<T>, MailError> {
+    reply?
+        .items()
+        .and_then(|items| items.map(|item| read(&item?)).collect())
+        .ok_or(MailError::BadReply)
+}
+
+fn gone_is_empty<T>(reply: Result<Vec<T>, MailError>) -> Result<Vec<T>, MailError> {
+    // Keep the older reads' interpretation of a missing object for their callers.
+    match reply {
+        Err(MailError::ObjectGone) => Ok(Vec::new()),
+        reply => reply,
     }
 }
 
@@ -243,3 +269,6 @@ fn text(value: &Desc) -> Option<Option<String>> {
 fn texts(list: &Desc) -> Option<Vec<Option<String>>> {
     list.items()?.map(|item| text(&item?)).collect()
 }
+
+#[cfg(test)]
+mod tests;

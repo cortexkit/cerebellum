@@ -30,11 +30,10 @@ use super::{
     reconcile::{reporting, Failure, LEGACY_REMOVAL_GRACE},
     Consumer,
 };
-#[cfg(not(test))]
-use crate::module_runtime::shared_bus::SharedBus;
+use crate::module_runtime::shared_bus::{DialId, SharedBus, WatchDial};
 
 const WATCH_REFUSED: &str = "ability_install_watch_refused";
-const RETRY_DELAY: Duration = Duration::from_secs(30);
+pub(crate) const RETRY_DELAY: Duration = Duration::from_secs(30);
 static REFUSALS: AtomicU64 = AtomicU64::new(0);
 static LAST_REFUSAL: Mutex<Option<WatchRefusal>> = Mutex::new(None);
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -173,7 +172,7 @@ impl Drop for Task {
 #[cfg(not(test))]
 pub(crate) fn start(consumer: Arc<Consumer>, bus: Arc<SharedBus>) -> Task {
     Task(tokio::spawn(async move {
-        run(&consumer, || bus.acquire()).await;
+        run(&consumer, &bus).await;
     }))
 }
 
@@ -184,7 +183,7 @@ trait Bus {
 }
 
 #[cfg(not(test))]
-impl Bus for Arc<BusClient> {
+impl Bus for BusClient {
     fn state(&self) -> watch::Receiver<ConnectionState> {
         self.connection_state()
     }
@@ -263,15 +262,12 @@ impl Marker {
     }
 }
 
-async fn run<B: Bus, F: Future<Output = Result<B, ()>>>(
-    consumer: &Consumer,
-    connect: impl Fn() -> F,
-) {
+async fn run<B: Bus + Send + Sync + 'static>(consumer: &Consumer, bus: &SharedBus<B>) {
     let _fallback = FallbackStatus(&consumer.triggers);
     consumer.triggers.unwatched();
     // Both timed fallback and local triggers are independent of bus availability.
     tokio::join!(
-        watch_bus(consumer, connect),
+        watch_bus(consumer, bus),
         after_local_triggers(consumer),
         fallback_reads(consumer),
     );
@@ -362,21 +358,106 @@ async fn empty_retry_ready(consumer: &Consumer) {
     }
 }
 
-async fn watch_bus<B: Bus, F: Future<Output = Result<B, ()>>>(
-    consumer: &Consumer,
-    connect: impl Fn() -> F,
-) {
+async fn watch_bus<B: Bus + Send + Sync + 'static>(consumer: &Consumer, bus: &SharedBus<B>) {
     let mut processed = [None, None];
+    let mut connections = WatchDials::new(bus, Some(&consumer.triggers), None);
     loop {
-        let mut retry = consumer.triggers.retry_connection.notified();
-        if let Ok(bus) = connect().await {
-            watch_connection(consumer, &bus, &mut processed).await;
-            consumer.triggers.unwatched();
-            // A trigger from before the established connection ended does not
-            // authorize another dial after terminal credential failure.
-            retry = consumer.triggers.retry_connection.notified();
+        let bus = connections.next().await;
+        watch_connection(consumer, &*bus, &mut processed).await;
+        consumer.triggers.unwatched();
+    }
+}
+
+/// A successful dial lets either watcher join without spending a wake. Only
+/// Mail retries its initial failed dials by timer; neither watcher does after
+/// an established connection ends.
+pub(crate) struct WatchDials<'a, C> {
+    bus: &'a SharedBus<C>,
+    triggers: Option<&'a Triggers>,
+    initial_retry: Option<Duration>,
+    last_live: Option<DialId>,
+}
+
+impl<'a, C: Send + Sync + 'static> WatchDials<'a, C> {
+    pub(crate) fn new(
+        bus: &'a SharedBus<C>,
+        triggers: Option<&'a Triggers>,
+        initial_retry: Option<Duration>,
+    ) -> Self {
+        Self {
+            bus,
+            triggers,
+            initial_retry,
+            last_live: None,
         }
-        retry.await;
+    }
+
+    /// Ask again only after the previous connection has ended. Register a new
+    /// wake first so no trigger from that connection can authorize a dial.
+    pub(crate) async fn next(&mut self) -> Arc<C> {
+        let mut wake = std::pin::pin!(connection_wake(self.triggers));
+        let mut successes = self.bus.successful_dials();
+        let mut seen = if let Some(id) = self.last_live {
+            id
+        } else {
+            match self.bus.acquire_for_watch(None).await {
+                WatchDial::Live(id, client) => return self.connected(id, client),
+                WatchDial::Failed(id) => id,
+                WatchDial::Ended(id) => {
+                    wake.set(connection_wake(self.triggers));
+                    successes = self.bus.successful_dials();
+                    self.initial_retry = None;
+                    id
+                }
+            }
+        };
+        loop {
+            let retry_at = self.initial_retry.map(|delay| Instant::now() + delay);
+            let dial = loop {
+                // Only a replacement can resume a watcher that already saw
+                // an end, even if the SDK has not closed both status channels.
+                if let Some((id, client)) = self.bus.join_live().filter(|(id, _)| *id != seen) {
+                    return self.connected(id, client);
+                }
+                tokio::select! {
+                    biased;
+                    () = wake.as_mut() => {
+                        wake.set(connection_wake(self.triggers));
+                        break self.bus.acquire_for_watch(Some(seen)).await;
+                    }
+                    () = wait_until(retry_at) => break self.bus.acquire_for_watch(Some(seen)).await,
+                    _ = successes.changed() => {}
+                }
+            };
+            seen = match dial {
+                WatchDial::Live(id, client) => return self.connected(id, client),
+                // Keep the registration: a wake during a failed dial counts.
+                WatchDial::Failed(id) => id,
+                WatchDial::Ended(id) => {
+                    wake.set(connection_wake(self.triggers));
+                    successes = self.bus.successful_dials();
+                    self.initial_retry = None;
+                    id
+                }
+            };
+        }
+    }
+
+    fn connected(&mut self, id: DialId, client: Arc<C>) -> Arc<C> {
+        self.last_live = Some(id);
+        self.initial_retry = None;
+        client
+    }
+}
+
+fn connection_wake(triggers: Option<&Triggers>) -> impl Future<Output = ()> + '_ {
+    // `notified()` registers for `notify_waiters` at creation, not first poll.
+    let wake = triggers.map(|triggers| triggers.retry_connection.notified());
+    async move {
+        match wake {
+            Some(wake) => wake.await,
+            None => pending().await,
+        }
     }
 }
 

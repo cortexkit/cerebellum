@@ -172,6 +172,7 @@ mod mail_leftovers;
 mod mail_replies;
 #[allow(dead_code, reason = "the Mail commands run on macOS and in tests")]
 mod mail_restart;
+mod mail_restrictions;
 #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
 mod mail_rule_save;
 mod mail_threads;

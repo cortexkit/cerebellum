@@ -81,6 +81,56 @@ pub(crate) struct MailWorker {
 }
 
 impl MailWorker {
+    #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+    pub(super) async fn assigned_picker(
+        &self,
+        loopback: super::assigned::accounts::Loopback,
+        deadline: Instant,
+    ) -> Result<super::assigned::Result<super::assigned::accounts::Inventory>, SourceError> {
+        self.run(deadline, true, move |source, deadline| {
+            Ok(source.assigned_picker(loopback, deadline))
+        })
+        .await
+    }
+
+    #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+    pub(super) async fn assigned_page(
+        &self,
+        scan: super::assigned::scan::Scan,
+        loopback: super::assigned::accounts::Loopback,
+        deadline: Instant,
+    ) -> Result<super::assigned::Result<super::assigned::scan::ScanPage>, SourceError> {
+        self.run(deadline, true, move |source, deadline| {
+            Ok(source.assigned_page(scan, loopback, deadline))
+        })
+        .await
+    }
+
+    #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+    pub(super) async fn assigned_open(
+        &self,
+        open: super::assigned::open::Open,
+        loopback: super::assigned::accounts::Loopback,
+        deadline: Instant,
+    ) -> Result<super::assigned::open::OpenResult, SourceError> {
+        self.run(deadline, true, move |source, deadline| {
+            Ok(source.assigned_open(open, loopback, deadline))
+        })
+        .await
+    }
+
+    #[cfg(test)]
+    pub(super) async fn assigned_check(
+        &self,
+        check: super::assigned::Check,
+        deadline: Instant,
+    ) -> Result<super::assigned::Result<usize>, SourceError> {
+        self.run(deadline, true, move |source, deadline| {
+            Ok(source.assigned_check(check, deadline))
+        })
+        .await
+    }
+
     pub(crate) fn start(mut source: impl MailSource) -> Result<Self, SourceError> {
         let (sender, jobs) = mpsc::channel::<Work>();
         thread::Builder::new()

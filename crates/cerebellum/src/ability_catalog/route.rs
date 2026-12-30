@@ -13,6 +13,7 @@ use subc_transport::{authenticate_client, connection_file, read_frame, write_fra
 use tokio::net::TcpStream;
 
 use super::reader::{CallError, CatalogReadReply, CatalogReadRoute};
+use crate::mail_restrictions::{ACCESS, ACK, RESTRICTIONS};
 
 const AUTH_DEADLINE: Duration = Duration::from_secs(5);
 const OPEN_CORRELATION: u64 = 1;
@@ -38,13 +39,13 @@ impl DaemonCatalog {
     }
 
     fn open_body(&self) -> Vec<u8> {
+        if subc_os::registration_channel::supervised() {
+            return supervised_open_body();
+        }
         let target = RouteTarget::ManagementSurface {
             module_id: "entorhinal".into(),
         };
         let identity = BindIdentity::new("cerebellum", super::SERVICE);
-        if subc_os::registration_channel::supervised() {
-            return crate::channel_route::open(target, &identity, None);
-        }
         let mut body = json!({"op": "route.open", "target": target, "identity": identity});
         if let Some(nonce) = crate::launch_nonce::for_consumer_identity() {
             body["consumer_identity"] = json!({"module_id": self.module_id, "launch_nonce": nonce});
@@ -52,7 +53,7 @@ impl DaemonCatalog {
         serde_json::to_vec(&body).expect("the route open body serializes")
     }
 
-    async fn connect(&self) -> Result<DaemonRoute, CallError> {
+    async fn authenticate(&self) -> Result<TcpStream, CallError> {
         let info =
             connection_file::read(&self.connection_file).map_err(|_| CallError::Transport)?;
         let endpoint = info.endpoints.first().ok_or(CallError::Transport)?;
@@ -63,16 +64,50 @@ impl DaemonCatalog {
         authenticate_client(&mut stream, &info, AUTH_DEADLINE)
             .await
             .map_err(|_| CallError::Transport)?;
+        Ok(stream)
+    }
+
+    async fn connect(&self) -> Result<DaemonRoute, CallError> {
+        let mut stream = self.authenticate().await?;
         crate::registration::bind_consumer(&mut stream, AUTH_DEADLINE)
             .await
             .map_err(|_| CallError::Transport)?;
+        DaemonRoute::open(stream, self.open_body()).await
+    }
+}
+
+fn supervised_open_body() -> Vec<u8> {
+    crate::channel_route::open(
+        RouteTarget::ManagementSurface {
+            module_id: "entorhinal".into(),
+        },
+        &BindIdentity::new("cerebellum", super::SERVICE),
+        None,
+    )
+}
+
+impl CatalogOpener for DaemonCatalog {
+    fn open(&self) -> OpenedRoute<'_> {
+        Box::pin(async move { Ok(Box::new(self.connect().await?) as Box<dyn CatalogReadRoute>) })
+    }
+}
+
+struct DaemonRoute {
+    stream: TcpStream,
+    channel: u16,
+    epoch: u32,
+    next_correlation: u64,
+}
+
+impl DaemonRoute {
+    async fn open(mut stream: TcpStream, body: Vec<u8>) -> Result<Self, CallError> {
         let open = Frame::build(
             FrameType::Request,
             crate::control_flags(),
             0,
             0,
             OPEN_CORRELATION,
-            self.open_body(),
+            body,
         )
         .map_err(|_| CallError::Transport)?;
         write_frame(&mut stream, &open)
@@ -89,26 +124,13 @@ impl DaemonCatalog {
         if reply.header.ty != FrameType::Response || address.route_channel == 0 {
             return Err(CallError::Transport);
         }
-        Ok(DaemonRoute {
+        Ok(Self {
             stream,
             channel: address.route_channel,
             epoch: address.route_epoch,
             next_correlation: 1,
         })
     }
-}
-
-impl CatalogOpener for DaemonCatalog {
-    fn open(&self) -> OpenedRoute<'_> {
-        Box::pin(async move { Ok(Box::new(self.connect().await?) as Box<dyn CatalogReadRoute>) })
-    }
-}
-
-struct DaemonRoute {
-    stream: TcpStream,
-    channel: u16,
-    epoch: u32,
-    next_correlation: u64,
 }
 
 impl CatalogReadRoute for DaemonRoute {
@@ -150,17 +172,25 @@ pub(crate) fn decode_response(method: &str, body: &[u8]) -> Result<Value, CallEr
         result: Value,
     }
 
-    if matches!(
-        method,
-        METHOD | crate::deleted_fonso::RESOLVE | "catalog.install_generation"
-    ) {
+    let mail = matches!(method, RESTRICTIONS | ACCESS | ACK);
+    if mail
+        || matches!(
+            method,
+            METHOD | crate::deleted_fonso::RESOLVE | "catalog.install_generation"
+        )
+    {
         // Check before parsing into Value, which would let the last `waiting`,
         // `status` or `active` field hide an earlier, contradictory value.
         // Require a named result; a derived struct also accepts a positional array.
         let mut unique = parse_json_with_unique_members(body).map_err(|_| CallError::Transport)?;
         return unique
             .as_object_mut()
-            .and_then(|object| object.remove("result"))
+            .and_then(|object| {
+                if mail && object.contains_key("error") {
+                    return None;
+                }
+                object.remove("result")
+            })
             .ok_or(CallError::Transport);
     }
     let envelope: ResultEnvelope =
@@ -184,6 +214,10 @@ async fn receive(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../mail_restrictions/transport_tests.rs"]
+mod mail_transport_tests;
 
 #[cfg(test)]
 mod tests {

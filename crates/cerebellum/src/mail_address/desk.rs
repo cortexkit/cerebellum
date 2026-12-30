@@ -5,6 +5,8 @@
 //! no journal and no daemon. So only a program that has made sure that all mail
 //! on the computer is made up may use this.
 
+pub mod assigned;
+
 use std::{
     sync::Arc,
     time::{Duration, Instant},

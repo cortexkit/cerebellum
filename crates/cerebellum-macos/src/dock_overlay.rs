@@ -148,7 +148,10 @@ impl AlphaSample {
     }
 
     fn fraction(&self, count: usize) -> Option<f64> {
-        (self.total != 0).then(|| count as f64 / self.total as f64)
+        match self.total {
+            0 => None,
+            total => Some(count as f64 / total as f64),
+        }
     }
 }
 
@@ -688,6 +691,28 @@ mod tests {
             assert!(!found(owner, &[window(), window()]), "two candidates");
         }
         assert!(!found(SystemOverlay::Dock, &[listed(7, 23, DISPLAY)]));
+    }
+
+    #[cfg(feature = "desk-probe")]
+    #[test]
+    fn no_pixels_is_not_the_same_as_no_coverage() {
+        let now = Instant::now();
+        let mut sample = AlphaSample {
+            requested_at: now,
+            frame_arrived_at: now,
+            returned_at: now,
+            total: 0,
+            nonzero: 0,
+            near_opaque: 0,
+            near_transparent: 0,
+        };
+        assert_eq!(sample.covered_fraction(), None);
+        sample.total = 4;
+        assert_eq!(sample.covered_fraction(), Some(0.0));
+        sample.nonzero = 2;
+        sample.near_opaque = 1;
+        assert_eq!(sample.covered_fraction(), Some(0.5));
+        assert_eq!(sample.near_opaque_fraction(), Some(0.25));
     }
 
     #[test]

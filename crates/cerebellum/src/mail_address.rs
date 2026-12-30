@@ -10,6 +10,8 @@
 )]
 
 mod apple;
+#[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+mod assigned;
 pub(crate) mod cursor;
 #[cfg(any(all(feature = "desk-probe", target_os = "macos"), test))]
 pub mod desk;
@@ -240,7 +242,7 @@ pub(crate) enum Lookup {
     },
 }
 
-/// The five blocking questions the worker can ask. None may launch Mail or
+/// The blocking questions the worker can ask. None may launch Mail or
 /// change read state, flags, selection, windows, or sync. Respect the deadline
 /// across the entire question, including when it spans several accounts.
 ///
@@ -254,6 +256,36 @@ pub(crate) enum Lookup {
 /// they are for, an inbox of the same account got in any second. This is a known
 /// limit.
 pub(crate) trait MailSource: Send + 'static {
+    #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+    fn assigned_picker(
+        &mut self,
+        loopback: assigned::accounts::Loopback,
+        deadline: Instant,
+    ) -> assigned::Result<assigned::accounts::Inventory>;
+
+    #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+    fn assigned_page(
+        &mut self,
+        scan: assigned::scan::Scan,
+        loopback: assigned::accounts::Loopback,
+        deadline: Instant,
+    ) -> assigned::Result<assigned::scan::ScanPage>;
+
+    #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+    fn assigned_open(
+        &mut self,
+        open: assigned::open::Open,
+        loopback: assigned::accounts::Loopback,
+        deadline: Instant,
+    ) -> assigned::open::OpenResult;
+
+    #[cfg(test)]
+    fn assigned_check(
+        &mut self,
+        check: assigned::Check,
+        deadline: Instant,
+    ) -> assigned::Result<usize>;
+
     /// Forgets everything it knows about Mail. Called after a question panicked,
     /// because that can have left anything half done.
     fn start_anew(&mut self);
