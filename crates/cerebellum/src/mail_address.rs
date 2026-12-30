@@ -27,6 +27,10 @@ pub(crate) mod visible;
 mod worker;
 
 #[cfg(any(test, app_commands_test_support))]
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "integration tests use only a part of it")
+)]
 pub(crate) mod fake;
 #[cfg(test)]
 mod list_tests;

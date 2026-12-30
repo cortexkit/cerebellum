@@ -198,7 +198,10 @@ impl MailWorker {
 
     #[cfg(test)]
     pub(super) async fn ask_permission_and_wait(&self, end: Option<Instant>) -> bool {
-        self.questions(None).ask_permission(end).await.unwrap()
+        self.questions(None)
+            .ask_permission_and_wait(end)
+            .await
+            .unwrap()
     }
 
     /// Wait until macOS isn't asking and nothing is about to make it ask.
@@ -288,7 +291,10 @@ impl Questions<'_> {
             .await
     }
 
-    pub(super) async fn ask_permission(self, end: Option<Instant>) -> Result<bool, ReadError> {
+    pub(super) async fn ask_permission_and_wait(
+        self,
+        end: Option<Instant>,
+    ) -> Result<bool, ReadError> {
         let Some(permission) = &self.worker.permission else {
             return Ok(false);
         };
