@@ -45,6 +45,10 @@ pub enum StoreError {
     /// Mail, or that call has just timed out. A durable revoke request must
     /// stay outstanding.
     HandoffOutstanding,
+    #[cfg(any(test, permission_fixtures, organizer_changes_reviewed))]
+    StandingRules,
+    #[cfg(any(test, permission_fixtures, organizer_changes_reviewed))]
+    ChangeOutstanding,
 }
 
 impl StoreError {
@@ -73,6 +77,10 @@ impl StoreError {
             Self::Agent(Error::RemovalsUnread) => Code::RemovalsStillChecked,
             Self::EmailRules => Code::EmailPermissionsUnavailable,
             Self::HandoffOutstanding => Code::MailMayStillFinish,
+            #[cfg(any(test, permission_fixtures, organizer_changes_reviewed))]
+            Self::StandingRules => Code::PermissionsUnreadable,
+            #[cfg(any(test, permission_fixtures, organizer_changes_reviewed))]
+            Self::ChangeOutstanding => Code::PermissionChangeInterrupted,
             Self::Shared(problem) => match problem {
                 Problem::ConnectedDevicesSilent => Code::ConnectedDevicesSilent,
                 Problem::CatchingUp => Code::SharedPermissionsPaused,
@@ -114,6 +122,10 @@ impl StoreError {
             Self::HandoffOutstanding => {
                 "a withdrawn send is still being handed to Apple Mail".into()
             }
+            #[cfg(any(test, permission_fixtures, organizer_changes_reviewed))]
+            Self::StandingRules => "the standing approval store is unavailable".into(),
+            #[cfg(any(test, permission_fixtures, organizer_changes_reviewed))]
+            Self::ChangeOutstanding => "a withdrawn change is still being handed over".into(),
         }
     }
 }

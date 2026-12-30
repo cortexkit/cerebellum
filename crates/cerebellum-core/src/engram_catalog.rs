@@ -282,6 +282,7 @@ mod tests {
                 ("permission-restart", Class::Excluded),
                 ("activity", Class::Excluded),
                 ("removal-reports", Class::DeviceLocal),
+                ("ability-changes", Class::DeviceLocal),
             ]
         );
         // Every tree that keeps a format floor holds durable data the module

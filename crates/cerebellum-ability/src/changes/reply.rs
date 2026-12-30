@@ -1,0 +1,88 @@
+//! The shape of the replies to a change. The built-in manifests declare it and
+//! the host's replies are tested against it.
+
+use serde_json::{json, Value};
+
+use super::Operation;
+use crate::{ids::MAX_ID_BYTES, CheckedSchema};
+
+/// Every code a change can be refused with. Each means that nothing was
+/// changed. Refusals that any ability call can get, such as an invalid input,
+/// are not listed.
+pub const REFUSALS: [&str; 23] = [
+    "writes_not_allowed",
+    "changes_unavailable",
+    "call_key_required",
+    "read_required",
+    "read_incomplete",
+    "item_changed",
+    "item_not_found",
+    "item_unverifiable",
+    "place_unavailable",
+    "item_recurring",
+    "not_organizer",
+    "kind_mismatch",
+    "contact_out_of_scope",
+    "content_would_be_lost",
+    "preview_too_large",
+    "approval_changed",
+    "declined",
+    "expired",
+    "withdrawn",
+    "cancelled",
+    "consent_unavailable",
+    "helper_unavailable",
+    "not_saved",
+];
+
+/// Checks a reply to `operation`, without the names of the ability, its version
+/// and the action that the host adds to a finished call.
+pub fn reply_schema(operation: Operation) -> CheckedSchema {
+    CheckedSchema::from_checked(output(operation), "output")
+}
+
+pub(crate) fn output(operation: Operation) -> Value {
+    use Operation::*;
+
+    let deletion = matches!(
+        operation,
+        RemindersDelete | EventsDelete | ContactsDelete | NotesDelete
+    );
+    let mut done = json!({"status": literal("done"), "id": id()});
+    let mut done_required = vec!["status", "id"];
+    if !deletion {
+        done["revision"] = revision();
+        done_required.push("revision");
+    }
+    // `recorded` is false when the audit row couldn't be written.
+    let (message, flag) = (json!({"type": "string"}), json!({"type": "boolean"}));
+    json!({"anyOf": [
+        object(json!({
+            "result": object(done, &done_required), "message": message, "recorded": flag
+        }), &["result"]),
+        object(json!({
+            "result": object(json!({"status": literal("uncertain")}), &["status"]),
+            "effect_status": literal("effect_indeterminate"), "message": message, "recorded": flag
+        }), &["result", "effect_status"]),
+        object(json!({
+            "outcome": {"type": "string", "enum": REFUSALS},
+            "message": message, "retryable": flag, "recorded": flag
+        }), &["outcome"])
+    ]})
+}
+
+pub(crate) fn object(properties: Value, required: &[&str]) -> Value {
+    json!({"type": "object", "properties": properties, "required": required, "additionalProperties": false})
+}
+
+pub(crate) fn id() -> Value {
+    json!({"type": "string", "minLength": 1, "maxLength": MAX_ID_BYTES, "x-maxUtf8Bytes": MAX_ID_BYTES})
+}
+
+pub(crate) fn revision() -> Value {
+    json!({"type": "string", "minLength": 1, "maxLength": 128, "x-maxUtf8Bytes": 128})
+}
+
+fn literal(word: &str) -> Value {
+    json!({"type": "string", "enum": [word]})
+}

@@ -39,11 +39,11 @@ pub(crate) trait AbilityCall: Call {
     #[cfg(ability_package_host_reviewed)]
     fn scope_block(self: Arc<Self>, block: BlockFuture) -> BlockFuture;
 
-    #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
+    #[cfg(any(mail_command_worker, test, organizer_changes_reviewed))]
     fn stop_cause(&self) -> Option<cerebellum_core::call::TerminalCause>;
     #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
     fn request_identity(&self) -> (u16, u32, u64);
-    #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
+    #[cfg(any(mail_command_worker, test, organizer_changes_reviewed))]
     fn check_mutation(
         self: Arc<Self>,
         cutoff: tokio::time::Instant,

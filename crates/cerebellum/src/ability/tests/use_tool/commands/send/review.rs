@@ -155,6 +155,7 @@ async fn full_size_once_card_waits_over_adapter_budget_then_sends_exact_preview_
     assert_eq!(card["on_expiry"], "deny");
     assert_eq!(card["late_execution"], "notify_only");
     assert!(card.get("dedup_key").is_none());
+    assert!(card.get("require_presence").is_none());
     let id = card["requester_ref"].as_str().unwrap();
     assert!(id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()));
     assert!(card["expires_in_ms"].as_u64().unwrap() > 21_000);
@@ -179,9 +180,12 @@ async fn full_size_once_card_waits_over_adapter_budget_then_sends_exact_preview_
         card["expires_in_ms"].as_u64().unwrap() - 250,
     ))
     .await;
-    approval
-        .send(requester_approve(&card, "phone.json"))
-        .unwrap();
+    let mut record = requester_approve(&card, "phone.json");
+    // Mail still accepts a send-once answer without presence or a preview digest.
+    let fields = record.as_object_mut().unwrap();
+    fields.remove("presence");
+    fields.remove("preview_digest");
+    approval.send(record).unwrap();
     let reply = receive(&mut outgoing).await.1;
     assert_eq!(reply["result"]["status"], "sent", "{reply}");
     assert_eq!(send(&f, &input).await, reply);

@@ -435,6 +435,12 @@ export CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION="windows-agent-browser-r
 # listed above.
 # The Photoshop export binding line goes directly below this line.
 
+# Changes to Calendar, Reminders and Contacts are compiled out unless this key
+# and the readers key above are both bound. Only an export in this script can
+# bind it for release; preflight checks the ancestor. Accepted form:
+#   export CEREBELLUM_ORGANIZER_CHANGES_REVIEW_REVISION=organizer-changes-review/v1@<sha>
+# Organizer changes review binding (leave unbound until reviewed).
+
 # When a new identifier is added, leave it UNSET here until its review exists,
 # rather than filling it with a placeholder. The gate rejects "placeholder",
 # "tbd" and "unknown" outright, so a stand-in fails louder than absence -- but

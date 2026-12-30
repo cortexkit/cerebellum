@@ -1225,6 +1225,9 @@ phrases! {
     OtherProgramsCanChangeIt = "other_programs_can_change_it", SENTENCE,
         "Windows only: below an answer that counts until the app closes, as the reason why it can't count for longer.":
         "Other programs can change this app's files.",
+    OrganizerTurnOnReadOnly = "organizer_turn_on_read_only", SENTENCE,
+        "On the permission card that turns on a personal store which also has change operations.":
+        "This gives the Fonso read access only. Making changes is a separate setting.",
     PermissionCatchingUp = "permission_catching_up", SENTENCE,
         "On the Permissions page, below a shared permission that is on hold while this computer checks for changes.":
         "This permission is on hold while this computer checks for changes.",

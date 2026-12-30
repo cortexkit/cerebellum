@@ -13,7 +13,7 @@ use std::{
 use serde::Serialize;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    sync::Mutex,
+    sync::{Mutex, OwnedMutexGuard},
     time::Instant,
 };
 
@@ -22,6 +22,9 @@ use crate::{ability::call::AbilityCall, ability_source::UnitKind};
 pub use cerebellum_ability::helper_server::{
     ErrorCode, PermissionStatus, Reply, Request, TokenStatus, IDLE_LIMIT, REPLY_MAX, REQUEST_MAX,
 };
+
+#[cfg(any(test, organizer_changes_reviewed))]
+pub(crate) mod change_turn;
 
 // The macOS launcher module is also compiled into a standalone signing test
 // binary, which mounts these path functions beside it the same way.
@@ -166,7 +169,7 @@ impl Manager {
         deadline: Instant,
         gate: &dyn AbilityCall,
     ) -> Result<Completion, Failure> {
-        let mut session = self.session.lock().await;
+        let mut session = self.lock_session(deadline, gate).await?;
         let result = {
             let mut guard = ExchangeGuard {
                 session: &mut session,
@@ -195,18 +198,35 @@ impl Manager {
         result
     }
 
+    /// An organizer change can hold the session for longer than a read may
+    /// take. A read that gives up here never owned the session, so it leaves
+    /// the helper alone.
+    async fn lock_session(
+        &self,
+        deadline: Instant,
+        gate: &dyn AbilityCall,
+    ) -> Result<OwnedMutexGuard<Session>, Failure> {
+        match self.session.clone().try_lock_owned() {
+            Ok(session) => Ok(session),
+            Err(_) => {
+                let stopped = || gate.stopped();
+                until(self.session.clone().lock_owned(), deadline, &stopped, true).await
+            }
+        }
+    }
+
     pub(crate) async fn invalidate(&self) {
         let mut session = self.session.lock().await;
         terminate(&mut session, true).await;
     }
 
-    async fn exchange(
+    /// Return only with a running helper whose image and build were verified.
+    async fn ensure_started(
         &self,
         session: &mut Session,
-        request: Request,
         deadline: Instant,
         gate: &dyn AbilityCall,
-    ) -> Result<Completion, Failure> {
+    ) -> Result<(), Failure> {
         if gate.stopped() {
             return Err(Failure::Stopped);
         }
@@ -230,6 +250,17 @@ impl Manager {
             )
             .await?;
         }
+        Ok(())
+    }
+
+    async fn exchange(
+        &self,
+        session: &mut Session,
+        request: Request,
+        deadline: Instant,
+        gate: &dyn AbilityCall,
+    ) -> Result<Completion, Failure> {
+        self.ensure_started(session, deadline, gate).await?;
         let stopped = || gate.stopped();
         send(session, &request, deadline, &stopped).await?;
         let setup = matches!(request, Request::Setup { .. });
@@ -324,21 +355,32 @@ fn prompt_deadline() -> Instant {
 
 async fn terminate(session: &mut Session, kill: bool) {
     session.last_reply = None;
-    if let Some(mut process) = session.process.take() {
-        if kill {
-            let _ = process.kill();
-        }
-        process.close_channel();
-        if tokio::time::timeout(
-            Duration::from_millis(crate::budgets::EXIT_OBSERVATION_MS),
-            process.reap(),
-        )
-        .await
-        .is_err()
-        {
+    if let Some(process) = session.process.take() {
+        // This helper isn't saving anything, so if it is still running,
+        // dropping it is enough: that arranges the rest of its cleanup.
+        drop(stop_process(process, kill).await);
+    }
+}
+
+/// Returns the process if its exit wasn't observed in time.
+async fn stop_process(mut process: Box<dyn Process>, kill: bool) -> Option<Box<dyn Process>> {
+    if kill {
+        let _ = process.kill();
+    }
+    process.close_channel();
+    match tokio::time::timeout(
+        Duration::from_millis(crate::budgets::EXIT_OBSERVATION_MS),
+        process.reap(),
+    )
+    .await
+    {
+        Ok(Ok(())) => return None,
+        Ok(Err(_)) => {}
+        Err(_) => {
             let _ = process.kill();
         }
     }
+    Some(process)
 }
 
 async fn until<T>(

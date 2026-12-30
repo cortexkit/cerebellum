@@ -644,7 +644,7 @@ async fn dispatch_keyed_tool_request(
         })
         .await
     };
-    if let Begin::Replay(reply) | Begin::AbilityReplay(reply, _) = &begun {
+    if let Begin::Replay(reply) | Begin::AbilityReplay(reply, ..) = &begun {
         // The journal only returns a cached reply with matching caller facts
         // and a remembered original action.
         let name = name.expect("a replay has a recorded tool name");
@@ -724,8 +724,30 @@ async fn dispatch_keyed_tool_request(
     }
     let ticket = match begun {
         Begin::Execute(ticket) => ticket,
-        Begin::AbilityReplay(reply, kept) => {
+        Begin::AbilityReplay(reply, state, kept) => {
             let agent = crate::ability_use::agent(&facts).expect("replay admission checked agent");
+            #[cfg(any(test, organizer_changes_reviewed))]
+            {
+                use crate::ability_use::{change_replay, Replay};
+                let outer = reply.result();
+                let body = outer
+                    .as_ref()
+                    .map(|body| body.get("structuredContent").unwrap_or(body));
+                if change_replay::is_change(kept.as_ref(), body) {
+                    let address = (ver, channel, epoch, corr);
+                    match change_replay::check(planes, agent, body, state, kept.as_ref()) {
+                        Replay::Kept => {}
+                        Replay::NotRetained => {
+                            return send_not_retained(writer, address, reply.outcome()).await
+                        }
+                        Replay::OutcomeUnknown => {
+                            return send_outcome_unknown(writer, address).await
+                        }
+                    }
+                }
+            }
+            #[cfg(not(any(test, organizer_changes_reviewed)))]
+            let _ = state;
             if let Some(body) = reply.result() {
                 let address = (ver, channel, epoch, corr);
                 if name == Some(mail_address::tool::NAME) {
@@ -896,18 +918,7 @@ async fn dispatch_keyed_tool_request(
                 .await;
         }
         Begin::OutcomeUnknown => {
-            return send_route_error(
-                writer,
-                ver,
-                channel,
-                epoch,
-                corr,
-                "call_outcome_unknown",
-                "a call with this call_key started and no reply was recorded (the module \
-                 restarted or the route closed first); it may or may not have run, and it is \
-                 not run again",
-            )
-            .await;
+            return send_outcome_unknown(writer, (ver, channel, epoch, corr)).await;
         }
         Begin::ScopeMismatch => {
             return send_route_error(
@@ -1081,6 +1092,24 @@ async fn send_not_retained(
     outcome: Option<&str>,
 ) -> Result<(), ModuleError> {
     send(writer, not_retained_frame(address, outcome)?).await
+}
+
+async fn send_outcome_unknown(
+    writer: &mpsc::Sender<Frame>,
+    (ver, channel, epoch, corr): (u8, u16, u32, u64),
+) -> Result<(), ModuleError> {
+    send_route_error(
+        writer,
+        ver,
+        channel,
+        epoch,
+        corr,
+        "call_outcome_unknown",
+        "a call with this call_key started and no reply was recorded (the module \
+         restarted or the route closed first); it may or may not have run, and it is \
+         not run again",
+    )
+    .await
 }
 
 /// Send a recorded reply whose text was rendered again for this caller. Its

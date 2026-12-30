@@ -137,6 +137,62 @@ fn workspace_closure(root: &Path, graph: &Metadata) -> BTreeSet<PathBuf> {
         .collect()
 }
 
+/// The features Cargo gives the Calendar, Reminders and Contacts helper in a
+/// build with these arguments, one set for each way it is built.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the test reads Cargo's dependency graph without building or running the application"
+)]
+fn organizer_helper_features(root: &Path, args: &[&str]) -> Vec<BTreeSet<String>> {
+    let output = Command::new(env!("CARGO"))
+        .current_dir(root)
+        .args([
+            "tree",
+            "--locked",
+            "--no-dedupe",
+            "--prefix",
+            "none",
+            "--format",
+            "{p}|{f}",
+            "--target",
+            DARWIN_TARGETS[0],
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "cargo tree {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .filter(|line| line.starts_with("cerebellum-ability-pim "))
+        .map(|line| {
+            let features = line.rsplit_once('|').unwrap().1.split(',');
+            features.map(str::to_owned).collect()
+        })
+        .collect()
+}
+
+/// The tests of ck-cerebellum need the helper's code over synthetic stores. No
+/// build of the helper program may get that feature from them.
+#[test]
+fn only_tests_give_the_organizer_helper_synthetic_stores() {
+    let root = workspace_root();
+    let has_them = |args: &[&str]| {
+        let builds = organizer_helper_features(&root, args);
+        assert!(!builds.is_empty(), "{args:?} doesn't build the helper");
+        builds.iter().any(|build| build.contains("test-support"))
+    };
+    let release_build = ["-p", "cerebellum-ability-pim", "-e", "normal,build"];
+    assert!(!has_them(&release_build));
+    // `cargo build --workspace`
+    assert!(!has_them(&["--workspace", "-e", "normal,build"]));
+    assert!(has_them(&["-p", "cerebellum", "-e", "normal,build,dev"]));
+}
+
 #[test]
 fn every_release_workspace_crate_is_reviewed() {
     let root = workspace_root();

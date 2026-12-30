@@ -12,7 +12,7 @@ pub const REVIEW_INPUTS: &str = "../../scripts/release/clean-env.sh";
 
 /// The only values of a review input that leave the fixtures on: those that the
 /// test workflows set, each for its own input alone.
-pub const TEST_INPUTS: [(&str, &str); 18] = [
+pub const TEST_INPUTS: [(&str, &str); 19] = [
     (
         "CEREBELLUM_TAKEOVER_TIMED_APPROVAL_REVIEW_REVISION",
         "takeover-timed-approval-ci",
@@ -27,6 +27,10 @@ pub const TEST_INPUTS: [(&str, &str); 18] = [
     ),
     ("CEREBELLUM_APP_COMMANDS_REVIEW_REVISION", "app-commands-ci"),
     ("CEREBELLUM_MAIL_ADDRESS_REVIEW_REVISION", "mail-address-ci"),
+    (
+        "CEREBELLUM_ORGANIZER_CHANGES_REVIEW_REVISION",
+        "organizer-changes-ci",
+    ),
     (
         "CEREBELLUM_PHOTOSHOP_EXPORT_REVIEW_REVISION",
         "photoshop-export-ci",

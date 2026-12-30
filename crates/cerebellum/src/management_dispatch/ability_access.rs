@@ -170,6 +170,8 @@ struct Params<'a> {
 struct GrantParams<'a> {
     reach_digest: &'a str,
     picks: RequestedPicks<'a>,
+    changes: Option<bool>,
+    changes_path: String,
 }
 
 enum RequestedPicks<'a> {
@@ -203,7 +205,10 @@ impl<'a> Params<'a> {
         };
         if let Some(key) = params
             .keys()
-            .filter(|key| !allowed.contains(&key.as_str()))
+            .filter(|key| {
+                !allowed.contains(&key.as_str())
+                    && !(method == GRANT && !batch && organizer_grant_field(key))
+            })
             .min()
         {
             return Err(invalid(pointer("", key), "unknown_field"));
@@ -257,7 +262,10 @@ impl<'a> GrantItem<'a> {
                 .ok_or_else(|| invalid(&prefix, "wrong_type"))?;
             if let Some(key) = item
                 .keys()
-                .filter(|key| !["ability", "reach_digest", "picks"].contains(&key.as_str()))
+                .filter(|key| {
+                    !["ability", "reach_digest", "picks"].contains(&key.as_str())
+                        && !organizer_grant_field(key)
+                })
                 .min()
             {
                 return Err(invalid(pointer(&prefix, key), "unknown_field"));
@@ -290,6 +298,8 @@ impl<'a> GrantParams<'a> {
             return Ok(Self {
                 reach_digest,
                 picks: RequestedPicks::MailAddress(params.get("picks")),
+                changes: None,
+                changes_path: format!("{prefix}/changes"),
             });
         }
         let picks_path = format!("{prefix}/picks");
@@ -311,11 +321,26 @@ impl<'a> GrantParams<'a> {
                 Ok((section.clone(), ids))
             })
             .collect::<Result<_, Value>>()?;
+        let changes_path = format!("{prefix}/changes");
+        let changes = params
+            .get("changes")
+            .map(|changes| {
+                changes
+                    .as_bool()
+                    .ok_or_else(|| invalid(&changes_path, "wrong_type"))
+            })
+            .transpose()?;
         Ok(Self {
             reach_digest,
             picks: RequestedPicks::Options(picks),
+            changes,
+            changes_path,
         })
     }
+}
+
+fn organizer_grant_field(key: &str) -> bool {
+    cfg!(any(test, organizer_changes_reviewed)) && key == "changes"
 }
 
 pub(super) fn member<'a, T>(
@@ -536,8 +561,14 @@ async fn dispatch(
     if method == LIST {
         let catalog = crate::ability_catalog::installations(planes.catalog.as_deref())?;
         let _commit = catalog.map(reconcile::Reconciler::serving).transpose()?;
-        let abilities =
-            listed_abilities(store, planes, catalog, params.agent_id, ListView::Settings)?;
+        let abilities = listed_abilities(
+            store,
+            planes,
+            catalog,
+            params.agent_id,
+            ListView::Settings,
+            || !gate.gate.stopped(),
+        )?;
         return Ok(Some(json!({"result": {
             "abilities": abilities,
             "grant_items": {"max": MAX_GRANT_ITEMS},
@@ -587,6 +618,8 @@ async fn dispatch(
                 pressed_at,
             );
         };
+        #[cfg(any(test, organizer_changes_reviewed))]
+        let mut started_changes = None;
         let (owed, drain) = {
             let commit = catalog.map(reconcile::Reconciler::serving).transpose()?;
             if let Some(catalog) = catalog.filter(|catalog| catalog.installed(params.ability)) {
@@ -609,6 +642,20 @@ async fn dispatch(
                 }
                 (None, drain)
             } else {
+                #[cfg(any(test, organizer_changes_reviewed))]
+                let (owed, (removed, drain), package) = {
+                    let (owed, captured, package, changes) = store.revoke_named_read_with_changes(
+                        (params.agent_id, params.ability),
+                        commit.as_ref(),
+                        planes.management.abilities.read_offers(),
+                        || call.live(),
+                        publish,
+                        capture_mail,
+                    )?;
+                    started_changes = Some(changes);
+                    (owed, captured, package)
+                };
+                #[cfg(not(any(test, organizer_changes_reviewed)))]
                 let (owed, (removed, drain), package) = store.revoke_named_read(
                     params.agent_id,
                     params.ability,
@@ -654,6 +701,13 @@ async fn dispatch(
         }
         if let Some(owed) = owed {
             store.publish_notice(owed, publish)?;
+        }
+        #[cfg(any(test, organizer_changes_reviewed))]
+        if let Some(started_changes) = started_changes {
+            use crate::ability_grants::organizer::WithdrawalSettlement;
+            if started_changes.wait().await == WithdrawalSettlement::Unsettled {
+                return Ok(Some(crate::organizer_wording::unconfirmed_withdrawal()));
+            }
         }
         return Ok(Some(
             json!({"result": {"state": AccessState::None.as_str()}}),
@@ -804,6 +858,16 @@ pub(crate) struct Fixtures {
     pub(crate) reply_to_mail: Option<crate::ability_use::host_command::TestReplyAdapter>,
     #[cfg(test)]
     pub(crate) fail_app_command_spawn: bool,
+    #[cfg(test)]
+    pub(crate) serve_changes: bool,
+    #[cfg(test)]
+    pub(crate) finish_change: Option<crate::ability_use::organizer::TestFinish>,
+    #[cfg(test)]
+    pub(crate) before_change_commit: Option<crate::RouteTestHandler>,
+    #[cfg(test)]
+    pub(crate) after_change_commit: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    pub(crate) computer: Option<(&'static str, &'static str)>,
     /// Runs once an `ability_use` call's journal entry is written, before the
     /// call goes on to its reply.
     #[cfg(test)]

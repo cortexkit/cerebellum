@@ -54,10 +54,10 @@ const BLOCK_MUTATION_BEGUN: u8 = 4;
 
 /// A checked attempt belongs to one arbiter and may take the mark only once.
 /// The caller can discard it if a blocking check outlasts its cleanup cutoff.
-#[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
+#[cfg(any(mail_command_worker, test, organizer_changes_reviewed))]
 pub(crate) struct CheckedMutation(Arc<TerminalArbiter>, Result<(), MutationDenied>);
 
-#[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
+#[cfg(any(mail_command_worker, test, organizer_changes_reviewed))]
 impl CheckedMutation {
     pub(crate) fn begin_mutation_checked(
         self,
@@ -479,7 +479,7 @@ impl TerminalArbiter {
         self.host_command.store(true, Ordering::Release);
     }
 
-    #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
+    #[cfg(any(mail_command_worker, test, organizer_changes_reviewed))]
     pub(crate) fn stop_cause(&self) -> Option<TerminalCause> {
         self.state.lock().unwrap().cause
     }
@@ -489,7 +489,7 @@ impl TerminalArbiter {
         request_id(&self.request)
     }
 
-    #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
+    #[cfg(any(mail_command_worker, test, organizer_changes_reviewed))]
     pub(crate) fn check_mutation(self: Arc<Self>, cutoff: tokio::time::Instant) -> CheckedMutation {
         let result = self.gate.check_mutation(Some(cutoff));
         CheckedMutation(self, result)

@@ -22,6 +22,8 @@ use crate::tool_provider::send_error;
 use crate::{AcceptedBindFacts, Frame, ModuleError, Planes};
 
 mod labels;
+#[cfg(any(test, organizer_changes_reviewed))]
+mod standing_rules;
 use labels::{list_reply, note_paused, website_labels, with_labels};
 #[cfg(windows)]
 mod windows_names;
@@ -171,29 +173,42 @@ pub(crate) async fn handle(
         }
     } else {
         let id = value.expect("revoke requires an id");
-        revoke_direct(
-            planes.management.agent_grants(),
-            &planes.management.abilities.email_rules,
-            planes.management.apps.computer_grants(),
-            planes.lease_clock.as_ref(),
-            &planes.consent,
-            id,
-        )
-        .await
-        .map(|(outcome, stopping)| {
-            if stopping {
-                json!({"outcome":outcome,"stopping":true})
-            } else {
-                json!({"outcome":outcome})
+        #[cfg(any(test, organizer_changes_reviewed))]
+        let standing = standing_rules::is_rule_id(id);
+        #[cfg(not(any(test, organizer_changes_reviewed)))]
+        let standing = false;
+        if standing {
+            #[cfg(any(test, organizer_changes_reviewed))]
+            {
+                standing_rules::revoke_reply(planes, id).await
             }
-        })
-        .or_else(|error| match error {
-            StoreError::HandoffOutstanding => Ok(beside(
-                crate::mail_handoffs::unconfirmed_rule_removal(),
-                Code::MailMayStillFinish.cause(),
-            )),
-            other => Err(other),
-        })
+            #[cfg(not(any(test, organizer_changes_reviewed)))]
+            unreachable!("organizer changes are not compiled in")
+        } else {
+            revoke_direct(
+                planes.management.agent_grants(),
+                &planes.management.abilities.email_rules,
+                planes.management.apps.computer_grants(),
+                planes.lease_clock.as_ref(),
+                &planes.consent,
+                id,
+            )
+            .await
+            .map(|(outcome, stopping)| {
+                if stopping {
+                    json!({"outcome":outcome,"stopping":true})
+                } else {
+                    json!({"outcome":outcome})
+                }
+            })
+            .or_else(|error| match error {
+                StoreError::HandoffOutstanding => Ok(beside(
+                    crate::mail_handoffs::unconfirmed_rule_removal(),
+                    Code::MailMayStillFinish.cause(),
+                )),
+                other => Err(other),
+            })
+        }
     };
     match result {
         Ok(reply) => crate::send_tool_response(writer, ver, channel, epoch, corr, reply).await,
@@ -289,6 +304,10 @@ async fn list(planes: &Planes, agent: Option<&str>) -> Result<Value, StoreError>
     }
     #[cfg(takeover_timed_approval_reviewed)]
     grants.extend(timed_takeover_rows(planes, agent));
+    #[cfg(any(test, organizer_changes_reviewed))]
+    {
+        all_shown &= !standing_rules::add_rows(planes, agent, &mut grants)?;
+    }
     // The list can omit unreadable, undelivered or unshowable rows, such as a
     // "Don't allow" or a waiting permission that Approvals can't get signed.
     Ok(list_reply(
@@ -708,6 +727,11 @@ pub(crate) async fn revoke_without_device_check(
     id: &str,
     requested_at_ms: Option<u64>,
 ) -> Result<(crate::permission_revoke::RevokeOutcome, bool), StoreError> {
+    if standing_rules::is_rule_id(id) {
+        return standing_rules::revoke(planes, id)
+            .await
+            .map(|outcome| (outcome, false));
+    }
     crate::permission_revoke::revoke_without_device_check(
         planes.management.agent_grants(),
         &planes.management.abilities.email_rules,

@@ -67,6 +67,7 @@ picture_key=CEREBELLUM_MACOS_PICTURE_TEXT_REVIEW_REVISION
 commands_key=CEREBELLUM_APP_COMMANDS_REVIEW_REVISION
 mail_address_key=CEREBELLUM_MAIL_ADDRESS_REVIEW_REVISION
 photoshop_key=CEREBELLUM_PHOTOSHOP_EXPORT_REVIEW_REVISION
+changes_key=CEREBELLUM_ORGANIZER_CHANGES_REVIEW_REVISION
 unset "$readers_key" "$picture_key"
 set_macos_exports() {
   git show "$review_commit:scripts/release-build.sh" | awk -v readers="$1" -v picture="$2" '
@@ -441,12 +442,13 @@ if [[ $1 == run && ${10-} == what_ships ]]; then
 fi
 [[ $# == 9 && $1 == build && $2 == --release && $3 == --locked &&
    $4 == --target-dir && $6 == -p && $8 == --bin ]] || exit 1
-printf 'release-build-env %s %s %s %s %s %s\n' "$7" \
+printf 'release-build-env %s %s %s %s %s %s %s\n' "$7" \
   "${CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION-<unset>}" \
   "${CEREBELLUM_MACOS_PICTURE_TEXT_REVIEW_REVISION-<unset>}" \
   "${CEREBELLUM_APP_COMMANDS_REVIEW_REVISION-<unset>}" \
   "${CEREBELLUM_MAIL_ADDRESS_REVIEW_REVISION-<unset>}" \
-  "${CEREBELLUM_PHOTOSHOP_EXPORT_REVIEW_REVISION-<unset>}"
+  "${CEREBELLUM_PHOTOSHOP_EXPORT_REVIEW_REVISION-<unset>}" \
+  "${CEREBELLUM_ORGANIZER_CHANGES_REVIEW_REVISION-<unset>}"
 mkdir -p "$5/release"
 touch "$5/release/$9"
 EOF
@@ -465,11 +467,11 @@ check_build_env() {
   observed=$(awk '/^release-build-env /' <<< "$output")
   expected=$(
     for package in cerebellum cerebellum-native-host; do
-      printf 'release-build-env %s %s %s %s %s %s\n' "$package" "$readers" "$picture" "$commands" "$mail_address" "$photoshop"
+      printf 'release-build-env %s %s %s %s %s %s %s\n' "$package" "$readers" "$picture" "$commands" "$mail_address" "$photoshop" '<unset>'
     done
     if [[ $readers != '<unset>' ]]; then
       for package in cerebellum-ability-pim cerebellum-ability-fda; do
-        printf 'release-build-env %s %s %s %s %s %s\n' "$package" "$readers" "$picture" "$commands" "$mail_address" "$photoshop"
+        printf 'release-build-env %s %s %s %s %s %s %s\n' "$package" "$readers" "$picture" "$commands" "$mail_address" "$photoshop" '<unset>'
       done
     fi
   )
@@ -485,10 +487,11 @@ fixture_readers="macos-ability-readers-review/v1@$review_commit"
 fixture_picture="macos-picture-text-review/v1@$review_commit"
 ambient_readers="$readers_key=macos-ability-readers-review/v1@$build_commit"
 ambient_picture="$picture_key=macos-picture-text-review/v1@$build_commit"
-# The Mail commands key must also come only from the script's own export.
+# These keys must also come only from the script's own export.
 ambient_commands="$commands_key=macos-app-commands-review/v1@$build_commit"
 ambient_mail_address="$mail_address_key=mail-address-review/v1@$build_commit"
 ambient_photoshop="$photoshop_key=macos-photoshop-export-review/v1@$build_commit"
+ambient_changes="$changes_key=organizer-changes-review/v1@$build_commit"
 commands=$(sed -n "s/^export $commands_key=//p" scripts/release-build.sh | tr -d '"')
 commands=${commands:-<unset>}
 mail_address=$(sed -n "s/^export $mail_address_key=//p" scripts/release-build.sh | tr -d '"')
@@ -505,7 +508,7 @@ for readers in '<unset>' "$fixture_readers"; do
     check_build_env "$readers" "$picture" empty "$readers_key=" "$picture_key="
     check_build_env "$readers" "$picture" readers-only "$ambient_readers"
     check_build_env "$readers" "$picture" picture-only "$ambient_picture"
-    check_build_env "$readers" "$picture" combined "$ambient_readers" "$ambient_picture" "$ambient_commands" "$ambient_mail_address" "$ambient_photoshop"
+    check_build_env "$readers" "$picture" combined "$ambient_readers" "$ambient_picture" "$ambient_commands" "$ambient_mail_address" "$ambient_photoshop" "$ambient_changes"
   done
 done
 set_macos_exports '' ''
@@ -583,6 +586,10 @@ done
 commands='<unset>' mail_address='<unset>'
 set_mail_exports "export $commands_key=macos-app-commands-review/v1@$later_commit" ''
 refuses "$commands_key (macos-app-commands-review/v1@$later_commit) does not name an ancestor"
+set_macos_exports '' ''
+bind_at '# Organizer changes review binding (leave unbound until reviewed).' \
+  "export $changes_key=organizer-changes-review/v1@$later_commit"
+refuses "$changes_key (organizer-changes-review/v1@$later_commit) does not name an ancestor"
 set_macos_exports '' ''
 
 # Only the argument stage.sh passes names the agent that may drive the desktop

@@ -257,6 +257,15 @@ pub fn ability_turn_on(
     let shows_photoshop = offer.commands_photoshop();
     let show_acts = !(shows_photoshop && offer.offers_only_app_commands());
     let mut prompt = card_text::prompt(publisher, version, show_acts.then_some(acts));
+    #[cfg(organizer_changes_reviewed)]
+    if manifest["operations"]
+        .as_array()
+        .expect("validated operations")
+        .iter()
+        .any(|operation| operation["changes"] == true)
+    {
+        prompt.push(Phrase::OrganizerTurnOnReadOnly);
+    }
     if offer.covers_a_whole_store() {
         // The card can't list people, so it says where they can be picked.
         prompt.push(Phrase::ChoosePeopleInAbilities {

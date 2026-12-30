@@ -8,8 +8,8 @@ use std::{
 };
 
 use cerebellum_ability::{
-    app_command::AppCommand, canonical::canonical_json_bytes, label::is_label, page::ScopeChoice,
-    scope::MAX_BOUND_IDS, Platform, Token,
+    address::canonical_pick, app_command::AppCommand, canonical::canonical_json_bytes,
+    label::is_label, page::ScopeChoice, scope::MAX_BOUND_IDS, Platform, Token,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -271,6 +271,42 @@ impl OfferedPicks {
             })
     }
 
+    /// What can be offered without reading any store: the apps, sites and
+    /// commands of a saved grant's reach, whether picked or not, and its store
+    /// picks. An option id depends only on the reach or on the store and the
+    /// saved id, so these ids are the ones a live offer gives the same choices.
+    /// The store options have no labels: this offer maps a request and is never
+    /// shown. `None` when there is nothing to offer.
+    pub fn from_saved(row: &GrantRow, platform: Platform) -> Option<Self> {
+        let mut sections = Sections::default();
+        sections.add_apps_and_sites(&row.reach, platform, |_| None);
+        for (name, ids) in &row.picks.stores {
+            let token = Token::parse(name)?;
+            // A live offer spells each address one way, also one that was
+            // saved in an older spelling.
+            let ids: BTreeSet<_> = match token.info().scope_check.covering_id() {
+                Some(_) => ids.iter().map(|id| canonical_pick(id)).collect(),
+                None => ids.iter().cloned().collect(),
+            };
+            let entries = ids.into_iter().map(|id| {
+                let option = PickOption {
+                    id: store_option_id(token, platform, &id),
+                    label: Said::as_written(""),
+                    detail: None,
+                    layers: PickLayers::default(),
+                };
+                (option, Target::Store { token, id })
+            });
+            if !sections.add(SectionKind::Store(token), SectionShape::default(), entries) {
+                return None;
+            }
+        }
+        sections.add_app_commands(&row.reach, platform).ok()?;
+        sections
+            .finish(Surface::Settings, &BTreeSet::new(), platform)
+            .ok()
+    }
+
     /// Preselect nothing in the sections of `tokens`. Used for scopes a saved
     /// grant already named: the person picks there, rather than starting from
     /// a default such as "All chats".
@@ -510,6 +546,114 @@ impl Sections {
         true
     }
 
+    fn add_apps_and_sites(
+        &mut self,
+        reach: &Reach,
+        platform: Platform,
+        mut installed_name: impl FnMut(card_text::AppIdentity<'_>) -> Option<String>,
+    ) {
+        // Enumerate before filtering for the system: the reach digest sorts the
+        // whole apps array, including entries without an identity for this host.
+        let mut apps: Vec<_> = reach.apps.iter().collect();
+        apps.sort_unstable_by(|a, b| a.title.cmp(&b.title));
+        self.add(
+            SectionKind::Apps,
+            SectionShape::default(),
+            apps.into_iter().enumerate().filter_map(|(index, app)| {
+                use card_text::AppIdentity::*;
+                let identity = match platform {
+                    Platform::MacOs => app.macos.as_ref().map(MacOs),
+                    Platform::Windows => app.windows.as_ref().map(Windows),
+                    Platform::Linux => app.linux.as_ref().map(Linux),
+                }?;
+                let name = installed_name(identity);
+                let label = card_text::app_option(identity, name.as_deref());
+                // An identity or origin is what the person agrees to, so one that
+                // can't be shown whole is left out rather than cut.
+                is_label(&label).then(|| {
+                    (
+                        PickOption {
+                            id: index.to_string(),
+                            label: Said::as_written(label),
+                            detail: None,
+                            layers: PickLayers::default(),
+                        },
+                        Target::App(app.title.clone()),
+                    )
+                })
+            }),
+        );
+        let mut sites: Vec<_> = reach.sites.iter().collect();
+        sites.sort_unstable();
+        self.add(
+            SectionKind::Sites,
+            SectionShape::default(),
+            sites
+                .into_iter()
+                .enumerate()
+                .filter(|(_, site)| is_label(site))
+                .map(|(index, site)| {
+                    (
+                        PickOption {
+                            id: index.to_string(),
+                            label: Said::as_written(site),
+                            detail: None,
+                            layers: PickLayers::default(),
+                        },
+                        Target::Site(site.clone()),
+                    )
+                }),
+        );
+    }
+
+    fn add_app_commands(&mut self, reach: &Reach, platform: Platform) -> Result<(), PickError> {
+        let mut commands = Vec::new();
+        let mut last = None;
+        for declaration in &reach.app_commands {
+            let Some(command) = AppCommand::ALL
+                .into_iter()
+                .find(|&command| platform == Platform::MacOs && declaration.matches(command))
+            else {
+                return Err(PickError::NothingToPick);
+            };
+            last = Some(command);
+            let label = match command {
+                AppCommand::MailCreateDraft => Phrase::CreateDraftInMail,
+                AppCommand::MailSend => Phrase::SendEmailInMail,
+                AppCommand::PhotoshopDocuments => Phrase::SeePhotoshopDocuments,
+                AppCommand::PhotoshopExport => Phrase::ExportPhotoshopDocument,
+            };
+            commands.push((
+                PickOption {
+                    id: command.spec().command.into(),
+                    label: label.into(),
+                    detail: None,
+                    layers: PickLayers::default(),
+                },
+                Target::AppCommand(declaration.clone()),
+            ));
+        }
+        // Commands are granted all or none: a saved row records the whole reach.
+        let shape = SectionShape {
+            min: commands.len(),
+            ..SectionShape::default()
+        };
+        // Only built-in abilities name commands, and each keeps to one app, so any
+        // of the commands gives the section its heading.
+        if let Some(command) = last {
+            let kind = match command {
+                AppCommand::MailCreateDraft | AppCommand::MailSend => SectionKind::AppCommands,
+                AppCommand::PhotoshopDocuments | AppCommand::PhotoshopExport => {
+                    SectionKind::PhotoshopCommands
+                }
+            };
+            if !self.add(kind, shape, commands.into_iter()) {
+                return Err(PickError::NothingToPick);
+            }
+        }
+        Ok(())
+    }
+
     fn finish(
         mut self,
         surface: Surface,
@@ -599,7 +743,7 @@ async fn build_with_saved<F: Future<Output = Result<Vec<ScopeChoice>, PickError>
     platform: Platform,
     surface: Surface,
     saved_mail: &BTreeSet<String>,
-    mut installed_name: impl FnMut(card_text::AppIdentity<'_>) -> Option<String>,
+    installed_name: impl FnMut(card_text::AppIdentity<'_>) -> Option<String>,
     mut store_choices: impl FnMut(Token) -> F,
 ) -> Result<OfferedPicks, PickError> {
     let mut stores: Vec<_> = reach.stores.iter().collect();
@@ -611,58 +755,7 @@ async fn build_with_saved<F: Future<Output = Result<Vec<ScopeChoice>, PickError>
         listings.push((token, store_choices(token).await?));
     }
     let mut sections = Sections::default();
-    // Enumerate before filtering for the system: the reach digest sorts the
-    // whole apps array, including entries without an identity for this host.
-    let mut apps: Vec<_> = reach.apps.iter().collect();
-    apps.sort_unstable_by(|a, b| a.title.cmp(&b.title));
-    sections.add(
-        SectionKind::Apps,
-        SectionShape::default(),
-        apps.into_iter().enumerate().filter_map(|(index, app)| {
-            use card_text::AppIdentity::*;
-            let identity = match platform {
-                Platform::MacOs => app.macos.as_ref().map(MacOs),
-                Platform::Windows => app.windows.as_ref().map(Windows),
-                Platform::Linux => app.linux.as_ref().map(Linux),
-            }?;
-            let name = installed_name(identity);
-            let label = card_text::app_option(identity, name.as_deref());
-            // An identity or origin is what the person agrees to, so one that
-            // can't be shown whole is left out rather than cut.
-            is_label(&label).then(|| {
-                (
-                    PickOption {
-                        id: index.to_string(),
-                        label: Said::as_written(label),
-                        detail: None,
-                        layers: PickLayers::default(),
-                    },
-                    Target::App(app.title.clone()),
-                )
-            })
-        }),
-    );
-    let mut sites: Vec<_> = reach.sites.iter().collect();
-    sites.sort_unstable();
-    sections.add(
-        SectionKind::Sites,
-        SectionShape::default(),
-        sites
-            .into_iter()
-            .enumerate()
-            .filter(|(_, site)| is_label(site))
-            .map(|(index, site)| {
-                (
-                    PickOption {
-                        id: index.to_string(),
-                        label: Said::as_written(site),
-                        detail: None,
-                        layers: PickLayers::default(),
-                    },
-                    Target::Site(site.clone()),
-                )
-            }),
-    );
+    sections.add_apps_and_sites(reach, platform, installed_name);
     for (token, listed) in listings {
         let mut shape = SectionShape::default();
         let mut choices: Vec<_> = listed
@@ -745,50 +838,7 @@ async fn build_with_saved<F: Future<Output = Result<Vec<ScopeChoice>, PickError>
             ));
         }
     }
-    let mut commands = Vec::new();
-    let mut last = None;
-    for declaration in &reach.app_commands {
-        let Some(command) = AppCommand::ALL
-            .into_iter()
-            .find(|&command| platform == Platform::MacOs && declaration.matches(command))
-        else {
-            return Err(PickError::NothingToPick);
-        };
-        last = Some(command);
-        let label = match command {
-            AppCommand::MailCreateDraft => Phrase::CreateDraftInMail,
-            AppCommand::MailSend => Phrase::SendEmailInMail,
-            AppCommand::PhotoshopDocuments => Phrase::SeePhotoshopDocuments,
-            AppCommand::PhotoshopExport => Phrase::ExportPhotoshopDocument,
-        };
-        commands.push((
-            PickOption {
-                id: command.spec().command.into(),
-                label: label.into(),
-                detail: None,
-                layers: PickLayers::default(),
-            },
-            Target::AppCommand(declaration.clone()),
-        ));
-    }
-    // Commands are granted all or none: a saved row records the whole reach.
-    let shape = SectionShape {
-        min: commands.len(),
-        ..SectionShape::default()
-    };
-    // Only built-in abilities name commands, and each keeps to one app, so any
-    // of the commands gives the section its heading.
-    if let Some(command) = last {
-        let kind = match command {
-            AppCommand::MailCreateDraft | AppCommand::MailSend => SectionKind::AppCommands,
-            AppCommand::PhotoshopDocuments | AppCommand::PhotoshopExport => {
-                SectionKind::PhotoshopCommands
-            }
-        };
-        if !sections.add(kind, shape, commands.into_iter()) {
-            return Err(PickError::NothingToPick);
-        }
-    }
+    sections.add_app_commands(reach, platform)?;
     sections.finish(surface, saved_mail, platform)
 }
 

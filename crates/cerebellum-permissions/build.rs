@@ -13,6 +13,8 @@ mod fixture_request;
 #[allow(dead_code)]
 #[path = "../cerebellum-ability/src/package/builtin/host.rs"]
 mod host_builtins;
+#[path = "../cerebellum-ability/organizer-changes-review.rs"]
+mod organizer_changes_review;
 #[path = "../cerebellum/picture_text_review.rs"]
 mod picture_text_review;
 #[path = "../cerebellum/readers_review_binding.rs"]
@@ -56,6 +58,8 @@ fn main() {
         )),
     );
     bind_mail_reviews(module_test_support);
+    organizer_changes_review::bind();
+    println!("cargo:rerun-if-changed=../cerebellum-ability/organizer-changes-review.rs");
     build_provenance::bind();
 }
 

@@ -1,0 +1,140 @@
+[
+  {
+    "case": "only turns changes on",
+    "confirmation": "Turn on Calendar (read and change) for this Fonso",
+    "reply": {
+      "result": {
+        "changes": true,
+        "state": "granted"
+      }
+    },
+    "request": {
+      "method": "ability_access.grant",
+      "params": {
+        "ability": "@cortexkit/ability-calendar",
+        "agent_id": "settings-agent",
+        "changes": true,
+        "picks": {
+          "calendar": [
+            "s77c223629b2459a5a2808aca"
+          ]
+        },
+        "reach_digest": "sha256:c908b2c2651bcb32947090fee432bee84a4eb56845818b7fe41d2c3e5a65b52c"
+      }
+    }
+  },
+  {
+    "case": "only turns changes off",
+    "reply": {
+      "result": {
+        "changes": false,
+        "state": "granted"
+      }
+    },
+    "request": {
+      "method": "ability_access.grant",
+      "params": {
+        "ability": "@cortexkit/ability-calendar",
+        "agent_id": "settings-agent",
+        "changes": false,
+        "picks": {
+          "calendar": [
+            "s77c223629b2459a5a2808aca"
+          ]
+        },
+        "reach_digest": "sha256:c908b2c2651bcb32947090fee432bee84a4eb56845818b7fe41d2c3e5a65b52c"
+      }
+    }
+  },
+  {
+    "case": "a mixed batch",
+    "confirmation": "Turn on Calendar (read and change) and Reminders (read only) for this Fonso",
+    "reply": {
+      "result": {
+        "items": [
+          {
+            "ability": "@cortexkit/ability-calendar",
+            "changes": true,
+            "state": "granted"
+          },
+          {
+            "ability": "@cortexkit/ability-reminders",
+            "changes": false,
+            "state": "granted"
+          }
+        ]
+      }
+    },
+    "request": {
+      "method": "ability_access.grant",
+      "params": {
+        "agent_id": "settings-agent",
+        "items": [
+          {
+            "ability": "@cortexkit/ability-calendar",
+            "changes": true,
+            "picks": {
+              "calendar": [
+                "s77c223629b2459a5a2808aca"
+              ]
+            },
+            "reach_digest": "sha256:c908b2c2651bcb32947090fee432bee84a4eb56845818b7fe41d2c3e5a65b52c"
+          },
+          {
+            "ability": "@cortexkit/ability-reminders",
+            "changes": false,
+            "picks": {
+              "list": [
+                "sf49a141ebf740b89576bb51b"
+              ]
+            },
+            "reach_digest": "sha256:f748c13841eb8418d14ee59627008a50039d5620b7ac3b2b5d4b884b72aa249a"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "case": "an older client saves while changes are on",
+    "reply": {
+      "outcome": "ability_changes_required"
+    },
+    "request": {
+      "method": "ability_access.grant",
+      "params": {
+        "ability": "@cortexkit/ability-calendar",
+        "agent_id": "settings-agent",
+        "picks": {
+          "calendar": [
+            "sb043ebca3238b859f51038f4"
+          ]
+        },
+        "reach_digest": "sha256:c908b2c2651bcb32947090fee432bee84a4eb56845818b7fe41d2c3e5a65b52c"
+      }
+    }
+  },
+  {
+    "case": "the access is saved but changes stay off",
+    "confirmation": "Turn on Calendar (read and change) for this Fonso",
+    "reply": {
+      "result": {
+        "changes": false,
+        "state": "granted"
+      }
+    },
+    "request": {
+      "method": "ability_access.grant",
+      "params": {
+        "ability": "@cortexkit/ability-calendar",
+        "agent_id": "settings-agent",
+        "changes": true,
+        "picks": {
+          "calendar": [
+            "s77c223629b2459a5a2808aca"
+          ]
+        },
+        "reach_digest": "sha256:c908b2c2651bcb32947090fee432bee84a4eb56845818b7fe41d2c3e5a65b52c"
+      }
+    }
+  }
+]
