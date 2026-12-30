@@ -1635,6 +1635,11 @@
       "about": "In front of the page that is opened as the person once they have signed in, to see whether the login works."
     },
     {
+      "code": "organizer_turn_on_read_only",
+      "as": "sentence",
+      "about": "On the permission card that turns on a personal store which also has change operations."
+    },
+    {
       "code": "original_email",
       "as": "label",
       "about": "In front of what happens to the email that is answered."

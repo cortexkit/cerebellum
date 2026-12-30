@@ -71,6 +71,7 @@ function debuggerPipe(browser, input, output, navigation) {
       await send("Target.activateTarget", { targetId });
     },
     selectFixture: () => send("Target.activateTarget", { targetId: rootTarget }),
+    runtime: { id: "a".repeat(32) },
     debugger: {
       sendCommand: (target, method, params) => send(method, params, target.sessionId ?? rootSession),
       onEvent: { addListener: fn => events.on("cdp", fn), removeListener: fn => events.off("cdp", fn) },

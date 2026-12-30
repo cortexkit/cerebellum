@@ -12,11 +12,11 @@ const read = (file) => readFileSync(new URL(file, source), "utf8");
 // The texts exactly as the program puts them together.
 const program = read("desk.rs");
 const [, before, after] = program.match(
-    /concat!\(\s*"([^"]*)",\s*include_str!\("desk\/common\.js"\),\s*\$\(include_str!\(\$file\),\)\+\s*"([^"]*)"/,
+    /concat!\(\s*"([^"]*)",\s*include_str!\("desk\/common\.js"\),\s*\$\(\$include\)\+,\s*"([^"]*)"/,
 );
 const unescaped = (text) => text.replaceAll("\\n", "\n");
 const scripts = {};
-for (const [, name, files] of program.matchAll(/Self::(\w+) => script!\(([^)]*)\)/g)) {
+for (const [, name, files] of program.matchAll(/Self::(\w+) => script!\(((?:\s*include_str!\("[^"]+"\),?)+)\s*\)/g)) {
     const parts = [...files.matchAll(/"([^"]+)"/g)].map(([, file]) => read(file));
     scripts[name] = unescaped(before) + read("desk/common.js") + parts.join("") + unescaped(after);
 }

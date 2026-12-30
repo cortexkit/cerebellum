@@ -200,7 +200,7 @@ standalone_source_plans() {
     ability_helper_signing conformance it || return 1
   expect_source_suites crates/cerebellum/tests/ability_helper_signing.rs ability_helper_signing it || return 1
   expect_source_suites crates/cerebellum-permissions/src/test_support/hang_guard.rs \
-    ability_helper_signing conformance it mail_privacy || return 1
+    ability_helper_signing conformance it mail_privacy photoshop_privacy || return 1
   expect_source_suites crates/cerebellum-macos/src/code_signing.rs ability_helper_signing || return 1
   expect_source_suites crates/cerebellum-macos/src/launch.rs ability_helper_signing it || return 1
   expect_source_suites crates/cerebellum-macos/src/network_sandbox.rs ability_helper_signing || return 1
@@ -270,19 +270,19 @@ crates/cerebellum-core/src/artifact_bytes.rs conformance it
 crates/cerebellum-core/src/backup_exclusion.rs ability_helper_signing browser_own_golden browser_session_wire conformance flow_live it vault_deposit_live
 crates/cerebellum-core/src/consent_ending.rs conformance format_floor it
 crates/cerebellum-core/src/file_replace.rs browser_own_golden browser_session_wire conformance flow_live it
-crates/cerebellum-core/src/peer_route.rs browser_own_golden browser_session_wire conformance flow_live it mail_privacy registration_live scope_revocation_live vault_deposit_live
+crates/cerebellum-core/src/peer_route.rs browser_own_golden browser_session_wire conformance flow_live it mail_privacy photoshop_privacy registration_live scope_revocation_live vault_deposit_live
 crates/cerebellum-core/src/person_wait.rs conformance it registration_live
 crates/cerebellum-core/src/wall_time.rs browser_own_golden browser_session_wire conformance flow_live it scope_revocation_live shutdown_endings
-crates/cerebellum/src/cingulate_daemon.rs browser_own_golden browser_session_wire conformance flow_live it mail_privacy scope_revocation_live
-crates/cerebellum/src/ability/choices.rs conformance it mail_privacy
+crates/cerebellum/src/cingulate_daemon.rs browser_own_golden browser_session_wire conformance flow_live it mail_privacy photoshop_privacy scope_revocation_live
+crates/cerebellum/src/ability/choices.rs conformance it mail_privacy photoshop_privacy
 crates/cerebellum-permissions/src/ability_catalog/reader.rs conformance it
 crates/cerebellum/src/ability_catalog/service_fixture.rs conformance it
 crates/cerebellum-permissions/src/ability_catalog/test_packages.rs conformance it
-crates/cerebellum-permissions/src/ability_catalog/reconcile/mod.rs browser_own_golden browser_session_wire conformance flow_live it manifest_flag scope_revocation_live shutdown_endings
-crates/cerebellum-permissions/src/ability_catalog/reconcile/resolve.rs conformance it
+crates/cerebellum-permissions/src/ability_catalog/reconcile/mod.rs browser_own_golden browser_session_wire conformance flow_live it manifest_flag photoshop_privacy scope_revocation_live shutdown_endings
+crates/cerebellum-permissions/src/ability_catalog/reconcile/resolve.rs conformance it photoshop_privacy
 crates/cerebellum-permissions/src/ability_catalog/reconcile/resolve/packaged.rs conformance it
-crates/cerebellum-permissions/src/ability_grants/invocation/commit.rs browser_own_golden browser_session_wire conformance flow_live it mail_privacy
-crates/cerebellum-permissions/src/ability_grants/tests/invocation.rs browser_own_golden browser_session_wire conformance flow_live it
+crates/cerebellum-permissions/src/ability_grants/invocation/commit.rs browser_own_golden browser_session_wire conformance flow_live it mail_privacy photoshop_privacy
+crates/cerebellum-permissions/src/ability_grants/tests/invocation.rs browser_own_golden browser_session_wire conformance flow_live it photoshop_privacy
 crates/cerebellum/src/ability_access/managed.rs conformance flow_live it mail_privacy scope_revocation_live
 crates/cerebellum-permissions/src/agent_grants/agent_names.rs browser_own_golden browser_session_wire conformance durable_permissions flow_live hardware_observer_health it scope_revocation_live
 crates/cerebellum-permissions/src/agent_grants/app_use_approval.rs browser_own_golden browser_session_wire conformance durable_permissions flow_live hardware_observer_health it scope_revocation_live
@@ -297,10 +297,10 @@ crates/cerebellum/src/card_recordings/samples.rs browser_own_golden browser_sess
 crates/cerebellum/src/card_recordings/samples/abilities.rs browser_own_golden browser_session_wire conformance flow_live it
 crates/cerebellum/src/card_recordings/samples/websites.rs browser_own_golden browser_session_wire conformance flow_live it
 crates/cerebellum/src/card_recordings/words.rs browser_own_golden browser_session_wire conformance flow_live it
-crates/cerebellum-permissions/src/cingulate_client/desk/test_support.rs browser_own_golden browser_session_wire conformance flow_live it mail_privacy scope_revocation_live
-crates/cerebellum-permissions/src/cingulate_client/desk/tests.rs browser_own_golden browser_session_wire conformance flow_live it mail_privacy scope_revocation_live
-crates/cerebellum-permissions/src/cingulate_client/desk/website/effect.rs browser_own_golden browser_session_wire conformance flow_live it mail_privacy scope_revocation_live
-crates/cerebellum-permissions/src/cingulate_client/live_call.rs ability_helper_signing bridge_peer_ci browser_own_golden browser_session_wire computer_grant_store_health conformance doctor doctor_windows durable_permissions flow_live format_floor hardware_observer_health it mail_privacy manifest_flag registration_live scope_revocation_live shutdown_endings vault_deposit_live windows_chrome_devtools_pipe
+crates/cerebellum-permissions/src/cingulate_client/desk/test_support.rs browser_own_golden browser_session_wire conformance flow_live it mail_privacy photoshop_privacy scope_revocation_live
+crates/cerebellum-permissions/src/cingulate_client/desk/tests.rs browser_own_golden browser_session_wire conformance flow_live it mail_privacy photoshop_privacy scope_revocation_live
+crates/cerebellum-permissions/src/cingulate_client/desk/website/effect.rs browser_own_golden browser_session_wire conformance flow_live it mail_privacy photoshop_privacy scope_revocation_live
+crates/cerebellum-permissions/src/cingulate_client/live_call.rs ability_helper_signing bridge_peer_ci browser_own_golden browser_session_wire computer_grant_store_health conformance doctor doctor_windows durable_permissions flow_live format_floor hardware_observer_health it mail_privacy photoshop_privacy manifest_flag registration_live scope_revocation_live shutdown_endings vault_deposit_live windows_chrome_devtools_pipe
 crates/cerebellum-permissions/src/computer_grants/approval_settings.rs computer_grant_store_health conformance durable_permissions flow_live format_floor it
 crates/cerebellum/src/computer_consent_wire_tests/grants/mod.rs computer_grant_store_health conformance durable_permissions flow_live format_floor it
 crates/cerebellum/src/computer_consent_wire_tests/grants/process.rs computer_grant_store_health conformance durable_permissions flow_live format_floor it
@@ -339,10 +339,10 @@ crates/cerebellum/src/website_access_tests/removed.rs conformance it
 crates/cerebellum-permissions/src/permission_scope/correlations.rs browser_own_golden browser_session_wire conformance flow_live it registration_live scope_revocation_live shutdown_endings
 crates/cerebellum-permissions/src/permission_scope/key.rs browser_own_golden browser_session_wire conformance flow_live it registration_live scope_revocation_live shutdown_endings
 crates/cerebellum-permissions/src/permissions/revoke.rs browser_own_golden browser_session_wire conformance flow_live it
-crates/cerebellum/src/terminal_arbiter/permission_tests.rs browser_own_golden browser_session_wire computer_grant_store_health conformance durable_permissions flow_live format_floor it scope_revocation_live shutdown_endings
-crates/cerebellum/src/durable_formats.rs browser_own_golden browser_session_wire computer_grant_store_health conformance durable_permissions flow_live format_floor it scope_revocation_live
-crates/cerebellum/src/test_support/live_call.rs browser_own_golden browser_session_wire conformance flow_live format_floor it mail_privacy scope_revocation_live
-crates/cerebellum-permissions/src/test_support/permission.rs ability_helper_signing conformance it mail_privacy
+crates/cerebellum/src/terminal_arbiter/permission_tests.rs browser_own_golden browser_session_wire computer_grant_store_health conformance durable_permissions flow_live format_floor it photoshop_privacy scope_revocation_live shutdown_endings
+crates/cerebellum/src/durable_formats.rs browser_own_golden browser_session_wire computer_grant_store_health conformance durable_permissions flow_live format_floor it photoshop_privacy scope_revocation_live
+crates/cerebellum/src/test_support/live_call.rs browser_own_golden browser_session_wire conformance flow_live format_floor it mail_privacy photoshop_privacy scope_revocation_live
+crates/cerebellum-permissions/src/test_support/permission.rs ability_helper_signing conformance it mail_privacy photoshop_privacy
 crates/cerebellum-permissions/src/website_grants/mod.rs conformance flow_live it scope_revocation_live
 crates/cerebellum-permissions/src/website_grants/website_offer.rs browser_own_golden browser_session_wire conformance flow_live it scope_revocation_live
 EOF
@@ -1004,6 +1004,73 @@ PY
   )
 }
 
+# Two small libraries with the names and features of the real ones, listed and run by
+# real Cargo. The scripts run from a copy of their folder, which is how they find the
+# workspace.
+module_switch_tests() (
+  local fixture="$scratch/module-switch" package feature
+  mkdir -p "$fixture/scripts/lib" || return 1
+  cp "$repo_root"/scripts/lib/{test-support-filters.py,test-support-gate.sh,gate-cargo-test.sh} \
+    "$fixture/scripts/lib/" || return 1
+  cd "$fixture" || return 1
+  unset CARGO_TARGET_DIR CARGO_BUILD_BUILD_DIR
+  printf '[workspace]\nresolver = "2"\nmembers = ["crates/*"]\n' >Cargo.toml
+  for package in cerebellum cerebellum-permissions; do
+    feature=test-support
+    [ "$package" = cerebellum ] || feature=module-test-support
+    mkdir -p "crates/$package/src"
+    printf '[package]\nname = "%s"\nversion = "0.0.0"\nedition = "2021"\n[features]\n%s = []\n' \
+      "$package" "$feature" >"crates/$package/Cargo.toml"
+  done
+  # Both have shared::same_name. Only the permission rules have it behind the switch.
+  local gated_module='#[cfg(all(test, feature = "test-support"))]
+mod gated { #[test] fn only_with_the_switch() {} }'
+  local plain_module='#[cfg(test)]
+mod shared { #[test] fn same_name() {} }'
+  local gated_rules='#[cfg(test)]
+mod shared {
+    #[test] fn always() {}
+    #[cfg(feature = "module-test-support")]
+    #[test] fn same_name() { assert_eq!(env!("CARGO_PKG_NAME"), "cerebellum-permissions"); }
+}'
+  write_libraries() {
+    printf '%s\n' "$1" >crates/cerebellum/src/lib.rs
+    printf '%s\n' "$2" >crates/cerebellum-permissions/src/lib.rs
+  }
+  derive_filters() { python3 scripts/lib/test-support-filters.py >filters 2>errors; }
+
+  write_libraries "$plain_module
+$gated_module" "$gated_rules"
+  cargo generate-lockfile --offline || return 1
+  derive_filters || { cat errors; return 1; }
+  diff - filters <<'EOF' || return 1
+cerebellum test-support gated::only_with_the_switch
+cerebellum-permissions module-test-support shared::same_name
+EOF
+  # Each runs in its own library, the second one with that library's feature.
+  local root="$fixture" gated_tests=0
+  source scripts/lib/test-support-gate.sh
+  run_gated_library_tests cerebellum test-support "$fixture/module.log" filters || return 1
+  run_gated_library_tests cerebellum-permissions module-test-support "$fixture/rules.log" filters || return 1
+  [ "$gated_tests" -eq 2 ] || return 1
+  grep -q '^test gated::only_with_the_switch \.\.\. .*ok' module.log || return 1
+  grep -q '^test shared::same_name \.\.\. .*ok' rules.log || return 1
+  if grep -q '^test shared::' module.log; then return 1; fi
+
+  # One library without such a test is fine.
+  write_libraries "$plain_module
+$gated_module" "$plain_module"
+  derive_filters && [ "$(<filters)" = 'cerebellum test-support gated::only_with_the_switch' ] || return 1
+  # No such test at all, or a library that lists nothing, is a broken listing.
+  write_libraries "$plain_module" "$plain_module"
+  if derive_filters; then return 1; fi
+  grep -Fq 'refusing to pass nothing' errors || return 1
+  write_libraries "$plain_module
+$gated_module" ''
+  if derive_filters; then return 1; fi
+  grep -Fq 'no tests listed by: cargo test --locked -p cerebellum-permissions --lib' errors
+)
+
 combined_mismatch() {
   uname() { echo Darwin; }
   base=HEAD
@@ -1051,6 +1118,7 @@ check 'one Mac submission waits for capacity and preserves the exact result' mac
 check '--vm defers exactly the window-server desk suites' vm_local_only_predicate
 check 'Mac lint and desk-probe builds precede tests; a lint failure stops both; integration skips reach the summary' mac_clippy_pipeline
 check 'the VM form builds and unit-tests but defers the desk suite and probe example build as NOT VERIFIED' mac_vm_pipeline
+check 'a module-switch test is found and run in its own library, whatever the other one names' module_switch_tests
 check 'default mode collects both halves and reports a runner connection failure' combined_mode
 check 'default mode preserves NOT VERIFIED from the Mac half' combined_skip
 check 'default mode refuses mismatched tree fingerprints and names both' combined_mismatch

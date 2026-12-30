@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cerebellum::mail_address_desk::{notes, MailOfAddress};
-use cerebellum::mail_desk::{made_by_programs, CommandMessage, Email, Made, Replies};
+use cerebellum::mail_desk::{CommandMessage, Email, Made, Replies};
 use cerebellum_macos::apple_mail::{inbox_probe::Question, reply_probe::Change};
 use serde_json::json;
 
@@ -91,16 +91,6 @@ impl Probe {
         self.read_mail(&calls, &mut seen.used_up)?;
         seen.sent = Some((sent, arrived()?));
         Ok(())
-    }
-
-    pub fn made(&self) -> Outcome<Made> {
-        let made = made_by_programs(&self.process);
-        made.or_else(|tried| {
-            failed(format!(
-                "macOS didn't tell Mail's worker threads in {} ms of trying",
-                tried.as_millis()
-            ))
-        })
     }
 
     /// Make one message to throw away. False if Mail gave no answer.

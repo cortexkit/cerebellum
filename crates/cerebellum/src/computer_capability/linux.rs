@@ -1774,12 +1774,15 @@ fn select_inventory_app<'a>(
                 }
             })
             .collect::<Vec<_>>();
-        let mut reply = json!({"outcome": "ambiguous_app", "reason": "ambiguous_app", "target": target,
-            "candidates": candidates});
-        if all_have_ids {
-            reply["remedy"] = json!("use a unique desktop file ID");
-        }
-        return Err(reply);
+        let remedy = if all_have_ids {
+            "use a unique desktop file ID"
+        } else {
+            "If the app you mean is listed with a desktop file ID (it ends in .desktop), use that ID. Otherwise ask the person to close the other app, then try again."
+        };
+        return Err(
+            json!({"outcome": "ambiguous_app", "reason": "ambiguous_app", "target": target,
+            "candidates": candidates, "remedy": remedy}),
+        );
     }
     if matched
         .iter()

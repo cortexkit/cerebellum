@@ -356,10 +356,12 @@ for name in DYLD_FALLBACK_LIBRARY_PATH DYLD_INSERT_LIBRARIES DYLD_LIBRARY_PATH; 
   fi
 done
 
-if [[ $OSTYPE == darwin* ]]; then
-  # Use a dependency-free workspace so the actual release invocation can
-  # build and strip both binaries without a network or a seeded Cargo home.
-  mkdir -p src/bin examples native-host/src/bin "$scratch/release-output"
+# A dependency-free workspace with the crates and test features of the real one, so
+# that real Cargo resolves the feature lists, and on macOS builds and strips both
+# binaries, without a network or a seeded Cargo home. The development dependencies
+# ask for the test features, as cerebellum's do; no release may have them.
+mkdir -p src/bin examples native-host/src/bin "$scratch/release-output"
+write_module_manifest() {
   cat > Cargo.toml <<'EOF'
 [package]
 name = "cerebellum"
@@ -367,21 +369,46 @@ version = "0.0.0"
 edition = "2021"
 
 [workspace]
-members = ["native-host"]
+members = ["native-host", "crates/cerebellum-*"]
+
+[features]
+test-support = ["cerebellum-permissions/module-test-support"]
+
+[dependencies]
+cerebellum-computer = { path = "crates/cerebellum-computer" }
+cerebellum-core = { path = "crates/cerebellum-core" }
+cerebellum-permissions = { path = "crates/cerebellum-permissions" }
+
+[dev-dependencies]
+cerebellum-computer = { path = "crates/cerebellum-computer", features = ["test-support"] }
+cerebellum-core = { path = "crates/cerebellum-core", features = ["test-support"] }
+cerebellum-permissions = { path = "crates/cerebellum-permissions", features = ["test-support"] }
 EOF
-  cat > native-host/Cargo.toml <<'EOF'
+}
+write_crate() {
+  mkdir -p "crates/$1/src"
+  : > "crates/$1/src/lib.rs"
+  printf '[package]\nname = "%s"\nversion = "0.0.0"\nedition = "2021"\n\n%s\n' "$1" "$2" \
+    > "crates/$1/Cargo.toml"
+}
+write_module_manifest
+write_crate cerebellum-core $'[features]\ntest-support = []\ntest-support-notes = []'
+write_crate cerebellum-computer $'[features]\ntest-support = []\n\n[dependencies]\ncerebellum-core = { path = "../cerebellum-core" }'
+write_crate cerebellum-permissions $'[features]\ntest-support = []\nmodule-test-support = []\ndesk-probe = []\n\n[dependencies]\ncerebellum-core = { path = "../cerebellum-core" }'
+cat > native-host/Cargo.toml <<'EOF'
 [package]
 name = "cerebellum-native-host"
 version = "0.0.0"
 edition = "2021"
 EOF
-  printf 'fn main() { println!("strip fixture"); }\n' > src/bin/ck-cerebellum.rs
-  cp src/bin/ck-cerebellum.rs native-host/src/bin/ck-cerebellum-native-host.rs
-  printf 'fn main() { println!("review copy driver: none"); }\n' > examples/what_ships.rs
-  PATH="$release_path" CARGO_HOME="$scratch/lock-cargo" cargo generate-lockfile --offline
-  git add Cargo.toml Cargo.lock src examples native-host
-  git commit -qm 'Build the Mach-O strip fixture'
+printf 'fn main() { println!("strip fixture"); }\n' > src/bin/ck-cerebellum.rs
+cp src/bin/ck-cerebellum.rs native-host/src/bin/ck-cerebellum-native-host.rs
+printf 'fn main() { println!("review copy driver: none"); }\n' > examples/what_ships.rs
+PATH="$release_path" CARGO_HOME="$scratch/lock-cargo" cargo generate-lockfile --offline
+git add Cargo.toml Cargo.lock src examples native-host crates
+git commit -qm 'Add the release workspace'
 
+if [[ $OSTYPE == darwin* ]]; then
   mac_sysroot=$("$toolchain_rustc" --print sysroot)
   mac_host=$("$toolchain_rustc" --print host-tuple)
   llvm_next_to_objcopy="lib/rustlib/$mac_host/lib/libLLVM.dylib"
@@ -411,6 +438,22 @@ EOF
     fi
     echo "macOS release strip: $binary has 0 debug-map entries"
   done
+
+  # The marker survives a real optimized and stripped build, and refuses it.
+  marker=$(sed -n 's/^readonly TEST_SUPPORT_MARKER=//p' scripts/release-build.sh)
+  printf 'fn main() { println!("{}", std::hint::black_box("%s")); }\n' "$marker" > src/bin/ck-cerebellum.rs
+  git commit -qam 'Plant the fixtures marker in the module'
+  rm -f -- "$scratch/release-output/"ck-*
+  status=0
+  output=$(PATH="$mac_sysroot/bin:/usr/bin:/bin:/usr/sbin:/sbin" HOME="$scratch/machine-home" \
+    release_build --output-dir "$scratch/release-output" 2>&1) || status=$?
+  if [[ $status != 1 || $output != *'/ck-cerebellum contains the fixtures for tests'* ||
+        -n $(ls -A "$scratch/release-output") ]]; then
+    printf 'Expected the release to refuse a stripped program with the marker, got status %s:\n%s\n' "$status" "$output" >&2
+    exit 1
+  fi
+  echo 'macOS release: a stripped program with the fixtures marker is refused'
+  git revert --no-edit HEAD > /dev/null
 fi
 
 # Exercise the macOS release package loop on any host. Record the readers and
@@ -427,11 +470,14 @@ fi
 EOF
 } > "$scratch/review-cargo/rustc"
 {
-  printf '#!/usr/bin/env bash\nreal_cargo=%q\nreported_driver=%q\n' \
-    "$(PATH="$release_path" command -v cargo)" "$scratch/reported-driver"
+  printf '#!/usr/bin/env bash\nreal_cargo=%q\nreported_driver=%q\ncargo_calls=%q\nprogram_state=%q\n' \
+    "$(PATH="$release_path" command -v cargo)" "$scratch/reported-driver" \
+    "$scratch/cargo-calls" "$scratch/program-state"
   cat <<'EOF'
 set -euo pipefail
-if [[ $1 == -vV ]]; then exec "$real_cargo" "$@"; fi
+printf '%s\n' "$1" >> "$cargo_calls"
+# The feature lists are those of this workspace, not an answer written here.
+if [[ $1 == -vV || $1 == tree ]]; then exec "$real_cargo" "$@"; fi
 if [[ $1 == run && ${10-} == what_ships ]]; then
   if [[ -f $reported_driver ]]; then
     printf 'review copy driver: %s\n' "$(<"$reported_driver")"
@@ -450,7 +496,17 @@ printf 'release-build-env %s %s %s %s %s %s %s\n' "$7" \
   "${CEREBELLUM_PHOTOSHOP_EXPORT_REVIEW_REVISION-<unset>}" \
   "${CEREBELLUM_ORGANIZER_CHANGES_REVIEW_REVISION-<unset>}"
 mkdir -p "$5/release"
-touch "$5/release/$9"
+state=ordinary
+if [[ $7 == cerebellum && -f $program_state ]]; then state=$(<"$program_state"); fi
+case $state in
+  ordinary) printf 'program\0%s\n' "$9" > "$5/release/$9" ;;
+  marked) printf 'program\0CEREBELLUM_PERMISSIONS_TEST_SUPPORT_V1\0more\n' > "$5/release/$9" ;;
+  empty) : > "$5/release/$9" ;;
+  folder) mkdir "$5/release/$9" ;;
+  unreadable) printf 'program\n' > "$5/release/$9"; chmod 000 "$5/release/$9" ;;
+  missing) ;;
+  *) exit 1 ;;
+esac
 EOF
 } > "$scratch/review-cargo/cargo"
 chmod +x "$scratch/review-cargo/rustc" "$scratch/review-cargo/cargo"
@@ -624,6 +680,124 @@ if [[ ! -f $workflows/release.yml ]] ||
   echo 'Expected release.yml, and no workflow that names an agent for the review copy' >&2
   failures=$((failures + 1))
 fi
+
+# Neither check of a release for test code relies on the other: the first two groups
+# below have clean programs or a clean feature list.
+expect_release() {
+  local label=$1 wanted=$2 expected=$3 calls=$4 output status=0 seen
+  checks=$((checks + 1))
+  : > "$scratch/cargo-calls"
+  output=$(
+    export PATH="$scratch/review-cargo:$release_path" HOME="$scratch/machine-home"
+    if [[ -n ${release_assignment-} ]]; then export "${release_assignment?}"; fi
+    release_build "${release_arguments[@]}" 2>&1
+  ) || status=$?
+  # What ran, without repeats: a refused feature list or key leaves no build.
+  seen=$(uniq "$scratch/cargo-calls" | tr '\n' ' ')
+  if [[ $status != "$wanted" || $output != *"$expected"* || $seen != "$calls " ]] ||
+     { [[ $wanted != 0 ]] && [[ -n $(ls -A "$scratch/review-output") ]]; }; then
+    printf 'Expected %s to end with status %s, %q and the Cargo calls [%s], got status %s, [%s]:\n%s\n' \
+      "$label" "$wanted" "$expected" "$calls" "$status" "$seen" "$output" >&2
+    failures=$((failures + 1))
+  fi
+  rm -rf -- "$scratch/review-output/"*
+}
+release_arguments=(--output-dir "$scratch/review-output")
+expect_release 'an ordinary program' 0 'release binaries' '-vV tree build run'
+for state in marked missing empty folder unreadable; do
+  # Root reads a file without any permission, so there this case proves nothing.
+  if [[ $state == unreadable && $(id -u) == 0 ]]; then
+    echo 'NOT VERIFIED: an unreadable program (these tests run as root)'
+    continue
+  fi
+  printf '%s\n' "$state" > "$scratch/program-state"
+  case $state in
+    marked) expected='/ck-cerebellum contains the fixtures for tests, so it must not ship.' ;;
+    *) expected="/ck-cerebellum is missing or can't be read" ;;
+  esac
+  expect_release "a program that is $state" 1 "$expected" '-vV tree build run'
+done
+rm "$scratch/program-state"
+
+# Plant one feature at a time in what the program is built from. The development
+# dependencies above have all of them the whole time.
+plant() {
+  sed -i.bak "$1" Cargo.toml
+  rm Cargo.toml.bak
+  PATH="$release_path" CARGO_HOME="$scratch/lock-cargo" cargo generate-lockfile --offline
+  git commit -qam 'Plant a dependency change'
+}
+unplant() {
+  write_module_manifest
+  PATH="$release_path" CARGO_HOME="$scratch/lock-cargo" cargo generate-lockfile --offline
+  git commit -qam 'Remove the planted change'
+}
+normal_dependency='/^\[dependencies\]/,/^\[dev-dependencies\]/'
+for planted in 'cerebellum-permissions test-support' 'cerebellum-permissions module-test-support' \
+  'cerebellum-permissions desk-probe' 'cerebellum-core test-support' 'cerebellum-computer test-support'; do
+  read -r package feature <<< "$planted"
+  plant "${normal_dependency}s|\"crates/$package\"|&, features = [\"$feature\"]|"
+  expected="$package has the feature $feature, which must not ship"
+  release_arguments=(--check-features)
+  expect_release "$planted in the feature check" 1 "$expected" '-vV tree'
+  release_arguments=(--output-dir "$scratch/review-output")
+  expect_release "$planted in a release" 1 "$expected" '-vV tree'
+  unplant
+done
+release_arguments=(--check-features)
+plant 's|^test-support = .*|default = ["test-support"]\ntest-support = []|'
+expect_release "cerebellum's own test-support" 1 'cerebellum has the feature test-support, which must not ship' '-vV tree'
+unplant
+plant 's|^\[dev-dependencies\]|[build-dependencies]\ncerebellum-core = { path = "crates/cerebellum-core", features = ["test-support"] }\n\n&|'
+expect_release 'a test feature for a build script alone' 1 'cerebellum-core has the feature test-support, which must not ship' '-vV tree'
+unplant
+plant "${normal_dependency}s|\"crates/cerebellum-core\"|&, features = [\"test-support-notes\"]|"
+expect_release 'a feature whose name only begins like a test feature' 0 'no test feature is on in the release' '-vV tree'
+unplant
+plant '/^cerebellum-permissions = /d;s|^test-support = .*|test-support = []|'
+expect_release 'a release without the permission rules' 1 'cerebellum-permissions is not among the packages of the release' '-vV tree'
+unplant
+expect_release 'the feature check of a clean workspace' 0 'no test feature is on in the release' '-vV tree'
+
+# The values of review keys with which a test build keeps the fixtures for tests.
+# The compiler reads them from the table that the build script uses, so a new one is
+# checked here too. None may enter a release: the script refuses each where it takes
+# the key from, before Cargo builds anything. In the caller's environment a key that
+# only the script may bind is ignored instead.
+cat > "$scratch/test-inputs.rs" <<EOF
+#[allow(dead_code)]
+#[path = "$here/../crates/cerebellum-permissions/fixture_request.rs"]
+mod fixture_request;
+fn main() {
+    for (key, value) in fixture_request::TEST_INPUTS {
+        println!("{key}={value}");
+    }
+}
+EOF
+PATH="$release_path" rustc --edition=2021 "$scratch/test-inputs.rs" -o "$scratch/test-inputs"
+test_inputs=()
+while IFS= read -r line; do test_inputs+=("$line"); done < <("$scratch/test-inputs")
+checks=$((checks + 1))
+if [[ ${#test_inputs[@]} != 20 || $(printf '%s\n' "${test_inputs[@]}" | sort -u | grep -c .) != 20 ]]; then
+  printf 'Expected the 20 approved test values of review keys, got %s:\n%s\n' \
+    "${#test_inputs[@]}" "${test_inputs[*]}" >&2
+  failures=$((failures + 1))
+fi
+release_arguments=(--output-dir "$scratch/review-output")
+unbound=$(preflight LANG=POSIX 2>&1)
+for test_input in "${test_inputs[@]}"; do
+  name=${test_input%%=*}
+  refusal="error: $name (${test_input#*=}) must end in @<commit sha>."
+  if is_caller_key "$name"; then
+    release_assignment=$test_input
+  else
+    accepts "$unbound" LANG=POSIX "$test_input"
+    set_macos_exports "export $test_input" ''
+  fi
+  expect_release "the test value $test_input" 1 "$refusal" '-vV'
+  unset release_assignment
+  if ! is_caller_key "$name"; then set_macos_exports '' ''; fi
+done
 
 # Settings of the local repository must not hide a new file, or make another commit
 # an ancestor of the build.

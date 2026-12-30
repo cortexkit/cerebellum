@@ -24,10 +24,18 @@ use crate::{
 
 pub use crate::ability_changes::store::{
     reads::{ReadItem, ReadScope},
-    withdrawals::{
-        ChangeHandoff, Drain as ChangeDrain, HandoffEnd, Settlement as WithdrawalSettlement,
-    },
+    withdrawals::{ChangeHandoff, HandoffEnd, Settlement as WithdrawalSettlement},
 };
+
+/// Handoffs that may still finish after a permission removal was saved.
+#[must_use = "wait for running changes before confirming the removal"]
+pub struct ChangeDrain(pub(super) crate::ability_changes::store::withdrawals::Drain);
+
+impl ChangeDrain {
+    pub async fn wait(self) -> WithdrawalSettlement {
+        self.0.wait().await
+    }
+}
 
 #[cfg(any(test, permission_fixtures))]
 pub mod fixture;

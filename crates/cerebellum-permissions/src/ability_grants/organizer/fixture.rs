@@ -173,7 +173,7 @@ impl Store {
             }
             Withdraw::Everything => store.empty(|| {}).unwrap(),
         }
-        store.into_drain()
+        super::ChangeDrain(store.into_drain())
     }
 
     pub fn live_rules(&self, grant: &GrantRow, computer: &str) -> Result<usize, SaveError> {

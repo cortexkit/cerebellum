@@ -1463,9 +1463,9 @@ mod live {
             cerebellum::management::ManagementPlane::new(Arc::new(
                 cerebellum::computer_capability::apps::PlatformResolver::new(),
             ))
-            .with_agent_grants(Arc::new(
+            .with_agent_grants(Arc::new(planes.attach_grant_clock(
                 cerebellum::agent_grants::AgentGrants::in_memory(Some("user-browser-probe".into())),
-            )),
+            ))),
         );
         bind(&planes).await?;
         let listener =

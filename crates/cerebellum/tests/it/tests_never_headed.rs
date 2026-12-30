@@ -1113,18 +1113,28 @@ fn pinned_cursor_reexec_accepts_only_its_own_copied_test_binary() {
     assert_eq!(violations("cerebellum/tests/other.rs", source).len(), 1);
 }
 
-#[test]
-fn test_browser_spawns_cannot_bypass_the_headless_helper() {
-    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+/// The crates that start browsers, and the one whose tests are those of the
+/// permission rules.
+const LAUNCH_SCAN_CRATES: [&str; 3] = ["cerebellum", "cerebellum-macos", "cerebellum-permissions"];
+
+/// The launches in test code that bypass the headless helper, and how many files
+/// the scan read of each crate.
+fn test_launch_bypasses(crates: &Path) -> (Vec<String>, [usize; LAUNCH_SCAN_CRATES.len()]) {
     let mut files = Vec::new();
-    for package in ["cerebellum", "cerebellum-macos"] {
+    let mut scanned = [0; LAUNCH_SCAN_CRATES.len()];
+    for (package, scanned) in LAUNCH_SCAN_CRATES.iter().zip(&mut scanned) {
+        let before = files.len();
         for directory in ["src", "tests", "examples"] {
-            rust_files(&crates.join(package).join(directory), &mut files);
+            let directory = crates.join(package).join(directory);
+            // Only the examples of a crate are optional.
+            if directory.is_dir() || !directory.ends_with("examples") {
+                rust_files(&directory, &mut files);
+            }
         }
+        *scanned = files.len() - before;
     }
     let test_modules = test_module_files(&files);
     let mut failures = Vec::new();
-    let mut scanned = 0;
     for file in files {
         // The allowlist uses repository-relative paths with `/` on every host.
         let relative = file
@@ -1146,14 +1156,23 @@ fn test_browser_spawns_cannot_bypass_the_headless_helper() {
             // Cargo runs example test functions, not their manually invoked main functions.
             source_scan::test_source(&source)
         };
-        scanned += 1;
         failures.extend(
             violations(&relative, &source)
                 .into_iter()
                 .map(|failure| format!("{relative}:{failure}")),
         );
     }
-    assert!(scanned > 100, "the scan must visit the real source tree");
+    (failures, scanned)
+}
+
+#[test]
+fn test_browser_spawns_cannot_bypass_the_headless_helper() {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let (failures, scanned) = test_launch_bypasses(crates);
+    assert!(
+        scanned.iter().all(|files| *files > 20),
+        "the scan must visit the real source tree of each of {LAUNCH_SCAN_CRATES:?}: {scanned:?}"
+    );
     assert!(
         failures.is_empty(),
         "test browser launch bypasses:\n{}",
@@ -1252,6 +1271,39 @@ fn permission_request_has_only_the_management_launch_and_the_copy_prompt() {
     for path in ["scripts", ".github"] {
         scan_scripts(&repo.join(path), arg);
     }
+}
+
+#[test]
+fn the_launch_scan_reads_the_test_code_of_the_permission_rules() {
+    let scratch = source_scan::scratch_directory("launch-scan");
+    for package in LAUNCH_SCAN_CRATES {
+        for directory in ["src", "tests"] {
+            std::fs::create_dir_all(scratch.join(package).join(directory)).unwrap();
+        }
+    }
+    let launch = "fn start(browser: &str) { std::process::Command::new(browser).spawn(); }\n";
+    let rules = scratch.join("cerebellum-permissions/src");
+    std::fs::write(
+        rules.join("lib.rs"),
+        format!("#[cfg(any(test, permission_fixtures))]\nmod planted;\n{launch}"),
+    )
+    .unwrap();
+    std::fs::write(rules.join("planted.rs"), launch).unwrap();
+    let (failures, scanned) = test_launch_bypasses(&scratch);
+    std::fs::remove_dir_all(&rules).unwrap();
+    let gone = std::panic::catch_unwind(|| test_launch_bypasses(&scratch));
+    std::fs::remove_dir_all(&scratch).unwrap();
+
+    assert_eq!(scanned, [0, 0, 2]);
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert!(
+        failures[0].starts_with("cerebellum-permissions/src/planted.rs:1:"),
+        "{failures:?}"
+    );
+    assert!(
+        gone.is_err(),
+        "the scan passed without the permission rules"
+    );
 }
 
 #[test]

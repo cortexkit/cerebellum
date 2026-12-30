@@ -459,6 +459,16 @@ impl Probe {
         }
     }
 
+    pub fn made(&self) -> Outcome<mail_desk::Made> {
+        let made = mail_desk::made_by_programs(&self.process);
+        made.or_else(|tried| {
+            failed(format!(
+                "macOS didn't tell Mail's worker threads in {} ms of trying",
+                tried.as_millis()
+            ))
+        })
+    }
+
     /// Whether a step that makes this many messages keeps Mail far enough from
     /// the number after which it answers no program any more.
     fn check_room(&mut self, more: u32) -> Outcome<()> {

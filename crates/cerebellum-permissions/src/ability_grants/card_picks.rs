@@ -608,7 +608,7 @@ impl Sections {
 
     fn add_app_commands(&mut self, reach: &Reach, platform: Platform) -> Result<(), PickError> {
         let mut commands = Vec::new();
-        let mut last = None;
+        let mut heading = None;
         for declaration in &reach.app_commands {
             let Some(command) = AppCommand::ALL
                 .into_iter()
@@ -616,7 +616,17 @@ impl Sections {
             else {
                 return Err(PickError::NothingToPick);
             };
-            last = Some(command);
+            let kind = match command {
+                AppCommand::MailCreateDraft | AppCommand::MailSend => SectionKind::AppCommands,
+                AppCommand::PhotoshopDocuments | AppCommand::PhotoshopExport => {
+                    SectionKind::PhotoshopCommands
+                }
+            };
+            // One heading names one app. Each built-in ability keeps to one, so refuse
+            // any other instead of listing an email command under Photoshop.
+            if *heading.get_or_insert(kind) != kind {
+                return Err(PickError::NothingToPick);
+            }
             let label = match command {
                 AppCommand::MailCreateDraft => Phrase::CreateDraftInMail,
                 AppCommand::MailSend => Phrase::SendEmailInMail,
@@ -638,15 +648,7 @@ impl Sections {
             min: commands.len(),
             ..SectionShape::default()
         };
-        // Only built-in abilities name commands, and each keeps to one app, so any
-        // of the commands gives the section its heading.
-        if let Some(command) = last {
-            let kind = match command {
-                AppCommand::MailCreateDraft | AppCommand::MailSend => SectionKind::AppCommands,
-                AppCommand::PhotoshopDocuments | AppCommand::PhotoshopExport => {
-                    SectionKind::PhotoshopCommands
-                }
-            };
+        if let Some(kind) = heading {
             if !self.add(kind, shape, commands.into_iter()) {
                 return Err(PickError::NothingToPick);
             }

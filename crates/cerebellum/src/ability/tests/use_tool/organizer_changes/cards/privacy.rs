@@ -11,22 +11,7 @@ use crate::{
 };
 
 const MARKERS: &[&str] = &["private-"];
-/// What a journal row about a change may say.
-const ROW: [&str; 13] = [
-    "ability",
-    "duration_ms",
-    "event",
-    "host_calls",
-    "item",
-    "operation",
-    "outcome",
-    "package_digest",
-    "place",
-    "review_id",
-    "rule_id",
-    "saved_item",
-    "version",
-];
+const PRIVATE_ROW_FIELDS: &[&str] = &["item", "place", "review_id", "rule_id", "saved_item"];
 
 #[derive(Clone, Default)]
 struct Log(Arc<Mutex<Vec<u8>>>);
@@ -48,7 +33,7 @@ struct Case {
     input: Value,
     /// What the helper finds.
     inspected: Value,
-    /// The place and the item by which the journal may name the change.
+    /// The place and item used in the test's read and apply.
     ids: (&'static str, Option<&'static str>),
 }
 
@@ -256,46 +241,38 @@ impl Watched {
         assert!(text.contains("private-"), "{text}");
         assert_eq!(self.call(case, case.input.clone(), &key).await, reply);
 
-        let rows = self.rows(case.action).await;
+        let rows = self.rows(case.action);
         let ended = rows.last().unwrap();
-        assert_eq!(ended["outcome"], end.code());
-        assert_eq!(ended["review_id"], card["requester_ref"]);
-        assert!(ended.get("rule_id").is_none());
-        self.assert_ids(case, end, ended);
+        assert_eq!(rows.len(), self.replies.len() + 1);
+        assert_eq!(ended["how"], end.code());
+        let activity = self.rig.planes.activity_lines_for_test();
+        assert!(!activity.contains(card["requester_ref"].as_str().unwrap()));
         self.replies.push(reply);
     }
 
-    fn assert_ids(&self, case: &Case, end: End, row: &Value) {
-        let (place, item) = case.ids;
-        assert_eq!(row["place"], place, "{row}");
-        assert_eq!(row.get("item").and_then(Value::as_str), item, "{row}");
-        let saved = case.saved_id().filter(|_| matches!(end, End::Done));
-        let named = row.get("saved_item").and_then(Value::as_str);
-        assert_eq!(named, saved, "{row}");
-    }
-
-    async fn rows(&self, action: &str) -> Vec<Value> {
+    fn rows(&self, action: &str) -> Vec<Value> {
         let export = self.rig.planes.activity_lines_for_test();
-        export
-            .lines()
-            .map(|line| serde_json::from_str::<Value>(line).unwrap()["detail"].clone())
-            .filter(|row| row["event"] == "ability_use" && row["operation"] == action)
-            .collect()
+        activity_endings(&export, &[action])
     }
 
     /// Nothing of the person's data is in anything that is stored, sent to
     /// Approvals outside the complete text, or returned to the Fonso.
-    async fn assert_private(&self) {
-        let journal = self.rig.planes.activity_lines_for_test();
-        for line in journal.lines() {
-            let row = serde_json::from_str::<Value>(line).unwrap()["detail"].clone();
-            if row["operation"].as_str().is_some_and(is_change) {
-                for member in row.as_object().unwrap().keys() {
-                    assert!(ROW.contains(&member.as_str()), "{row}");
-                }
+    fn assert_private(&self) {
+        let activity = self.rig.planes.activity_lines_for_test();
+        for line in activity.lines() {
+            let row = serde_json::from_str::<Value>(line).unwrap();
+            if row["what"].as_str().is_some_and(is_change) {
+                assert!(
+                    matches!(row["where"].as_str(), Some(REMINDERS | CONTACTS | CALENDAR)),
+                    "{row}"
+                );
+                assert!(row.get("with").is_none(), "{row}");
+            }
+            for field in PRIVATE_ROW_FIELDS {
+                assert!(row.get(*field).is_none(), "{row}");
             }
         }
-        excludes("journal", journal.as_bytes(), MARKERS);
+        excludes("activity", activity.as_bytes(), MARKERS);
         excludes("call records", &self.calls.contents().unwrap(), MARKERS);
         for reply in &self.replies {
             excludes("reply", reply.to_string().as_bytes(), MARKERS);
@@ -356,7 +333,7 @@ async fn a_change_leaves_personal_data_only_in_the_card_text_however_it_ends() {
         ] {
             watched.asked(&case, end).await;
         }
-        watched.assert_private().await;
+        watched.assert_private();
     }
     let log = log.0.lock().unwrap().clone();
     assert!(String::from_utf8_lossy(&log).contains("organizer-change-trace-control"));
@@ -364,7 +341,7 @@ async fn a_change_leaves_personal_data_only_in_the_card_text_however_it_ends() {
 }
 
 #[tokio::test]
-async fn a_change_under_a_standing_approval_names_the_rule_and_no_personal_data() {
+async fn a_change_under_a_standing_approval_names_only_the_action_and_outcome_in_the_log() {
     for (case, operation) in [
         (reminder_case(COMPLETE), Operation::RemindersComplete),
         (
@@ -381,15 +358,18 @@ async fn a_change_under_a_standing_approval_names_the_rule_and_no_personal_data(
             let reply = watched.call(&case, case.input.clone(), &key).await;
             assert_ended(&reply, end);
             watched.replies.push(reply);
-            let rows = watched.rows(case.action).await;
+            let rows = watched.rows(case.action);
             let ended = rows.last().unwrap();
-            assert_eq!(ended["outcome"], end.code());
-            assert_eq!(ended["rule_id"], json!(rule.id));
-            assert!(ended.get("review_id").is_none());
-            watched.assert_ids(&case, end, ended);
+            assert_eq!(rows.len(), watched.replies.len());
+            assert_eq!(ended["how"], end.code());
+            assert!(!watched
+                .rig
+                .planes
+                .activity_lines_for_test()
+                .contains(&rule.id));
         }
         assert!(watched.rig.cards().is_empty());
-        watched.assert_private().await;
+        watched.assert_private();
     }
 }
 
@@ -427,15 +407,12 @@ async fn text_in_the_wrong_place_reaches_no_record_and_no_error() {
     assert_eq!(reply["outcome"], "helper_unavailable", "{reply}");
     watched.replies.push(reply);
 
-    let rows = watched.rows(case.action).await;
+    let rows = watched.rows(case.action);
     assert_eq!(rows.len(), watched.replies.len());
-    for member in ["place", "item"] {
-        assert!(rows[0].get(member).is_none(), "{}", rows[0]);
+    for (row, reply) in rows.iter().zip(&watched.replies) {
+        assert_eq!(row["how"], reply["outcome"], "{row}");
     }
-    assert_eq!(rows[1]["place"], "home");
-    assert!(rows[1].get("item").is_none(), "{}", rows[1]);
-    assert_eq!(rows.last().unwrap()["item"], "task");
-    watched.assert_private().await;
+    watched.assert_private();
 }
 
 /// The names of the place and its account are shown again under Permissions, so
@@ -460,5 +437,5 @@ async fn a_saved_standing_approval_keeps_only_the_names_of_its_place() {
         .replace("private-list", "")
         .replace("private-account", "");
     excludes("standing approval", names.as_bytes(), MARKERS);
-    watched.assert_private().await;
+    watched.assert_private();
 }

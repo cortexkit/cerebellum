@@ -456,6 +456,71 @@ readonly REVIEWED_RUST_VERSION=1.101.0
 readonly REVIEWED_RUSTC_COMMIT=4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25
 readonly REVIEWED_CARGO_COMMIT=6b5fa4792519f6f5da5af5cc67d7f00ae8170532
 
+# The features that only tests and desk checks may turn on, one per package entry.
+# Each counts by itself: module-test-support of the permission rules can be on
+# while cerebellum's own test-support is off.
+readonly TEST_FEATURES=(
+  'cerebellum test-support'
+  'cerebellum-computer test-support'
+  'cerebellum-core test-support'
+  'cerebellum-permissions test-support'
+  'cerebellum-permissions module-test-support'
+  'cerebellum-permissions desk-probe'
+)
+# Every program with the permission rules' fixtures for tests contains these bytes
+# (FIXTURES_MARKER in crates/cerebellum-permissions/src/lib.rs).
+readonly TEST_SUPPORT_MARKER=CEREBELLUM_PERMISSIONS_TEST_SUPPORT_V1
+
+# Refuse a test feature in what ck-cerebellum is built from on target $1. Cargo
+# resolves the features without the development dependencies here, as it does for
+# the program. A package can appear more than once, with other features when a
+# build script uses it, so read every entry.
+refuse_test_features() {
+  local tree forbidden package feature features entry found
+  if ! tree=$(cargo tree --locked -p cerebellum --target "$1" --edges normal,build \
+    --prefix none --format '{f}|{p}'); then
+    echo "error: Cargo can't list the features of the release, so whether test code ships is unknown." >&2
+    exit 1
+  fi
+  for forbidden in "${TEST_FEATURES[@]}"; do
+    package=${forbidden%% *}
+    feature=${forbidden#* }
+    found=no
+    while IFS='|' read -r features entry; do
+      if [[ ${entry%% *} != "$package" ]]; then continue; fi
+      found=yes
+      if [[ ",$features," == *",$feature,"* ]]; then
+        printf 'error: %s has the feature %s, which must not ship in a release.\n' "$package" "$feature" >&2
+        exit 1
+      fi
+    done <<< "$tree"
+    if [[ $found != yes ]]; then
+      printf 'error: %s is not among the packages of the release, so its features were not checked.\n' "$package" >&2
+      exit 1
+    fi
+  done
+  echo '==> no test feature is on in the release'
+}
+
+# Refuse a built program that has the fixtures, whatever the feature list says.
+refuse_test_program() {
+  local status=0
+  if [[ -f $1 && -s $1 ]]; then
+    LC_ALL=C grep -aqF -- "$TEST_SUPPORT_MARKER" "$1" || status=$?
+  else
+    status=2
+  fi
+  case $status in
+    1) ;;
+    0)
+      printf 'error: %s contains the fixtures for tests, so it must not ship.\n' "$1" >&2
+      exit 1 ;;
+    *)
+      printf "error: %s is missing or can't be read, so whether it contains test code is unknown.\n" "$1" >&2
+      exit 1 ;;
+  esac
+}
+
 release_main() {
 cd -P "$(dirname "${BASH_SOURCE[0]}")/.."
 
@@ -508,10 +573,13 @@ if [[ $# == 4 && $1 == --output-dir && $3 == --review-copy-driver && -n $4 ]]; t
 fi
 
 preflight_only=false
+features_only=false
 output_dir=
 format_receipt=
 if [[ $# == 1 && $1 == --preflight ]]; then
   preflight_only=true
+elif [[ $# == 1 && $1 == --check-features ]]; then
+  features_only=true
 elif [[ $# == 3 && $1 == --check-format-floor && -n $2 ]]; then
   format_receipt=$2
   format_data_home=$3
@@ -526,7 +594,7 @@ elif [[ $# == 2 && $1 == --output-dir ]]; then
     exit 1
   fi
 else
-  echo 'usage: release-build.sh --output-dir <empty directory> [--review-copy-driver <agent id>] | --preflight | --readers-bound | --mail-events-bound | --app-commands-bound | --check-format-floor <receipt> <xdg-data-home>' >&2
+  echo 'usage: release-build.sh --output-dir <empty directory> [--review-copy-driver <agent id>] | --preflight | --check-features | --readers-bound | --mail-events-bound | --app-commands-bound | --check-format-floor <receipt> <xdg-data-home>' >&2
   exit 1
 fi
 
@@ -706,6 +774,13 @@ if [[ -n $format_receipt ]]; then
   exit 0
 fi
 
+refuse_test_features "$target"
+if $features_only; then
+  printf '%s\n' "$RELEASE_SUCCESS_MARKER"
+  finished=1
+  exit 0
+fi
+
 echo "==> building with the attestations that exist"
 for name in "${ATTESTATIONS[@]}"; do
   value=${!name:-<unbound>}
@@ -760,6 +835,7 @@ if [[ $'\n'$ships$'\n' != *$'\n'"$driver_line"$'\n'* ]]; then
   exit 1
 fi
 
+for image in "${images[@]}"; do refuse_test_program "$image"; done
 # Only hand the named products of this successful invocation to the caller.
 install -m 755 -- "${images[@]}" "$output_dir/"
 printf '==> release binaries: %s\n' "$output_dir"

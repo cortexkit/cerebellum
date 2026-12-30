@@ -96,7 +96,9 @@ pub(super) async fn remove(planes: &Planes, agent: &str, counts: &mut Counts) ->
     #[cfg(any(test, organizer_changes_reviewed))]
     let removed = {
         // Like an email: a change that the helper already has can't be stopped.
-        let _ = started_changes.wait().await;
+        if let Some(started_changes) = started_changes {
+            let _ = started_changes.wait().await;
+        }
         removed && changes
     };
     removed
@@ -110,16 +112,16 @@ fn remove_changes(
     planes: &Planes,
     agent: &str,
     counts: &mut Counts,
-) -> (bool, crate::ability_grants::organizer::ChangeDrain) {
+) -> (bool, Option<crate::ability_grants::organizer::ChangeDrain>) {
     let Some(store) = &planes.management.abilities.ability_grants else {
-        return (true, Default::default());
+        return (true, None);
     };
     let (removed, started) = store.delete_agent_changes(agent);
     if let Some((opt_ins, rules)) = removed {
         counts.add("change_opt_ins", opt_ins);
         counts.add("change_approvals", rules);
     }
-    (removed.is_some(), started)
+    (removed.is_some(), Some(started))
 }
 
 /// An email or draft that was already handed to Apple Mail can't be taken back.

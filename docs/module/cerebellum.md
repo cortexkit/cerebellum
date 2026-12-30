@@ -10,6 +10,7 @@ Your Fonso, the AI partner you work with in Alfonso, can use a separate browser,
 - **Takes over the mouse when you allow it.** For the few things that need the real pointer, a Fonso can move, click, drag and scroll where the platform supports it (see below). Once it sees you touch the mouse or keyboard, it sends nothing further.
 - **Reads your calendar, reminders and contacts on macOS and Linux, and your messages and mail on macOS**, when you turn that on for a Fonso and choose what it may read. It can't change anything there.
 - **Writes emails in Apple Mail on macOS**, when you turn that on for a Fonso: drafts, new emails, and replies to mail that came to one address you chose. You see each email on a card before it goes out, unless you always allow emails to that person.
+- **Exports pictures from Photoshop on macOS**, when you turn that on for a Fonso. It can see the names of the documents you have open there and save one of them as a PNG or JPEG in Pictures › Alfonso.
 - **Hands sign-ins to and from the Credential Vault.** You can sign in to a site in a fresh, empty browser window and have the signed-in session saved in the vault, and a Fonso can fill a sign-in form in its own browser from a login saved in the vault without ever seeing the password.
 - **Keeps a log** of what your Fonsos do in browsers and apps: which Fonso, which site or app, which action and how it ended. It never keeps typed text or anything from a page or window.
 
@@ -160,6 +161,18 @@ Two things are due to Apple Mail:
 
 - **An email's text stands in Mail's list of signatures for a moment**, under a name that begins with "Alfonso temporary text". If Mail quits just then, it can stay there; Alfonso removes it later, and `ck doctor` tells you as long as it may still be there.
 - **On macOS 27, Mail stops answering programs after 63 emails made by programs**, until it's restarted. Alfonso stops before that. If an email you allowed is waiting and nobody has used the computer for five minutes, Alfonso quits Mail and opens it again. It doesn't do that while an email is open in Mail. Otherwise the Fonso asks you to restart Mail.
+
+### Let a Fonso export pictures from Photoshop
+
+This works on macOS.
+
+1. Turn on **Photoshop export** for one Fonso, in the same place as above.
+2. Open Photoshop and the document. Alfonso opens neither.
+3. The first time, macOS asks whether Browser and Computer Use may control Photoshop. Choose **Allow**. If you declined, turn it on in System Settings > Privacy & Security > Automation.
+
+The picture goes to the folder **Alfonso** in your Pictures. It never replaces a file there: a second `cover.png` becomes `cover 2.png`. Your document stays as it is.
+
+Only RGB documents with 8 or 16 bits per channel can be exported for now. For any other one, such as a CMYK document, the Fonso tells you why it can't.
 
 ### Choose background or foreground app use
 

@@ -120,6 +120,86 @@ impl Rig {
 }
 
 #[tokio::test]
+async fn organizer_apply_does_not_depend_on_the_activity_writer() {
+    use cerebellum_core::activity::{ActivityLog, Code, Place, Who};
+    use std::{io, sync::mpsc as signal};
+
+    struct Sink(signal::Sender<()>, Option<signal::Receiver<()>>);
+    impl io::Write for Sink {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            let _ = self.0.send(());
+            match &self.1 {
+                Some(release) => {
+                    let _ = release.recv();
+                    Ok(data.len())
+                }
+                None => Err(io::Error::other("activity cannot be saved")),
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    for hung in [false, true] {
+        let (writing, started) = signal::channel();
+        let (_release, wait) = signal::channel();
+        let guard = crate::test_support::HANG_GUARD;
+        let rig = ready_with(|rig| {
+            rig.planes.activity =
+                ActivityLog::with_test_writer(Sink(writing, hung.then_some(wait)));
+            rig.planes.activity.note(
+                Who::module(None),
+                Code::new("control"),
+                Place::unknown(),
+                Code::new("ok"),
+            );
+            started.recv_timeout(guard).unwrap();
+        })
+        .await;
+        let (_, reply) = tokio::time::timeout(guard, rig.complete_answered("1", "once"))
+            .await
+            .unwrap();
+        assert_eq!(reply["result"]["status"], "done", "{reply}");
+        assert_eq!(rig.applies().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn organizer_apply_is_refused_when_the_keyed_call_cannot_be_saved() {
+    use crate::journal::call_records::{CallRecordError, CallRecordStorage, CallRecords};
+
+    struct Unwritable;
+    impl CallRecordStorage for Unwritable {
+        fn load(&self) -> Result<Option<Vec<u8>>, CallRecordError> {
+            Ok(None)
+        }
+        fn append(&self, _: &[u8]) -> Result<(), CallRecordError> {
+            Err(CallRecordError::WriteFailed("no space for the key".into()))
+        }
+        fn replace(&self, bytes: &[u8]) -> Result<(), CallRecordError> {
+            self.append(bytes)
+        }
+    }
+
+    let rig = ready_with(|rig| {
+        rig.planes.calls = Arc::new(CallRecords::open(
+            Box::new(Unwritable),
+            crate::wall_clock_ms(),
+        ));
+    })
+    .await;
+    let (kind, reply) = rig
+        .call(CHANNEL, REMINDERS, COMPLETE, task("home", "1"), Some("key"))
+        .await;
+    assert_eq!(kind, FrameType::Error, "{reply}");
+    assert_eq!(reply["code"], "call_record_unavailable", "{reply}");
+    assert!(rig.cards().is_empty());
+    assert!(rig.applies().is_empty());
+}
+
+#[tokio::test]
 async fn an_approved_change_is_recorded_and_sent_once_with_the_facts_of_the_last_look() {
     let rig = ready().await;
     // The only fact that may differ from what the card was made from.

@@ -127,7 +127,12 @@ impl AbilityGrants {
             self.revoke_named_read(agent, ability, serving, offers, publish, capture)
         });
         let (notice, drain, package) = revoked?;
-        Ok((notice, drain, package, changes))
+        Ok((
+            notice,
+            drain,
+            package,
+            super::organizer::ChangeDrain(changes),
+        ))
     }
 
     /// Resolve a name for a call, choices, grant or get. Only the answer that

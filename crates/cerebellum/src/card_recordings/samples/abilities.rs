@@ -172,7 +172,8 @@ pub(super) fn cards() -> Vec<Sample> {
             app("Viewer", "com.example.Viewer", None),
         ],
         sites: vec!["https://example.com".into(), "https://example.org".into()],
-        app_commands: AppCommand::ALL
+        // An ability may only command one app.
+        app_commands: [AppCommand::MailCreateDraft, AppCommand::MailSend]
             .into_iter()
             .map(|command| {
                 let spec = command.spec();

@@ -864,7 +864,7 @@ mod linux {
             )),
             result => Err(format!(
                 "expected a byte-budget refusal; result={} entries={entries} bytes_read={bytes}",
-                result.err().map_or("ADMITTED", LaunchRefusal::reason)
+                result.err().map_or("ADMITTED", |refusal| refusal.reason())
             )
             .into()),
         }

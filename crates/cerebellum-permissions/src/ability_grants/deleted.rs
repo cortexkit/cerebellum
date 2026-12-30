@@ -33,9 +33,15 @@ impl AbilityGrants {
     ///
     /// A file that can't be read is left as it is, because emptying it would
     /// take the opt-ins of the other agents too.
-    pub fn delete_agent_changes(&self, agent: &str) -> (Option<(usize, usize)>, Drain) {
+    pub fn delete_agent_changes(
+        &self,
+        agent: &str,
+    ) -> (Option<(usize, usize)>, super::organizer::ChangeDrain) {
         let (removed, drain) = self.remove_changes_of(agent);
-        (removed.ok().map(|rows| (rows.opt_ins, rows.rules)), drain)
+        (
+            removed.ok().map(|rows| (rows.opt_ins, rows.rules)),
+            super::organizer::ChangeDrain(drain),
+        )
     }
 
     pub(crate) fn remove_changes_of(&self, agent: &str) -> (Result<AgentRows, SaveError>, Drain) {

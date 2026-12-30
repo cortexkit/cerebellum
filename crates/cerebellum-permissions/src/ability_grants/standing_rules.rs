@@ -129,8 +129,9 @@ impl AbilityGrants {
         &self,
         id: &str,
         request_live: impl Fn() -> bool,
-    ) -> Result<(Removal, Drain), StoreError> {
+    ) -> Result<(Removal, super::organizer::ChangeDrain), StoreError> {
         self.remove_rule(id, request_live)
+            .map(|(removal, drain)| (removal, super::organizer::ChangeDrain(drain)))
             .map_err(|_| StoreError::Poisoned)
     }
 
