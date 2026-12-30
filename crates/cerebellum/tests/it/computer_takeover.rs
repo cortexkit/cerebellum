@@ -436,6 +436,10 @@ const IMAGED_WINDOW: u32 = 77;
 /// point belongs to it, and the imaged window is on top there, unless a test
 /// says otherwise. No grant is held.
 fn rig() -> Rig {
+    rig_with(|management| management)
+}
+
+fn rig_with(prepare: impl FnOnce(ManagementPlane) -> ManagementPlane) -> Rig {
     let desk = Desk::new(vec![RawElement::fixture(1, "AXWindow").titled("Fixture")]);
     {
         let mut state = desk.state();
@@ -464,7 +468,7 @@ fn rig() -> Rig {
     .with_permission_liveness(super::support::computer::live_permissions())
     .with_app_state_source(desk.source());
     let targets = Arc::new(TwoApplications::default());
-    let management = Arc::new(ManagementPlane::new(targets.clone()));
+    let management = Arc::new(prepare(ManagementPlane::new(targets.clone())));
     let image_id = management.apps.app_state_sessions().register_window_image(
         &identity().conversation_key,
         RegisteredImage {
@@ -1224,34 +1228,8 @@ mod timed {
         consent
     }
 
-    /// The 30 minutes run from the answer, whose moment the fixture reads from the
-    /// permission store. So these calls measure that time with the store's clock,
-    /// not with the computer's uptime, which can be hours ahead of it.
-    #[derive(Clone)]
-    struct StoreClock {
-        system: SystemClock,
-        grants: Arc<cerebellum::agent_grants::AgentGrants>,
-    }
-
-    impl StoreClock {
-        fn of(rig: &Rig) -> Self {
-            Self {
-                system: SystemClock::new(),
-                grants: Arc::clone(rig.management.apps.computer_grants().agent_grants()),
-            }
-        }
-    }
-
-    impl MonotonicClock for StoreClock {
-        fn now(&self) -> MonoInstant {
-            self.system.now()
-        }
-
-        fn suspend_inclusive_now(&self) -> MonoInstant {
-            self.grants.elapsed_now().unwrap()
-        }
-    }
-
+    /// The 30 minutes run from the answer, whose time the fixture reads from the
+    /// computer's clock, so these calls run on that clock, too.
     async fn serve_with(
         rig: &Rig,
         capability: &str,
@@ -1265,21 +1243,34 @@ mod timed {
             arguments,
             consent,
             cancel,
-            &StoreClock::of(rig),
+            &SystemClock::new(),
         )
         .await
     }
 
+    /// The approvals count with the computer's clock, as in the real module. The
+    /// list of permissions reads it, too.
+    fn rig_on_the_computers_clock() -> Rig {
+        rig_with(|management| {
+            let grants = cerebellum::agent_grants::AgentGrants::in_memory(Some("isolated".into()));
+            management.with_agent_grants(Arc::new(
+                grants.with_lease_clock(Arc::new(SystemClock::new())),
+            ))
+        })
+    }
+
     async fn fixture() -> (Rig, ScriptedCarrier) {
-        let rig = rig();
+        let rig = rig_on_the_computers_clock();
         grant_app(&rig.management).await;
         rig.management
             .apps
             .computer_grants()
             .set_takeover_timed(true);
+        let management = Arc::clone(&rig.management);
         (
             rig,
-            ScriptedCarrier::answering(&["allow_once", "allow_once", "allow_once"]),
+            ScriptedCarrier::answering(&["allow_once", "allow_once", "allow_once"])
+                .on_clock_of(&management),
         )
     }
 
@@ -1320,7 +1311,7 @@ mod timed {
 
     #[derive(Clone)]
     struct DispatchClock {
-        clock: StoreClock,
+        clock: Arc<SystemClock>,
         dispatch_setup: Arc<tokio::sync::Notify>,
     }
 
@@ -1345,7 +1336,7 @@ mod timed {
         );
         planes.management = Arc::clone(&rig.management);
         let clock = DispatchClock {
-            clock: StoreClock::of(&rig),
+            clock: planes.lease_clock().clone(),
             dispatch_setup: Arc::new(tokio::sync::Notify::new()),
         };
         let first = serve_with_clock(
@@ -1456,12 +1447,12 @@ mod timed {
 
     #[tokio::test]
     async fn a_target_restarted_while_waiting_does_not_get_the_timed_action() {
-        let rig = rig();
+        let rig = rig_on_the_computers_clock();
         rig.management
             .apps
             .computer_grants()
             .set_takeover_timed(true);
-        let carrier = ScriptedCarrier::default();
+        let carrier = ScriptedCarrier::default().on_clock_of(&rig.management);
         let serving = serve_with(
             &rig,
             "computer.takeover_scroll",

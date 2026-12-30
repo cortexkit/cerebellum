@@ -76,6 +76,14 @@ impl ScriptedCarrier {
         carrier
     }
 
+    /// Say when an answer was given by the clock that this permission store counts
+    /// with. Otherwise a store on the computer's clock, which may have run for
+    /// hours, takes a new answer for 30 minutes as long ended.
+    pub fn on_clock_of(self, management: &cerebellum::management::ManagementPlane) -> Self {
+        self.state.lock().unwrap().grants = Some(Arc::clone(management.agent_grants()));
+        self
+    }
+
     pub async fn apply_late(&self, grants: &Arc<cerebellum::computer_grants::ComputerGrants>) {
         let drain = cerebellum::consent_drain::ConsentDrain::default();
         for kind in [

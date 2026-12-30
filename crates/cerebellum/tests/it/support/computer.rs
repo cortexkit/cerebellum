@@ -467,7 +467,7 @@ pub use cingulate::ScriptedCarrier;
 /// Hold the fixture application's app grant for the fixture conversation, by
 /// answering its question "allow for this conversation".
 pub async fn grant_app(management: &ManagementPlane) {
-    let carrier = ScriptedCarrier::answering(&["allow_30m"]);
+    let carrier = ScriptedCarrier::answering(&["allow_30m"]).on_clock_of(management);
     management
         .apps
         .admit_app(
