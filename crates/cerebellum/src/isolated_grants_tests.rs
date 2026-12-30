@@ -156,7 +156,7 @@ async fn answer_chrome(
         .begin_website_raise(live.session(), &subject, &ids, &intent, store)
         .unwrap();
     let raised = session
-        .raise_grant(card, &subject, store, true)
+        .raise_with_grant_ids(card, &subject, &ids, store)
         .await
         .unwrap();
     assert_eq!(raised, id);
