@@ -40,6 +40,8 @@ pub(crate) use enforcement_tests::ChangingSigner;
 #[cfg(test)]
 pub(crate) mod fenced_fixture;
 #[cfg(test)]
+pub(crate) mod older_domains;
+#[cfg(test)]
 mod tests;
 #[cfg(all(test, unix))]
 pub(crate) use tests::PendingGrantFiles;
