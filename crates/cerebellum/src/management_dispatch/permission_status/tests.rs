@@ -19,7 +19,7 @@ mod vectors;
 
 const POSITIVE_REQUEST: &[u8] = br#"{"method":"permission.status","params":{"rows":[{"feature":"computer-use","permission":"accessibility"}]}}"#;
 const POSITIVE_RESPONSE: &[u8] = br#"{"result":{"rows":[{"feature":"computer-use","permission":"accessibility","state":"granted","relaunch_required":false}]}}"#;
-fn desktop() -> AcceptedBindFacts {
+pub(in crate::management_dispatch) fn desktop() -> AcceptedBindFacts {
     let mut facts = AcceptedBindFacts::from_bind(
         &BindIdentity::new("", ""),
         Some(Principal::Direct),
@@ -40,7 +40,7 @@ fn unstamped() -> AcceptedBindFacts {
     }
 }
 
-fn request(body: &[u8]) -> Frame {
+pub(in crate::management_dispatch) fn request(body: &[u8]) -> Frame {
     Frame::build(
         FrameType::Request,
         crate::control_flags(),

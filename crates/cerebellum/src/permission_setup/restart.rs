@@ -12,6 +12,8 @@ use super::{planned_restart::Seen, Permission};
 
 const ARG: &str = "--permission-preflight-copy";
 const ANSWER_LEN: usize = 7;
+pub(super) const SCREEN_REQUEST_ARG: &str = "--permission-request-screen-copy";
+const SCREEN_ANSWER_LEN: usize = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Grants([bool; 3]);
@@ -76,6 +78,41 @@ fn entry(
             ExitCode::SUCCESS
         } else {
             ExitCode::FAILURE
+        },
+    )
+}
+
+/// The separate binary entry for an operator's screen-recording request.
+pub fn screen_request_entry(args: &[OsString]) -> Option<ExitCode> {
+    #[cfg(not(test))]
+    return screen_entry(
+        args,
+        cerebellum_macos::screen_capture_is_permitted,
+        cerebellum_macos::request_screen_capture_access,
+        io::stdout().lock(),
+    );
+    #[cfg(test)]
+    screen_entry(args, || false, || false, io::sink())
+}
+
+fn screen_entry(
+    args: &[OsString],
+    preflight: impl FnOnce() -> bool,
+    ask: impl FnOnce() -> bool,
+    mut output: impl Write,
+) -> Option<ExitCode> {
+    if !args.iter().any(|arg| arg == SCREEN_REQUEST_ARG) {
+        return None;
+    }
+    if args.len() != 1 {
+        return Some(ExitCode::from(2));
+    }
+    let granted = preflight() || ask();
+    let bytes = [b'S', b'R', b'1', b'0' + u8::from(granted), b'\n'];
+    Some(
+        match output.write_all(&bytes).and_then(|()| output.flush()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(_) => ExitCode::FAILURE,
         },
     )
 }
@@ -148,6 +185,8 @@ pub(crate) fn look_at_start(planes: &crate::Planes) {
 
 mod worker;
 pub(crate) use worker::fresh_grants;
+#[cfg(not(test))]
+pub(crate) use worker::request_screen_copy;
 
 #[cfg(test)]
 mod tests;

@@ -25,13 +25,30 @@ fn need(row: Row) -> Option<Need> {
     }
 }
 
-fn state(status: SetupPermissionStatus) -> State {
+pub(in crate::management_dispatch) fn state(status: SetupPermissionStatus) -> State {
     match status {
         SetupPermissionStatus::Granted => State::Granted,
         SetupPermissionStatus::Denied => State::Denied,
         SetupPermissionStatus::NotRequested => State::NotRequested,
         SetupPermissionStatus::Unavailable => State::Unavailable,
         SetupPermissionStatus::Unknown => State::Unknown,
+    }
+}
+
+pub(in crate::management_dispatch) fn computer_reading(
+    row: Row,
+    running: State,
+    copy_granted: bool,
+) -> Reading {
+    let (state, relaunch_required) = match running {
+        State::Granted => (State::Granted, Some(false)),
+        _ if copy_granted => (State::Granted, Some(true)),
+        state => (state, None),
+    };
+    Reading {
+        row,
+        state,
+        relaunch_required,
     }
 }
 
@@ -112,18 +129,17 @@ where
     };
     let mut result = Vec::with_capacity(rows.len());
     for row in rows {
-        let (state, relaunch_required) = match need(row) {
-            Some(key) => match readings.remove(&key).ok_or(())? {
-                SetupPermissionStatus::Granted => (State::Granted, Some(false)),
-                _ if copy.is_some_and(|grants| grants.allows(key)) => (State::Granted, Some(true)),
-                running => (state(running), None),
+        result.push(match need(row) {
+            Some(key) => computer_reading(
+                row,
+                state(readings.remove(&key).ok_or(())?),
+                copy.is_some_and(|grants| grants.allows(key)),
+            ),
+            None => Reading {
+                row,
+                state: State::Unknown,
+                relaunch_required: None,
             },
-            None => (State::Unknown, None),
-        };
-        result.push(Reading {
-            row,
-            state,
-            relaunch_required,
         });
     }
     Ok(result)

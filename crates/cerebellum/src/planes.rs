@@ -21,6 +21,8 @@ pub struct Planes {
     pub(super) catalog: Option<Arc<ability_catalog::Consumer>>,
     pub(super) deleted_fonsos: Arc<deleted_fonso::Ended>,
     pub(super) permission_setup: Arc<permission_setup::Signals>,
+    #[cfg(any(target_os = "macos", test))]
+    pub(super) permission_requests: Option<Arc<management_dispatch::permission_request::Tasks>>,
     pub(super) mail_address: Option<Arc<mail_address::MailWorker>>,
     #[cfg(all(permission_notice_reviewed, any(target_os = "macos", test)))]
     pub(super) permission_notices: Arc<permission_notice::PermissionNotices>,
@@ -772,6 +774,10 @@ impl Planes {
             consent_test: None,
             #[cfg(all(permission_notice_reviewed, any(target_os = "macos", test)))]
             permission_notices: Arc::default(),
+            // Fixtures can compile against the production library. Do not let
+            // a request on their isolated planes reach a native question.
+            #[cfg(any(target_os = "macos", test))]
+            permission_requests: journal.is_durable().then(Arc::default),
         };
         // Queries count the labels activated moves made effective, which the
         // move checkpoint holds: read them before the first query. If the
@@ -838,6 +844,8 @@ impl Clone for Planes {
             catalog: self.catalog.clone(),
             deleted_fonsos: Arc::clone(&self.deleted_fonsos),
             permission_setup: Arc::clone(&self.permission_setup),
+            #[cfg(any(target_os = "macos", test))]
+            permission_requests: self.permission_requests.clone(),
             mail_address: self.mail_address.clone(),
             #[cfg(all(permission_notice_reviewed, any(target_os = "macos", test)))]
             permission_notices: Arc::clone(&self.permission_notices),

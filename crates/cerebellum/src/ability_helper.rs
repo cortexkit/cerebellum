@@ -219,31 +219,29 @@ impl Manager {
         }
         if session.process.is_none() {
             let path = self.executable_path().map_err(|_| Failure::Unverified)?;
-            let process = until(self.launcher.start(self.kind, &path), deadline, gate, true)
-                .await?
-                .map_err(|_| Failure::Unverified)?;
-            session.process = Some(process);
-            let hello = receive(session, deadline, gate, true).await?;
-            match hello {
-                Reply::Hello { build_commit }
-                    if self.commit != "unknown" && build_commit == self.commit => {}
-                Reply::Hello { .. } => return Err(Failure::RevisionMismatch),
-                _ => return Err(Failure::Failed),
-            }
+            launch_verified(
+                session,
+                self.kind,
+                &self.commit,
+                self.launcher.as_ref(),
+                &path,
+                deadline,
+                &|| gate.stopped(),
+            )
+            .await?;
         }
-        send(session, &request, deadline, gate).await?;
+        let stopped = || gate.stopped();
+        send(session, &request, deadline, &stopped).await?;
         let setup = matches!(request, Request::Setup { .. });
-        let reply = receive(session, deadline, gate, setup).await?;
+        let reply = receive(session, deadline, &stopped, setup).await?;
         if matches!(reply, Reply::Prompting) {
             if !setup || self.kind != UnitKind::Pim {
                 return Err(Failure::Failed);
             }
             // Recheck after prompting, immediately before the sole frame that
             // authorizes the helper to enter a system permission request API.
-            send(session, &Request::Proceed, deadline, gate).await?;
-            let park_deadline =
-                Instant::now() + Duration::from_millis(crate::budgets::CONSENT_PARK_LIMIT_MS);
-            return match receive(session, park_deadline, gate, true).await {
+            send(session, &Request::Proceed, deadline, &stopped).await?;
+            return match receive(session, prompt_deadline(), &stopped, true).await {
                 Err(Failure::TimedOut) => Ok(Completion::Unanswered),
                 Ok(
                     reply @ (Reply::Setup { .. }
@@ -300,6 +298,30 @@ impl Manager {
     }
 }
 
+async fn launch_verified(
+    session: &mut Session,
+    kind: UnitKind,
+    commit: &str,
+    launcher: &dyn Launcher,
+    path: &Path,
+    deadline: Instant,
+    stopped: &(dyn Fn() -> bool + Sync),
+) -> Result<(), Failure> {
+    let process = until(launcher.start(kind, path), deadline, stopped, true)
+        .await?
+        .map_err(|_| Failure::Unverified)?;
+    session.process = Some(process);
+    match receive(session, deadline, stopped, true).await? {
+        Reply::Hello { build_commit } if commit != "unknown" && build_commit == commit => Ok(()),
+        Reply::Hello { .. } => Err(Failure::RevisionMismatch),
+        _ => Err(Failure::Failed),
+    }
+}
+
+fn prompt_deadline() -> Instant {
+    Instant::now() + Duration::from_millis(crate::budgets::CONSENT_PARK_LIMIT_MS)
+}
+
 async fn terminate(session: &mut Session, kill: bool) {
     session.last_reply = None;
     if let Some(mut process) = session.process.take() {
@@ -322,12 +344,12 @@ async fn terminate(session: &mut Session, kill: bool) {
 async fn until<T>(
     future: impl Future<Output = T>,
     deadline: Instant,
-    gate: &dyn AbilityCall,
+    stopped: &(dyn Fn() -> bool + Sync),
     stop: bool,
 ) -> Result<T, Failure> {
     tokio::pin!(future);
     loop {
-        if stop && gate.stopped() {
+        if stop && stopped() {
             return Err(Failure::Stopped);
         }
         tokio::select! {
@@ -343,9 +365,9 @@ async fn send(
     session: &mut Session,
     request: &Request,
     deadline: Instant,
-    gate: &dyn AbilityCall,
+    stopped: &(dyn Fn() -> bool + Sync),
 ) -> Result<(), Failure> {
-    if gate.stopped() {
+    if stopped() {
         return Err(Failure::Stopped);
     }
     until(
@@ -355,7 +377,7 @@ async fn send(
             REQUEST_MAX,
         ),
         deadline,
-        gate,
+        stopped,
         true,
     )
     .await?
@@ -365,7 +387,7 @@ async fn send(
 async fn receive(
     session: &mut Session,
     deadline: Instant,
-    gate: &dyn AbilityCall,
+    stopped: &(dyn Fn() -> bool + Sync),
     stop: bool,
 ) -> Result<Reply, Failure> {
     until(
@@ -374,12 +396,15 @@ async fn receive(
             REPLY_MAX,
         ),
         deadline,
-        gate,
+        stopped,
         stop,
     )
     .await?
     .map_err(|_| Failure::Failed)
 }
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) mod permission_prompt;
 
 /// Check the announced size before allocating or reading a body.
 pub async fn read_frame<T: serde::de::DeserializeOwned>(
