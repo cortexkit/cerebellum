@@ -357,7 +357,12 @@ async fn ambiguous_running_names_return_complete_candidates_on_the_wire() {
         ]),
         "{reply}"
     );
-    assert!(reply.get("remedy").is_none(), "{reply}");
+    // The second one has no ID that would select it.
+    let remedy = reply["remedy"].as_str().unwrap();
+    assert!(
+        remedy.contains("ask the person to close the other app"),
+        "{reply}"
+    );
 }
 
 #[test]
