@@ -121,12 +121,13 @@ async fn browse_can_read_a_native_select_but_needs_edit_to_change_its_value() {
     let (store, clock) = store_at(T);
     let fixture = recovered(&store, &[]);
     configure_select(&fixture);
-    let old_id = super::agent_enforcement::seed_level(
+    let old_id = super::agent_enforcement::approve_level(
         &store,
         BrowserTarget::UserBrowser,
         GrantSubject::Origin(ORIGIN.into()),
         2,
-    );
+    )
+    .await;
     let (_, _, mut args) = prepare(&fixture).await;
     args["severity"]["tier"] = json!(2);
     let (denied, cards) = fixture.call(1, args.clone(), "deny").await;

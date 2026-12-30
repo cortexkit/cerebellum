@@ -237,7 +237,7 @@ async fn website_escalation_headline_uses_live_browse_grants() {
         } else {
             BrowserTarget::UserBrowser
         };
-        let id = super::agent_enforcement::seed_level(&store, target, subject, 2);
+        let id = super::agent_enforcement::approve_level(&store, target, subject, 2).await;
         match case {
             WallAhead | WallBehind => {
                 uptime.advance_ms(LEASE_MS - 1);

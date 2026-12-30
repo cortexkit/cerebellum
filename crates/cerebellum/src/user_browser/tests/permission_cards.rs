@@ -879,12 +879,13 @@ async fn user_site_upgrade_keeps_id_and_temporary_replacement_expires_on_the_ela
     // Shorten the upgraded site's lifetime in place; permanent authority must
     // not remain usable after the replacement's expiry. The wall clock
     // reaching the row's label does not end it; the elapsed clock does.
-    let replacement = crate::isolated_grants_tests::approve_site(
+    let replacement = crate::isolated_grants_tests::approve_website(
         fixture.planes.management.agent_grants(),
         &upgraded[0].holder,
         BrowserTarget::UserBrowser,
-        "https://example.com:8443",
+        crate::agent_grants::GrantSubject::Origin("https://example.com:8443".into()),
         4,
+        Some(&clock),
     )
     .await;
     assert_eq!(replacement.id, first.id);

@@ -345,7 +345,7 @@ permission_source_origins = {
     "agent_grants/app_use_approval.rs": ("computer_capability/operator_confirm.rs", "computer_capability/app_use_approval.rs"),
     "agent_grants/app_use_approval/operator_confirm.rs": ("computer_capability/operator_confirm.rs",),
     "agent_grants/app_use_approval/operator_confirm/tests.rs": ("computer_capability/operator_confirm_tests.rs",),
-    "agent_grants/browser_files.rs": ("browser_consent.rs",),
+    "agent_grants/browser_files.rs": ("browser_consent.rs", "user_browser/tests/website_reader.rs", "user_browser/tests/agent_enforcement.rs"),
     "ability_access/managed.rs": ("email_rules/computer.rs",),
     "authorization/address_policy.rs": ("network/address_policy.rs", "browser/document_network.rs"),
     "authorization/declined_sites.rs": ("browser/login_press.rs",),

@@ -54,12 +54,13 @@ async fn native_edit_needs_site_edit(tag: &str, action: &str) {
             state.dom_override = Some(dom);
             state.hit_backend = Some(backend);
         }
-        super::agent_enforcement::seed_level(
+        super::agent_enforcement::approve_level(
             &store,
             BrowserTarget::UserBrowser,
             GrantSubject::Origin(ORIGIN.into()),
             level,
-        );
+        )
+        .await;
         let tab = fixture.claim(1).await;
         let (read, _) = fixture.snapshot(1, &tab, "deny").await;
         assert_eq!(read["outcome"], "ok", "{read}");

@@ -797,7 +797,7 @@ async fn exact_grant_scope_and_liveness_are_checked_before_navigation() {
                 assert_eq!(approved.expires_at_ms, Some(START + 30 * MINUTE));
                 // Run the same last minute of a real 30-minute answer.
                 time.uptime.advance_ms(29 * MINUTE);
-                assert_eq!(rig.rows(), [approved.clone()]);
+                assert_eq!(rig.rows().as_slice(), std::slice::from_ref(&approved));
                 approved.id
             } else {
                 rig.seed(row)

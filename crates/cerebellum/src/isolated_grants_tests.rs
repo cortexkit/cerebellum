@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use crate::agent_grants::{AgentGrant, AgentGrants, BrowserTarget, GrantHolder, GrantSubject};
 use crate::authorization::{HazardClass, MUTATE_DURABLE};
+use crate::browser_standing_grants::ManualWallClock;
 use crate::cingulate_client::card::GrantCardRequest;
 use crate::cingulate_client::desk::{ConsentDesk, Ending, UserBrowserGrant};
 use crate::cingulate_client::double::{Reply, ScriptedCingulate};
@@ -39,7 +40,34 @@ pub(crate) async fn approve_site(
     origin: &str,
     tier: u8,
 ) -> AgentGrant {
+    approve_website(
+        store,
+        holder,
+        target,
+        GrantSubject::Origin(origin.into()),
+        tier,
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn approve_website(
+    store: &Arc<AgentGrants>,
+    holder: &GrantHolder,
+    target: BrowserTarget,
+    subject: GrantSubject,
+    tier: u8,
+    replacing: Option<&ManualWallClock>,
+) -> AgentGrant {
     use crate::permission_scope::{minting_holder, resolve_worker, WORKER_HOLDER};
+    let (origin, choice) = match &subject {
+        GrantSubject::Origin(site) => (site.as_str(), BrowserGrantChoice::SiteThirtyMinutes),
+        GrantSubject::AllSites if target == BrowserTarget::UserBrowser => (
+            "https://setup.example.org",
+            BrowserGrantChoice::AllSitesThirtyMinutes,
+        ),
+        _ => panic!("a site or public-site approval is required"),
+    };
     let agent = holder.agent_id();
     let stamp = match holder {
         GrantHolder::Head { .. } => crate::computer_grants::tests::stamp(agent),
@@ -69,12 +97,13 @@ pub(crate) async fn approve_site(
             .unwrap();
             match target {
                 BrowserTarget::AgentProfile => {
+                    assert!(replacing.is_none());
                     let mut websites = Websites::isolated();
                     websites.use_agent_grants(store.clone());
                     answer_profile(&websites, &facts, &live, origin, vec![], Some(tier)).await
                 }
                 BrowserTarget::UserBrowser => {
-                    answer_chrome(store, &facts, &live, origin, tier).await
+                    answer_chrome(store, &facts, &live, origin, tier, choice, replacing).await
                 }
             }
         })
@@ -86,7 +115,7 @@ pub(crate) async fn approve_site(
         .find(|row| row.card_ref.as_ref() == Some(&id))
         .unwrap();
     assert_eq!(&row.holder, holder);
-    assert_eq!(row.subject, GrantSubject::Origin(origin.into()));
+    assert_eq!(row.subject, subject);
     assert_eq!(row.browser_target, Some(target));
     assert_eq!(row.max_level, tier);
     assert!(row.expires_at_ms.is_some());
@@ -99,6 +128,8 @@ async fn answer_chrome(
     live: &LiveCall,
     origin: &str,
     tier: u8,
+    choice: BrowserGrantChoice,
+    replacing: Option<&ManualWallClock>,
 ) -> String {
     use crate::permission_cards::website_subject::{encode, WebsiteGrantTerms};
     use crate::website_access::WebsiteAccessOffer;
@@ -108,7 +139,11 @@ async fn answer_chrome(
         4 => WebsiteAccessOffer::Full,
         _ => panic!("no card offers this tier"),
     };
-    let choice = BrowserGrantChoice::SiteThirtyMinutes;
+    let choices = if choice.all_sites() {
+        vec![BrowserGrantChoice::SiteThirtyMinutes, choice]
+    } else {
+        vec![choice]
+    };
     let intent = UserBrowserGrant {
         holder: crate::permission_scope::minting_holder(facts).unwrap(),
         origin: origin.into(),
@@ -116,7 +151,10 @@ async fn answer_chrome(
         hazards: offer.hazards().iter().copied().collect(),
         first_insert_choices: Vec::new(),
     };
-    let ids = vec![choice.option_id().to_string()];
+    let ids = choices
+        .iter()
+        .map(|item| item.option_id().to_string())
+        .collect::<Vec<_>>();
     let subject = encode(
         &crate::cingulate_client::subject::user_browser_site(origin),
         ids.clone(),
@@ -131,7 +169,7 @@ async fn answer_chrome(
         origin,
         tier,
         &intent.hazards,
-        &[choice],
+        &choices,
     );
     let card = GrantCardRequest::user_browser_site(
         &body,
@@ -150,13 +188,13 @@ async fn answer_chrome(
         "consent.request",
         Reply::Result(json!({"elicitation_id":id})),
     );
-    let desk = ConsentDesk::new(Arc::new(service));
+    let desk = ConsentDesk::new(Arc::new(service)).with_store_clock(store);
     let mut session = desk.session(live).await.unwrap();
     let observed = desk
         .begin_website_raise(live.session(), &subject, &ids, &intent, store)
         .unwrap();
     let raised = session
-        .raise_grant(card, &subject, store, true)
+        .raise_with_grant_ids(card, &subject, &ids, store)
         .await
         .unwrap();
     assert_eq!(raised, id);
@@ -164,17 +202,24 @@ async fn answer_chrome(
         .register(&desk.raised(&id).unwrap(), store)
         .unwrap();
     let current = desk.raised(&id).unwrap();
+    if let Some(clock) = replacing {
+        // The store must be able to order a replacement strictly after the
+        // request that observed its predecessor. Two equal stamps prove nothing.
+        let before = store.now_ms();
+        clock.advance_ms(1);
+        assert_eq!(store.now_ms(), before + 1);
+    }
     let lock = desk.settlement_lock(live.session());
     let _hold = lock.lock().await;
     assert!(desk
-        .settle_website(&current, &accepted(store, &id), store, false)
+        .settle_website(&current, &accepted(store, &id, choice), store, false)
         .unwrap());
     id
 }
 
-fn accepted(store: &AgentGrants, id: &str) -> Record {
+fn accepted(store: &AgentGrants, id: &str, choice: BrowserGrantChoice) -> Record {
     Record::parse(json!({"elicitation_id":id,"state":"answered",
-        "answered_choice_id":"allow_30m","answered_at_ms":store.now_ms(),
+        "answered_choice_id":choice.option_id(),"answered_at_ms":store.now_ms(),
         "answered_uptime_ms":store.accepted_uptime_ms()}))
     .unwrap()
     .received_at(store.arrival_uptime_ns())
@@ -227,7 +272,7 @@ async fn answer_profile(
         .register_agent_website(&question.pending, desk.raised(&id).unwrap(), observed)
         .unwrap();
     // Accepted on this computer now, by the clock the grant store reads.
-    let record = accepted(store, &id);
+    let record = accepted(store, &id, BrowserGrantChoice::SiteThirtyMinutes);
     assert_eq!(
         websites
             .settle_browser_grant_sync(

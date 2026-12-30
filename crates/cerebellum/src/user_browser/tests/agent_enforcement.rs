@@ -5,8 +5,22 @@ use crate::authorization::OBSERVE;
 fn store() -> Arc<AgentGrants> {
     Arc::new(AgentGrants::in_memory(Some("test-machine".into())).with_test_website_clock())
 }
-fn seed(store: &Arc<AgentGrants>, target: BrowserTarget, subject: GrantSubject) -> String {
-    seed_level(store, target, subject, 3)
+async fn approve(store: &Arc<AgentGrants>, target: BrowserTarget, subject: GrantSubject) -> String {
+    approve_level(store, target, subject, 3).await
+}
+
+pub(super) async fn approve_level(
+    store: &Arc<AgentGrants>,
+    target: BrowserTarget,
+    subject: GrantSubject,
+    level: u8,
+) -> String {
+    let holder = GrantHolder::Head {
+        agent_id: "test-project".into(),
+    };
+    crate::isolated_grants_tests::approve_website(store, &holder, target, subject, level, None)
+        .await
+        .id
 }
 
 pub(super) fn seed_level(
@@ -39,9 +53,9 @@ pub(super) fn seed_level(
         .unwrap()
 }
 
-fn all_sites_fixture(strict: bool) -> (Fixture, Arc<AgentGrants>) {
+async fn all_sites_fixture(strict: bool) -> (Fixture, Arc<AgentGrants>) {
     let store = store();
-    seed(&store, BrowserTarget::UserBrowser, GrantSubject::AllSites);
+    approve(&store, BrowserTarget::UserBrowser, GrantSubject::AllSites).await;
     let fixture = Fixture::with_agent_grants(None, Some(store.clone()));
     fixture
         .planes
@@ -54,7 +68,7 @@ fn all_sites_fixture(strict: bool) -> (Fixture, Arc<AgentGrants>) {
 
 #[tokio::test]
 async fn revision_thirteen_refuses_document_peer_reads() {
-    let (fixture, _) = all_sites_fixture(true);
+    let (fixture, _) = all_sites_fixture(true).await;
     let tab = fixture.claim(1).await;
     {
         let mut state = fixture.state.lock().unwrap();
@@ -84,7 +98,7 @@ async fn revision_thirteen_refuses_document_peer_reads() {
 
 #[tokio::test]
 async fn strict_all_sites_checks_the_held_documents_connected_address() {
-    let (fixture, _) = all_sites_fixture(true);
+    let (fixture, _) = all_sites_fixture(true).await;
     let tab = fixture.claim(1).await;
     for (peer, public) in [
         (None, false),
@@ -131,7 +145,7 @@ async fn strict_all_sites_checks_the_held_documents_connected_address() {
 
 #[tokio::test]
 async fn strict_all_sites_omits_nonpublic_frames_and_blacks_them_out() {
-    let (fixture, _) = all_sites_fixture(true);
+    let (fixture, _) = all_sites_fixture(true).await;
     let tab = fixture.claim(1).await;
     fixture.state.lock().unwrap().child_url_override = Some("https://example.org/secret".into());
     for (peer, readable) in [
@@ -201,9 +215,9 @@ async fn all_sites_picture(fixture: &Fixture, tab: &str) -> Value {
 /// out what the text leaves out, even if the part's own site is approved.
 #[tokio::test]
 async fn strict_all_sites_blacks_out_an_approved_part_with_an_unknown_address() {
-    let (fixture, store) = all_sites_fixture(true);
+    let (fixture, store) = all_sites_fixture(true).await;
     let site = GrantSubject::Origin("https://example.org".into());
-    seed(&store, BrowserTarget::UserBrowser, site);
+    approve(&store, BrowserTarget::UserBrowser, site).await;
     let tab = fixture.claim(1).await;
     {
         let mut state = fixture.state.lock().unwrap();
@@ -226,7 +240,7 @@ async fn strict_all_sites_blacks_out_an_approved_part_with_an_unknown_address() 
 #[tokio::test]
 async fn strict_all_sites_rechecks_the_redirect_and_new_tab_landing_peer() {
     for action in ["navigate", "open_tab"] {
-        let (fixture, _) = all_sites_fixture(true);
+        let (fixture, _) = all_sites_fixture(true).await;
         let tab = fixture.claim(1).await;
         for (peer, allowed) in [
             (Some("127.0.0.1"), false),
@@ -269,7 +283,7 @@ async fn strict_all_sites_rechecks_the_redirect_and_new_tab_landing_peer() {
 #[tokio::test]
 async fn all_sites_default_refuses_rebinding_and_loopback_dns_names() {
     let store = store();
-    seed(&store, BrowserTarget::UserBrowser, GrantSubject::AllSites);
+    approve(&store, BrowserTarget::UserBrowser, GrantSubject::AllSites).await;
     let fixture = Fixture::with_agent_grants(None, Some(store));
     let tab = fixture.claim(1).await;
     for (url, peer, allowed) in [
@@ -351,11 +365,12 @@ async fn thirty_minute_site_answer_stays_exact_while_always_covers_subdomains() 
 async fn user_browser_dispatch_uses_only_its_target_and_never_the_profile_row() {
     for target in [BrowserTarget::AgentProfile, BrowserTarget::UserBrowser] {
         let store = store();
-        seed(
+        approve(
             &store,
             target,
             GrantSubject::Origin("https://example.com".into()),
-        );
+        )
+        .await;
         let fixture = Fixture::with_agent_grants(None, Some(store));
         let tab = fixture.claim(1).await;
         let (reply, cards) = fixture.call(1, json!({"browser":"user","action":"navigate","tab":tab,"url":"https://example.com/new","intent":"load page","severity":{"tier":3,"credential":false,"financial":false}}), "deny").await;
@@ -372,12 +387,13 @@ async fn user_browser_dispatch_uses_only_its_target_and_never_the_profile_row() 
 #[tokio::test]
 async fn user_browser_retains_the_authorizing_row_and_rechecks_it_before_plan_dispatch() {
     let store = store();
-    let selected = seed(
+    let selected = approve(
         &store,
         BrowserTarget::UserBrowser,
         GrantSubject::Origin("https://example.com".into()),
-    );
-    seed(&store, BrowserTarget::UserBrowser, GrantSubject::AllSites);
+    )
+    .await;
+    approve(&store, BrowserTarget::UserBrowser, GrantSubject::AllSites).await;
     let fixture = Fixture::with_agent_grants(None, Some(store.clone()));
     let facts = fixture.planes.routes.get(1, 1).unwrap();
     let services = fixture.planes.chrome_services();

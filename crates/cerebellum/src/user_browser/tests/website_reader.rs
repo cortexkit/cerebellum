@@ -1463,13 +1463,17 @@ async fn held_input_does_not_post_if_the_old_grant_is_lost_before_the_answer() {
             match change {
                 "external replacement" => {
                     // This is a new timed issuance for the very same row ID.
-                    let id = super::agent_enforcement::seed_level(
+                    let replacement = crate::isolated_grants_tests::approve_website(
                         &store,
+                        &old.holder,
                         BrowserTarget::UserBrowser,
                         GrantSubject::Origin(ORIGIN.into()),
                         3,
-                    );
-                    assert_eq!(id, old.id);
+                        Some(&clock),
+                    )
+                    .await;
+                    assert_eq!(replacement.id, old.id);
+                    assert_ne!(replacement.card_ref, old.card_ref);
                 }
                 "revocation" => assert!(store.revoke(&old.id, store.now_ms()).unwrap()),
                 // The old lease's 30 elapsed minutes end while the card waits.
@@ -1574,12 +1578,13 @@ async fn restarting_while_an_upgrade_is_held_does_not_apply_its_delayed_approval
     assert_eq!(cards.len(), 1, "a fresh read must ask again");
 
     // Give the new input call only Browse so it can classify before asking for Edit.
-    super::agent_enforcement::seed_level(
+    super::agent_enforcement::approve_level(
         &store,
         BrowserTarget::UserBrowser,
         GrantSubject::Origin(ORIGIN.into()),
         authorization::COMPOSE,
-    );
+    )
+    .await;
     let (snapshot, cards) = restarted.snapshot(1, &tab, "deny").await;
     assert_eq!(snapshot["outcome"], "ok", "{snapshot}");
     assert!(cards.is_empty());
@@ -2358,13 +2363,9 @@ async fn navigation_policy_drops_expired_public_authority_but_keeps_an_always_si
 
 #[tokio::test]
 async fn restart_cannot_prove_a_legacy_card_was_first_after_a_revocation_with_no_receipt() {
-    let (store, clock) = store_at(T + 2);
-    let old_id = super::agent_enforcement::seed_level(
-        &store,
-        BrowserTarget::UserBrowser,
-        GrantSubject::Domain("example.com".into()),
-        3,
-    );
+    let (store, clock, _, old_id) =
+        crate::agent_grants::browser_files::PreviousDomain::BeforeRevocation.open();
+    assert_eq!(store.now_ms(), T + 2);
     assert!(store.revoke(&old_id, store.now_ms()).unwrap());
     let mut pending = saved_card(
         "el_legacy_always",
@@ -2406,13 +2407,9 @@ async fn restart_cannot_prove_a_legacy_card_was_first_after_a_revocation_with_no
 #[tokio::test]
 async fn restart_uses_only_the_choices_proven_to_be_first_when_the_offer_was_registered() {
     for selected in [ALWAYS, PUBLIC_ALWAYS] {
-        let (store, clock, uptime) = timed_store_at(T - 1);
-        let prior = super::agent_enforcement::seed_level(
-            &store,
-            BrowserTarget::UserBrowser,
-            GrantSubject::Domain("example.com".into()),
-            3,
-        );
+        let (store, clock, uptime, prior) =
+            crate::agent_grants::browser_files::PreviousDomain::BeforeRegistration.open();
+        assert_eq!(store.now_ms(), T - 1);
         let mut offer = saved_card(
             "el_writer",
             ORIGIN,
@@ -2536,12 +2533,13 @@ async fn newer_receipt_blocks_earlier_always_after_revoke_prune_and_restart() {
                 // only as ordering evidence and grants nothing.
                 clock.advance_ms(31 * MINUTE);
                 uptime.advance_ms(31 * MINUTE);
-                super::agent_enforcement::seed_level(
+                super::agent_enforcement::approve_level(
                     &store,
                     BrowserTarget::UserBrowser,
                     GrantSubject::Origin("https://example.org".into()),
                     2,
-                );
+                )
+                .await;
                 assert!(rows(&store).iter().all(|row| row.id != newest.id));
             }
             _ => unreachable!(),
