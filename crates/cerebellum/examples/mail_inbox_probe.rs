@@ -55,6 +55,8 @@ mod ids;
 mod limit;
 #[cfg(any(target_os = "macos", test))]
 #[path = "mail_inbox_probe/limit_case.rs"]
+// Without the address key only the room that is left is asked for.
+#[cfg_attr(not(mail_address_reviewed), allow(dead_code))]
 mod limit_case;
 #[cfg(any(target_os = "macos", test))]
 #[path = "mail_inbox_probe/order.rs"]
@@ -68,7 +70,7 @@ mod reply;
 #[cfg(all(target_os = "macos", mail_address_reviewed))]
 #[path = "mail_inbox_probe/restart.rs"]
 mod restart;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(all(target_os = "macos", mail_address_reviewed), test))]
 #[path = "mail_inbox_probe/restart_case.rs"]
 mod restart_case;
 #[cfg(target_os = "macos")]
