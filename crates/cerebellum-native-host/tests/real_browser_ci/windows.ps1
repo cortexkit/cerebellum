@@ -46,6 +46,25 @@ if ($StartupDiagnostics) {
     return
 }
 
+function Get-OptimizedUnitTests {
+    # Cargo filters test names after compiling the entire unit-test crate.
+    # Keep that executable separate from the server we sign below.
+    $messages = @(cargo test --locked --profile test-optimized -p cerebellum --lib --no-run --message-format=json-render-diagnostics)
+    if ($LASTEXITCODE -ne 0) { throw 'Could not compile the optimized browser unit tests.' }
+    $artifacts = @($messages | ForEach-Object { ConvertFrom-Json $_ } | Where-Object {
+        $_.reason -eq 'compiler-artifact' -and $_.target.name -ceq 'cerebellum' -and $_.executable
+    })
+    if ($artifacts.Count -ne 1) { throw 'Expected one module unit test executable.' }
+    $artifact = $artifacts[0]
+    $path = [System.IO.FileInfo]::new($artifact.executable)
+    if (!$artifact.profile.test -or $artifact.profile.opt_level -cne '3' -or
+        $artifact.profile.debug_assertions -ne $false -or $artifact.target.kind -cnotcontains 'lib' -or
+        !$path.Exists -or $path.Directory.Name -cne 'deps' -or $path.Directory.Parent.Name -cne 'test-optimized') {
+        throw 'Not the optimized library test executable.'
+    }
+    return $path.FullName
+}
+
 if ($FramePrivacy) {
     Set-FixtureChrome
     $frameScratch = Join-Path $env:RUNNER_TEMP "ck-frame-privacy-$([Guid]::NewGuid())"
@@ -60,7 +79,8 @@ if ($FramePrivacy) {
             'user_browser::tests::image_frames::chromes_webp_at_quality_100_is_lossless_and_leaves_as_it_is'
         )
         # Build once. A renamed or ignored test must not turn a filter into a green no-op.
-        cargo test --locked --release -p cerebellum --lib -- --exact --color never --test-threads=1 @cases |
+        $unitTests = Get-OptimizedUnitTests
+        & $unitTests --exact --color never --test-threads=1 @cases |
             Tee-Object -Variable results
         if ($LASTEXITCODE -ne 0) { throw "Windows Chrome mask verification failed (exit $LASTEXITCODE)." }
         foreach ($case in $cases) {
@@ -167,8 +187,24 @@ try {
     & $env:CK_IMAGE_TEST_TRAILER test-key-list (Join-Path $scratch 'data')
     if ($LASTEXITCODE -ne 0) { throw "Could not store the test key list (exit $LASTEXITCODE)." }
 
-    cargo test --locked --release -p cerebellum --lib user_browser_bridge::windows::tests::
+    $unitTests = Get-OptimizedUnitTests
+    $pipeSuite = 'user_browser_bridge::windows::tests::'
+    & $unitTests $pipeSuite --color never | Tee-Object -Variable pipeResults
     if ($LASTEXITCODE -ne 0) { throw "Windows bridge pipe tests failed (exit $LASTEXITCODE)." }
+    foreach ($case in @(
+        'largest_windows_host_hello_fits_with_fourfold_headroom'
+        'unbound_gate_never_builds_endpoint'
+        'occupied_pipe_name_fails_closed'
+        'replacement_is_open_before_the_connected_instance_is_handed_off'
+        'ten_concurrent_busy_clients_all_reach_the_listener'
+        'ninth_connected_client_waits_for_one_of_eight_session_slots'
+        'client_created_after_timestamp_is_refused'
+        'unsigned_client_is_refused_before_sending_hello'
+        'named_pipe_uses_common_frame_admission_and_session_shutdown'
+        'oversized_hello_is_refused_from_the_prefix_without_waiting_for_a_body'
+    )) {
+        if ($pipeResults -cnotcontains "test $pipeSuite$case ... ok") { throw "Missing successful pipe check: $case" }
+    }
 
     $daemonOutput = Join-Path $scratch 'daemon.out'
     $daemonError = Join-Path $scratch 'daemon.err'
