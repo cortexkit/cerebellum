@@ -6,6 +6,7 @@ use std::{
 };
 
 use cerebellum_ability::{
+    app_command::AppCommand,
     label::{
         clean_app_description, clean_label, clean_mail_label, cut_label, is_address_label,
         mail_account_parts, mailbox_option_label, ANOTHER_MAIL_ACCOUNT, MAX_LABEL_BYTES,
@@ -84,6 +85,14 @@ pub struct SectionText {
 }
 
 impl SectionKind {
+    /// The section that lists this command. One section names one app.
+    pub fn for_command(command: AppCommand) -> Self {
+        match command {
+            AppCommand::MailCreateDraft | AppCommand::MailSend => Self::AppCommands,
+            AppCommand::PhotoshopDocuments | AppCommand::PhotoshopExport => Self::PhotoshopCommands,
+        }
+    }
+
     pub fn text(&self) -> SectionText {
         let (label, item_noun, item_kind) = match self {
             Self::Apps => (Phrase::AppsItMayUse, Phrase::NounApp, "app"),
