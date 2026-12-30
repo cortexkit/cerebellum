@@ -375,6 +375,16 @@ mod outstanding {
                 row["ability"] != cerebellum_ability::package::MAIL_ADDRESS
                     && row["ability"] != cerebellum_ability::package::PHOTOSHOP_EXPORT
             });
+            // A build that may change calendars, contacts and reminders lists more.
+            for row in abilities {
+                let operations = row["operations"].as_array_mut().unwrap();
+                operations.retain(|name| {
+                    let name = name.as_str().unwrap();
+                    ![".create", ".edit", ".delete", ".complete", ".reopen"]
+                        .iter()
+                        .any(|change| name.ends_with(change))
+                });
+            }
             list
         });
         for (name, reply) in [("list", &during), ("get", &get)] {
