@@ -657,6 +657,7 @@ impl AppStateSource for MacAppStateSource {
             app,
             super::source::OpenAppRequest::RunningUrl(process, url),
             bounds,
+            std::time::Instant::now() + bounds.ready_timeout,
             &mut |open| {
                 open();
                 true
@@ -716,6 +717,7 @@ impl AppStateSource for MacAppStateSource {
             app,
             super::source::OpenAppRequest::Launch,
             bounds,
+            std::time::Instant::now() + bounds.ready_timeout,
             &mut |open| {
                 open();
                 true
@@ -741,6 +743,7 @@ impl AppStateSource for MacAppStateSource {
             app,
             super::source::OpenAppRequest::Url(url),
             bounds,
+            std::time::Instant::now() + bounds.ready_timeout,
             &mut |open| {
                 open();
                 true
@@ -753,18 +756,23 @@ impl AppStateSource for MacAppStateSource {
         app: &super::source::InstalledApp,
         request: super::source::OpenAppRequest<'_>,
         bounds: super::source::OpenAppBounds,
+        deadline: std::time::Instant,
         run: &mut super::source::OpenAppEffect<'_>,
     ) -> Result<super::source::OpenedApp, super::source::OpenAppError> {
         use super::source::{OpenAppError, OpenAppRequest};
         let (page_url, expected) = match request {
             OpenAppRequest::Launch => (None, None),
             OpenAppRequest::Url(url) => (Some(url), None),
-            OpenAppRequest::RunningUrl(process, url) => {
+            OpenAppRequest::Running(process) | OpenAppRequest::RunningUrl(process, _) => {
                 let start = process
                     .process_generation_evidence
                     .parse()
-                    .map_err(|_| OpenAppError::Failed)?;
-                (Some(url), Some((process.pid, start)))
+                    .map_err(|_| OpenAppError::RunningChanged)?;
+                let url = match request {
+                    OpenAppRequest::RunningUrl(_, url) => Some(url),
+                    _ => None,
+                };
+                (url, Some((process.pid, start)))
             }
         };
         let opened = cerebellum_macos::open_application_with_admission(
@@ -776,14 +784,20 @@ impl AppStateSource for MacAppStateSource {
             bounds.window_timeout,
             bounds.ready_timeout,
             expected,
+            Some(&mut |instance, ready_deadline, run| {
+                reopen_macos_app(app, instance, deadline.min(ready_deadline), run)
+            }),
             run,
         )
         .map_err(|error| match error.as_str() {
             "process_timeout" => OpenAppError::TimedOut,
-            "running_application_changed"
-            | "process_generation_changed"
+            "reopen_failed" => OpenAppError::ReopenFailed,
+            "running_application_changed" => OpenAppError::RunningChanged,
+            "process_generation_changed"
             | "process_outside_selected_bundle"
             | "multiple_running_instances"
+            | "process_identity_unavailable"
+            | "process_executable_unavailable"
                 if expected.is_some() =>
             {
                 OpenAppError::RunningChanged
@@ -799,6 +813,62 @@ impl AppStateSource for MacAppStateSource {
             first_window_ms: opened.first_window_ms,
         })
     }
+}
+
+#[cfg(target_os = "macos")]
+fn reopen_macos_app(
+    app: &super::source::InstalledApp,
+    instance: &cerebellum_macos::RunningApplicationInstance,
+    deadline: std::time::Instant,
+    run: &mut super::source::OpenAppEffect<'_>,
+) -> Result<cerebellum_macos::ApplicationOpenResult, String> {
+    use super::source::{reopen_running_app, OpenAppError, OpenedApp};
+    use std::{cell::RefCell, sync::mpsc::Receiver};
+
+    let completion = RefCell::new(None);
+    let opened = reopen_running_app(
+        deadline,
+        || {
+            if matches!(completion.borrow().as_ref().map(Receiver::try_recv), Some(Ok(Ok(pid))) if pid != instance.pid) {
+                return Err(OpenAppError::RunningChanged);
+            }
+            let opened = cerebellum_macos::inspect_running_application(
+                &app.path,
+                &app.bundle_identity,
+                instance.pid,
+                instance.start_time_micros,
+            )
+            .map_err(|_| OpenAppError::RunningChanged)?;
+            Ok(OpenedApp {
+                pid: opened.pid,
+                already_running: true,
+                has_window: opened.has_window,
+                frontmost: opened.frontmost,
+                process_started_ms: 0,
+                first_window_ms: None,
+            })
+        },
+        |activates| {
+            *completion.borrow_mut() = Some(
+                cerebellum_macos::request_application_reopen(&app.path, activates)
+                    .map_err(|_| OpenAppError::ReopenFailed)?,
+            );
+            Ok(())
+        },
+        run,
+    )
+    .map_err(|error| match error {
+        OpenAppError::RunningChanged => "running_application_changed",
+        _ => "reopen_failed",
+    })?;
+    Ok(cerebellum_macos::ApplicationOpenResult {
+        pid: opened.pid,
+        already_running: true,
+        has_window: opened.has_window,
+        frontmost: opened.frontmost,
+        process_started_ms: 0,
+        first_window_ms: None,
+    })
 }
 
 #[cfg(test)]

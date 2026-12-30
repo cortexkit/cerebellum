@@ -1122,8 +1122,12 @@ pub trait AppStateSource: Send + Sync {
         app: &InstalledApp,
         request: OpenAppRequest<'_>,
         bounds: OpenAppBounds,
+        _deadline: Instant,
         run: &mut OpenAppEffect<'_>,
     ) -> Result<OpenedApp, OpenAppError> {
+        if let OpenAppRequest::Running(process) = request {
+            return self.opened_running_app(app, process);
+        }
         let mut result = Err(OpenAppError::Failed);
         run(&mut || {
             result = match request {
@@ -1132,6 +1136,7 @@ pub trait AppStateSource: Send + Sync {
                 OpenAppRequest::RunningUrl(process, url) => {
                     self.open_running_app_url(app, process, url, bounds)
                 }
+                OpenAppRequest::Running(_) => unreachable!("handled without an effect"),
             }
         });
         result
@@ -1180,7 +1185,62 @@ pub struct DaemonCreated {
 pub enum OpenAppRequest<'a> {
     Launch,
     Url(&'a str),
+    Running(&'a ProcessGrant),
     RunningUrl(&'a ProcessGrant, &'a str),
+}
+
+/// Observe only the selected process generation. Ask for a window once, and
+/// only after admission, because an open request can affect a running app.
+pub fn reopen_running_app(
+    deadline: Instant,
+    mut observe: impl FnMut() -> Result<OpenedApp, OpenAppError>,
+    send: impl FnOnce(bool) -> Result<(), OpenAppError>,
+    run: &mut OpenAppEffect<'_>,
+) -> Result<OpenedApp, OpenAppError> {
+    let opened = observe()?;
+    if opened.has_window {
+        return Ok(opened);
+    }
+    let mut send = Some(send);
+    let mut refused_or_opened = Ok(None);
+    if !run(&mut || {
+        refused_or_opened = (|| {
+            // Admission may take time. Recheck the window and process after it
+            // so that no request is sent to a replacement or to a new window.
+            let current = observe()?;
+            if current.has_window {
+                return Ok(Some(current));
+            }
+            if Instant::now() >= deadline {
+                return Err(OpenAppError::ReopenFailed);
+            }
+            if let Some(send) = send.take() {
+                send(false)?;
+            }
+            Ok(None)
+        })();
+    }) {
+        return Err(OpenAppError::ReopenFailed);
+    }
+    if let Some(opened) = refused_or_opened? {
+        return Ok(opened);
+    }
+    let deadline = deadline.min(Instant::now() + Duration::from_secs(3));
+    loop {
+        let mut opened = observe()?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            // Still check the generation on the last read, but leave a window
+            // that arrived outside the wait budget to the next call.
+            opened.has_window = false;
+            opened.first_window_ms = None;
+            return Ok(opened);
+        }
+        if opened.has_window {
+            return Ok(opened);
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(100)));
+    }
 }
 
 /// A new Windows launch can refuse the image or ask to make its initial
@@ -1342,6 +1402,7 @@ pub struct OpenedApp {
 pub enum OpenAppError {
     TimedOut,
     Failed,
+    ReopenFailed,
     RunningChanged,
     ElevationRequired,
     IdentityMismatch,

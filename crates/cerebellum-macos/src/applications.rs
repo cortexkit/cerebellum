@@ -451,6 +451,7 @@ pub fn open_application_with_url(
         window_timeout,
         ready_timeout,
         None,
+        None,
         &mut |open| {
             open();
             true
@@ -479,6 +480,7 @@ pub fn open_running_application_with_url(
         window_timeout,
         ready_timeout,
         Some((pid, start_time_micros)),
+        None,
         &mut |open| {
             open();
             true
@@ -498,6 +500,12 @@ fn verify_running_snapshot(
 }
 
 type OpenRequestEffect<'a> = dyn FnMut(&mut dyn FnMut()) -> bool + 'a;
+type RunningOpen<'a> = dyn FnMut(
+        &RunningApplicationInstance,
+        Instant,
+        &mut OpenRequestEffect<'_>,
+    ) -> Result<ApplicationOpenResult, String>
+    + 'a;
 
 #[allow(clippy::too_many_arguments)]
 pub fn open_application_with_admission(
@@ -509,6 +517,7 @@ pub fn open_application_with_admission(
     window_timeout: Duration,
     ready_timeout: Duration,
     expected: Option<(u32, u64)>,
+    open_running: Option<&mut RunningOpen<'_>>,
     run: &mut OpenRequestEffect<'_>,
 ) -> Result<ApplicationOpenResult, String> {
     let started = Instant::now();
@@ -521,62 +530,26 @@ pub fn open_application_with_admission(
         return Err("multiple_running_instances".into());
     }
     let already_running = !matching.is_empty();
+    if let Some((app, open_running)) = matching
+        .first()
+        .filter(|_| page_url.is_none())
+        .zip(open_running)
+    {
+        return open_running(app, ready_deadline, run);
+    }
     if let Some(instance) = matching.first() {
         verify_bundle_process(path, instance.pid, instance.start_time_micros)?;
     }
-    let pid = if page_url.is_none() && !matching.is_empty() {
-        let app = &matching[0];
+    let pid = if let Some(app) = matching.first().filter(|_| page_url.is_none()) {
         app.pid
     } else {
-        let (tx, rx) = mpsc::sync_channel(1);
-        let url = NSURL::fileURLWithPath(&NSString::from_str(
-            path.to_str().ok_or("invalid_bundle_path")?,
-        ));
-        let workspace_class = AnyClass::get(c"NSWorkspace").ok_or("workspace_unavailable")?;
-        let config_class =
-            AnyClass::get(c"NSWorkspaceOpenConfiguration").ok_or("configuration_unavailable")?;
-        autoreleasepool(|_| {
-            // SAFETY: documented AppKit constructors and properties. The copied
-            // block transfers only the pid/error text, never an ObjC pointer.
-            let workspace: Retained<AnyObject> =
-                unsafe { msg_send![workspace_class, sharedWorkspace] };
-            let config: Retained<AnyObject> = unsafe { msg_send![config_class, configuration] };
-            unsafe {
-                let _: () = msg_send![&*config, setActivates: activates];
-            }
-            let completion = RcBlock::new(move |app: *mut AnyObject, error: *mut NSError| {
-                let result = if !error.is_null() {
-                    Err("launch_failed".to_string())
-                } else if app.is_null() {
-                    Err("launch_returned_no_process".to_string())
-                } else {
-                    let pid: i32 = unsafe { msg_send![&*app, processIdentifier] };
-                    u32::try_from(pid).map_err(|_| "invalid_process_id".into())
-                };
-                let _ = tx.send(result);
-            });
-            unsafe {
-                if let Some(page) = page_url {
-                    let page: Option<Retained<NSURL>> = msg_send![AnyClass::get(c"NSURL").ok_or("URL_class_unavailable")?, URLWithString: &*NSString::from_str(page)];
-                    let page = page.ok_or("invalid_page_url")?;
-                    let pages = NSArray::from_retained_slice(&[page]);
-                    issue_launch(run, || {
-                        let _: () = msg_send![&*workspace, openURLs: &*pages, withApplicationAtURL: &*url, configuration: &*config, completionHandler: &*completion];
-                    })?;
-                } else {
-                    issue_launch(run, || {
-                        let _: () = msg_send![&*workspace, openApplicationAtURL: &*url, configuration: &*config, completionHandler: &*completion];
-                    })?;
-                }
-            }
-            Ok::<(), String>(())
-        })?;
-        rx.recv_timeout(bounded_wait(
-            Instant::now(),
-            process_timeout,
-            ready_deadline,
-        ))
-        .map_err(|_| "process_timeout")??
+        request_application_open(path, page_url, activates, run)?
+            .recv_timeout(bounded_wait(
+                Instant::now(),
+                process_timeout,
+                ready_deadline,
+            ))
+            .map_err(|_| "process_timeout")??
     };
     let start_time_micros =
         crate::process_start_time_micros(pid).ok_or("process_identity_unavailable")?;
@@ -614,6 +587,67 @@ pub fn open_application_with_admission(
         first_window_ms: has_window.then(|| started.elapsed().as_millis() as u64),
         frontmost: crate::frontmost_process_id().and_then(|pid| u32::try_from(pid).ok())
             == Some(pid),
+    })
+}
+
+/// Send a plain open request after the caller has admitted the effect.
+pub fn request_application_reopen(
+    path: &Path,
+    activates: bool,
+) -> Result<mpsc::Receiver<Result<u32, String>>, String> {
+    request_application_open(path, None, activates, &mut |request| {
+        request();
+        true
+    })
+}
+
+fn request_application_open(
+    path: &Path,
+    page_url: Option<&str>,
+    activates: bool,
+    run: &mut OpenRequestEffect<'_>,
+) -> Result<mpsc::Receiver<Result<u32, String>>, String> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let url = NSURL::fileURLWithPath(&NSString::from_str(
+        path.to_str().ok_or("invalid_bundle_path")?,
+    ));
+    let workspace_class = AnyClass::get(c"NSWorkspace").ok_or("workspace_unavailable")?;
+    let config_class =
+        AnyClass::get(c"NSWorkspaceOpenConfiguration").ok_or("configuration_unavailable")?;
+    autoreleasepool(|_| {
+        // SAFETY: documented AppKit constructors and properties. The copied
+        // block transfers only the pid/error text, never an ObjC pointer.
+        let workspace: Retained<AnyObject> = unsafe { msg_send![workspace_class, sharedWorkspace] };
+        let config: Retained<AnyObject> = unsafe { msg_send![config_class, configuration] };
+        unsafe {
+            let _: () = msg_send![&*config, setActivates: activates];
+        }
+        let completion = RcBlock::new(move |app: *mut AnyObject, error: *mut NSError| {
+            let result = if !error.is_null() {
+                Err("launch_failed".to_string())
+            } else if app.is_null() {
+                Err("launch_returned_no_process".to_string())
+            } else {
+                let pid: i32 = unsafe { msg_send![&*app, processIdentifier] };
+                u32::try_from(pid).map_err(|_| "invalid_process_id".into())
+            };
+            let _ = tx.send(result);
+        });
+        unsafe {
+            if let Some(page) = page_url {
+                let page: Option<Retained<NSURL>> = msg_send![AnyClass::get(c"NSURL").ok_or("URL_class_unavailable")?, URLWithString: &*NSString::from_str(page)];
+                let page = page.ok_or("invalid_page_url")?;
+                let pages = NSArray::from_retained_slice(&[page]);
+                issue_launch(run, || {
+                    let _: () = msg_send![&*workspace, openURLs: &*pages, withApplicationAtURL: &*url, configuration: &*config, completionHandler: &*completion];
+                })?;
+            } else {
+                issue_launch(run, || {
+                    let _: () = msg_send![&*workspace, openApplicationAtURL: &*url, configuration: &*config, completionHandler: &*completion];
+                })?;
+            }
+        }
+        Ok(rx)
     })
 }
 

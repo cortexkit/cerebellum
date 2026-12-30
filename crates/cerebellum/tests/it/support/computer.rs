@@ -701,6 +701,8 @@ pub struct DeskState {
     pub observed_processes: Vec<ProcessGrant>,
     pub running_instances_after_url:
         Option<Vec<cerebellum_computer::app_state::source::RunningAppInstance>>,
+    #[cfg(not(windows))]
+    pub reopen: Option<ReopenScript>,
     pub opened_url_paths: Vec<std::path::PathBuf>,
     pub signature: Option<cerebellum_computer::app_state::source::BundleSignature>,
     pub opens: Vec<cerebellum_computer::app_state::source::OpenAppBounds>,
@@ -718,6 +720,14 @@ pub struct DeskState {
 pub struct Desk(pub Arc<Mutex<DeskState>>);
 
 #[allow(dead_code)]
+#[cfg(not(windows))]
+#[derive(Debug, Default)]
+pub struct ReopenScript {
+    pub requests: Vec<(std::path::PathBuf, ProcessGrant, bool)>,
+    pub window_after_polls: Option<usize>,
+    pub replacement: Option<ProcessGrant>,
+}
+
 impl Desk {
     pub fn new(roots: Vec<RawElement>) -> Self {
         Self(Arc::new(Mutex::new(DeskState {
@@ -804,6 +814,8 @@ impl Desk {
             opened_paths: Vec::new(),
             observed_processes: Vec::new(),
             running_instances_after_url: None,
+            #[cfg(not(windows))]
+            reopen: None,
             opened_url_paths: Vec::new(),
             url_schemes: Vec::new(),
             url_schemes_after_read: None,
@@ -1522,6 +1534,87 @@ impl AppStateSource for Desk {
             already_running: true,
             ..state.opened
         })
+    }
+
+    #[cfg(not(windows))]
+    fn open_app_guarded(
+        &self,
+        app: &cerebellum_computer::app_state::source::InstalledApp,
+        request: cerebellum_computer::app_state::source::OpenAppRequest<'_>,
+        bounds: cerebellum_computer::app_state::source::OpenAppBounds,
+        deadline: std::time::Instant,
+        run: &mut cerebellum_computer::app_state::source::OpenAppEffect<'_>,
+    ) -> Result<
+        cerebellum_computer::app_state::source::OpenedApp,
+        cerebellum_computer::app_state::source::OpenAppError,
+    > {
+        use cerebellum_computer::app_state::source::{
+            reopen_running_app, OpenAppError, OpenAppRequest,
+        };
+
+        let process = {
+            let state = self.state();
+            state.reopen.as_ref().and_then(|_| match request {
+                OpenAppRequest::Running(process) => Some(process.clone()),
+                OpenAppRequest::Launch => match state.running_instances.as_slice() {
+                    [instance] => Some(instance.process.clone()),
+                    _ => None,
+                },
+                _ => None,
+            })
+        };
+        if let Some(process) = process {
+            return reopen_running_app(
+                deadline,
+                || {
+                    let mut opened = self
+                        .opened_running_app(app, &process)
+                        .map_err(|_| OpenAppError::RunningChanged)?;
+                    let mut state = self.state();
+                    let script = state.reopen.as_mut().unwrap();
+                    if let Some(polls) = script
+                        .window_after_polls
+                        .as_mut()
+                        .filter(|_| !script.requests.is_empty())
+                    {
+                        if *polls == 0 {
+                            opened.has_window = true;
+                            state.opened.has_window = true;
+                        } else {
+                            *polls -= 1;
+                        }
+                    }
+                    Ok(opened)
+                },
+                |activates| {
+                    let mut state = self.state();
+                    let script = state.reopen.as_mut().unwrap();
+                    script
+                        .requests
+                        .push((app.path.clone(), process.clone(), activates));
+                    if let Some(process) = script.replacement.take() {
+                        state.running_instances[0].process = process;
+                    }
+                    Ok(())
+                },
+                run,
+            );
+        }
+        if let OpenAppRequest::Running(process) = request {
+            return self.opened_running_app(app, process);
+        }
+        let mut result = Err(OpenAppError::Failed);
+        run(&mut || {
+            result = match request {
+                OpenAppRequest::Launch => self.open_app(app, bounds),
+                OpenAppRequest::Url(url) => self.open_app_url(app, url, bounds),
+                OpenAppRequest::RunningUrl(process, url) => {
+                    self.open_running_app_url(app, process, url, bounds)
+                }
+                OpenAppRequest::Running(_) => unreachable!("handled without an effect"),
+            };
+        });
+        result
     }
 
     fn open_running_app_url(
