@@ -67,7 +67,11 @@ fn optional<'a>(fields: &'a Map<String, Value>, key: &str) -> Option<Option<&'a 
     }
 }
 
-pub(super) fn parse(value: &Value) -> Option<Request<'_>> {
+pub(super) fn parse(value: &Value) -> Result<Request<'_>, Refusal> {
+    arguments(value).ok_or(Refusal::InvalidRequest)
+}
+
+fn arguments(value: &Value) -> Option<Request<'_>> {
     let fields = value.as_object()?;
     let assignment_id = token(fields.get("assignment_id")?, MAX_ASSIGNMENT)?;
     let decimal = fields.get("revision")?.as_str()?;
@@ -102,6 +106,7 @@ pub(super) fn parse(value: &Value) -> Option<Request<'_>> {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Refusal {
+    InvalidRequest,
     MessageUnavailable,
     AssignmentNotCurrent,
     SourceUnavailable,
@@ -111,6 +116,7 @@ pub(super) enum Refusal {
 impl Refusal {
     pub(super) fn reply(self) -> ToolResult {
         let (code, text) = match self {
+            Self::InvalidRequest => ("invalid_request", "This call isn't valid. Check the tool's description and try again."),
             Self::MessageUnavailable => ("message_unavailable", "This message can't be opened. It may have been moved or deleted, or it no longer matches the user's rule."),
             Self::AssignmentNotCurrent => ("assignment_not_current", "This address is no longer assigned to you, or the user changed its rule. Use the latest notice for this address, if there is one."),
             Self::SourceUnavailable => ("source_unavailable", "Apple Mail can't be read right now. Try again in a few minutes."),

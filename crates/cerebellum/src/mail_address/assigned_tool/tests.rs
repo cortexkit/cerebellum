@@ -31,6 +31,33 @@ fn listing() -> Value {
     json!({"action":"list","assignment_id":"assignment-1","revision":"7"})
 }
 
+fn invalid_call(value: &Value) {
+    let Err(failure) = parse(value) else {
+        panic!("a malformed request reached assignment lookup");
+    };
+    let result = wire(failure.reply());
+    assert_eq!(result["errorCode"], "invalid_request");
+    assert_eq!(
+        result["content"][0]["text"],
+        "This call isn't valid. Check the tool's description and try again."
+    );
+    assert!(result.get("structuredContent").is_none());
+}
+
+#[test]
+fn missing_arguments_do_not_suggest_the_user_changed_the_rule() {
+    for required in ["action", "assignment_id", "revision"] {
+        let mut bad = listing();
+        bad.as_object_mut().unwrap().remove(required);
+        invalid_call(&bad);
+    }
+    assert!(parse(&listing()).is_ok());
+    assert_ne!(
+        wire(Refusal::AssignmentNotCurrent.reply())["errorCode"],
+        "invalid_request"
+    );
+}
+
 #[test]
 fn a_batch_can_narrow_the_list_but_cannot_be_ignored() {
     let mut list = listing();
@@ -66,7 +93,7 @@ fn a_batch_can_narrow_the_list_but_cannot_be_ignored() {
         ] {
             let mut bad = list.clone();
             bad[key] = value;
-            assert!(parse(&bad).is_none());
+            invalid_call(&bad);
         }
     }
     for key in [
@@ -82,7 +109,7 @@ fn a_batch_can_narrow_the_list_but_cannot_be_ignored() {
     ] {
         let mut bad = list.clone();
         bad[key] = json!("injected");
-        assert!(parse(&bad).is_none());
+        invalid_call(&bad);
     }
 }
 
@@ -90,7 +117,7 @@ fn a_batch_can_narrow_the_list_but_cannot_be_ignored() {
 fn open_requires_just_one_message_and_a_canonical_revision() {
     let mut request = listing();
     request["action"] = json!("open");
-    assert!(parse(&request).is_none());
+    invalid_call(&request);
     request["message_ref"] = json!("item-a");
     assert!(matches!(
         parse(&request).unwrap().action,
@@ -108,7 +135,7 @@ fn open_requires_just_one_message_and_a_canonical_revision() {
     ] {
         let mut bad = request.clone();
         bad[key] = json!("unexpected");
-        assert!(parse(&bad).is_none());
+        invalid_call(&bad);
     }
     for action in [
         "send",
@@ -121,12 +148,12 @@ fn open_requires_just_one_message_and_a_canonical_revision() {
         "list",
     ] {
         request["action"] = json!(action);
-        assert!(parse(&request).is_none());
+        invalid_call(&request);
     }
     request["action"] = json!("open");
     for rev in ["01", "00", "-1", "+1", "1.0", "18446744073709551616"] {
         request["revision"] = json!(rev);
-        assert!(parse(&request).is_none());
+        invalid_call(&request);
     }
     for revision in [0, u64::MAX] {
         request["revision"] = json!(revision.to_string());
@@ -219,6 +246,7 @@ fn open_quotes_text_and_reports_both_sources_of_shortening() {
 #[test]
 fn refusals_have_only_fixed_text_and_a_code() {
     for (failure, code) in [
+        (Refusal::InvalidRequest, "invalid_request"),
         (Refusal::AssignmentNotCurrent, "assignment_not_current"),
         (Refusal::InvalidCursor, "invalid_cursor"),
         (Refusal::SourceUnavailable, "source_unavailable"),
