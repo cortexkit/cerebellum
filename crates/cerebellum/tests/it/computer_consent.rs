@@ -192,18 +192,16 @@ fn in_memory_management() -> Arc<ManagementPlane> {
     management_over(ComputerGrants::in_memory())
 }
 
+/// The store keeps the clock that it opens with. A `ScriptedCarrier` reads the
+/// same standing clock for the moment of an answer, so an approval for 30
+/// minutes counts from there.
 fn agent_grants_over(storage: Arc<dyn AgentGrantStorage>) -> ComputerGrants {
-    let planes = cerebellum::Planes::with_browser_config_journaling(
-        Arc::default(),
-        None,
-        cerebellum::JournalPersistence::Isolated,
-    );
     let store = support::permissions::open_store(
         storage,
         MACHINE,
         Arc::new(cerebellum::browser_standing_grants::SystemWallClock),
     );
-    ComputerGrants::in_memory().with_agent_grants(Arc::new(planes.attach_grant_clock(store)))
+    ComputerGrants::in_memory().with_agent_grants(Arc::new(store))
 }
 
 /// The rows in force. Those with an end are never saved.
