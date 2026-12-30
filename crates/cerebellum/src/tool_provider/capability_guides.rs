@@ -78,6 +78,24 @@ fn computer_guide(actions: &[String], system: System) -> Cow<'static, str> {
     Cow::Owned(guide)
 }
 
+pub(super) fn add_assigned_mail(
+    tools: &[CatalogTool],
+    guides: &mut BTreeMap<String, CapabilityGuide>,
+) {
+    use crate::mail_address::ASSIGNED_READ;
+    if tools
+        .iter()
+        .any(|tool| tool.capabilities.iter().any(|tag| tag == ASSIGNED_READ))
+    {
+        guides.insert(
+            ASSIGNED_READ.into(),
+            CapabilityGuide::new(include_str!(
+                "../../resources/capability_guides/mail_apple/main.md"
+            )),
+        );
+    }
+}
+
 pub(super) fn for_tools(tools: &[CatalogTool]) -> BTreeMap<String, CapabilityGuide> {
     [
         (

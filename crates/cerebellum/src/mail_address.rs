@@ -12,6 +12,14 @@
 mod apple;
 #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
 mod assigned;
+#[cfg(test)]
+mod assigned_fields;
+#[cfg(test)]
+mod assigned_notice;
+#[cfg(test)]
+pub(crate) mod assigned_tool;
+#[cfg(test)]
+mod batches;
 pub(crate) mod cursor;
 #[cfg(any(all(feature = "desk-probe", target_os = "macos"), test))]
 pub mod desk;
@@ -55,6 +63,11 @@ pub(crate) use worker::MailWorker;
 
 use crate::mail_threads::RESTART_NEEDED;
 
+pub(crate) const ASSIGNED_READ: &str = "mail.read/v1";
+
+/// Last UTC millisecond that both the notice reader and the message reader accept.
+#[cfg(test)]
+const LAST_MAIL_MS: u64 = 253_402_300_799_999;
 /// Mail needs about 2.5 seconds for the facts of this many mails.
 pub(crate) const PAGE_SIZE: usize = 25;
 /// In practice a call mostly runs out of time first.
