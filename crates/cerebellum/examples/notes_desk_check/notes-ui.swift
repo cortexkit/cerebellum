@@ -62,7 +62,32 @@ func shoppingField(_ root: AXUIElement) -> AXUIElement? {
               string($0, "AXIdentifier")?.hasPrefix("Note[id=") == true,
               let text = string($0, "AXValue") else { return false }
         return text.trimmingCharacters(in: .newlines) == "cereb shopping\nmilk\napples"
+            || text.trimmingCharacters(in: .newlines) == "cereb shopping\nmilk\napples\npears\nbread"
     }
+}
+
+/// What Notes says about each item, without the note's text. The words come in
+/// the language of the app, so the check shows what else tells a tick.
+func describeItems(_ root: AXUIElement) -> Bool {
+    guard let editor = shoppingField(root), let text = string(editor, "AXValue") else { return false }
+    var range = CFRange(location: 0, length: text.utf16.count)
+    guard let boxed = AXValueCreate(.cfRange, &range) else { return false }
+    var answer: CFTypeRef?
+    guard AXUIElementCopyParameterizedAttributeValue(editor, "AXAttributedStringForRange" as CFString, boxed, &answer) == .success,
+          let attributes = answer as? NSAttributedString else { return false }
+    var items: [String] = []
+    attributes.enumerateAttributes(in: NSRange(location: 0, length: attributes.length)) { dict, _, _ in
+        guard let prefix = dict[NSAttributedString.Key("AXListItemPrefix")] else { return }
+        var item = "prefix \(prefix)"
+        if let attachment = dict[NSAttributedString.Key("AXAttachment")], let button = element(attachment as CFTypeRef) {
+            for key in ["AXRole", "AXSubrole", "AXIdentifier", "AXValue", "AXTitle", "AXDescription", "AXHelp", "AXSelected"] {
+                if let answer = value(button, key) { item += ", \(key) \(answer)" }
+            }
+        }
+        items.append(item.replacingOccurrences(of: "\n", with: " "))
+    }
+    print(items.isEmpty ? "no list items" : items.joined(separator: " | "))
+    return !items.isEmpty
 }
 
 func tick(_ root: AXUIElement) -> Bool {
@@ -214,6 +239,7 @@ func run() -> Int32 {
     case "attach-picture":
         guard args.count == 4 else { return 2 }
         return attachPicture(app, root, args[3]) ? 0 : 1
+    case "items": return until(1, { shoppingField(root) != nil }) && describeItems(root) ? 0 : 1
     case "tick-background": return !frontIsNotes() && until(1, { shoppingField(root) != nil }) && tick(root) ? 0 : 1
     case "hide": return !frontIsNotes() && app.hide() && until(2, { app.isHidden }) ? 0 : 1
     case "close-windows":

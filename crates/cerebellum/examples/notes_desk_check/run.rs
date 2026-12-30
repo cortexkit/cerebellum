@@ -40,6 +40,8 @@ const ROWS: &[&str] = &[
     "200 kB plaintext and body",
     "Create title, folder and escaped text",
     "Unknown id replies -1728",
+    "What tells a tick in English",
+    "What tells a tick in German",
     "Recently Deleted in English",
     "Recently Deleted in German",
     "Deleted note by recorded id",
@@ -418,6 +420,13 @@ impl Kit {
         self.delete(&notes, &trash)?;
         let (answered, detail) = deleted_answers(&notes, &trash);
         report.result("Deleted note by recorded id", answered, detail);
+        measure_items(
+            &self.ui,
+            &notes,
+            &checklist,
+            "What tells a tick in English",
+            report,
+        )?;
         measure_deleted_ui(&self.ui, notes.pid(), "en", report);
         self.guard()?;
         let closed = self
@@ -452,6 +461,13 @@ impl Kit {
         self.guard()?;
         wait_for_exit(&notes)?;
         notes = NotesProcess::start_in_german_for_probe(wait())?;
+        measure_items(
+            &self.ui,
+            &notes,
+            &checklist,
+            "What tells a tick in German",
+            report,
+        )?;
         measure_deleted_ui(&self.ui, notes.pid(), "de", report);
         self.guard()
     }
@@ -894,20 +910,39 @@ fn wait_for_exit(notes: &NotesProcess) -> Result<(), Failed> {
     Err(Failed::Ui)
 }
 
+fn ui_answer(ui: &Path, args: &[&str]) -> Option<String> {
+    let output = Command::new(ui).args(args).output().ok()?;
+    let text = String::from_utf8(output.stdout).ok()?;
+    output.status.success().then(|| text.trim().to_owned())
+}
+
+/// Print how Notes describes the items of the checklist, one of them ticked.
+fn measure_items(
+    ui: &Path,
+    notes: &NotesProcess,
+    checklist: &str,
+    row: &'static str,
+    report: &mut Report,
+) -> Result<(), Failed> {
+    let previous = notes.selection(wait())?;
+    notes.set_selection(&[checklist.to_owned()], wait())?;
+    let detail = ui_answer(ui, &["items", &notes.pid().to_string()]);
+    notes.set_selection(&previous, wait())?;
+    report.result(
+        row,
+        detail.is_some(),
+        detail.unwrap_or_else(|| "no items found".into()),
+    );
+    Ok(())
+}
+
 fn measure_deleted_ui(ui: &Path, pid: u32, language: &str, report: &mut Report) {
     let row = if language == "de" {
         "Recently Deleted in German"
     } else {
         "Recently Deleted in English"
     };
-    let info = Command::new(ui)
-        .args(["trash-row", &pid.to_string(), language])
-        .output();
-    let detail = info
-        .ok()
-        .filter(|output| output.status.success())
-        .and_then(|output| String::from_utf8(output.stdout).ok())
-        .map(|text| text.trim().to_owned());
+    let detail = ui_answer(ui, &["trash-row", &pid.to_string(), language]);
     report.result(
         row,
         detail.is_some(),
