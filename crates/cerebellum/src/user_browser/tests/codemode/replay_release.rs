@@ -1,9 +1,6 @@
 use super::*;
-use crate::agent_grants::{AgentGrant, AgentGrants, BrowserTarget, GrantHolder, GrantSubject};
 
-const ROOT: &str = "https://example.com";
 const CHILD: &str = "https://ungranted.example";
-const LEASE: u64 = 1_800_000;
 
 fn fixture() -> (
     Fixture,
@@ -18,7 +15,7 @@ fn fixture() -> (
     (fixture, store, clock)
 }
 
-fn seed(store: &AgentGrants, origin: &str, lease: Option<u64>) -> AgentGrant {
+fn permanent_site(store: &AgentGrants, origin: &str) -> AgentGrant {
     let now = store.now_ms();
     let mut row = AgentGrant {
         id: String::new(),
@@ -29,14 +26,14 @@ fn seed(store: &AgentGrants, origin: &str, lease: Option<u64>) -> AgentGrant {
         browser_target: Some(BrowserTarget::UserBrowser),
         machine_uuid: "test-machine".into(),
         granted_at_ms: now,
-        expires_at_ms: lease.map(|ms| now + ms),
+        expires_at_ms: None,
         card_ref: Some("fixture-card".into()),
         max_level: 3,
         hazards: vec![],
         team_id: None,
         designated_requirement: None,
     };
-    row.id = store.seed_grant(row.clone(), now).unwrap();
+    row.id = store.upsert(row.clone(), now).unwrap();
     row
 }
 
@@ -55,8 +52,10 @@ async fn run(fixture: &Fixture, args: Value, key: &str) -> Value {
 async fn keyed_page_retry_requires_the_original_embedded_site_lease() {
     let (fixture, store, clock) = fixture();
     fixture.state.lock().unwrap().child_url_override = Some(format!("{CHILD}/secret"));
-    let root = seed(&store, ROOT, Some(LEASE));
-    let child = seed(&store, CHILD, Some(100));
+    let child = accept_site(&store, CHILD).await;
+    clock.advance_ms(LEASE - 100);
+    let child = child.settle(100);
+    let root = accept_site(&store, ROOT).await.settle(LEASE);
     let tab = fixture.claim(1).await;
     bind_run(&fixture, false).await;
     let args = snapshot_args(&tab);
@@ -100,7 +99,7 @@ async fn keyed_page_retry_requires_the_original_embedded_site_lease() {
 async fn keyed_page_retry_does_not_follow_an_identical_permanent_reissue() {
     let (fixture, store, _) = fixture();
     fixture.state.lock().unwrap().top_level_only = true;
-    let row = seed(&store, ROOT, None);
+    let row = permanent_site(&store, ROOT);
     let tab = fixture.claim(1).await;
     bind_run(&fixture, false).await;
     let args = snapshot_args(&tab);
@@ -109,10 +108,7 @@ async fn keyed_page_retry_does_not_follow_an_identical_permanent_reissue() {
     let before = requests(&fixture);
     assert_eq!(run(&fixture, args.clone(), "permanent").await, first);
 
-    assert_eq!(
-        store.seed_grant(row.clone(), store.now_ms()).unwrap(),
-        row.id
-    );
+    assert_eq!(store.upsert(row.clone(), store.now_ms()).unwrap(), row.id);
     let retry = run(&fixture, args.clone(), "permanent").await;
     assert_eq!(retry["code"], "call_result_not_retained", "{retry}");
     assert_eq!(requests(&fixture), before);
@@ -206,8 +202,10 @@ async fn keyed_page_retry_rechecks_before_the_final_outbound_permit() {
     for rendered in [false, true] {
         let (fixture, store, clock) = fixture();
         fixture.state.lock().unwrap().child_url_override = Some(format!("{CHILD}/secret"));
-        seed(&store, ROOT, Some(LEASE));
-        seed(&store, CHILD, Some(100));
+        let child = accept_site(&store, CHILD).await;
+        clock.advance_ms(LEASE - 100);
+        child.settle(100);
+        accept_site(&store, ROOT).await.settle(LEASE);
         let tab = fixture.claim(1).await;
         let call =
             json!({"name":"browser_use","call_key":"final-replay","arguments":snapshot_args(&tab)});
@@ -291,8 +289,10 @@ async fn a_stored_page_that_waits_for_a_restore_is_still_checked_before_it_leave
 
     let (mut fixture, store, clock) = fixture();
     fixture.state.lock().unwrap().child_url_override = Some(format!("{CHILD}/secret"));
-    seed(&store, ROOT, Some(LEASE));
-    seed(&store, CHILD, Some(100));
+    let child = accept_site(&store, CHILD).await;
+    clock.advance_ms(LEASE - 100);
+    child.settle(100);
+    accept_site(&store, ROOT).await.settle(LEASE);
     let tab = fixture.claim(1).await;
     let call =
         json!({"name":"browser_use","call_key":"after-restore","arguments":snapshot_args(&tab)});
@@ -352,7 +352,7 @@ async fn a_stored_page_that_waits_for_a_restore_is_still_checked_before_it_leave
 async fn completed_withdraw_rechecks_before_the_final_outbound_permit() {
     let (fixture, store, _) = fixture();
     fixture.state.lock().unwrap().top_level_only = true;
-    let root = seed(&store, ROOT, None);
+    let root = permanent_site(&store, ROOT);
     let tab = fixture.claim(1).await;
     let original = request(
         &fixture,
@@ -407,8 +407,8 @@ async fn saved_image_rechecks_before_the_final_outbound_permit() {
 
     let (fixture, store, _) = fixture();
     fixture.state.lock().unwrap().child_url_override = Some(format!("{CHILD}/secret"));
-    let root = seed(&store, ROOT, None);
-    let child = seed(&store, CHILD, None);
+    let root = permanent_site(&store, ROOT);
+    let child = permanent_site(&store, CHILD);
     let tab = fixture.claim(1).await;
     let original = request(
         &fixture,
@@ -495,7 +495,7 @@ async fn saved_image_rechecks_before_the_final_outbound_permit() {
 async fn direct_screenshot_retry_and_withdraw_omit_the_entire_revoked_reply() {
     let (fixture, store, _) = fixture();
     fixture.state.lock().unwrap().top_level_only = true;
-    let row = seed(&store, ROOT, None);
+    let row = permanent_site(&store, ROOT);
     let tab = fixture.claim(1).await;
     let call = json!({"name":"browser_use","call_key":"picture","arguments":{
         "browser":"user","action":"screenshot","tab":tab}});
@@ -618,7 +618,7 @@ async fn covered_screenshot_is_delivered_once_in_both_reader_formats() {
 
     for rendered in [false, true] {
         let (fixture, store, _) = fixture();
-        seed(&store, ROOT, None);
+        permanent_site(&store, ROOT);
         let tab = fixture.claim(1).await;
         let mut facts = fixture.planes.routes.get(1, 1).unwrap();
         if rendered {
@@ -673,7 +673,7 @@ async fn covered_screenshot_is_delivered_once_in_both_reader_formats() {
         assert_picture_not_retained(&fixture, 1, &crop_call).await;
         assert_eq!(fixture.planes.image_handles.held(), 1);
 
-        seed(&store, CHILD, None);
+        permanent_site(&store, CHILD);
         assert_picture_not_retained(&fixture, 1, &covered_call).await;
         assert_picture_not_retained(&fixture, 1, &crop_call).await;
         assert_eq!(request(&fixture, 1, unrelated).await, approved);
@@ -780,7 +780,7 @@ async fn covered_screenshot_from_resumed_consent_has_only_a_durable_late_result(
     assert_picture_not_retained(&fixture, RUN, &call).await;
 
     let before = requests(&fixture);
-    seed(&store, CHILD, None);
+    permanent_site(&store, CHILD);
     assert_eq!(pull().await, late);
     assert_picture_not_retained(&fixture, RUN, &call).await;
     let mut legacy = fixture.planes.routes.get(RUN, 1).unwrap();
@@ -799,7 +799,7 @@ async fn covered_screenshot_from_resumed_consent_has_only_a_durable_late_result(
 async fn live_website_row_cannot_release_a_page_while_revocations_are_unchecked() {
     let (fixture, store, _) = fixture();
     fixture.state.lock().unwrap().top_level_only = true;
-    seed(&store, ROOT, None);
+    permanent_site(&store, ROOT);
     let tab = fixture.claim(1).await;
     bind_run(&fixture, false).await;
     let args = snapshot_args(&tab);
@@ -859,6 +859,13 @@ async fn late_page_pull_falls_back_to_the_durable_result_after_expiry() {
     let store = Arc::new(
         AgentGrants::in_memory(Some("test-machine".into())).with_lease_clock(clock.clone()),
     );
+    const OTHER_CHILD: &str = "https://other-fixture.example";
+    // Let the two receipts age before the root card starts its own full lease.
+    // Don't settle either child until after the first page has been delivered.
+    let first = accept_site(&store, CHILD).await;
+    clock.advance_ms(100);
+    let second = accept_site(&store, OTHER_CHILD).await;
+    clock.advance_ms(LEASE - 200);
     let fixture = Fixture::with_agent_grants(Some(Arc::new(script.clone())), Some(store.clone()));
     fixture.state.lock().unwrap().top_level_only = true;
     let tab = fixture.claim(1).await;
@@ -928,13 +935,14 @@ async fn late_page_pull_falls_back_to_the_durable_result_after_expiry() {
             .contains("button Go"),
         "{live}"
     );
+    assert!(!live.to_string().contains("Child message"), "{live}");
     assert_eq!(pull().await, live);
     fixture.state.lock().unwrap().top_level_only = false;
-    for (origin, key, lease) in [
-        (CHILD, "first-overlay", 100),
-        ("https://other-fixture.example", "second-overlay", 200),
+    for (origin, key, receipt, remaining_ms) in [
+        (CHILD, "first-overlay", first, 100),
+        (OTHER_CHILD, "second-overlay", second, 200),
     ] {
-        seed(&store, origin, Some(lease));
+        receipt.settle(remaining_ms);
         fixture.state.lock().unwrap().child_url_override = Some(format!("{origin}/secret"));
         add_resumed_snapshot(&fixture, &tab, key).await;
     }
@@ -1026,14 +1034,7 @@ async fn late_page_pull_falls_back_to_the_durable_result_after_expiry() {
 
 /// A click whose reply carries the page: confirmed, or unconfirmed because a
 /// child frame was replaced while it ran.
-async fn page_click(fixture: &Fixture, confirmed: bool, lease: Option<u64>) -> (AgentGrant, Value) {
-    let store = fixture
-        .planes
-        .management
-        .websites
-        .unified_agent_grants()
-        .unwrap();
-    let row = seed(store, ROOT, lease);
+async fn page_click(fixture: &Fixture, confirmed: bool) -> Value {
     let tab = fixture.claim(1).await;
     let (page, _) = fixture.snapshot(1, &tab, "deny").await;
     let mut after = ax();
@@ -1042,7 +1043,7 @@ async fn page_click(fixture: &Fixture, confirmed: bool, lease: Option<u64>) -> (
     state.captures.clear();
     state.ax_override = Some(after);
     state.after_click.child_replaced = !confirmed;
-    (row, click(&tab, &page, &reference(&page, "Go")))
+    click(&tab, &page, &reference(&page, "Go"))
 }
 
 fn assert_page_click(reply: &Value, confirmed: bool) {
@@ -1059,7 +1060,14 @@ async fn an_unconfirmed_reply_with_a_page_is_replayed_only_while_its_approval_ho
     for confirmed in [true, false] {
         for expires in [true, false] {
             let (fixture, store, clock) = fixture();
-            let (row, args) = page_click(&fixture, confirmed, expires.then_some(100)).await;
+            let row = if expires {
+                let accepted = accept_site(&store, ROOT).await;
+                clock.advance_ms(LEASE - 100);
+                accepted.settle(100)
+            } else {
+                permanent_site(&store, ROOT)
+            };
+            let args = page_click(&fixture, confirmed).await;
             let call = json!({"name":"browser_use","call_key":"click","arguments":args});
             let original = request(&fixture, 1, call.clone()).await;
             assert_page_click(&original, confirmed);
@@ -1103,7 +1111,8 @@ async fn an_unconfirmed_reply_with_a_page_is_replayed_only_while_its_approval_ho
 async fn an_approval_withdrawn_after_the_page_was_read_keeps_it_out_of_the_reply() {
     for confirmed in [true, false] {
         let (fixture, store, _) = fixture();
-        let (row, args) = page_click(&fixture, confirmed, None).await;
+        let row = permanent_site(&store, ROOT);
+        let args = page_click(&fixture, confirmed).await;
         // The last document read follows the capture. The first one checks where
         // the click landed, or whether it replaced the top page.
         let reads = 3;
@@ -1132,7 +1141,8 @@ async fn a_chosen_first_reply_is_delivered_alike_for_both_outcomes() {
     let mut delivered = Vec::new();
     for confirmed in [true, false] {
         let (fixture, store, _) = fixture();
-        let (row, args) = page_click(&fixture, confirmed, None).await;
+        let row = permanent_site(&store, ROOT);
+        let args = page_click(&fixture, confirmed).await;
         let call = json!({"name":"browser_use","call_key":"click","arguments":args});
         let mut revoked = false;
         let reply = wire_request(
@@ -1157,8 +1167,9 @@ async fn a_chosen_first_reply_is_delivered_alike_for_both_outcomes() {
 /// A program can also pull the reply later, with `late_results`.
 #[tokio::test]
 async fn an_unconfirmed_page_leaves_late_results_when_its_approval_expires() {
-    let (fixture, _, clock) = fixture();
-    let (_, args) = page_click(&fixture, false, Some(LEASE)).await;
+    let (fixture, store, clock) = fixture();
+    accept_site(&store, ROOT).await.settle(LEASE);
+    let args = page_click(&fixture, false).await;
     // The program acts on its head's tab and snapshot.
     bind_run(&fixture, true).await;
     add_resumed_reply(&fixture, args, "late-click", "Page text after").await;

@@ -31,7 +31,7 @@ fn assert_unconfirmed(reply: &Value) {
 
 #[tokio::test]
 async fn a_press_answered_with_an_error_is_never_repeated() {
-    let fixture = granted_fixture();
+    let fixture = granted_fixture().await;
     let tab = fixture.claim(1).await;
     bind_run(&fixture, false).await;
     let read = fixture

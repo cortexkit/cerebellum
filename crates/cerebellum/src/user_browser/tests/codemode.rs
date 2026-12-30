@@ -4,6 +4,8 @@
 //! and withdrawing it cancels its extension work.
 
 use super::*;
+use crate::agent_grants::{AgentGrant, AgentGrants, BrowserTarget, GrantHolder, GrantSubject};
+use crate::cingulate_client::desk::{ConsentDesk, UserBrowserGrant};
 use subc_protocol::call_mode::CallMode;
 use subc_protocol::scope::{ParentState, ScopeAttributes, ScopeKind, ScopeParent, ScopeStamp};
 use subc_protocol::{Flags, FrameType, Priority};
@@ -20,6 +22,8 @@ const HEAD: Route = Route {
     channel: 1,
     epoch: 1,
 };
+const ROOT: &str = "https://example.com";
+const LEASE: u64 = 1_800_000;
 
 #[tokio::test]
 async fn release_tab_shares_the_head_claim_but_refuses_a_foreign_session() {
@@ -1145,36 +1149,116 @@ async fn user_navigate_terminal_reply_is_tool_result_v1_after_an_origin_refusal(
     );
 }
 
-/// A fixture whose head already holds a standing site grant for
-/// https://example.com in the person's Chrome, so a run's reads there need
-/// no card.
-fn granted_fixture() -> Fixture {
+/// A checked receipt can wait to be applied while its elapsed lease runs down.
+struct AcceptedSite<'a> {
+    store: &'a AgentGrants,
+    desk: ConsentDesk,
+    card: RaisedCard,
+    record: wire::Record,
+    subject: GrantSubject,
+}
+
+impl AcceptedSite<'_> {
+    fn settle(self, remaining_ms: u64) -> AgentGrant {
+        let settlement = self.desk.settlement_lock(&self.card.session);
+        let _guard = settlement.try_lock().unwrap();
+        assert!(self
+            .desk
+            .settle_website(&self.card, &self.record, self.store, false)
+            .unwrap());
+        let row = self
+            .store
+            .live_rows(None, self.store.now_ms())
+            .unwrap()
+            .into_iter()
+            .find(|row| {
+                row.subject == self.subject
+                    && row.card_ref.as_deref() == Some(self.card.elicitation_id.as_str())
+            })
+            .unwrap();
+        assert_eq!(row.expires_at_ms, Some(row.granted_at_ms + remaining_ms));
+        row
+    }
+}
+
+/// Issue and read a real site card on a separate desk, so setting up an
+/// approval doesn't add calls or card activity to the fixture under test.
+async fn accept_site<'a>(store: &'a AgentGrants, origin: &str) -> AcceptedSite<'a> {
+    use crate::cingulate_client::{card::GrantCardRequest, subject};
+    use crate::permission_cards::website_subject::{encode, WebsiteGrantTerms};
+    use crate::website_grants::BrowserGrantChoice::SiteThirtyMinutes;
+
+    let script = ScriptedCingulate::new().advertise_answer_uptime();
+    let desk = ConsentDesk::new(Arc::new(script.clone())).with_receipt_clock(store.website_clock());
+    let stamp = ScopeStamp::new(core(), "fixture-approval", 1, ScopeKind::Head)
+        .with_attributes(ScopeAttributes::new().with_agent_id(Some("test-project".into())))
+        .with_owner_authorized(true);
+    let (live, _guard) = crate::test_support::live_call::inbound_call(Some(&stamp));
+    let intent = UserBrowserGrant {
+        holder: GrantHolder::Head {
+            agent_id: "test-project".into(),
+        },
+        origin: origin.into(),
+        severity: crate::website_access::WebsiteAccessOffer::Edit.severity(),
+        hazards: Default::default(),
+        first_insert_choices: Vec::new(),
+    };
+    let choice = SiteThirtyMinutes.option_id();
+    let ids = vec![choice.into()];
+    let subject = encode(
+        &subject::user_browser_site(origin),
+        ids.clone(),
+        WebsiteGrantTerms {
+            severity: intent.severity,
+            hazards: intent.hazards.clone(),
+        },
+        false,
+    )
+    .unwrap();
+    let body = crate::user_browser::website_offer::requested_site_question(
+        origin,
+        intent.severity.tier,
+        &intent.hazards,
+        &[SiteThirtyMinutes],
+    );
+    let request =
+        GrantCardRequest::user_browser_site(&body, Duration::from_secs(60), None, None).unwrap();
+    let observed = desk
+        .begin_website_raise(live.session(), &subject, &ids, &intent, store)
+        .unwrap();
+    script.then(
+        wire::CONSENT_REQUEST,
+        Reply::Result(json!({"elicitation_id":"fixture-card"})),
+    );
+    let mut session = desk.session(&live).await.unwrap();
+    let id = session
+        .raise_with_grant_ids(request, &subject, &ids, store)
+        .await
+        .unwrap();
+    let card = observed
+        .register(&desk.raised(&id).unwrap(), store)
+        .unwrap();
+    let answer = super::website_reader::answer_accepted(store, &id, choice, Some(store.now_ms()));
+    script.then(wire::CONSENT_GET, Reply::Result(answer));
+    let record = session.get(&id).await.unwrap();
+    drop(session);
+    AcceptedSite {
+        store,
+        desk,
+        card,
+        record,
+        subject: GrantSubject::Origin(origin.into()),
+    }
+}
+
+/// A fixture whose head already holds a site grant in the person's Chrome,
+/// so a run's reads there need no card.
+async fn granted_fixture() -> Fixture {
     let store = Arc::new(
         crate::agent_grants::AgentGrants::in_memory(Some("test-machine".into()))
             .with_test_website_clock(),
     );
-    let now = store.now_ms();
-    store
-        .seed_grant(
-            crate::agent_grants::AgentGrant {
-                id: String::new(),
-                holder: crate::agent_grants::GrantHolder::Head {
-                    agent_id: "test-project".into(),
-                },
-                subject: crate::agent_grants::GrantSubject::Origin("https://example.com".into()),
-                browser_target: Some(crate::agent_grants::BrowserTarget::UserBrowser),
-                machine_uuid: "test-machine".into(),
-                granted_at_ms: now,
-                expires_at_ms: Some(now + 1_800_000),
-                card_ref: Some("card".into()),
-                max_level: 3,
-                hazards: vec![],
-                team_id: None,
-                designated_requirement: None,
-            },
-            now,
-        )
-        .unwrap();
+    accept_site(&store, ROOT).await.settle(LEASE);
     Fixture::with_agent_grants(None, Some(store))
 }
 
@@ -1182,7 +1266,7 @@ fn granted_fixture() -> Fixture {
 async fn withdrawing_a_run_call_cancels_its_in_flight_extension_plan() {
     // The head's standing site grant lets the run's open_tab reach its
     // first page read without a card.
-    let fixture = granted_fixture();
+    let fixture = granted_fixture().await;
     bind_run(&fixture, false).await;
     {
         let mut state = fixture.state.lock().unwrap();
@@ -1393,7 +1477,7 @@ async fn a_run_whose_head_has_no_tools_route_is_refused_before_the_extension() {
 
 #[tokio::test]
 async fn a_run_route_goodbye_cancels_its_hanging_plan_and_keeps_the_heads_claims() {
-    let fixture = granted_fixture();
+    let fixture = granted_fixture().await;
     let tab = fixture.claim(1).await;
     bind_run(&fixture, false).await;
     {
@@ -1548,14 +1632,14 @@ mod waiting_site_card {
         let store = fixture.planes.management.agent_grants();
         let now = store.now_ms();
         store
-            .seed_grant(
-                crate::agent_grants::AgentGrant {
+            .upsert(
+                AgentGrant {
                     id: String::new(),
-                    holder: crate::agent_grants::GrantHolder::Head {
+                    holder: GrantHolder::Head {
                         agent_id: "test-project".into(),
                     },
-                    subject: crate::agent_grants::GrantSubject::Origin(SITE.into()),
-                    browser_target: Some(crate::agent_grants::BrowserTarget::UserBrowser),
+                    subject: GrantSubject::Origin(SITE.into()),
+                    browser_target: Some(BrowserTarget::UserBrowser),
                     machine_uuid: "test-machine".into(),
                     granted_at_ms: now,
                     expires_at_ms: None,
