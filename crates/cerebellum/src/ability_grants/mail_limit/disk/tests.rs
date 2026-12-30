@@ -665,6 +665,8 @@ fn d15_a_foreign_false_only_file_needs_a_qualifying_rebuild() {
     reopened.persist_mail_decisions(None, &[]).unwrap();
     assert!(!rig.limits().exists());
     assert_eq!(bind(&reopened, B).err(), Some(UNKNOWN));
+    // Windows replaces no file that a second program has open.
+    drop(reopened);
     store
         .persist_mail_decisions(
             Some(Rebuild {
