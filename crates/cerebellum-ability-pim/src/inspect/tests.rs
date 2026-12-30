@@ -280,7 +280,7 @@ impl ContactSource for ContactFixture {
     fn group_accounts(&self, _: &str) -> ReadResult<Vec<ContainerReading>> {
         Ok(self.account_readings()?.into_iter().take(1).collect())
     }
-    fn records(&self, _: &ContactContainer) -> ReadResult<Vec<ContactReading>> {
+    fn records(&self, _: &ContactContainer, _: Option<&str>) -> ReadResult<Vec<ContactReading>> {
         panic!("inspection must not read all the contact contents in a group or account")
     }
     fn member_ids(&self, place: MembershipPlace<'_>) -> ReadResult<Vec<String>> {

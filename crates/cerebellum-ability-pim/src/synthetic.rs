@@ -364,20 +364,30 @@ impl ContactsStore {
     pub(crate) fn contacts_in_group(
         &self,
         id: &str,
+        only: Option<&str>,
     ) -> Result<Vec<ContactReading>, Option<FrameworkError>> {
-        Ok(self.contacts(|contact| contact.groups.iter().any(|group| group == id)))
+        Ok(self.contacts(only, |contact| {
+            contact.groups.iter().any(|group| group == id)
+        }))
     }
 
     pub(crate) fn contacts_in_container(
         &self,
         id: &str,
+        only: Option<&str>,
     ) -> Result<Vec<ContactReading>, Option<FrameworkError>> {
-        Ok(self.contacts(|contact| contact.account == id))
+        Ok(self.contacts(only, |contact| contact.account == id))
     }
 
-    fn contacts(&self, matches: impl Fn(&Contact) -> bool) -> Vec<ContactReading> {
+    fn contacts(
+        &self,
+        only: Option<&str>,
+        matches: impl Fn(&Contact) -> bool,
+    ) -> Vec<ContactReading> {
         let contacts = self.0.contents().contacts;
-        let matching = contacts.iter().filter(|contact| matches(contact));
+        let matching = contacts
+            .iter()
+            .filter(|contact| only.is_none_or(|id| id == contact.id) && matches(contact));
         matching.map(Contact::reading).collect()
     }
 }

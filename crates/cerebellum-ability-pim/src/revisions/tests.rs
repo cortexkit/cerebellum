@@ -276,9 +276,13 @@ impl ContactSource for FixtureContacts {
         self.account_readings()
     }
 
-    fn records(&self, place: &ContactContainer) -> Result<Vec<ContactReading>> {
+    fn records(&self, place: &ContactContainer, only: Option<&str>) -> Result<Vec<ContactReading>> {
         assert!(matches!(place.id().as_str(), "g:first" | "g:second"));
-        Ok(vec![contact("b", 'x'), contact("a", 'x')])
+        Ok(["b", "a"]
+            .into_iter()
+            .filter(|id| only.is_none_or(|only| only == *id))
+            .map(|id| contact(id, 'x'))
+            .collect())
     }
 
     fn member_ids(&self, place: MembershipPlace<'_>) -> Result<Vec<String>> {
