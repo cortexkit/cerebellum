@@ -231,11 +231,11 @@ Its data folder is `cortexkit/cerebellum` inside your data folder: `~/.local/sha
 - **Fonsos that moved** to or from another computer: the steps of the move, and which Fonsos have left this computer.
 - **Browser profiles** for your Fonsos, including signed-in sessions.
 
-CortexKit backs up the record of browser starts, your approvals and which ones were revoked, unanswered cards, the notes about private content, the addresses you allowed for emails, the notes about Apple Mail, the list of answered emails, the records of answered calls and of moves, and how long apps took to start.
+CortexKit backs up the record of browser starts, your approvals and which ones were revoked, unanswered cards, the notes about private content, the addresses you allowed for emails, the notes about Apple Mail, the list of answered emails, the records of moves, and how long apps took to start.
 
 CortexKit leaves out the entire Fonso browser folder, including the profile index and the list of sites your Fonsos have signed in to. It also leaves out the log of actions, installed abilities, the rows waiting to be shown and how long apps took to return to the front. On a Mac, the backup omits the record of which new permissions prompted Browser and Computer Use to request a restart.
 
-The record of recent actions stays on this computer and isn't part of CortexKit backups, so bringing back a backup can't make an action run twice. If `ck doctor` says that this record is missing or can't be read, delete the folder `calls` in the data folder of Browser and Computer Use (`~/.local/share/cortexkit/cerebellum` unless you changed it) and restart it. Do it only when no Fonso is in the middle of an order, an email or a form: after that, nothing remembers whether it already went out.
+The record of recent actions stays on this computer and isn't part of CortexKit backups, so bringing back a backup can't make an action run twice. If `ck doctor` says that this record is missing or can't be read, delete the folder `calls` in the data folder and restart Browser and Computer Use. Do it only when no Fonso is in the middle of an order, an email or a form: after that, nothing remembers whether it already went out.
 
 CortexKit also leaves out the `fleet-guard` folder. On macOS, Time Machine leaves it out too. After a restore, shared permissions pause and your Fonsos ask again until Connected Devices reports which permissions you revoked. Copying the data folder or moving to a new computer also pauses shared permissions.
 
