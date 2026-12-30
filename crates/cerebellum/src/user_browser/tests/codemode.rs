@@ -1189,7 +1189,7 @@ async fn accept_site<'a>(store: &'a AgentGrants, origin: &str) -> AcceptedSite<'
     use crate::website_grants::BrowserGrantChoice::SiteThirtyMinutes;
 
     let script = ScriptedCingulate::new().advertise_answer_uptime();
-    let desk = ConsentDesk::new(Arc::new(script.clone())).with_receipt_clock(store.website_clock());
+    let desk = ConsentDesk::new(Arc::new(script.clone())).with_store_clock(store);
     let stamp = ScopeStamp::new(core(), "fixture-approval", 1, ScopeKind::Head)
         .with_attributes(ScopeAttributes::new().with_agent_id(Some("test-project".into())))
         .with_owner_authorized(true);
