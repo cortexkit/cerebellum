@@ -271,8 +271,7 @@ async fn the_rule_is_listed_and_withdrawn_like_one_from_the_permissions_page() {
     }
     assert_eq!(rows[0], rows[1]);
 
-    let store = &f.planes.management.abilities.email_rules;
-    assert!(store.revoke(&from_page).await.unwrap());
+    crate::permissions::remove_local_rule(&f.planes, &from_page).await;
     let revoked =
         crate::module_runtime::revokes::mail_test_feed::revoke(&f.planes, &from_card.rule_id).await;
     assert_eq!(revoked["outcome"], "revoked");

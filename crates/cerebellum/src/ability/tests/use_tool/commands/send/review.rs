@@ -331,14 +331,7 @@ async fn add_and_revoke_before_answer_withdraws_even_when_the_rule_set_is_unchan
     entered(waiting).await;
     let card = filed(&f);
     let id = add(&f, Effect::Block).await;
-    assert!(f
-        .planes
-        .management
-        .abilities
-        .email_rules
-        .revoke(&id)
-        .await
-        .unwrap());
+    crate::permissions::remove_local_rule(&f.planes, &id).await;
     approval
         .send(requester_approve(&card, "paired-desktop.json"))
         .unwrap();

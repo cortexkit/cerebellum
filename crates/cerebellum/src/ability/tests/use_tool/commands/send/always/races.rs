@@ -9,8 +9,7 @@ async fn withdraw(f: &Fixture, writer: &mpsc::Sender<Frame>, what: &str) {
         "block" => drop(add(f, Effect::Block).await),
         "block and unblock" => {
             let block = add(f, Effect::Block).await;
-            let store = &f.planes.management.abilities.email_rules;
-            assert!(store.revoke(&block).await.unwrap());
+            crate::permissions::remove_local_rule(&f.planes, &block).await;
         }
         "drain" => f.planes.management.agent_grants().revoke_drain.begin(),
         "cancel" => cancel(f, writer).await,

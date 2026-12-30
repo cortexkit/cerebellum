@@ -671,6 +671,33 @@ mod tests;
 #[cfg(test)]
 pub(crate) use tests::operator_revoke_response;
 
+/// A separate Approvals connection reports the device check. The outstanding
+/// send and its original card keep their own connection and pending replies.
+#[cfg(test)]
+pub(crate) async fn remove_local_rule(planes: &Planes, id: &str) {
+    let approvals = crate::cingulate_client::ScriptedCingulate::new();
+    approvals.report_features(Some(crate::cingulate_client::features::CingulateFeatures {
+        deny_revoke_check: true,
+        ..Default::default()
+    }));
+    let desk = crate::cingulate_client::desk::ConsentDesk::new(std::sync::Arc::new(approvals));
+    let (outcome, _) = revoke_direct(
+        planes.management.agent_grants(),
+        &planes.management.abilities.email_rules,
+        planes.management.apps.computer_grants(),
+        planes.lease_clock.as_ref(),
+        &desk,
+        id,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        outcome,
+        crate::permission_revoke::RevokeOutcome::Revoked,
+        "{id}"
+    );
+}
+
 #[cfg(test)]
 pub(crate) async fn revoke_without_device_check(
     planes: &Planes,

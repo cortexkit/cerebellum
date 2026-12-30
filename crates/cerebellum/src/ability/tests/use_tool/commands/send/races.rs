@@ -39,14 +39,7 @@ async fn only_an_evaluating_live_allow_with_a_ready_drain_covers_at_the_mark() {
             .unwrap();
         match scenario {
             "one_revoked" | "all_revoked" => {
-                assert!(f
-                    .planes
-                    .management
-                    .abilities
-                    .email_rules
-                    .revoke(&allow)
-                    .await
-                    .unwrap());
+                crate::permissions::remove_local_rule(&f.planes, &allow).await;
             }
             "draining" => f.planes.management.agent_grants().revoke_drain.begin(),
             _ => {

@@ -524,8 +524,7 @@ async fn a_rule_that_is_removed_during_a_pause_stops_the_email_that_came_with_it
         .await
         .unwrap();
     let rule = rules(&f).await.remove(0).rule_id;
-    let store = &f.planes.management.abilities.email_rules;
-    assert!(store.revoke(&rule).await.unwrap());
+    crate::permissions::remove_local_rule(&f.planes, &rule).await;
     release.send(()).unwrap();
     let reply = receive(&mut outgoing).await.1;
     assert_eq!(reply["outcome"], "withdrawn", "{reply}");
@@ -575,8 +574,7 @@ async fn a_pause_that_begins_after_the_save_stops_the_email_only_if_the_person_d
                     }
                     Removed => {
                         let rule = rules(&f).await.remove(0).rule_id;
-                        let store = &f.planes.management.abilities.email_rules;
-                        assert!(store.revoke(&rule).await.unwrap(), "{case}");
+                        crate::permissions::remove_local_rule(&f.planes, &rule).await;
                     }
                 }
                 release.send(()).unwrap();
