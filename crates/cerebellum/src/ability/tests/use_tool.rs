@@ -22,6 +22,8 @@ mod incoming_mail;
 pub(crate) use incoming_mail::IncomingMail;
 #[cfg(app_commands_reviewed)]
 mod commands;
+#[cfg(all(app_commands_reviewed, mail_reviewed))]
+pub(crate) use commands::CommandHarness;
 mod mail_address;
 mod native;
 mod packaged;

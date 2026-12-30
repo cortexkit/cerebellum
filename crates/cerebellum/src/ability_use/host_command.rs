@@ -1,6 +1,12 @@
 //! Owns the guarded worker and activity log lifetime for a host application command.
 
-use std::{future::Future, sync::Arc};
+use std::{
+    future::Future,
+    sync::{
+        atomic::{AtomicU8, Ordering},
+        Arc,
+    },
+};
 
 use cerebellum_ability::{app_command::CommandArgs, package::CheckedCommand};
 use cerebellum_core::activity::Code;
@@ -11,6 +17,76 @@ use crate::ability::call::AbilityCall;
 use crate::{ability_grants::InvocationGuard, call_context, CancelHandle};
 
 use super::{refusal, Audit, Call, Failure};
+
+const HANDLER: u8 = 0;
+const WORKER: u8 = 1;
+const LOGGED: u8 = 2;
+
+struct CommandActivity {
+    owner: AtomicU8,
+    log: cerebellum_core::activity::CallLog,
+}
+
+impl CommandActivity {
+    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    fn take_over(&self) -> bool {
+        matches!(
+            self.owner
+                .compare_exchange(HANDLER, WORKER, Ordering::AcqRel, Ordering::Acquire),
+            Ok(_) | Err(WORKER)
+        )
+    }
+
+    fn finish(&self, owner: u8, outcome: &str) {
+        if self
+            .owner
+            .compare_exchange(owner, LOGGED, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            self.log.finish(Code::new(outcome), &[]);
+        }
+    }
+}
+
+pub(super) struct HandlerActivity {
+    activity: Arc<CommandActivity>,
+    terminal: Arc<dyn AbilityCall>,
+}
+
+impl HandlerActivity {
+    pub(super) fn new(
+        log: cerebellum_core::activity::CallLog,
+        terminal: Arc<dyn AbilityCall>,
+    ) -> Self {
+        Self {
+            activity: Arc::new(CommandActivity {
+                owner: AtomicU8::new(HANDLER),
+                log,
+            }),
+            terminal,
+        }
+    }
+
+    pub(super) fn finish(&self, outcome: &str) {
+        #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+        let outcome = if self.terminal.stop_cause().is_some() {
+            "stopped"
+        } else {
+            outcome
+        };
+        self.activity.finish(HANDLER, outcome);
+    }
+}
+
+impl Drop for HandlerActivity {
+    fn drop(&mut self) {
+        // A terminal can drop the handler while the native worker is still
+        // returning. Its row then belongs to that worker, not to the stop.
+        if !self.terminal.witness().committed() {
+            self.activity.finish(HANDLER, "stopped");
+        }
+    }
+}
 
 #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
 #[cfg_attr(
@@ -33,8 +109,9 @@ pub(crate) struct Context {
     pub(crate) request: (u16, u32, u64),
     pub(crate) terminal: Arc<dyn AbilityCall>,
     pub(crate) guard: Arc<InvocationGuard>,
+    _mail_lifetime: Option<crate::ability_grants::invocation::CommandMailLifetime>,
     #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
-    activity: Arc<cerebellum_core::activity::CallLog>,
+    activity: Arc<CommandActivity>,
     #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
     bind: mail::Bind,
     #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
@@ -60,6 +137,13 @@ pub(crate) struct Context {
     _running: crate::agent_data::released::Hold,
     #[cfg(all(test, mail_reviewed))]
     pub(crate) test_checks: mail::TestChecks,
+}
+
+#[cfg(all(test, app_commands_reviewed, mail_reviewed))]
+impl Context {
+    pub(crate) fn take_over_activity_for_test(&self) {
+        assert!(self.activity.take_over());
+    }
 }
 
 #[cfg(any(test, app_commands_test_support))]
@@ -231,7 +315,7 @@ pub(super) async fn invoke(
         guard.end("ability_unknown");
         return Err(refusal("ability_unknown"));
     }
-    if let Err(reason) = guard.check() {
+    if let Err(reason) = guard.check_read().await {
         guard.end(reason.code());
         return Err(reason.into());
     }
@@ -274,7 +358,7 @@ pub(super) async fn reply(
         guard.end(code);
         refusal(code)
     };
-    if let Err(reason) = guard.check() {
+    if let Err(reason) = guard.check_read().await {
         guard.end(reason.code());
         return Err(reason.into());
     }
@@ -355,7 +439,13 @@ where
     let temporary = Arc::new(mail::Temporary::new(Arc::clone(
         &call.planes.management.abilities.email_rules.leftovers,
     )));
-    let activity = Arc::new(audit.call_log(call));
+    let activity = Arc::clone(
+        &audit
+            .command_activity
+            .as_ref()
+            .expect("recognized Mail command")
+            .activity,
+    );
     let context = Context {
         key: call.ingress.key.map(str::to_owned),
         deadline: call.deadline,
@@ -364,6 +454,7 @@ where
         request: (h.channel, h.epoch, h.corr),
         terminal: Arc::clone(&call.gate),
         guard: Arc::clone(guard),
+        _mail_lifetime: audit.command_mail_lifetime.take(),
         #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
         activity: Arc::clone(&activity),
         #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
@@ -388,18 +479,26 @@ where
         test_checks: Default::default(),
     };
     let guard = Arc::clone(guard);
-    // Nothing awaitable separates the ownership transfer from spawning. Dropping
-    // the join handle then leaves the worker responsible for ending the call.
-    audit.worker_owns = true;
+    let terminal = Arc::clone(&context.terminal);
     let copy_hold = audit._copy_hold.take();
     let reply = runtime
         .spawn(async move {
             let _copy_hold = copy_hold;
             let outcome = run(context).await;
             #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
-            let outcome = temporary.end(outcome);
+            let outcome = temporary.end(outcome, activity.owner.load(Ordering::Acquire) == WORKER);
             guard.end(outcome.code());
-            activity.finish(Code::new(outcome.code()), &[]);
+            #[cfg(test)]
+            if terminal.witness().committed() {
+                let _ = activity.owner.compare_exchange(
+                    HANDLER,
+                    WORKER,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+            }
+            let _ = terminal;
+            activity.finish(WORKER, outcome.code());
             (outcome.disclosure_text(), outcome.reply())
         })
         .await;
@@ -417,6 +516,16 @@ where
     #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
     if let Ok(body) | Err(Failure::Reply(body)) = &mut reply {
         call.gate.rule_save().disclose(body);
+        if (body["rule_saved"] == true
+            || body["rule_pending"] == true
+            || body["residual_message"] == true)
+            && body.get("outcome").is_some()
+        {
+            if let Some(object) = body.as_object_mut() {
+                object.remove("retryable");
+                object.remove("remedy");
+            }
+        }
     }
     reply
 }

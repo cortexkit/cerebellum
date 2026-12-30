@@ -711,5 +711,7 @@ fn default_ability_helpers_use_the_compiled_review() {
 }
 #[cfg(test)]
 pub(crate) use tests::fake_calendar_plane;
+#[cfg(all(test, app_commands_reviewed, mail_reviewed))]
+pub(crate) use tests::CommandHarness;
 #[cfg(all(test, mail_address_reviewed))]
 pub(crate) use tests::IncomingMail;

@@ -127,6 +127,110 @@ async fn an_email_with_a_rule_restarts_mail_and_goes_out_once() {
 }
 
 #[tokio::test]
+async fn mail_command_c7_a_limit_at_the_last_question_vetoes_quit() {
+    let mut fake = Fake::default();
+    let mut f = rig_for(&fake, true);
+    let store = f
+        .planes
+        .management
+        .abilities
+        .ability_grants
+        .as_ref()
+        .unwrap()
+        .clone();
+    let checks = AtomicUsize::new(0);
+    fake.checks.read_grant = Some(Arc::new(move || {
+        // The first check asks to join the restart. The next one answers
+        // whether this call still wants Mail to quit.
+        if checks.fetch_add(1, Ordering::SeqCst) == 1 {
+            store
+                .observe_mail_limit(AGENT, std::num::NonZeroU64::MIN)
+                .unwrap();
+        }
+    }));
+    with_adapter(&mut f, fake.driver());
+    let office = Office::in_fixture(f, fake, |_| {}, |_| {});
+    add(&office.f, Effect::Allow).await;
+    let reply = send(&office.f, SEND).await;
+    assert_eq!(
+        reply["outcome"],
+        crate::ability_grants::GuardRefusal::MailLimited.code(),
+        "{reply}"
+    );
+    assert_eq!(office.desk.asked_to_quit(), 0);
+    assert!(!office.made());
+}
+
+#[tokio::test]
+async fn mail_command_c7_a_limit_after_quit_cannot_stop_reopening() {
+    let (hold, mut asked, go) = held_at_quit();
+    let office = Office::watched(Fake::default(), |_| {}, hold);
+    add(&office.f, Effect::Allow).await;
+    let mut outgoing = begin(&office.f, CHANNEL, "send", "limited-on-quit").await;
+    tokio::time::timeout(HANG_GUARD, asked.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    office
+        .f
+        .store()
+        .observe_mail_limit(AGENT, std::num::NonZeroU64::MIN)
+        .unwrap();
+    let reply = receive(&mut outgoing).await.1;
+    assert_eq!(
+        reply["outcome"],
+        crate::ability_grants::GuardRefusal::MailLimited.code(),
+        "{reply}"
+    );
+    assert!(!office.made());
+    go.send(()).unwrap();
+    let rows = tokio::time::timeout(HANG_GUARD, office.until_over())
+        .await
+        .unwrap();
+    assert_eq!(rows[0]["how"], "restarted");
+    assert_eq!(office.desk.asked_to_quit(), 1);
+    assert_eq!(office.desk.acts().last(), Some(&Act::Opened));
+    assert!(!office.made());
+}
+
+#[tokio::test]
+async fn mail_command_c7_one_limited_owner_does_not_veto_another_owners_restart() {
+    let office = Office::allowed(Fake::default(), |_| {}).await;
+    let f = &office.f;
+    let release_quit_check = restarts(f).pause_restart_for_test();
+    let mut limited = begin(f, CHANNEL, "send", "first-vote").await;
+    tokio::time::timeout(HANG_GUARD, async {
+        while restarts(f).waiting_to_vote_for_test() != 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    // A second waiter models a permitted Send voting for the same restart.
+    let permitted = tokio::spawn(wanted(restarts(f).restart(0)));
+    f.store()
+        .observe_mail_limit(AGENT, std::num::NonZeroU64::MIN)
+        .unwrap();
+    let refused = receive(&mut limited).await.1;
+    assert_eq!(
+        refused["outcome"],
+        crate::ability_grants::GuardRefusal::MailLimited.code(),
+        "{refused}"
+    );
+    assert!(!office.made());
+    release_quit_check.send(()).unwrap();
+    assert_eq!(
+        tokio::time::timeout(HANG_GUARD, permitted)
+            .await
+            .unwrap()
+            .unwrap(),
+        Ended::Restarted
+    );
+    assert_eq!(office.desk.asked_to_quit(), 1);
+    assert!(!office.made());
+}
+
+#[tokio::test]
 async fn a_copy_for_the_sender_is_told_beside_the_restart() {
     let mut fake = Fake::default();
     fake.hook = Some(Arc::new(|step| {
@@ -456,8 +560,18 @@ fn held_at_quit() -> (
 }
 
 async fn begin(f: &Fixture, channel: u16, action: &str, key: &str) -> mpsc::Receiver<Frame> {
+    begin_at(f, channel, 7, action, key).await
+}
+
+async fn begin_at(
+    f: &Fixture,
+    channel: u16,
+    corr: u64,
+    action: &str,
+    key: &str,
+) -> mpsc::Receiver<Frame> {
     let (writer, outgoing) = mpsc::channel(8);
-    let frame = raw(channel, 7, command(action, SEND, "", Some(key)));
+    let frame = raw(channel, corr, command(action, SEND, "", Some(key)));
     crate::handle_frame_for_test(frame, &writer, &f.planes)
         .await
         .unwrap();
@@ -471,12 +585,17 @@ async fn two_emails_and_a_draft_share_one_restart() {
     add(&office.f, Effect::Allow).await;
     let mut first = begin(&office.f, CHANNEL, "send", "first").await;
     asked.recv().await.unwrap();
-    let mut second = begin(&office.f, CHANNEL, "send", "second").await;
-    let mut draft = begin(&office.f, CHANNEL, "create_draft", "draft").await;
+    let mut second = begin_at(&office.f, CHANNEL, 8, "send", "second").await;
+    let mut draft = begin_at(&office.f, CHANNEL, 9, "create_draft", "draft").await;
     go.send(()).unwrap();
     assert_sent_after_restart(&receive(&mut first).await.1);
     let second = receive(&mut second).await.1;
-    assert_eq!(second["result"]["status"], "sent", "{second}");
+    assert_eq!(
+        second["result"]["status"],
+        "sent",
+        "{second}; {:?}",
+        office.fake.steps()
+    );
     let draft = receive(&mut draft).await.1;
     assert_eq!(draft["result"]["status"], "created", "{draft}");
     assert_eq!(office.desk.asked_to_quit(), 1);

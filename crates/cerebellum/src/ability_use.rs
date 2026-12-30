@@ -322,7 +322,9 @@ pub(super) async fn handle<'a, 'services>(
     #[cfg(test)]
     let _ = AROUND_AUDIT_ROW.try_with(|at| at(false));
     let deferred_audit = audit.mail.is_some() && audit.command.is_none();
-    if !audit.worker_owns && !deferred_audit {
+    if let Some(command) = &audit.command_activity {
+        command.finish(outcome);
+    } else if !deferred_audit {
         let count = result
             .as_ref()
             .ok()
@@ -691,6 +693,10 @@ impl Call<'_, '_> {
         if command.is_some() || replies {
             audit.command =
                 Some(command.map_or("reply", |command| command.command().spec().command));
+            audit.command_activity = Some(host_command::HandlerActivity::new(
+                audit.call_log(self),
+                Arc::clone(&self.gate),
+            ));
         }
         if mail_limit::broad(&version.reach) {
             let deadline_ended = || self.deadline.is_some_and(|end| Instant::now() >= end);
@@ -740,9 +746,6 @@ impl Call<'_, '_> {
         // whether the email went out, and must reach the Fonso in any case.
         let prepared = if command.is_some() || replies {
             self.gate.note_host_command();
-            if let Some(mail) = &audit.mail {
-                mail.refuse_unwired(store)?;
-            }
             if let Some(point) = self.ingress.commit_point {
                 point.store(true, std::sync::atomic::Ordering::SeqCst);
             }
@@ -796,6 +799,9 @@ impl Call<'_, '_> {
             audit.mail.clone(),
         )
         .await?;
+        if audit.command.is_some() {
+            audit.command_mail_lifetime = guard.command_mail_lifetime(self.ingress.key.is_some());
+        }
         if audit.mail.is_some() {
             guard.check_read().await?;
         }
@@ -1101,7 +1107,8 @@ struct Audit {
     /// The command to another app that this call is, by its name.
     command: Option<&'static str>,
     command_text: release::mail::CommandText,
-    worker_owns: bool,
+    command_activity: Option<host_command::HandlerActivity>,
+    command_mail_lifetime: Option<crate::ability_grants::invocation::CommandMailLifetime>,
     progress: Progress,
     /// Set once a covering grant is found and the ability is about to run.
     grant: Option<KeptGrant>,

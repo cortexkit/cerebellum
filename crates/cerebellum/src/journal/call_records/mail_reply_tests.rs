@@ -70,6 +70,59 @@ fn narrow_refusal() -> SafeReply {
     )
 }
 
+#[cfg(mail_reviewed)]
+#[tokio::test]
+async fn mail_command_k6_an_early_settlement_return_is_not_a_terminal_write() {
+    for ending in [
+        "no_entry",
+        "resumed_result",
+        "no_entry_unknown",
+        "unknown_written",
+    ] {
+        let store = Arc::new(AbilityGrants::in_memory());
+        store.mail_call_records_opened(true).unwrap();
+        let mail = admitted(&store).await;
+        let cutoff = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        let permit = store.fresh_mail_answer(OWNER, cutoff).await.unwrap();
+        let reservation = store.reserve_mail_registry_test(&permit).unwrap();
+        let calls = CallRecords::in_memory();
+        let Begin::Execute(ticket) = begin(&calls) else {
+            panic!("expected a new call")
+        };
+        calls.bind_mail_admission(PRINCIPAL.into(), KEY.into(), mail.clone());
+        let revision = NonZeroU64::MIN;
+        store.observe_mail_limit(OWNER, revision).unwrap();
+        match ending {
+            "no_entry" | "no_entry_unknown" => {
+                calls.lock().entries.remove(&key());
+            }
+            "resumed_result" => {
+                calls.lock().entries.get_mut(&key()).unwrap().resumed_result = true;
+            }
+            _ => {}
+        }
+        if ending.ends_with("unknown") || ending == "unknown_written" {
+            calls.settle_unknown(ticket, 2);
+        } else {
+            settle(
+                &calls,
+                ticket,
+                &make_frame(json!({"result":{"status":"created"}}), FrameType::Response),
+            );
+        }
+        assert!(
+            !store.mail_limit_drained_for_test(OWNER, revision),
+            "native work is still running"
+        );
+        mail.command_native_returned(reservation);
+        assert_eq!(
+            store.mail_limit_drained_for_test(OWNER, revision),
+            ending == "unknown_written",
+            "{ending}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn mail_release_settled_or_unsettled_unkept_success_gets_the_same_safe_reply() {
     for before in [false, true] {

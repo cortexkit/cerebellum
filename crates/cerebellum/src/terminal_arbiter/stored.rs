@@ -11,6 +11,22 @@ pub(super) struct AdmittedCommand {
     sends: bool,
 }
 
+impl AdmittedCommand {
+    pub(super) fn note_possible_draft(
+        &self,
+        _state: &super::TerminalState,
+        _reply: &mut serde_json::Value,
+    ) {
+        #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+        if _state.mail_draft_possible {
+            _reply["residual_message"] = serde_json::json!(true);
+            _reply["message"] = serde_json::json!(
+                crate::ability_use::host_command::mail::residual_warning(self.sends)
+            );
+        }
+    }
+}
+
 impl TerminalArbiter {
     pub(crate) fn track_mail_command(
         &self,
@@ -50,6 +66,9 @@ impl TerminalArbiter {
         }
         let text = mail::CommandText {
             sentence,
+            #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+            residual_warning: (full["residual_message"] == true)
+                .then(|| crate::ability_use::host_command::mail::residual_warning(command.sends)),
             ..Default::default()
         };
         let summary = mail::CommandSummary::from_typed_reply(full, text, |_safe| {

@@ -200,6 +200,10 @@ impl GrantCell {
         self.process.try_lock().ok()
     }
 
+    pub(super) fn process_unreadable(&self) -> bool {
+        self.process.is_poisoned()
+    }
+
     /// The state as soon as no one holds it, or `None` if that takes longer than
     /// `wait` or a holder panicked. It blocks the thread, so don't call it on a
     /// thread of the async runtime.

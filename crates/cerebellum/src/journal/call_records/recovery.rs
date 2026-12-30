@@ -54,7 +54,7 @@ impl Entry {
         Self {
             replay_tool: None,
             ability_grant: None,
-            mail_admission: None,
+            mail_admission: Default::default(),
             mail_reply_policy: None,
             mail_unheld_success: false,
             success_unheld: false,

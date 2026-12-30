@@ -927,6 +927,7 @@ fn code(value: Option<&Value>) -> Option<String> {
 pub struct CallTicket {
     key: Key,
     started: std::sync::Arc<CallSnapshot>,
+    mail_admission: MailAdmission,
 }
 
 impl CallTicket {
@@ -1085,12 +1086,13 @@ pub fn withdraw_answer(snapshot: &CallSnapshot) -> Value {
 }
 
 type Key = (String, String);
+type MailAdmission = Arc<std::sync::OnceLock<RecordedMail>>;
 
 #[derive(Debug)]
 struct Entry {
     replay_tool: Option<ReplayTool>,
     ability_grant: Option<KeptGrant>,
-    mail_admission: Option<crate::ability_grants::mail_limit::RecordedMail>,
+    mail_admission: MailAdmission,
     mail_reply_policy: Option<MailReplyPolicy>,
     mail_unheld_success: bool,
     /// See [`CallRecords::never_hold_success`].
@@ -1121,7 +1123,7 @@ impl Entry {
         let withheld = self
             .record
             .settled_at_ms
-            .and(self.mail_admission.as_ref())
+            .and(self.mail_admission.get())
             .and_then(RecordedMail::safe_reply)
             .and_then(|safe| match safe {
                 SafeReply::Withheld(body) => body["outcome"].as_str().map(str::to_owned),
@@ -1261,9 +1263,8 @@ impl CallRecords {
                 .as_ref()
                 .is_some_and(ReplayTool::runs_under_grant)
                 && entry.record.state == CallState::Started
-                && entry.mail_admission.is_none()
             {
-                entry.mail_admission = Some(mail);
+                let _ = entry.mail_admission.set(mail);
             }
         }
     }
@@ -1277,7 +1278,7 @@ impl CallRecords {
         if let Some(entry) = self.lock().entries.get_mut(key) {
             if entry
                 .mail_admission
-                .as_ref()
+                .get()
                 .is_some_and(|original| original.same_call(mail))
             {
                 entry.mail_reply_policy = Some(policy);
@@ -1298,7 +1299,7 @@ impl CallRecords {
         let Some(entry) = inner.entries.get(key).filter(|entry| {
             entry
                 .mail_admission
-                .as_ref()
+                .get()
                 .is_some_and(|original| original.same_call(mail))
         }) else {
             return MailPayload::Missing;
@@ -1324,7 +1325,7 @@ impl CallRecords {
             entry.record.settled_at_ms.is_some()
                 && entry
                     .mail_admission
-                    .as_ref()
+                    .get()
                     .is_some_and(|original| original.same_call(mail))
         }) else {
             // Settlement reads the call's choice as well. If the key was reused,
@@ -1414,6 +1415,10 @@ impl CallRecords {
     /// Records that start empty and are discarded with the process.
     pub fn in_memory() -> Self {
         Self::open(Box::new(InMemoryCallRecordStorage::new()), 0)
+    }
+
+    pub(crate) fn opened_without_error(&self) -> bool {
+        !self.broken.load(Ordering::Acquire)
     }
 
     fn broken(error: CallRecordError, events: Arc<crate::event_publish::Publisher>) -> Self {
@@ -1837,7 +1842,7 @@ impl CallRecords {
             if !matches_caller {
                 return Begin::ReplayRefused;
             }
-            if let Some(mail) = &entry.mail_admission {
+            if let Some(mail) = entry.mail_admission.get() {
                 let replay = entry.reply.is_some()
                     || (entry.mail_unheld_success && mail.safe_reply().is_some());
                 if entry.record.settled_at_ms.is_some() && replay {
@@ -1864,14 +1869,16 @@ impl CallRecords {
                 | CallState::Asked
                 | CallState::Unknown => match &entry.reply {
                     Some(reply)
-                        if entry.mail_admission.is_none()
+                        if entry.mail_admission.get().is_none()
                             && replay_tool
                                 .as_ref()
                                 .is_some_and(ReplayTool::runs_under_grant) =>
                     {
                         Begin::AbilityReplay(reply.clone(), entry.ability_grant.clone())
                     }
-                    Some(reply) if entry.mail_admission.is_none() => Begin::Replay(reply.clone()),
+                    Some(reply) if entry.mail_admission.get().is_none() => {
+                        Begin::Replay(reply.clone())
+                    }
                     _ => Begin::NotRetained {
                         outcome: entry.record.outcome.clone(),
                     },
@@ -1898,7 +1905,7 @@ impl CallRecords {
         let entry = Entry {
             replay_tool,
             ability_grant: None,
-            mail_admission: None,
+            mail_admission: MailAdmission::default(),
             mail_reply_policy: None,
             mail_unheld_success: false,
             success_unheld: false,
@@ -1917,8 +1924,13 @@ impl CallRecords {
             late_seq: None,
         };
         let started = std::sync::Arc::new(entry.snapshot());
+        let mail_admission = Arc::clone(&entry.mail_admission);
         inner.entries.insert(key.clone(), entry);
-        Begin::Execute(CallTicket { key, started })
+        Begin::Execute(CallTicket {
+            key,
+            started,
+            mail_admission,
+        })
     }
 
     /// Record the call's reply. The handler waits for this write before sending
@@ -1927,14 +1939,24 @@ impl CallRecords {
     ///
     /// A failed journal write stops keyed admissions until the file is checked.
     /// If only `started` reached disk, a restart reads the key as `unknown`.
-    pub fn settle(&self, ticket: CallTicket, mut settlement: Settlement, now_ms: u64) {
+    pub fn settle(&self, ticket: CallTicket, settlement: Settlement, now_ms: u64) {
+        let written = self.settle_with_write(&ticket, settlement, now_ms);
+        if let Some(mail) = ticket.mail_admission.get() {
+            mail.command_record_finished(written.is_some_and(|write| write.is_ok()));
+        }
+    }
+
+    fn settle_with_write(
+        &self,
+        ticket: &CallTicket,
+        mut settlement: Settlement,
+        now_ms: u64,
+    ) -> Option<Result<(), CallRecordError>> {
         let mut guard = self.lock();
         let inner = &mut *guard;
-        let Some(entry) = inner.entries.get_mut(&ticket.key) else {
-            return;
-        };
-        if entry.resumed_result {
-            return;
+        let entry = inner.entries.get_mut(&ticket.key)?;
+        if entry.resumed_result || !Arc::ptr_eq(&entry.mail_admission, &ticket.mail_admission) {
+            return None;
         }
         if let Some(result) = late::settled_result(&entry.record) {
             // A fast resume may settle before the initial held reply is cached.
@@ -1966,7 +1988,7 @@ impl CallRecords {
         let unheld_success = entry.success_unheld && settlement.outcome.is_none();
         let safe = entry
             .mail_admission
-            .as_ref()
+            .get()
             .and_then(RecordedMail::safe_reply);
         if let (Some(safe), Some(reply)) = (&safe, settlement.reply.as_mut()) {
             *reply = CachedReply::for_mail(
@@ -1979,7 +2001,7 @@ impl CallRecords {
             );
         } else if unheld_success {
             settlement.reply = None;
-            entry.mail_unheld_success = entry.mail_admission.is_some();
+            entry.mail_unheld_success = entry.mail_admission.get().is_some();
         }
         // A read leaves no evidence of having acted, which counts as "unknown"
         // otherwise. Once its reply is no longer held, a resend would hear that
@@ -2009,7 +2031,7 @@ impl CallRecords {
             entry.clear_browser_request();
         }
         let record = entry.record.clone();
-        let _ = self.write(inner, &record, now_ms);
+        let written = self.write(inner, &record, now_ms);
         if inner.entries[&ticket.key].ability_withheld {
             if let Some(reply) = settlement.reply.as_mut() {
                 reply.withhold_ability();
@@ -2028,28 +2050,41 @@ impl CallRecords {
                 entry.reply_bytes = size;
                 entry.cached_at = Some(Instant::now());
                 inner.cached_bytes += size;
-                inner.cached.push_back(ticket.key);
+                inner.cached.push_back(ticket.key.clone());
             }
             Self::trim_reply_cache(inner);
         }
+        Some(written)
     }
 
     /// Record that the call ended without a reply: its route closed first.
     /// It may have acted, so it answers as `unknown` unless a durable handoff
     /// already records its status.
     pub fn settle_unknown(&self, ticket: CallTicket, now_ms: u64) {
+        let written = self.settle_unknown_with_write(&ticket, now_ms);
+        if let Some(mail) = ticket.mail_admission.get() {
+            mail.command_record_finished(written.is_some_and(|write| write.is_ok()));
+        }
+    }
+
+    fn settle_unknown_with_write(
+        &self,
+        ticket: &CallTicket,
+        now_ms: u64,
+    ) -> Option<Result<(), CallRecordError>> {
         let mut inner = self.lock();
-        let Some(entry) = inner.entries.get_mut(&ticket.key) else {
-            return;
-        };
+        let entry = inner.entries.get_mut(&ticket.key)?;
+        if !Arc::ptr_eq(&entry.mail_admission, &ticket.mail_admission) {
+            return None;
+        }
         entry.clear_browser_request();
         if entry.record.handoff.is_some() {
-            return;
+            return None;
         }
         entry.record.state = CallState::Unknown;
         entry.record.settled_at_ms = Some(now_ms);
         let record = entry.record.clone();
-        let _ = self.write(&mut inner, &record, now_ms);
+        Some(self.write(&mut inner, &record, now_ms))
     }
 
     /// Look a key up for `tool.withdraw` from `principal`.

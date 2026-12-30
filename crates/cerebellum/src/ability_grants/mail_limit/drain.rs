@@ -46,30 +46,67 @@ impl Drop for Flight {
 
 /// The real command owns this until its native work and terminal write have
 /// finished. Losing the reservation is not evidence that the effect settled.
-#[allow(
-    dead_code,
-    reason = "native commands will own the reservation through settlement"
-)]
 pub(crate) struct CommandReservation(Option<Flight>);
 
 impl CommandReservation {
-    #[allow(
-        dead_code,
-        reason = "native commands will reserve under the Mail check"
-    )]
+    #[cfg(any(mail_command_worker, test))]
     pub(super) fn new(flight: Flight) -> Self {
         Self(Some(flight))
     }
 
     /// Call only after native return and, for a keyed call, the terminal write.
     /// `settled` is false if that write failed or never took place.
-    #[allow(
-        dead_code,
-        reason = "native commands will report the terminal write result"
-    )]
     pub(crate) fn finish(mut self, settled: bool) {
         if settled {
             self.0.take();
+        }
+    }
+}
+
+/// Native return and the terminal journal write can happen in either order.
+/// A successful write after a failed or missing one cannot clear the drain.
+#[derive(Default)]
+pub(super) struct CommandSettlement {
+    native: Vec<CommandReservation>,
+    written: Option<bool>,
+    release_admission: Option<ReleaseAdmission>,
+}
+
+pub(super) type ReleaseAdmission = Box<dyn FnOnce() + Send>;
+
+impl CommandSettlement {
+    #[cfg(all(test, app_commands_reviewed, mail_reviewed))]
+    pub(super) fn write_seen_for_test(&self) -> Option<bool> {
+        self.written
+    }
+
+    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    pub(super) fn native_returned(&mut self, reservation: CommandReservation) {
+        if let Some(written) = self.written {
+            reservation.finish(written);
+        } else {
+            self.native.push(reservation);
+        }
+    }
+
+    pub(super) fn record_finished(&mut self, written: bool) -> Option<ReleaseAdmission> {
+        let written = *self.written.get_or_insert(written);
+        for reservation in self.native.drain(..) {
+            reservation.finish(written);
+        }
+        self.release_admission.take()
+    }
+
+    pub(super) fn worker_returned(
+        &mut self,
+        keyed: bool,
+        release: ReleaseAdmission,
+    ) -> Option<ReleaseAdmission> {
+        if !keyed || self.written.is_some() {
+            Some(release)
+        } else {
+            self.release_admission = Some(release);
+            None
         }
     }
 }

@@ -126,7 +126,14 @@ async fn a_withdrawal_while_the_call_waits_for_its_turn_in_mail_prevents_both() 
         let reply = receive(&mut outgoing).await.1;
         assert_eq!(reply, json!({"outcome": outcome(what)}), "{what}");
         let row = audited(&f).await;
-        assert_eq!(row["how"], outcome(what));
+        assert_eq!(
+            row["how"],
+            if what == "cancel" {
+                "stopped"
+            } else {
+                outcome(what)
+            }
+        );
         assert!(row.get("rule_id").is_none(), "{what}");
         assert_eq!(allows(&f).await, 0, "{what}");
         let made = |step: &Step| !matches!(step, Accounts | ReReadAccounts);
@@ -188,7 +195,7 @@ async fn a_turn_in_mail_that_comes_too_late_saves_and_sends_nothing() {
 /// The store's lock is held and the ability was just checked.
 #[tokio::test]
 async fn a_withdrawal_while_the_save_holds_the_rules_still_prevents_it() {
-    for what in ["ability", "drain", "cancel"] {
+    for what in ["ability", "drain", "cancel", "mail limit"] {
         let mut fake = Fake::sole_owner();
         let mut f = rig_with(&fake);
         let management = Arc::clone(&f.planes.management);
@@ -201,6 +208,9 @@ async fn a_withdrawal_while_the_save_holds_the_rules_still_prevents_it() {
         fake.checks.read_grant = Some(Arc::new(move || match what {
             "ability" => drop(grants.revoke(AGENT, MAIL_DRAFTS).unwrap()),
             "drain" => agents.revoke_drain.begin(),
+            "mail limit" => grants
+                .observe_mail_limit(AGENT, std::num::NonZeroU64::MIN)
+                .unwrap(),
             _ => {
                 let _ = stop
                     .get()
@@ -218,7 +228,12 @@ async fn a_withdrawal_while_the_save_holds_the_rules_still_prevents_it() {
         let record = always(&asked.card, "phone.json");
         let (_writer, mut outgoing) = asked.answer(record);
         let reply = receive(&mut outgoing).await.1;
-        assert_eq!(reply, json!({"outcome": outcome(what)}), "{what}");
+        let expected = if what == "mail limit" {
+            crate::ability_grants::GuardRefusal::MailLimited.code()
+        } else {
+            outcome(what)
+        };
+        assert_eq!(reply, json!({"outcome": expected}), "{what}");
         assert!(audited(&f).await.get("rule_id").is_none());
         assert!(rules(&f).await.is_empty(), "{what}");
         assert_eq!(fake.steps(), [Accounts, ReReadAccounts], "{what}");
@@ -282,15 +297,10 @@ async fn a_withdrawal_after_the_save_prevents_the_send_and_says_that_the_rule_wa
                 assert_eq!(reply["result"]["status"], "sent");
                 continue;
             }
-            let mut expected = json!({
-                "outcome": outcome(what), "rule_saved": true, "message": SAVED_NOT_SENT,
+            let expected = json!({
+                "outcome": outcome(what), "rule_saved": true, "residual_message": true,
+                "message": format!("{SAVED_NOT_SENT} {DRAFT_LEFT}"),
             });
-            // The arbiter answers a cancel without waiting for the worker,
-            // which only then knows about the draft.
-            if what != "cancel" {
-                expected["residual_message"] = json!(true);
-                expected["message"] = json!(format!("{SAVED_NOT_SENT} {DRAFT_LEFT}"));
-            }
             assert_eq!(reply, expected, "{what} at {step:?}");
             let row = audited(&f).await;
             assert_eq!(row["how"], outcome(what));
@@ -303,8 +313,11 @@ async fn a_withdrawal_after_the_save_prevents_the_send_and_says_that_the_rule_wa
 }
 
 #[tokio::test]
-async fn a_cancel_after_the_mark_says_that_the_rule_was_saved_and_the_email_is_uncertain() {
-    let (fake, entering, release) = pause_at_pass(FinalReadBack, 1);
+async fn a_cancel_after_issue_says_that_the_rule_was_saved_and_the_email_is_uncertain() {
+    let (fake, entering, release) = pause_with(Send, |fake, hook| {
+        *fake = Fake::sole_owner();
+        fake.after_issue = Some(hook);
+    });
     let f = rig_with(&fake);
     let asked = ask(&f, TO_ZOE).await;
     let record = always(&asked.card, "phone.json");
@@ -312,7 +325,8 @@ async fn a_cancel_after_the_mark_says_that_the_rule_was_saved_and_the_email_is_u
     paused(&entering).await;
     cancel(&f, &writer).await;
     let reply = receive(&mut outgoing).await.1;
-    assert_eq!(reply["outcome"], "dispatch_outcome_unknown");
+    assert_eq!(reply["result"]["status"], "uncertain");
+    assert_eq!(reply["effect_status"], "effect_indeterminate");
     assert_eq!(reply["rule_saved"], true);
     assert_eq!(reply["message"], SAVED_UNCERTAIN);
     release.send(()).unwrap();

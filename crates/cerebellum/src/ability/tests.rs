@@ -19,6 +19,8 @@ mod retired_wire;
 mod serving_tests;
 mod use_tool;
 pub(crate) use use_tool::fake_calendar_plane;
+#[cfg(all(app_commands_reviewed, mail_reviewed))]
+pub(crate) use use_tool::CommandHarness;
 #[cfg(mail_address_reviewed)]
 pub(crate) use use_tool::IncomingMail;
 

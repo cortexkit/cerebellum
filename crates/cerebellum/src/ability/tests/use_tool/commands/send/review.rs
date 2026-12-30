@@ -97,7 +97,7 @@ pub(super) async fn start(f: &Fixture, body: &str) -> (mpsc::Sender<Frame>, mpsc
     (writer, outgoing)
 }
 
-pub(super) async fn cancel(f: &Fixture, writer: &mpsc::Sender<Frame>) {
+pub(in super::super) async fn cancel(f: &Fixture, writer: &mpsc::Sender<Frame>) {
     let frame = Frame::build(
         FrameType::Cancel,
         crate::control_flags(),
@@ -416,10 +416,28 @@ async fn cancelled_unanswered_filing_releases_review_and_guard_while_withdrawing
     })
     .await
     .unwrap();
-    assert_audit(&f, "cancelled", card["requester_ref"].as_str()).await;
+    assert_audit(&f, "stopped", card["requester_ref"].as_str()).await;
     withdrawal
         .send(json!({"elicitation_id":"el_1", "state":"withdrawn"}))
         .unwrap();
+}
+
+#[tokio::test]
+async fn mail_command_c15_limit_while_waiting_for_a_card_is_logged_without_make() {
+    let fake = Fake::default();
+    let f = rig_for(&fake, true);
+    let (waiting, approval) = scripted_file(&f);
+    let (_writer, mut outgoing) = start(&f, SEND).await;
+    entered(waiting).await;
+    let card = filed(&f);
+    f.store()
+        .observe_mail_limit(AGENT, std::num::NonZeroU64::MIN)
+        .unwrap();
+    let code = crate::ability_grants::GuardRefusal::MailLimited.code();
+    assert_eq!(receive(&mut outgoing).await.1["outcome"], code);
+    assert_eq!(fake.steps(), [Accounts]);
+    assert_audit(&f, code, card["requester_ref"].as_str()).await;
+    drop(approval);
 }
 
 #[tokio::test]

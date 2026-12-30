@@ -95,6 +95,39 @@ impl AbilityCall for TerminalArbiter {
     }
 
     #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    fn reserve_mail_event(
+        &self,
+        cutoff: tokio::time::Instant,
+        kind: crate::ability::call::MailReservation,
+        reserve: &mut dyn FnMut() -> Result<(), crate::ability_grants::GuardRefusal>,
+    ) -> Result<Result<(), crate::ability_grants::GuardRefusal>, cerebellum_core::call::TerminalCause>
+    {
+        use crate::ability::call::MailReservation;
+        use cerebellum_core::call::TerminalCause;
+        let mut state = self.state.lock().unwrap();
+        if state.decided() {
+            return Err(state.cause.unwrap_or(TerminalCause::RouteClosed));
+        }
+        if tokio::time::Instant::now() >= cutoff {
+            return Err(TerminalCause::Deadline);
+        }
+        let reserved = reserve();
+        if reserved.is_ok() {
+            match kind {
+                MailReservation::Final => self.witness.mark_committed(),
+                MailReservation::Make => state.mail_draft_possible = true,
+                MailReservation::Rule => {}
+            }
+        }
+        Ok(reserved)
+    }
+
+    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    fn mail_make_did_not_reach(&self) {
+        self.state.lock().unwrap().mail_draft_possible = false;
+    }
+
+    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
     fn rule_save(&self) -> &crate::mail_rule_save::RuleSave {
         &self.rule_save
     }

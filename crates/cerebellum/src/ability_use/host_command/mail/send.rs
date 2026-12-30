@@ -279,12 +279,7 @@ async fn wait_for_decision(
         _ = review.withdrawn() => Err(Refusal::new("withdrawn")),
         _ = tokio::time::sleep_until(expires) => Err(Refusal::new("expired")),
         reason = context.guard.wait_for_refusal() => {
-            Err(context.check_running().err().unwrap_or_else(|| {
-                match reason {
-                    crate::ability_grants::GuardRefusal::Deadline => Refusal::new("expired"),
-                    _ => Refusal::new("withdrawn"),
-                }
-            }))
+            Err(context.check_running().err().unwrap_or_else(|| super::authority::grant_refusal(reason)))
         }
         answer = decision => answer.unwrap_or_else(|_| Err(Refusal::new("consent_unavailable"))),
     }
@@ -534,26 +529,25 @@ async fn make<A: Adapter, K: Kind>(
         }
     };
     let sender = sender.clone();
+    let wait = Arc::new(super::TextWait::default());
+    let worker_wait = Arc::clone(&wait);
     let worker = spawn_blocking(move || {
-        let accounts = prepare_context
-            .guard
-            .check()
-            .map_err(|_| {
-                prepare_context
-                    .check_running()
-                    .err()
-                    .unwrap_or_else(|| Refusal::new("withdrawn"))
-            })
-            .and_then(|_| {
-                work.construct(&prepare_context, &sender, |work| match request {
-                    Some(request) => request.wait(work),
-                    None => work.check_can_make(),
-                })
-            });
+        let accounts = work.construct(
+            &prepare_context,
+            &sender,
+            &worker_wait,
+            |work| match request {
+                Some(request) => request.wait(work),
+                None => work.check_can_make(),
+            },
+        );
         (work, accounts)
     });
     let saved = match save {
-        Some(save) => save.run(context, services, evaluation, make_cutoff).await,
+        Some(save) => {
+            save.run(context, services, evaluation, make_cutoff, &wait)
+                .await
+        }
         None => rule::Saved::NotAsked,
     };
     match (worker.await, saved) {
@@ -593,7 +587,7 @@ async fn make<A: Adapter, K: Kind>(
 
 /// How long the last check of an email may take before Mail is asked to quit for
 /// it.
-const ASKED_BEFORE_QUIT: Duration = Duration::from_secs(2);
+pub(super) const ASKED_BEFORE_QUIT: Duration = Duration::from_secs(2);
 
 /// The email is allowed. If Mail has to be restarted first, that happens here,
 /// once for each call.
@@ -622,14 +616,20 @@ async fn construct_and_send<A: Adapter, K: Kind>(
             // The person may have taken it back while the card was open or the
             // call waited for its turn. Then Mail isn't closed for it.
             let cutoff = work.commit_cutoff();
+            context.prepare_mail(cutoff, true, false).await?;
             services.still_allowed(context, &work.draft, &sender, evaluation, cutoff).await?;
-            work.restart_mail(context, |draft| {
+            let sender = &sender;
+            let evaluation = &*evaluation;
+            work.restart_mail(context, |draft, question, until| async move {
                 // Mail and all its commands wait for this answer.
-                let cutoff = cutoff.min(Instant::now() + ASKED_BEFORE_QUIT);
-                services.still_allowed(context, draft, &sender, evaluation, cutoff)
+                let cutoff = cutoff.min(until).min(Instant::now() + ASKED_BEFORE_QUIT);
+                services.still_allowed(context, draft, sender, evaluation, cutoff).await?;
+                let context = Arc::clone(context);
+                spawn_blocking(move || context.answer_restart(cutoff, question)).await.map_err(|_| Refusal::new("internal_error"))?
             }).await?;
             let cutoff = work.commit_cutoff();
-            services.still_allowed(context, &work.draft, &sender, evaluation, cutoff).await
+            context.prepare_mail(cutoff, false, false).await?;
+            services.still_allowed(context, &work.draft, sender, evaluation, cutoff).await
         } => restarted,
     };
     if let Err(why) = restarted {
@@ -667,6 +667,7 @@ async fn send_made<A: Adapter, K: Kind>(
         _ = &mut *stop => Err(stopped(context)),
         approved = async {
             sender.check(&accounts?)?;
+            context.prepare_mail(cutoff, false, false).await?;
             let (rules, current_self) = services.lock_rules(context, cutoff).await?;
             rules.authorize(
                 services.scope(&sender, &work.draft),
@@ -737,7 +738,7 @@ async fn send_made<A: Adapter, K: Kind>(
     let send_context = Arc::clone(context);
     let worker = spawn_blocking(move || {
         let services = send_context.send.as_ref().expect("send services");
-        work.send(&sender, mark, &marked_rules, services)
+        work.send(&send_context, &sender, mark, &marked_rules, services)
     });
     let result = tokio::select! {
         biased;
@@ -754,16 +755,22 @@ async fn send_made<A: Adapter, K: Kind>(
 
 impl<A: Adapter, K: Kind> Work<A, K> {
     fn save_before_send(&mut self, context: &Context) -> Result<(), Refusal> {
-        context.check_before_write()?;
+        tokio::runtime::Handle::current().block_on(context.prepare_mail(
+            self.commit_cutoff(),
+            false,
+            false,
+        ))?;
+        context.check_local_before(self.commit_cutoff())?;
         self.issue_save_before_send()?;
         let left = self.time_to_check_saved();
+        let cutoff = self.commit_cutoff().min(Instant::now() + left);
         self.kind.check_saved(
             &mut self.adapter,
             self.message.as_mut().expect("constructed message"),
             &mut self.budget,
             left,
             &self.draft,
-            &|| context.check_before_write(),
+            &|| context.check_question(cutoff, false),
         )
     }
 
@@ -788,16 +795,18 @@ impl<A: Adapter, K: Kind> Work<A, K> {
 
     fn send(
         mut self,
+        context: &Context,
         sender: &Sender,
         mark: AuthorizedCommit,
         marked_rules: &MarkedRules,
         services: &Services,
     ) -> Outcome {
-        if let Err(refusal) = self.check_before_commit(sender) {
+        if let Err(refusal) = self.check_before_commit(context, sender) {
             return self.give_up(refusal);
         }
         let cutoff = self.commit_cutoff();
         let authority = tokio::runtime::Handle::current().block_on(async {
+            let issue = mark.prepare_issue(cutoff).await?;
             let rules = Store::lock_issue_rules(
                 &services.management,
                 |management| &management.abilities.email_rules,
@@ -815,7 +824,7 @@ impl<A: Adapter, K: Kind> Work<A, K> {
                     current_self.as_ref(),
                 )
                 .map_err(rule_refusal)?;
-            Ok::<_, Refusal>((rules, mark.prepare_issue(cutoff).await?, handoff))
+            Ok::<_, Refusal>((rules, issue, handoff))
         });
         let (rules, issue, scope) = match authority {
             Ok(authorized) => authorized,
@@ -832,11 +841,15 @@ impl<A: Adapter, K: Kind> Work<A, K> {
         }
         let drain = &services.management.agent_grants().revoke_drain;
         let mut begun = None;
+        let mut reserved = None;
+        let mut refused = None;
         let target = self.message.as_mut().expect("constructed message");
         let result = self.budget.event(|time| {
             let deadline = time.deadline;
             let wait = Self::permissions_wait(time);
             let begun = &mut begun;
+            let reserved = &mut reserved;
+            let refused = &mut refused;
             self.adapter.send(time, target, move || {
                 Ok(move || {
                     // Only once the permissions are held: a call that holds them
@@ -851,17 +864,22 @@ impl<A: Adapter, K: Kind> Work<A, K> {
                     };
                     let result = issue.issue(deadline, wait, Some(scope), ready);
                     drop(rules);
-                    let (handoff, action) =
-                        result.map_err(|why| MailError::IssueRefused(why.code))?;
+                    let (handoff, action, reservation) = result.map_err(|why| {
+                        let code = why.code;
+                        *refused = Some(why);
+                        MailError::IssueRefused(code)
+                    })?;
                     *begun = Some(action);
+                    *reserved = reservation;
                     Ok(handoff)
                 })
             })
         });
         let Some(begun) = begun else {
-            let error = result.err().unwrap_or(MailError::Failed);
             self.kind.never_left();
-            return self.give_up(error.refusal());
+            return self.give_up(
+                refused.unwrap_or_else(|| result.err().unwrap_or(MailError::Failed).refusal()),
+            );
         };
         if !result.is_err_and(|error| !error.may_have_arrived()) {
             services
@@ -875,6 +893,7 @@ impl<A: Adapter, K: Kind> Work<A, K> {
             Ok(true) => self.with_copy(Outcome::Sent, sender),
             _ => Outcome::SendUncertain,
         };
+        context.native_returned(reserved);
         begun.end(cerebellum_core::activity::Code::new(outcome.code()));
         outcome
     }

@@ -14,6 +14,11 @@ mod draft;
 mod send;
 mod settlement;
 
+#[cfg(mail_reviewed)]
+mod restriction_harness;
+#[cfg(mail_reviewed)]
+pub(crate) use restriction_harness::CommandHarness;
+
 const INPUT: &str = r#"{"to":["test@example.com"],"subject":"private-message-marker","body":"private-body-marker"}"#;
 const ALT: &str = r#"{"to":["other@example.com"],"subject":"Other","body":"Other"}"#;
 
@@ -33,13 +38,17 @@ fn with_adapter(f: &mut Fixture, adapter: TestAdapter) {
 }
 
 fn seed(f: &Fixture) {
+    seed_owner(f.store(), AGENT);
+}
+
+fn seed_owner(store: &AbilityGrants, owner: &str) {
     let version =
         AbilityVersion::from_package(&parse_builtin(builtin_mail_drafts_manifest()).unwrap());
-    let stamp = f.store().snapshot(AGENT, MAIL_DRAFTS).unwrap().stamp;
-    f.store()
+    let stamp = store.snapshot(owner, MAIL_DRAFTS).unwrap().stamp;
+    store
         .compare_and_write(
             GrantRow {
-                agent_id: AGENT.into(),
+                agent_id: owner.into(),
                 ability: version.ability,
                 reach: version.reach,
                 reach_digest: version.reach_digest,
