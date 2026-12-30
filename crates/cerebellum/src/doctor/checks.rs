@@ -1,12 +1,14 @@
 //! Read-only checks of the module's own durable state.
 
 use super::{finding, Doctor};
+use crate::ability_grants::mail_limit::disk::{Fault as MailDiskFault, Kind as MailFileKind};
 #[cfg(any(
     all(target_os = "macos", macos_ability_readers_reviewed),
     all(test, unix)
 ))]
 use crate::ability_source::UnitKind;
 use crate::causes::Code;
+use crate::health_sentences::Sentence;
 use cortexkit_doctor::module::{FixOutcome, FixRefusal, PreflightError};
 use cortexkit_doctor::{
     Evidence, EvidenceValue, Finding, FindingId, Fix, Mode, PathCategory, Severity,
@@ -16,6 +18,8 @@ use std::io;
 use std::path::Path;
 
 const FORMAT_NEWER: &str = "format.newer_than_program";
+const MAIL_LIMITS_DAMAGED: &str = "mail.limits_damaged";
+const MAIL_LIMITS_NEWER: &str = "mail.limits_newer";
 const GRANTS_PENDING: &str = "grants.change_unconfirmed";
 const PROFILE_UNIDENTIFIED: &str = "profile_folder.not_identified";
 const STORE_UNREADABLE: &str = "store.unreadable";
@@ -51,6 +55,18 @@ const WORDING: &[Wording] = &[
         id: FORMAT_NEWER,
         cause: Code::DataNewer,
         summary: "Browser and Computer Use data was saved by a newer version, so this version can't open it. Run `ck upgrade` to install the newest release.",
+        step: None,
+    },
+    Wording {
+        id: MAIL_LIMITS_DAMAGED,
+        cause: Sentence::MailLimitsDamaged.code(),
+        summary: Sentence::MailLimitsDamaged.text(),
+        step: None,
+    },
+    Wording {
+        id: MAIL_LIMITS_NEWER,
+        cause: Sentence::MailLimitsNewer.code(),
+        summary: Sentence::MailLimitsNewer.text(),
         step: None,
     },
     Wording {
@@ -158,6 +174,7 @@ fn diagnosed(id: &str, severity: Severity, evidence: Vec<Evidence>) -> Finding {
 
 pub(super) fn findings(doctor: &Doctor, mode: Mode) -> io::Result<Vec<Finding>> {
     let mut output = Vec::new();
+    output.extend(mail_limits_finding(doctor));
     output.extend(format_floor_finding(doctor));
     output.extend(interrupted_grant_finding(doctor));
 
@@ -281,8 +298,27 @@ pub(super) fn findings(doctor: &Doctor, mode: Mode) -> io::Result<Vec<Finding>> 
     Ok(output)
 }
 
+fn mail_limits_finding(doctor: &Doctor) -> Option<Finding> {
+    let (id, kind) = match MailDiskFault::inspect(&doctor.data_home)? {
+        MailDiskFault::Damaged(kind) => (MAIL_LIMITS_DAMAGED, kind),
+        MailDiskFault::Newer(kind) => (MAIL_LIMITS_NEWER, kind),
+    };
+    let kind = match kind {
+        MailFileKind::Tree => "tree",
+        MailFileKind::Floor => "floor",
+        MailFileKind::Limits => "limits",
+    };
+    Some(diagnosed(
+        id,
+        Severity::Error,
+        vec![code("file_kind", kind)],
+    ))
+}
+
 fn format_floor_finding(doctor: &Doctor) -> Option<Finding> {
-    use cerebellum_core::format_floor::{mail_restrictions_file_exists, MAIL_RESTRICTIONS_TREE};
+    use cerebellum_core::format_floor::{
+        mail_restrictions_file_exists, MAIL_RESTRICTIONS_TREE, MAIL_RESTRICTION_FORMAT,
+    };
 
     let supported: std::collections::BTreeMap<_, _> = crate::durable_formats::readable_formats()
         .into_iter()
@@ -315,6 +351,10 @@ fn format_floor_finding(doctor: &Doctor) -> Option<Finding> {
         match cerebellum_core::format_floor::decode_floors(&path, &bytes) {
             Ok(floors) => {
                 for (format, found) in floors {
+                    // The Mail finding already covers this entry, but not other formats.
+                    if tree == MAIL_RESTRICTIONS_TREE && format == MAIL_RESTRICTION_FORMAT.name {
+                        continue;
+                    }
                     if supported
                         .get(format.as_str())
                         .is_some_and(|supported| found > *supported)
@@ -325,7 +365,7 @@ fn format_floor_finding(doctor: &Doctor) -> Option<Finding> {
             }
             Err(cerebellum_core::format_floor::FloorError::NewerWriter {
                 newer: writer, ..
-            }) => {
+            }) if tree != MAIL_RESTRICTIONS_TREE => {
                 newer.push((writer.format.to_owned(), writer.found, path));
             }
             Err(_) => {}

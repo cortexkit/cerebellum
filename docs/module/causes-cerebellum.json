@@ -228,6 +228,16 @@
       "about": "Windows only: it couldn't be told whether a Chrome window that was started for a Fonso is still in use. Nothing is known to be wrong. If it lasts, restarting Browser and Computer Use helps."
     },
     {
+      "code": "mail_limits_damaged",
+      "group": "disk",
+      "about": "Browser and Computer Use can't read the limits on Apple Mail access. Fonsos can't use Apple Mail abilities. Ask for help."
+    },
+    {
+      "code": "mail_limits_newer",
+      "group": "update",
+      "about": "A newer version saved the limits on Apple Mail access. Update Browser and Computer Use."
+    },
+    {
       "code": "mail_may_still_finish",
       "group": "wait",
       "about": "What the person switched off or took back is off, but Apple Mail may still finish an email or a draft that it had already been given. It ends by itself."

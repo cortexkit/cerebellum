@@ -26,6 +26,17 @@ pub(crate) enum Fault {
     Newer(Kind),
 }
 
+impl Fault {
+    /// Doctor reads the same file states as enforcement, without opening the grant store.
+    pub(crate) fn inspect(data_home: &Path) -> Option<Self> {
+        fault(&Snapshot::read(&tree_path(data_home)))
+    }
+}
+
+fn tree_path(data_home: &Path) -> PathBuf {
+    format_floor::module_directory(data_home).join(MAIL_RESTRICTIONS_TREE)
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 enum Condition {
     #[default]
@@ -272,6 +283,7 @@ pub(in crate::ability_grants) struct Disk {
     path: PathBuf,
     scan: Mutex<()>,
     writer: Mutex<()>,
+    health_fault: Mutex<Option<Fault>>,
     #[cfg(test)]
     fault: Mutex<Option<TestFault>>,
     #[cfg(test)]
@@ -281,9 +293,10 @@ pub(in crate::ability_grants) struct Disk {
 impl Disk {
     pub(in crate::ability_grants) fn new(data_home: &Path) -> Self {
         Self {
-            path: format_floor::module_directory(data_home).join(MAIL_RESTRICTIONS_TREE),
+            path: tree_path(data_home),
             scan: Mutex::default(),
             writer: Mutex::default(),
+            health_fault: Mutex::default(),
             #[cfg(test)]
             fault: Mutex::default(),
             #[cfg(test)]
@@ -294,13 +307,15 @@ impl Disk {
     fn refresh(&self, store: &AbilityGrants) -> io::Result<()> {
         let _scan = lock(&self.scan)?;
         let snapshot = Snapshot::read(&self.path);
-        let old = store
-            .lock()
-            .map_err(store_unavailable)?
-            .mail
-            .observe_disk(snapshot);
+        let old = self.observe(&mut store.lock().map_err(store_unavailable)?.mail, snapshot)?;
         drop(old);
         Ok(())
+    }
+
+    fn observe(&self, mail: &mut Limits, snapshot: Snapshot) -> io::Result<Option<Snapshot>> {
+        let old = mail.observe_disk(snapshot);
+        *lock(&self.health_fault)? = mail.disk.fault();
+        Ok(old)
     }
 
     fn sync(&self, tree: &Tree, kind: Kind) -> io::Result<()> {
@@ -332,7 +347,7 @@ impl Disk {
         let current = matches_publication(&snapshot, tree, floor, limits);
         let (old, handle) = {
             let mut state = store.lock().map_err(store_unavailable)?;
-            let old = state.mail.observe_disk(snapshot);
+            let old = self.observe(&mut state.mail, snapshot)?;
             let view = &mut state.mail.disk;
             if current {
                 view.installing = Some(InWrite {
@@ -485,9 +500,9 @@ impl AbilityGrants {
             .map_or(Ok(()), |disk| disk.refresh(self))
     }
 
-    #[allow(dead_code, reason = "the health report reads the cached Mail fault")]
+    /// Read the last published fault without taking the grant lock or touching disk.
     pub(crate) fn mail_disk_fault(&self) -> Option<Fault> {
-        self.lock().ok()?.mail.disk.fault()
+        *lock(&self.mail_disk.as_ref()?.health_fault).ok()?
     }
 
     #[allow(
