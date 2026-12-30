@@ -16,7 +16,8 @@ use objc2_core_foundation::{
 };
 
 use crate::ax_state::{
-    copy_attribute_prefix, elements_of, is_ax_element, owned, process_exists, AxRetainedElement,
+    attribute_value_count, copy_attribute_prefix, elements_of, is_ax_element, owned,
+    process_exists, AxRetainedElement,
 };
 
 type CfTypeRef = *const c_void;
@@ -192,7 +193,13 @@ pub(crate) fn element_list(
 ) -> Result<Vec<AxRetainedElement>, AxElementActionError> {
     require_trust()?;
     bound_messages(element.as_ptr());
-    match copy_attribute_prefix(element, &CFString::from_static_str(attribute), limit) {
+    let name = CFString::from_static_str(attribute);
+    // Asking an empty list for its elements is an error (-25201), so count first.
+    let values = attribute_value_count(element, &name).and_then(|count| match count {
+        0 => Ok(None),
+        _ => copy_attribute_prefix(element, &name, limit),
+    });
+    match values {
         Ok(values) => Ok(elements_of(values, limit)),
         Err(AX_ERROR_NO_VALUE | AX_ERROR_ATTRIBUTE_UNSUPPORTED) => Ok(Vec::new()),
         Err(code) => Err(classify(code)),

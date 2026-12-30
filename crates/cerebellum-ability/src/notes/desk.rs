@@ -175,7 +175,7 @@ fn poll_field<D: NotesDesk>(
                 allow_use(desk, already_selected)?;
                 if let Some(shown) = desk.shown(deadline)? {
                     if shown.field.identifier == *candidate
-                        && shown.field.text == plaintext
+                        && same_text(&shown.field.text, plaintext)
                         && only_id(&desk.selection(deadline)?, id)
                     {
                         return Ok(shown);
@@ -222,7 +222,9 @@ fn readback<D: NotesDesk>(
             if shown.field.identifier != identifier {
                 return Ok(false);
             }
-            if plan.matches(&shown.field) && desk.plaintext(id, deadline)? == plan.expected_text {
+            if plan.matches(&shown.field)
+                && same_text(&desk.plaintext(id, deadline)?, &plan.expected_text)
+            {
                 let observed = desk.shown(deadline)?.is_some_and(|again| {
                     again.field.identifier == identifier && plan.matches(&again.field)
                 });
@@ -274,6 +276,13 @@ fn allow_use<D: NotesDesk>(desk: &mut D, already_selected: bool) -> Result<(), D
         Some(idle) if already_selected && idle >= IDLE => Ok(()),
         Some(_) => Err(DeskError::NotesInUse),
     }
+}
+
+/// Notes can end the same note's text with a line break in one of its two
+/// answers and not in the other.
+fn same_text(field: &str, plaintext: &str) -> bool {
+    let without_end = |text| str::strip_suffix(text, '\n').unwrap_or(text);
+    without_end(field) == without_end(plaintext)
 }
 
 fn only_id(ids: &[String], id: &str) -> bool {

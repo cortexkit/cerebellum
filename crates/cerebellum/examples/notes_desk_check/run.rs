@@ -20,6 +20,7 @@ const RICH: &str = "<h1>cereb formats</h1><div>😀 é left <b>bold-token</b> r
 
 const ROWS: &[&str] = &[
     "Background selection and exact selection id",
+    "Field text and plaintext agree",
     "Field identifier and duplicate note texts",
     "Range then selected text in a hidden window",
     "Append, preserving checked and unchecked items",
@@ -262,6 +263,27 @@ impl Kit {
             format!("{} ms", started.elapsed().as_millis()),
         );
         let mut desk = NativeDesk(&notes);
+        let shown = desk.shown(wait());
+        let plain = notes.plaintext(&first, wait())?;
+        report.result(
+            "Field text and plaintext agree",
+            shown.as_ref().is_ok_and(|shown| {
+                shown.as_ref().is_some_and(|shown| {
+                    shown.field.text.trim_end_matches('\n') == plain.trim_end_matches('\n')
+                })
+            }),
+            match &shown {
+                Ok(Some(shown)) => format!(
+                    "field {} UTF-16 units, ends with a break: {}; plaintext {}, {}",
+                    shown.field.text.encode_utf16().count(),
+                    shown.field.text.ends_with('\n'),
+                    plain.encode_utf16().count(),
+                    plain.ends_with('\n')
+                ),
+                Ok(None) => "no field".into(),
+                Err(error) => format!("{error:?}"),
+            },
+        );
         let field_one = read_field(&mut desk, &first);
         let field_two = read_field(&mut desk, &second);
         report.result(
@@ -271,7 +293,11 @@ impl Kit {
                 .ok()
                 .zip(field_two.as_ref().ok())
                 .is_some_and(|(a, b)| a.identifier != b.identifier && a.text == b.text),
-            "same title and plaintext in two fixture folders",
+            format!(
+                "same title and plaintext in two fixture folders; {:?} {:?}",
+                field_one.as_ref().err(),
+                field_two.as_ref().err()
+            ),
         );
 
         self.guard()?;
@@ -292,7 +318,7 @@ impl Kit {
         report.result(
             "Replacement in bold text after emoji",
             done(&changed) && bold_preserved,
-            "UTF-16 range and bold run read back",
+            format!("UTF-16 range and bold run read back; {changed:?}"),
         );
         report.result(
             "Caret and selection restored",
@@ -312,7 +338,7 @@ impl Kit {
         report.result(
             "Mixed formatting refused before writing",
             mixed == Err(DeskError::Change(PlanError::MixedFormatting)),
-            "plain and bold in one match",
+            format!("plain and bold in one match; {mixed:?}"),
         );
         report.result(
             "Delete an exact line",
@@ -352,7 +378,7 @@ impl Kit {
                 "Append, preserving checked and unchecked items",
                 added == Ok(ChangeResult::Done(AddedAs::UncheckedItem))
                     && list_count(&mut desk, &checklist, true) == checked,
-                "old ticks remain; new item is unchecked",
+                format!("old ticks remain; new item is unchecked; {added:?}"),
             );
             let inserted = edit(
                 &mut desk,
@@ -364,7 +390,7 @@ impl Kit {
             report.result(
                 "Insertion inside a list adds an unchecked item",
                 inserted == Ok(ChangeResult::Done(AddedAs::UncheckedItem)),
-                "list runs and text read back",
+                format!("list runs and text read back; {inserted:?}"),
             );
         }
 
@@ -382,7 +408,7 @@ impl Kit {
         report.result(
             "Range then selected text in a hidden window",
             hidden && done(&hidden_edit),
-            "one edit after hiding Notes",
+            format!("hidden {hidden}; {hidden_edit:?}"),
         );
         let attachments_after = attachments(&mut desk, &rich);
         report.result(
@@ -564,7 +590,7 @@ impl Kit {
             report.result(
                 "One-step range replacement preserves runs",
                 done(&outcome) && bold_before.is_some() && bold_before == bold_after,
-                "all outside runs plus the replacement font",
+                format!("all outside runs plus the replacement font; {outcome:?}"),
             );
         }
         notes.set_selection(&previous, wait())?;
@@ -597,7 +623,7 @@ impl Kit {
                     && flags.len() == texts.len()
                     && texts
                         .iter()
-                        .any(|(id, text)| id == big && text == large_text)
+                        .any(|(id, text)| id == big && text.trim_end_matches('\n') == large_text)
             }),
             format!("{} ms for flags, facts and text", bulk_ms),
         );
@@ -609,13 +635,14 @@ impl Kit {
                     .any(|fact| fact.id == escape && fact.name == "cereb special")
             }) && notes.note_container(escape, wait())?
                 == Some(Container::Folder(folder.to_owned()))
-                && notes.plaintext(escape, wait())? == "cereb special\n& < > \" '",
+                && notes.plaintext(escape, wait())?.trim_end_matches('\n')
+                    == "cereb special\n& < > \" '",
             "creation only; no body rewrite",
         );
         let started = Instant::now();
         let large_plain = notes
             .plaintext(big, wait())
-            .is_ok_and(|text| text == large_text);
+            .is_ok_and(|text| text.trim_end_matches('\n') == large_text);
         let plain_ms = started.elapsed().as_millis();
         let started = Instant::now();
         let large_body = notes
@@ -722,9 +749,13 @@ impl Kit {
             return false;
         };
         let mut live_removed = true;
+        let mut kept = Vec::new();
         for id in self.notes.clone() {
             if !self.issued_delete.contains(&id) {
-                live_removed &= self.delete(&notes, &id).is_ok();
+                if let Err(error) = self.delete(&notes, &id) {
+                    live_removed = false;
+                    kept.push(format!("note {error}"));
+                }
             }
         }
         for folder in self.folders.iter().rev() {
@@ -736,7 +767,15 @@ impl Kit {
                 && notes
                     .folders(Some(&Container::Folder(folder.clone())), wait())
                     .is_ok_and(|rows| rows.is_empty());
-            live_removed &= empty && notes.delete_fixture_folder(folder, wait()).is_ok();
+            let deleted = if empty {
+                notes.delete_fixture_folder(folder, wait())
+            } else {
+                Err(NotesError::Unavailable)
+            };
+            if let Err(error) = deleted {
+                live_removed = false;
+                kept.push(format!("folder, empty {empty}: {error:?}"));
+            }
         }
         let mut left = 0;
         for id in &self.deleted {
@@ -753,7 +792,7 @@ impl Kit {
         report.result(
             "Fixture cleanup",
             live_removed,
-            format!("left in Recently Deleted: {left} notes"),
+            format!("left in Recently Deleted: {left} notes; {kept:?}"),
         );
         live_removed
     }
