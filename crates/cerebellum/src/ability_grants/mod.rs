@@ -178,8 +178,10 @@ pub struct AbilityGrants {
 
 static PRODUCTION_OPEN: AtomicBool = AtomicBool::new(false);
 
-/// The live grant file has one process-local owner. Arc clones of the store
-/// keep that reservation, including if loading the catalog fails.
+/// The live grant file has one process-local owner. `run_entry` prepares a
+/// single service connection and exits on disconnect. An in-process retry
+/// would have to wait for every call holding the old store, even if loading
+/// its catalog failed.
 struct ProductionOwner<'a>(&'a AtomicBool);
 
 impl<'a> ProductionOwner<'a> {

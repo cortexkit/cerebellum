@@ -71,6 +71,8 @@ impl Consumer {
             )
         }) {
             Some(Ok(catalog)) => (catalog.copies, catalog.installations),
+            // Never reopen the catalog with another owner. The first refresh
+            // reports missing installations through the reconciliation metrics.
             Some(Err(_)) => (None, None),
             None => (
                 cerebellum_core::platform_dirs::data_home()
