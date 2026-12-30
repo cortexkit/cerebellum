@@ -718,10 +718,11 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-avatar"
-version = "0.4.2"
+version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2a00b13ed9e61960994ca217f420123cefbeb928e58a600fede96ba856db69d9"
+checksum = "c9c3812d6f81e0a46684ccccf466864640146066a3bb1c908420278c0497fd83"
 dependencies = [
+ "cortexkit-avatar-abstract",
  "cortexkit-avatar-drawn-heads",
  "cortexkit-avatar-folded-paper",
  "cortexkit-avatar-genome",
@@ -733,6 +734,15 @@ dependencies = [
  "cortexkit-avatar-sprouts",
  "cortexkit-avatar-svg",
  "cortexkit-avatar-wild-plus",
+]
+
+[[package]]
+name = "cortexkit-avatar-abstract"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5427f6e085cc7a81383ed932ea35541e071de5299fc0bb416c97c749addcaf2c"
+dependencies = [
+ "cortexkit-avatar-svg",
 ]
 
 [[package]]

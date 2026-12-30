@@ -112,8 +112,16 @@ fn rasterize(
     side: u32,
     ground_shadow: bool,
 ) -> Option<Vec<u8>> {
+    // A pattern has fewer and thicker elements at a badge's size. 0 asks for every
+    // detail, as the badge has always drawn the creatures.
+    let detail = if avatar_type == avatar::ABSTRACT {
+        side
+    } else {
+        0
+    };
+    let mood = avatar::Mood::Neutral;
     let mut tree =
-        avatar::render_tree_for_bytes(bytes, avatar_type, version, avatar::Mood::Neutral).ok()?;
+        avatar::render_tree_for_bytes_at(bytes, avatar_type, version, mood, detail).ok()?;
     if !ground_shadow {
         tree.primitives
             .retain(|primitive| primitive.role != Some(avatar::Role::GroundShadow));
@@ -152,8 +160,8 @@ impl Cache {
                 }
                 (1_024, version)
             }
-            // The library draws this type, but lists it only once every app can draw it.
-            avatar::FOLDED_PAPER if row.version == Some(1) => (16_384, 1),
+            // The library draws these types, but lists them only once every app can.
+            avatar::FOLDED_PAPER | avatar::ABSTRACT if row.version == Some(1) => (16_384, 1),
             avatar_type => {
                 let info = avatar::types()
                     .iter()
@@ -596,14 +604,38 @@ mod tests {
     }
 
     #[test]
-    fn a_type_that_pickers_do_not_offer_yet_draws_a_badge() {
+    fn types_that_pickers_do_not_offer_yet_draw_a_badge() {
+        for avatar_type in [avatar::FOLDED_PAPER, avatar::ABSTRACT] {
+            let row = AvatarRow {
+                avatar_type: avatar_type.into(),
+                version: Some(1),
+                ..fixture("agent-a")
+            };
+            let badge = Cache::default().render(&row).expect(avatar_type);
+            assert!(badge.pixels.as_chunks::<4>().0.iter().any(|p| p[3] != 0));
+        }
+    }
+
+    /// The badge is round, so a pattern that reaches into the corners would lose
+    /// a part of its outline.
+    #[test]
+    fn a_pattern_stays_inside_the_round_badge() {
         let row = AvatarRow {
-            avatar_type: avatar::FOLDED_PAPER.into(),
+            avatar_type: avatar::ABSTRACT.into(),
             version: Some(1),
             ..fixture("agent-a")
         };
-        let badge = Cache::default().render(&row).expect("folded paper draws");
-        assert!(badge.pixels.as_chunks::<4>().0.iter().any(|p| p[3] != 0));
+        let badge = Cache::default().render(&row).unwrap();
+        if let Some(file) = std::env::var_os("CEREBELLUM_WRITE_PATTERN_BADGE") {
+            std::fs::write(file, &badge.pixels).unwrap();
+        }
+        let side = AVATAR_SIZE as usize;
+        let middle = side as f64 / 2.0;
+        for (index, pixel) in badge.pixels.as_chunks::<4>().0.iter().enumerate() {
+            let (x, y) = ((index % side) as f64 + 0.5, (index / side) as f64 + 0.5);
+            let inside = (x - middle).hypot(y - middle) <= middle;
+            assert!(inside || pixel[3] == 0, "({x}, {y}) is cut off");
+        }
     }
 
     #[test]
