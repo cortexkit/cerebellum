@@ -1004,6 +1004,73 @@ PY
   )
 }
 
+# Two small libraries with the names and features of the real ones, listed and run by
+# real Cargo. The scripts run from a copy of their folder, which is how they find the
+# workspace.
+module_switch_tests() (
+  local fixture="$scratch/module-switch" package feature
+  mkdir -p "$fixture/scripts/lib" || return 1
+  cp "$repo_root"/scripts/lib/{test-support-filters.py,test-support-gate.sh,gate-cargo-test.sh} \
+    "$fixture/scripts/lib/" || return 1
+  cd "$fixture" || return 1
+  unset CARGO_TARGET_DIR CARGO_BUILD_BUILD_DIR
+  printf '[workspace]\nresolver = "2"\nmembers = ["crates/*"]\n' >Cargo.toml
+  for package in cerebellum cerebellum-permissions; do
+    feature=test-support
+    [ "$package" = cerebellum ] || feature=module-test-support
+    mkdir -p "crates/$package/src"
+    printf '[package]\nname = "%s"\nversion = "0.0.0"\nedition = "2021"\n[features]\n%s = []\n' \
+      "$package" "$feature" >"crates/$package/Cargo.toml"
+  done
+  # Both have shared::same_name. Only the permission rules have it behind the switch.
+  local gated_module='#[cfg(all(test, feature = "test-support"))]
+mod gated { #[test] fn only_with_the_switch() {} }'
+  local plain_module='#[cfg(test)]
+mod shared { #[test] fn same_name() {} }'
+  local gated_rules='#[cfg(test)]
+mod shared {
+    #[test] fn always() {}
+    #[cfg(feature = "module-test-support")]
+    #[test] fn same_name() { assert_eq!(env!("CARGO_PKG_NAME"), "cerebellum-permissions"); }
+}'
+  write_libraries() {
+    printf '%s\n' "$1" >crates/cerebellum/src/lib.rs
+    printf '%s\n' "$2" >crates/cerebellum-permissions/src/lib.rs
+  }
+  derive_filters() { python3 scripts/lib/test-support-filters.py >filters 2>errors; }
+
+  write_libraries "$plain_module
+$gated_module" "$gated_rules"
+  cargo generate-lockfile --offline || return 1
+  derive_filters || { cat errors; return 1; }
+  diff - filters <<'EOF' || return 1
+cerebellum test-support gated::only_with_the_switch
+cerebellum-permissions module-test-support shared::same_name
+EOF
+  # Each runs in its own library, the second one with that library's feature.
+  local root="$fixture" gated_tests=0
+  source scripts/lib/test-support-gate.sh
+  run_gated_library_tests cerebellum test-support "$fixture/module.log" filters || return 1
+  run_gated_library_tests cerebellum-permissions module-test-support "$fixture/rules.log" filters || return 1
+  [ "$gated_tests" -eq 2 ] || return 1
+  grep -q '^test gated::only_with_the_switch \.\.\. .*ok' module.log || return 1
+  grep -q '^test shared::same_name \.\.\. .*ok' rules.log || return 1
+  if grep -q '^test shared::' module.log; then return 1; fi
+
+  # One library without such a test is fine.
+  write_libraries "$plain_module
+$gated_module" "$plain_module"
+  derive_filters && [ "$(<filters)" = 'cerebellum test-support gated::only_with_the_switch' ] || return 1
+  # No such test at all, or a library that lists nothing, is a broken listing.
+  write_libraries "$plain_module" "$plain_module"
+  if derive_filters; then return 1; fi
+  grep -Fq 'refusing to pass nothing' errors || return 1
+  write_libraries "$plain_module
+$gated_module" ''
+  if derive_filters; then return 1; fi
+  grep -Fq 'no tests listed by: cargo test --locked -p cerebellum-permissions --lib' errors
+)
+
 combined_mismatch() {
   uname() { echo Darwin; }
   base=HEAD
@@ -1051,6 +1118,7 @@ check 'one Mac submission waits for capacity and preserves the exact result' mac
 check '--vm defers exactly the window-server desk suites' vm_local_only_predicate
 check 'Mac lint and desk-probe builds precede tests; a lint failure stops both; integration skips reach the summary' mac_clippy_pipeline
 check 'the VM form builds and unit-tests but defers the desk suite and probe example build as NOT VERIFIED' mac_vm_pipeline
+check 'a module-switch test is found and run in its own library, whatever the other one names' module_switch_tests
 check 'default mode collects both halves and reports a runner connection failure' combined_mode
 check 'default mode preserves NOT VERIFIED from the Mac half' combined_skip
 check 'default mode refuses mismatched tree fingerprints and names both' combined_mismatch

@@ -31,6 +31,13 @@ const LANE_NAMES: &[&str] = &[
 /// describe the lane's history.
 const LANE_METHOD: &str = "elicitation/create";
 
+/// The crates that held the lane or took over code that did.
+const MEMBERS: [&str; 3] = ["cerebellum", "cerebellum-core", "cerebellum-permissions"];
+
+/// The fewest shipped source files of each of [`MEMBERS`]. Fewer means that the walk
+/// looked in the wrong place and proved nothing.
+const MIN_SHIPPED: usize = 30;
+
 fn crates_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -84,7 +91,7 @@ fn no_file_names_the_reverse_lane() {
     let crates = crates_root();
     let this_file = crates.join("cerebellum/tests/it/no_reverse_lane.rs");
     let mut files = Vec::new();
-    for member in ["cerebellum", "cerebellum-core", "cerebellum-permissions"] {
+    for member in MEMBERS {
         files_under(&crates.join(member), &mut files);
     }
     let mut found = Vec::new();
@@ -124,8 +131,8 @@ fn no_file_names_the_reverse_lane() {
 fn shipped_code_sends_no_reverse_lane_question() {
     let crates = crates_root();
     let mut found = Vec::new();
-    let mut scanned = 0;
-    for member in ["cerebellum", "cerebellum-core", "cerebellum-permissions"] {
+    for member in MEMBERS {
+        let mut scanned = 0;
         let mut files = Vec::new();
         files_under(&crates.join(member).join("src"), &mut files);
         files.retain(|file| file.extension().is_some_and(|ext| ext == "rs"));
@@ -138,11 +145,11 @@ fn shipped_code_sends_no_reverse_lane_question() {
                 found.push(format!("{}:{line_number}: {}", file.display(), line.trim()));
             }
         }
+        assert!(
+            scanned >= MIN_SHIPPED,
+            "the scan read only {scanned} sources of {member}, so it proved nothing"
+        );
     }
-    assert!(
-        scanned > 100,
-        "the scan read only {scanned} sources, so it proved nothing"
-    );
     assert!(
         found.is_empty(),
         "shipped code builds a reverse-lane question:\n{}",

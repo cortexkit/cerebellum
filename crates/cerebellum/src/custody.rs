@@ -474,6 +474,8 @@ mod proxy_pairing_tests {
     /// "these two subsystems are not yet paired", which no runtime state exposes.
     #[test]
     fn the_launch_vector_configures_no_proxy() {
+        const ADDRESS_POLICY: &str =
+            include_str!("../../cerebellum-permissions/src/authorization/address_policy.rs");
         // The vector is built from OsString literals, so the flag would appear
         // verbatim. Matching the flag rather than a value catches every form:
         // --proxy-server=..., --proxy-pac-url=..., --proxy-bypass-list=...
@@ -491,8 +493,8 @@ mod proxy_pairing_tests {
             "the launch vector now configures a proxy: the bypass refusals in \
              forbidden_argument have become load-bearing. Verify the pairing -- \
              every argument that could disable or bypass the proxy must be \
-             refused, and the address policy in src/network/ must be the thing \
-             deciding admission. See the comment on forbidden_argument."
+             refused, and the address policy of cerebellum-permissions must be the \
+             thing deciding admission. See the comment on forbidden_argument."
         );
 
         // The companion half. A proxy could equally arrive as a listener in
@@ -500,7 +502,7 @@ mod proxy_pairing_tests {
         // leave the assertion above green. The directory is read rather than a
         // list of files, because the listener would come in a file of its own.
         let network = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/network");
-        let sources: Vec<String> = std::fs::read_dir(network)
+        let mut sources: Vec<String> = std::fs::read_dir(network)
             .expect("list src/network")
             .map(|entry| {
                 std::fs::read_to_string(entry.expect("an entry of src/network").path())
@@ -508,12 +510,16 @@ mod proxy_pairing_tests {
             })
             .collect();
         assert!(!sources.is_empty(), "src/network has no sources to check");
-        let has_listener = sources
-            .iter()
-            .any(|source| source.contains("TcpListener") || source.contains("UnixListener"));
+        // The address policy itself lives with the permission rules.
+        sources.push(ADDRESS_POLICY.to_owned());
+        let has_listener =
+            |source: &str| source.contains("TcpListener") || source.contains("UnixListener");
+        assert!(has_listener(&format!(
+            "{ADDRESS_POLICY}\nuse std::net::TcpListener;"
+        )));
         assert!(
-            !has_listener,
-            "src/network/ now binds a listener: a real egress gate is being built. \
+            !sources.iter().any(|source| has_listener(source)),
+            "src/network/ or the address policy now binds a listener: a real egress gate is being built. \
              The launch vector must point the browser at it, or a browser that \
              reaches the network directly will run beside a gate that believes it \
              is enforcing."

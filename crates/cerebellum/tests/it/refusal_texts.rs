@@ -396,7 +396,13 @@ fn every_sentence_that_asks_for_a_restart_names_the_command() {
     ];
     let mut files = Vec::new();
     for source_root in source_roots() {
+        let before = files.len();
         rust_files(&source_root, &mut files);
+        assert!(
+            files.len() > before + 100,
+            "{} is empty",
+            source_root.display()
+        );
     }
     let test_files = source_scan::test_only_module_files(&files);
     let mut sentences = 0;

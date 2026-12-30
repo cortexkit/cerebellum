@@ -14,6 +14,8 @@ Test code is found structurally, not by line matching:
   * under `crates/*/src/`, an item carrying a test-enabling attribute is test
     code: `#[cfg(test)]` (also inside `all(..)`/`any(..)`, never under
     `not(..)`), `#[test]`, or a path ending in `test` such as `#[tokio::test]`;
+    `permission_fixtures` counts as `test`, because the build script of
+    cerebellum-permissions sets it for the tests of other crates only;
     an inner `#![cfg(test)]` makes the rest of its file test code;
   * a function whose name contains `for_test` is test support, compiled into
     the library only so integration tests can call it;
@@ -203,9 +205,12 @@ def _matching(tokens: List[Token], open_index: int) -> int:
     return len(tokens) - 1
 
 
+TEST_CFGS = ("test", "permission_fixtures")
+
+
 def _cfg_enables_test(predicate: List[Token]) -> bool:
     """Whether a cfg predicate can hold only in a test build, read loosely:
-    `test` anywhere except under `not(..)`."""
+    `test` or `permission_fixtures` anywhere except under `not(..)`."""
     depth_in_not: List[int] = []
     depth = 0
     for index, (kind, text, _) in enumerate(predicate):
@@ -217,7 +222,7 @@ def _cfg_enables_test(predicate: List[Token]) -> bool:
             depth -= 1
         elif kind == "ident" and text == "not":
             depth_in_not.append(depth + 1)
-        elif kind == "ident" and text == "test" and not depth_in_not:
+        elif kind == "ident" and text in TEST_CFGS and not depth_in_not:
             following = predicate[index + 1][1] if index + 1 < len(predicate) else ""
             if following != "=":
                 return True

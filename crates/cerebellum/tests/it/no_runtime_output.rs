@@ -113,6 +113,7 @@ fn shipped_code_prints_nothing() {
     let workspace = crates.parent().expect("crates sits in the workspace root");
     let mut found = Vec::new();
     let mut files_scanned = 0;
+    let mut rules_scanned = 0;
     let Ok(members) = std::fs::read_dir(crates) else {
         panic!("could not list {}", crates.display());
     };
@@ -122,6 +123,9 @@ fn shipped_code_prints_nothing() {
         let test_files = source_scan::test_only_module_files(&files);
         for file in files.iter().filter(|file| !test_files.contains(file)) {
             files_scanned += 1;
+            if member.file_name() == "cerebellum-permissions" {
+                rules_scanned += 1;
+            }
             let relative = file
                 .strip_prefix(workspace)
                 .expect("sources live under the workspace root")
@@ -145,6 +149,11 @@ fn shipped_code_prints_nothing() {
     assert!(
         files_scanned > 20,
         "the scan found only {files_scanned} sources, so it proved nothing"
+    );
+    // The permission rules run in the module too, and are a crate of their own.
+    assert!(
+        rules_scanned > 100,
+        "the scan found only {rules_scanned} sources of the permission rules"
     );
     // An exception whose print is gone must leave the list, or the list stops
     // describing the code and the next print could hide behind a stale entry.

@@ -29,6 +29,43 @@ run_cerebellum_build_script_tests() {
   "$binary"
 }
 
+# The permission rules as a program has them: cerebellum-permissions built alone, as
+# an ordinary dependency of its integration tests, so without `cfg(test)` and without
+# the fixtures that cerebellum's tests ask for.
+run_permission_rules_as_a_dependency() {
+  local log="$1" output status=0
+  shift
+  output="$(dirname "$log")/permission-rules-as-a-dependency.log"
+  "$root/scripts/lib/gate-cargo-test.sh" --locked -p cerebellum-permissions --test it -- \
+    plain_dependency:: "$@" 2>&1 | tee "$output"
+  status="${PIPESTATUS[0]}"
+  cat "$output" >>"$log"
+  [ "$status" -eq 0 ] || return "$status"
+  # A filter that matches nothing passes too.
+  if ! grep -q '^test plain_dependency::.* \.\.\. .*ok' "$output"; then
+    echo "test-support gate: no test of the permission rules as a dependency ran" >&2
+    return 1
+  fi
+  # The same source is refused without the fixtures, for this one missing method, and
+  # accepted with them. So the build above had the rules of this platform.
+  local control=(cargo rustc --color never --locked -p cerebellum-permissions --test it)
+  if "${control[@]}" -- --cfg process_approval_control >"$output" 2>&1; then
+    echo "test-support gate: the permission rules bind approvals to one process on this platform" >&2
+    return 1
+  fi
+  if [ "$(grep -c '^error\[' "$output" || true)" -ne 1 ] ||
+     ! grep -q '^error\[E0599\]: no method named `process_approval` found' "$output"; then
+    cat "$output"
+    echo "test-support gate: the control failed for another reason than the missing method" >&2
+    return 1
+  fi
+  if ! "${control[@]}" --features test-support -- --cfg process_approval_control >"$output" 2>&1; then
+    cat "$output"
+    echo "test-support gate: the control doesn't compile with the fixtures" >&2
+    return 1
+  fi
+}
+
 # The tests of one library that exist only with its feature, in batches.
 run_gated_library_tests() {
   local package="$1" feature="$2" log="$3" list_file="$4"
@@ -79,6 +116,7 @@ run_test_support_checks() {
     CEREBELLUM_APP_COMMANDS_REVIEW_REVISION=app-commands-ci cargo clippy --locked \
       -p cerebellum --features test-support --test ability_helper_signing -- -D warnings || return 1
   fi
+  run_permission_rules_as_a_dependency "$log" "$@" || return $?
   local list_file
   list_file="$(mktemp "${TMPDIR:-/tmp}/test-support-filters.XXXXXX")" || return 1
   if ! python3 "$root/scripts/lib/test-support-filters.py" >"$list_file"; then

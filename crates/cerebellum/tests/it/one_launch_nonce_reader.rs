@@ -51,6 +51,9 @@ const READER_READ: &str = "subc_os::launch_nonce()";
 /// it even if it still reaches the reader.
 const MIN_FILES_SCANNED: usize = 100;
 
+/// The permission rules, which run in the module but are a crate of their own.
+const RULES: &str = "crates/cerebellum-permissions/src";
+
 #[test]
 fn only_launch_nonce_rs_reads_the_launch_nonce() {
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -64,6 +67,12 @@ fn only_launch_nonce_rs_reads_the_launch_nonce() {
         "the scan read {} files, below the floor of {MIN_FILES_SCANNED}, so it is \
          not looking at the whole workspace and a clean result proves nothing",
         scan.files_scanned
+    );
+    assert!(
+        scan.rule_files >= MIN_FILES_SCANNED,
+        "the scan read {} files of the permission rules, so it is not looking at \
+         their crate",
+        scan.rule_files
     );
     // The control: the real reader must be seen reading, or the patterns no
     // longer match what reading the nonce looks like and a clean result means
@@ -91,6 +100,8 @@ fn only_launch_nonce_rs_reads_the_launch_nonce() {
 /// What one walk over the workspace's crate sources found.
 struct TreeScan {
     files_scanned: usize,
+    /// How many of them are under [`RULES`].
+    rule_files: usize,
     /// Lines in [`READER`] that the detector matches and that contain
     /// [`READER_READ`].
     reader_reads: usize,
@@ -113,6 +124,10 @@ fn scan_workspace(workspace: &Path) -> TreeScan {
     }
     let mut scan = TreeScan {
         files_scanned: sources.len(),
+        rule_files: sources
+            .iter()
+            .filter(|file| file.starts_with(workspace.join(RULES)))
+            .count(),
         reader_reads: 0,
         unused_allowances: Vec::new(),
         violations: Vec::new(),
@@ -513,22 +528,34 @@ fn the_tree_walk_reports_a_planted_file_in_a_nested_module() {
             copy_tree(&src, &scratch.join("crates").join(name).join("src"));
         }
     }
-    let nested = scratch.join("crates/cerebellum/src/planted/deeper");
-    std::fs::create_dir_all(&nested).expect("create the planted module directory");
+    let roots = ["crates/cerebellum/src", RULES];
     let planted = "pub fn second() { let _ = std::env::var(\"SUBC_LAUNCH_NONCE\"); }\n";
-    std::fs::write(nested.join("second_reader.rs"), planted).expect("plant the violation");
-    // The same text in a file that is not Rust source must not be read.
-    std::fs::write(nested.join("second_reader.txt"), planted).expect("plant the decoy");
+    for root in roots {
+        let nested = scratch.join(root).join("planted/deeper");
+        std::fs::create_dir_all(&nested).expect("create the planted module directory");
+        std::fs::write(nested.join("second_reader.rs"), planted).expect("plant the violation");
+        // The same text in a file that is not Rust source must not be read.
+        std::fs::write(nested.join("second_reader.txt"), planted).expect("plant the decoy");
+    }
 
-    let scan = scan_workspace(&scratch);
+    let mut scan = scan_workspace(&scratch);
+    std::fs::remove_dir_all(scratch.join(RULES)).expect("remove the permission rules");
+    let without_rules = scan_workspace(&scratch).rule_files;
     let _ = std::fs::remove_dir_all(&scratch);
 
+    scan.violations.sort();
+    let mut expected = roots.map(|root| {
+        format!(
+            "{root}/planted/deeper/second_reader.rs:1: \
+             pub fn second() {{ let _ = std::env::var(\"SUBC_LAUNCH_NONCE\"); }}"
+        )
+    });
+    expected.sort();
     assert_eq!(
-        scan.violations,
-        ["crates/cerebellum/src/planted/deeper/second_reader.rs:1: \
-          pub fn second() { let _ = std::env::var(\"SUBC_LAUNCH_NONCE\"); }"],
-        "the walk must report the planted .rs file by path, and only it"
+        scan.violations, expected,
+        "the walk must report the planted .rs files by path, and only them"
     );
+    assert!(scan.rule_files > 0 && without_rules == 0);
     assert!(
         scan.reader_reads > 0,
         "the copied tree still holds the reader, so the walk must find it"

@@ -291,14 +291,17 @@ jobs:
           done
           cargo test --locked --workspace -- "${skips[@]}"
 
-      - name: Verify the release dependency graph excludes the fronting test clock
+      # The release build repeats this check, and searches the finished programs too.
+      # TARGET is this runner's own target, which release-build.sh builds for.
+      - name: Verify the release dependency graph excludes test features
         shell: bash
         run: |
-          features=$(cargo tree --locked -p cerebellum --target "$TARGET" \
-            --edges normal,build --invert cerebellum-computer --depth 0 --format 'features=[{f}]')
-          printf 'cerebellum-computer release %s\n' "$features"
-          if [[ "$features" == *test-support* ]]; then
-            echo '::error::cerebellum-computer test-support must not ship in a release'
+          source scripts/release/clean-env.sh
+          checked=$(release_build --check-features)
+          printf '%s\n' "$checked"
+          # Compare the answer too: Git Bash on Windows on Arm can end early with status 0.
+          if [[ "$checked" != *'==> no test feature is on in the release'* ]]; then
+            echo '::error::The features of the release were not checked'
             exit 1
           fi
 
