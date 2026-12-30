@@ -2,6 +2,7 @@
 //! belong on a blocking worker. The caller owns consent, the comparison of what
 //! was read, the temporary signature and the decision to save or send.
 
+mod assigned_accounts;
 mod drafts;
 mod inbox;
 #[cfg(feature = "desk-probe")]
@@ -21,6 +22,9 @@ use objc2::runtime::{AnyClass, AnyObject};
 use objc2_foundation::{NSArray, NSString};
 
 pub use crate::worker_threads::{WorkerThreads, LONGEST_READING};
+pub use assigned_accounts::{
+    AccountKind, AccountProperty, AssignedAccount, AssignedAccountInventory, AssignedAccountsError,
+};
 pub use inbox::{ReceivedField, ReceivedValue};
 use native::{Code, Desc, Ticks, DIRECT};
 pub use restart::{open_in_background, MailContents, CONTENTS_TIMEOUT};
