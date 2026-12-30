@@ -404,7 +404,8 @@ async fn detect_and_launch_keep_the_applied_browser_choice_until_restart() {
 /// still be used, also when the newest ones can't be read.
 #[tokio::test]
 async fn delivered_settings_decide_whether_an_app_counts_without_a_card() {
-    use crate::agent_grants::{AgentGrant, GrantHolder, GrantSubject, SETTING_APP_APPROVAL};
+    use crate::computer_grants::{ConsentContext, GrantCaller, GrantNeed, SignedByFixtureTeam};
+    use crate::CancelHandle;
 
     let mut planes = planes(Default::default());
     let store = Arc::new(crate::agent_grants::AgentGrants::in_memory(Some(
@@ -416,21 +417,15 @@ async fn delivered_settings_decide_whether_an_app_counts_without_a_card() {
         ))
         .with_agent_grants(store.clone()),
     );
-    let row = AgentGrant {
-        id: String::new(),
-        holder: GrantHolder::Head {
-            agent_id: "agent".into(),
-        },
-        subject: GrantSubject::App("com.example.editor".into()),
-        browser_target: None,
-        machine_uuid: "machine".into(),
-        granted_at_ms: store.now_ms(),
-        expires_at_ms: None,
-        card_ref: Some(SETTING_APP_APPROVAL.into()),
-        max_level: 4,
-        hazards: vec![],
-        team_id: None,
-        designated_requirement: Some("requirement".into()),
+    let computer_grants = planes.management.apps.computer_grants();
+    let caller = GrantCaller::new("fixture-conversation".into(), "agent".into(), true);
+    let mut context = ConsentContext::without_carrier(caller);
+    // A call can have read "signed apps" before the store gets newer settings.
+    context.approvals.signed_apps = true;
+    let need = GrantNeed::App {
+        bundle_identity: "com.example.editor".into(),
+        display_name: "Editor".into(),
+        code: Arc::new(SignedByFixtureTeam),
     };
     let (writer, mut outgoing) = mpsc::channel(8);
     let session = Session::new(PROTOCOL_VERSION);
@@ -467,7 +462,10 @@ async fn delivered_settings_decide_whether_an_app_counts_without_a_card() {
             view.effective["computer_use"]["app_approval"] = json!(setting);
             answer_settings(&session, &get, get_reply(view));
             done.notified().await;
-            let _ = store.issue_from_app_setting(row.clone(), store.now_ms());
+            let admission = computer_grants
+                .require(&need, &context, &CancelHandle::pending())
+                .await;
+            assert_eq!(admission.is_ok(), counts, "{setting}: {admission:?}");
             let rows = store.live_rows(None, store.now_ms()).unwrap();
             assert_eq!(rows.len(), usize::from(counts), "{setting}");
         }
@@ -487,9 +485,10 @@ async fn delivered_settings_decide_whether_an_app_counts_without_a_card() {
             json!({"op":"config.get", "active":"unknown"}),
         );
         done.notified().await;
-        assert!(!store
-            .issue_from_app_setting(row.clone(), store.now_ms())
-            .unwrap());
+        assert!(computer_grants
+            .require(&need, &context, &CancelHandle::pending())
+            .await
+            .is_err());
     };
     time::timeout(WAIT, async {
         tokio::select! { () = server => panic!("settings watcher exited"), () = daemon => {} }

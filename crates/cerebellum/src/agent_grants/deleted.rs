@@ -95,6 +95,36 @@ impl AgentGrants {
         self.ended.insert(agent);
     }
 
+    #[cfg(test)]
+    pub(crate) fn assert_ended_app_writes_are_refused(&self, agent: &str) {
+        use super::{AgentGrant, GrantHolder, GrantSubject, SETTING_APP_APPROVAL};
+
+        assert!(self.has_ended(agent), "the fixture Fonso must have ended");
+        let now = self.now_ms();
+        let mut row = AgentGrant {
+            id: String::new(),
+            holder: GrantHolder::Head {
+                agent_id: agent.into(),
+            },
+            subject: GrantSubject::App("com.example.maps".into()),
+            browser_target: None,
+            machine_uuid: self
+                .machine_uuid()
+                .expect("fixture machine identity")
+                .into(),
+            granted_at_ms: now,
+            expires_at_ms: None,
+            card_ref: Some("card".into()),
+            max_level: 4,
+            hazards: vec![],
+            team_id: Some("TEAM".into()),
+            designated_requirement: Some("signed requirement".into()),
+        };
+        assert!(self.upsert_app_answer(row.clone(), now).is_err());
+        row.card_ref = Some(SETTING_APP_APPROVAL.into());
+        assert!(self.issue_from_app_setting(row, now).is_err());
+    }
+
     /// Whether `next` has a new row for an agent that no longer exists.
     pub(super) fn adds_ended_agent(&self, state: &GrantState, next: &AgentGrantStoreState) -> bool {
         next.grants.iter().any(|row| {

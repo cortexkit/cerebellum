@@ -937,7 +937,6 @@ async fn always_allow_that_is_being_saved_does_not_survive() {
     };
     let now = grants.now_ms();
     assert!(grants.upsert(row(GONE), now).is_err());
-    assert!(grants.upsert_app_answer(row(GONE), now).is_err());
     let mut worker = row(GONE);
     worker.holder = GrantHolder::Worker {
         agent_id: GONE.into(),
@@ -945,10 +944,8 @@ async fn always_allow_that_is_being_saved_does_not_survive() {
     };
     worker.expires_at_ms = Some(worker.granted_at_ms + 1000);
     assert!(grants.upsert(worker, 11).is_err());
-    let mut by_setting = row(GONE);
-    by_setting.card_ref = Some(crate::agent_grants::SETTING_APP_APPROVAL.into());
     grants.apply_app_approval(crate::agent_grants::AppApproval::SignedApps);
-    assert!(grants.issue_from_app_setting(by_setting, now).is_err());
+    grants.assert_ended_app_writes_are_refused(GONE);
     for effect in [Effect::Allow, Effect::Block] {
         assert!(add_rule(&planes, GONE, effect).await.is_err());
     }
