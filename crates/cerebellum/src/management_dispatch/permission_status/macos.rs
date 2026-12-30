@@ -2,12 +2,11 @@
 
 use super::{Reading, Row, State};
 use crate::{
-    computer_capability::RunningComputerPlane,
-    permission_setup::{
-        planned_restart::Seen,
-        restart::{fresh_grants, permission, seen_by_copy, Grants},
-        Permission,
+    computer_capability::{
+        permission_probe::{fresh_grants, seen_by_copy, Grants},
+        RunningComputerPlane,
     },
+    permission_setup::{planned_restart::Seen, restart::permission, Permission},
     Planes,
 };
 use cerebellum_computer::platform::native::{SetupPermission as Need, SetupPermissionStatus};

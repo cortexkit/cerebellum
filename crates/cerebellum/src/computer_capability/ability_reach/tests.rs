@@ -155,7 +155,7 @@ fn guard_until(pick: AppReach, deadline: Option<tokio::time::Instant>) -> Arc<In
 }
 
 fn context<'a>(
-    management: &'a Arc<ManagementPlane>,
+    management: &'a Arc<crate::ManagementPlane>,
     consent: ConsentContext,
     clock: &'a FakeClock,
 ) -> ServeContext<'a, FakeClock> {
