@@ -357,7 +357,7 @@ impl GrantClock {
         Arc::new(
             store
                 .with_clock(self.wall.clone())
-                .with_lease_clock(self.uptime.clone()),
+                .with_fixture_clock(self.uptime.clone()),
         )
     }
 
