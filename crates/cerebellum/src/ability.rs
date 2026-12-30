@@ -393,12 +393,12 @@ impl AbilityPlane {
             scope,
         };
         self.read(token, gate, operation, || {
-            guard
-                .check()
+            let dispatch = guard
+                .reserve_source()
                 .map_err(GuardRefusal::code)
                 .map_err(Refusal::UseRefused)?;
             on_commit();
-            Ok(())
+            Ok(dispatch)
         })
         .await
         .map(|result| result.map(wire_read))
@@ -488,12 +488,12 @@ impl AbilityPlane {
         }
     }
 
-    async fn read(
+    async fn read<C>(
         &self,
         token: Token,
         gate: Arc<dyn AbilityCall>,
         operation: ReadOperation,
-        commit: impl FnOnce() -> Result<(), Refusal>,
+        commit: impl FnOnce() -> Result<C, Refusal>,
     ) -> ReadResult {
         let unit = self.units.for_token(token).expect("declared token unit");
         let lease = match unit.arrive(gate.clone()).map(|ticket| ticket.wait()) {
@@ -509,17 +509,15 @@ impl AbilityPlane {
                     hook();
                 }
                 if gate.stopped() {
-                    Ok(None)
-                } else if let Err(refusal) = commit() {
-                    Err(refusal)
-                } else {
-                    let request = ReadRequest {
-                        token,
-                        gate,
-                        operation,
-                    };
-                    self.serve(&mut lease, request).await
+                    return Ok(None);
                 }
+                let _dispatch = commit()?;
+                let request = ReadRequest {
+                    token,
+                    gate,
+                    operation,
+                };
+                self.serve(&mut lease, request).await
             }
         }
     }

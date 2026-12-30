@@ -8,6 +8,7 @@ use cerebellum_ability::package::{builtin_mail_drafts_manifest, builtin_manifest
 const OTHER: &str = "other-agent";
 
 fn save(f: &Fixture, row: GrantRow) -> GrantRow {
+    f.store().enable_unrestricted_mail_fixture(&row.agent_id);
     let stamp = f
         .store()
         .snapshot(&row.agent_id, &row.ability)

@@ -11,6 +11,7 @@ const READER: &str = "@cortexkit/ability-mail";
 
 pub(super) fn fixture(platform: Platform) -> Fixture {
     let mut f = Fixture::new();
+    f.store().enable_unrestricted_mail_fixture(AGENT);
     Arc::get_mut(&mut f.planes.management)
         .unwrap()
         .abilities

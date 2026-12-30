@@ -11,7 +11,12 @@ use tokio::{
 
 use crate::CancelHandle;
 
-use super::{turn_on::AbilityVersion, AbilityGrants, AllowedReach, GrantRow, Pair, Stamp};
+use super::{
+    mail_limit::{self, AdmittedCall, Flight},
+    publication::ProcessState,
+    turn_on::AbilityVersion,
+    AbilityGrants, AllowedReach, GrantRow, Pair, Stamp,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum GuardRefusal {
@@ -19,6 +24,8 @@ pub(crate) enum GuardRefusal {
     Deadline,
     GrantChanged,
     StoreUnavailable,
+    MailLimited,
+    MailLimitUnknown { retryable: bool },
 }
 
 impl GuardRefusal {
@@ -28,6 +35,8 @@ impl GuardRefusal {
             Self::Deadline => "ability_deadline",
             Self::GrantChanged => "ability_grant_required",
             Self::StoreUnavailable => "ability_grants_unavailable",
+            Self::MailLimited => "ability_mail_limited",
+            Self::MailLimitUnknown { .. } => "ability_mail_limit_unknown",
         }
     }
 }
@@ -60,6 +69,7 @@ pub(crate) struct InvocationGuard {
     cancel: Option<CancelHandle>,
     ending: OnceLock<&'static str>,
     changed: Arc<Notify>,
+    mail: Option<AdmittedCall>,
     /// Asked at a launch's last step, which can't wait for the store.
     #[cfg(any(windows, test))]
     ended_agents: crate::deleted_fonso::EndedAgents,
@@ -78,6 +88,16 @@ impl InvocationGuard {
             .allowed_reach(&version.reach, version.acts)
             .ok_or(GuardRefusal::GrantChanged)?;
         let mut state = store.lock().map_err(|_| GuardRefusal::StoreUnavailable)?;
+        let changed = Arc::new(Notify::new());
+        let mail = if mail_limit::broad(&version.reach) {
+            if state.ended(&row.agent_id) {
+                return Err(GuardRefusal::GrantChanged);
+            }
+            let permit = state.mail.entry_permit(&row.agent_id)?;
+            Some(state.mail.admit(permit, &changed)?)
+        } else {
+            None
+        };
         let guard = Arc::new(Self {
             store: Arc::clone(store),
             pair: Pair::from(row),
@@ -88,7 +108,8 @@ impl InvocationGuard {
             deadline,
             cancel,
             ending: OnceLock::new(),
-            changed: Arc::new(Notify::new()),
+            changed,
+            mail,
             #[cfg(any(windows, test))]
             ended_agents: state.ended_agents(),
         });
@@ -106,6 +127,14 @@ impl InvocationGuard {
 
     pub(crate) fn reach(&self) -> &AllowedReach {
         &self.reach
+    }
+
+    #[allow(
+        dead_code,
+        reason = "the reply handoff will use the recorded Mail admission"
+    )]
+    pub(crate) fn mail_call(&self) -> Option<&AdmittedCall> {
+        self.mail.as_ref()
     }
 
     pub(crate) fn agent_id(&self) -> &str {
@@ -189,10 +218,20 @@ impl InvocationGuard {
     }
 
     pub(crate) fn check_grant(&self) -> Result<(), GuardRefusal> {
-        let current = self
+        let mut state = self
             .store
-            .snapshot(&self.pair.agent_id, &self.pair.ability)
+            .lock()
             .map_err(|_| GuardRefusal::StoreUnavailable)?;
+        self.check_grant_locked(&mut state)?;
+        self.check_mail_locked(&state)
+    }
+
+    fn check_grant_locked(&self, state: &mut ProcessState) -> Result<(), GuardRefusal> {
+        let rows = self
+            .store
+            .load_locked(state)
+            .map_err(|_| GuardRefusal::StoreUnavailable)?;
+        let current = self.store.tracked_snapshot_locked(state, &rows, &self.pair);
         if current.stamp != self.stamp
             || !current.row.is_some_and(|row| {
                 row.allowed_reach(&self.version.reach, self.version.acts)
@@ -205,6 +244,33 @@ impl InvocationGuard {
         Ok(())
     }
 
+    fn check_mail_locked(&self, state: &ProcessState) -> Result<(), GuardRefusal> {
+        if let Some(mail) = &self.mail {
+            state.mail.check(&self.pair.agent_id, mail.permit())?;
+        }
+        Ok(())
+    }
+
+    /// Reserve one source question after its queue wait, before handing it to
+    /// the reader. The returned hold lives with the dispatch, not the lock.
+    pub(crate) fn reserve_source(&self) -> Result<Option<Flight>, GuardRefusal> {
+        let Some(mail) = &self.mail else {
+            self.check()?;
+            return Ok(None);
+        };
+        self.check_lifetime()?;
+        let mut state = self
+            .store
+            .lock()
+            .map_err(|_| GuardRefusal::StoreUnavailable)?;
+        self.check_grant_locked(&mut state)?;
+        self.check_lifetime()?;
+        state
+            .mail
+            .hold(&self.pair.agent_id, mail.permit())
+            .map(Some)
+    }
+
     /// Run a nonblocking issue step against a grant already checked by
     /// `check_grant`. Mutations under the process lock advance the stamp, so
     /// an unchanged stamp still identifies the row and reach we checked. The
@@ -214,7 +280,10 @@ impl InvocationGuard {
     /// blocks the thread for up to `wait`. The caller must hold nothing that a
     /// holder of the store can wait for, such as the first drain or the list of
     /// Mail handoffs.
-    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    #[cfg_attr(
+        not(mail_command_worker),
+        allow(dead_code, reason = "this build has no native Mail command adapter")
+    )]
     pub(crate) fn with_checked_grant<T>(
         &self,
         wait: std::time::Duration,
@@ -228,6 +297,7 @@ impl InvocationGuard {
         if state.stamp(&self.pair) != self.stamp || !state.row_counts(&self.pair) {
             return Err(GuardRefusal::GrantChanged);
         }
+        self.check_mail_locked(&state)?;
         Ok(issue(&self.pair.agent_id))
     }
 

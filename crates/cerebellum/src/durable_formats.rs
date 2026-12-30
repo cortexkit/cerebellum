@@ -63,6 +63,8 @@ pub fn readable_formats() -> Vec<DurableFormat> {
         crate::private_content::PRIVATE_CONTENT_FORMAT,
         crate::agent_data::CHECKPOINT_READ_FORMAT,
         cerebellum_computer::dispatch::RESTORE_LATENCY_FORMAT,
+        // Under `mail-restrictions/`, which never comes back from a backup.
+        crate::ability_grants::mail_limit::FORMAT,
         // In a folder of its own. It raises no floor: an older build can do without it.
         crate::permission_setup::RESTART_FORMAT,
     ]

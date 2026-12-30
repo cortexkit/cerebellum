@@ -181,7 +181,10 @@ impl Replies {
         );
         let management = Arc::get_mut(&mut planes.management).ok_or("the planes are shared")?;
         management.abilities.email_rules = rules;
-        management.abilities.ability_grants = Some(Arc::new(AbilityGrants::in_memory()));
+        let grants = AbilityGrants::in_memory();
+        #[cfg(any(test, feature = "test-support"))]
+        grants.enable_unrestricted_mail_fixture(AGENT);
+        management.abilities.ability_grants = Some(Arc::new(grants));
         let decider = Arc::<Decider>::default();
         let opener = ToDecider(Arc::clone(&decider));
         planes.consent = Arc::new(ConsentDesk::new(Arc::new(opener)));

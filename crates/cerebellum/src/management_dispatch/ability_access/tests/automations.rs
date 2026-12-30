@@ -134,6 +134,7 @@ async fn without_this_computers_id_a_stored_permission_is_unknown_until_a_later_
     assert_eq!(read(&f).await, answer(true, &[]));
 
     // This run keeps a new permission only in memory, and knows it is its own.
+    f.store().enable_unrestricted_mail_fixture("bob");
     let bob = address_row("bob", "bob@example.com", MACHINE);
     let stamp = f.store().snapshot("bob", MAIL_ADDRESS).unwrap().stamp;
     f.store().compare_and_write(bob, stamp).unwrap().unwrap();

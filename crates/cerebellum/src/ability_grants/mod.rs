@@ -6,6 +6,7 @@ mod catalog;
 mod coverage;
 mod deleted;
 pub(crate) mod invocation;
+pub(crate) mod mail_limit;
 mod publication;
 mod removal;
 mod row;
@@ -30,7 +31,7 @@ use cerebellum_ability::mail_address::same_mail_address;
 use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard, Weak};
+use std::sync::{Mutex, MutexGuard, OnceLock, Weak};
 
 use publication::{GrantCell, ProcessState, Publishing};
 use storage::Filesystem;
@@ -167,6 +168,8 @@ pub struct AbilityGrants {
     grants: GrantCell,
     machine_uuid: Option<String>,
     filings: Mutex<BTreeMap<Pair, Weak<tokio::sync::Mutex<()>>>>,
+    mail_answers: OnceLock<Box<dyn mail_limit::FreshAnswers>>,
+    mail_disk: Option<mail_limit::Disk>,
 }
 
 impl AbilityGrants {
@@ -192,17 +195,18 @@ impl AbilityGrants {
             grants: GrantCell::new(Filesystem::in_memory()),
             machine_uuid: None,
             filings: Mutex::default(),
+            mail_answers: OnceLock::new(),
+            mail_disk: None,
         }
     }
 
     pub fn production() -> Result<Self, StoreError> {
-        let path = cerebellum_core::journal::journal_data_path(STORE_FILE)
-            .map_err(|_| StoreError::DataHomeUnavailable)?;
-        Ok(Self {
-            grants: GrantCell::new(Filesystem::new(path)),
-            machine_uuid: crate::computer_grants::this_machine_uuid(),
-            filings: Mutex::default(),
-        })
+        let data_home =
+            cerebellum_core::platform_dirs::data_home().ok_or(StoreError::DataHomeUnavailable)?;
+        Ok(Self::at_data_home(
+            &data_home,
+            crate::computer_grants::this_machine_uuid(),
+        ))
     }
 
     /// Open against an explicit data home. The store does not touch the file
@@ -217,6 +221,8 @@ impl AbilityGrants {
             grants: GrantCell::new(Filesystem::new(path)),
             machine_uuid,
             filings: Mutex::default(),
+            mail_answers: OnceLock::new(),
+            mail_disk: Some(mail_limit::Disk::new(data_home)),
         }
     }
 
@@ -417,6 +423,8 @@ impl AbilityGrants {
                 state.removal_owed(&pair.ability)
                     || state.stamp(&pair) != *expected
                     || state.ended(&pair.agent_id)
+                    || (mail_limit::broad(&row.reach)
+                        && state.mail.entry_permit(&row.agent_id).is_err())
             })
             .collect();
         if !admit(&stale) || stale.contains(&true) {
@@ -437,7 +445,10 @@ impl AbilityGrants {
         if state.removal_owed(&pair.ability) {
             return Err(StoreError::RemovalOwed);
         }
-        if state.stamp(&pair) != expected || state.ended(&pair.agent_id) {
+        if state.stamp(&pair) != expected
+            || state.ended(&pair.agent_id)
+            || (mail_limit::broad(&row.reach) && state.mail.entry_permit(&row.agent_id).is_err())
+        {
             return Ok(None);
         }
         let mut changes = self.save_grants_locked(state, stored, vec![row])?;

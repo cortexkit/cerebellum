@@ -65,6 +65,13 @@
       "reason": "Unsent history reports describe permissions removed on this computer and must not be sent from a different one after a restore.",
       "mechanism": "filetree",
       "path": "removal-reports"
+    },
+    {
+      "entry_id": "cerebellum/mail-restrictions",
+      "class": "excluded",
+      "reason": "The limits on Apple Mail access that this computer applies. They must never come back from a backup, because an older copy could hide a newer limit. Without the file, this computer reads the limits again before any Fonso uses Apple Mail.",
+      "mechanism": "filetree",
+      "path": "mail-restrictions"
     }
   ]
 }

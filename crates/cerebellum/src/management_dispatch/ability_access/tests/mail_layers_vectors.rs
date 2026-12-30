@@ -129,6 +129,7 @@ async fn mail_layers_settings_grants_match_the_wire_samples() {
         ("grant-unknown", vec![icloud, "s-unknown"], None, vec![]),
     ] {
         let f = Fixture::on(Platform::MacOs, listing());
+        f.store().enable_unrestricted_mail_fixture(AGENT);
         let reply = capture(&f, case, json!({"method":GRANT,"params":{
             "agent_id":AGENT, "ability":MAIL, "reach_digest":offer["reach_digest"], "picks":{"mailbox":picked}
         }}), summary).await;
@@ -163,6 +164,7 @@ async fn mail_layers_settings_grants_match_the_wire_samples() {
 async fn history_uses_account_units_and_treats_an_excluded_mailbox_as_separate() {
     for (before, removed) in [(&[INBOX][..], false), (&[INBOX, JUNK][..], true)] {
         let f = Fixture::on(Platform::MacOs, listing());
+        f.store().enable_unrestricted_mail_fixture(AGENT);
         let offer = choices(&f, "choices").await;
         f.set_earlier_macos_grant(Token::Mail, before);
         let account = option(&offer, "iCloud · all mailboxes except Junk, Spam and Trash");
