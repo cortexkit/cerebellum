@@ -132,8 +132,8 @@ async fn k4_quiet_retries_recover_a_failed_first_write_and_a_failed_access() {
             && rig.reader.attempts_done.load(Ordering::Relaxed) >= 2
     })
     .await;
-    assert_eq!(rig.store.mail_refusal(A), LIMITED);
-    assert_eq!(rig.store.mail_refusal(B), LIMITED);
+    // While the retry holds the store, the refusal says that the limit isn't known.
+    reached(|| [A, B].map(|owner| rig.store.mail_refusal(owner)) == [LIMITED, LIMITED]).await;
     assert!(!rig.files().join("limits.json").exists());
     assert_eq!(peer.count(ACK), 0);
     rig.store.fail_first_mail_limits_write(false);
