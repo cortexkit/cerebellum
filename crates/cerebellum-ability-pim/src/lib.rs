@@ -97,7 +97,11 @@ impl Framework {
 
 impl PimFramework for Framework {
     fn event_store(&mut self) -> &EventStore {
-        self.events.get_or_insert_with(EventStore::open)
+        // EventKit answers from what a store has already read and learns of
+        // changes only on a run loop, which this helper doesn't have. A new
+        // store costs about 10 ms. It is kept until the next one because an
+        // access request needs it until macOS has answered.
+        self.events.insert(EventStore::open())
     }
 
     fn contacts_store(&mut self) -> &impl ContactSource {
