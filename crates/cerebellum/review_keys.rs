@@ -773,7 +773,7 @@ mod tests {
                 parse_command_key(key, key.test_value, false),
                 Ok(Revision::Unreviewed)
             );
-            let refused = |value, release| {
+            let refused = |value: &str, release| {
                 assert!(parse_command_key(key, value, release)
                     .is_err_and(|message| message.starts_with(key.binding.key)));
             };
