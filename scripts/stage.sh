@@ -22,7 +22,7 @@
 # plain copy, because a pin is not sticky and any later re-sign replaces it.
 #
 # To let the agent that develops the desktop app drive the app's review copy
-# (crates/cerebellum/src/computer_capability/operator_apps.rs), name that agent:
+# (crates/cerebellum-desktop/src/computer_capability/operator_apps.rs), name that agent:
 #   CEREBELLUM_REVIEW_COPY_DRIVER=agent_<hex digits> scripts/stage.sh
 # Without it the staged build refuses the review copy to every agent, as a
 # public release always does.

@@ -1765,7 +1765,9 @@ async fn finder_target_records_its_resolved_bundle_id_not_its_display_name() {
     let timing = planes.routes.display.arm(&frame(request), &facts);
     scope(timing, async {
         assert_eq!(
-            computer.resolve_target_name(&target).await.unwrap(),
+            cerebellum_desktop::for_tests::root::resolve_target_name(&computer, &target)
+                .await
+                .unwrap(),
             "com.apple.finder"
         );
         deliver(&planes, json!({"outcome":"completed"})).await;

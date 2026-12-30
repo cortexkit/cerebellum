@@ -17,8 +17,7 @@ use crate::computer_capability::picture_slot::{
 };
 #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
 use crate::computer_capability::picture_slot::{
-    PictureTextDelivery, PictureTextReceipt, PictureTextReceiptCell, PictureTextSupplement,
-    PICTURE_TEXT,
+    PictureTextDelivery, PictureTextReceipt, PictureTextReceiptCell, PICTURE_TEXT,
 };
 #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
 use cerebellum_computer::app_state::picture_text::render_picture_text_suffix;
@@ -461,8 +460,8 @@ fn finish_picture_text_response(
     }
 
     let truncate = |text: &mut Value| match text {
-        Value::String(text) if text.is_char_boundary(receipt.original_len) => {
-            text.truncate(receipt.original_len);
+        Value::String(text) if text.is_char_boundary(receipt.original_len()) => {
+            text.truncate(receipt.original_len());
             true
         }
         _ => false,
@@ -548,15 +547,9 @@ fn append_picture_text(
     program: bool,
 ) -> Option<(PictureTextReceiptCell, PictureTextReceipt)> {
     let (supplement, mint, cell) = PICTURE_TEXT
-        .try_with(|slot| {
-            (
-                slot.supplement.take(),
-                slot.mint.take(),
-                Arc::clone(&slot.receipt),
-            )
-        })
+        .try_with(|slot| slot.take_for_delivery())
         .ok()?;
-    let PictureTextSupplement { image_id, rows } = supplement?;
+    let (image_id, rows) = supplement?.into_parts();
     let negotiated = RESULT_BIND
         .try_with(|bind| {
             bind.as_ref().is_some_and(|(tool, facts)| {
@@ -598,14 +591,14 @@ fn append_picture_text(
     }
     let delivery = if program {
         let mint = mint?;
-        if mint.image_id != image_id
-            || structured.get("image_handle")?.as_str()? != mint.handle
+        if mint.image_id() != image_id
+            || structured.get("image_handle")?.as_str()? != mint.handle()
             || result::validate(result).is_err()
         {
             return None;
         }
         PictureTextDelivery::Program {
-            handle_sha256: Sha256::digest(mint.handle.as_bytes()).into(),
+            handle_sha256: Sha256::digest(mint.handle().as_bytes()).into(),
         }
     } else {
         PictureTextDelivery::Direct {
@@ -669,7 +662,7 @@ pub(crate) fn encode_with_held(
     }
     #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
     if let Some((cell, receipt)) = picture_text {
-        let len = receipt.original_len;
+        let len = receipt.original_len();
         if let Ok(bytes) = serde_json::to_vec(&result) {
             if bytes.len() < result::MAX_RESULT_BYTES
                 && result::validate(&result).is_ok()
@@ -1087,10 +1080,12 @@ mod tests {
                 IMAGE_ID
             ));
             let receipt = cell.get().unwrap();
-            assert_eq!(receipt.original_len, base.len());
-            assert_eq!(receipt.image_id, IMAGE_ID);
+            assert_eq!(receipt.original_len(), base.len());
+            let (image, recorded_hash) =
+                cerebellum_desktop::for_tests::picture_slot::receipt_identity(receipt);
+            assert_eq!(image, IMAGE_ID);
             let hash: [u8; 32] = Sha256::digest(state_text.as_bytes()).into();
-            assert_eq!(receipt.state_text_sha256, hash);
+            assert_eq!(recorded_hash, hash);
             delivered
         }
 
@@ -1104,7 +1099,11 @@ mod tests {
                 scoped(crate::flat_tools::COMPUTER_USE, bind(true), false, || {
                     seed_rows();
                     let bytes = encode(reply.clone()).unwrap();
-                    PICTURE_TEXT.with(|slot| assert!(slot.supplement.borrow().is_none()));
+                    PICTURE_TEXT.with(|slot| {
+                        assert!(
+                            !cerebellum_desktop::for_tests::picture_slot::supplement_pending(slot)
+                        )
+                    });
                     assert_eq!(encode(reply.clone()).unwrap(), expected);
                     seed_rows();
                     assert_eq!(encode(reply.clone()).unwrap(), expected);
@@ -1294,7 +1293,11 @@ mod tests {
                         encode(reply).unwrap() == expected,
                         "projection changed: {case}"
                     );
-                    PICTURE_TEXT.with(|slot| assert!(slot.supplement.borrow().is_none()));
+                    PICTURE_TEXT.with(|slot| {
+                        assert!(
+                            !cerebellum_desktop::for_tests::picture_slot::supplement_pending(slot)
+                        )
+                    });
                 });
                 assert!(receipt.get().is_none(), "{case}");
             }

@@ -167,7 +167,7 @@ jobs:
         env:
           CEREBELLUM_TAKEOVER_TIMED_APPROVAL_REVIEW_REVISION: takeover-timed-approval-ci
         run: |
-          cargo test --locked -p cerebellum -p cerebellum-permissions --lib -- timed_takeover takeover_setting_only_offers_timed settings_startup_serves_review_and_waits_for_the_effective_view settings::tests::
+          cargo test --locked -p cerebellum -p cerebellum-desktop -p cerebellum-permissions --lib -- timed_takeover takeover_setting_only_offers_timed settings_startup_serves_review_and_waits_for_the_effective_view settings::tests::
           cargo test --locked -p cerebellum --test it computer_takeover::timed::
 
       # Without its key a build has no trace of the notice, so the gate's unkeyed
@@ -176,7 +176,7 @@ jobs:
         env:
           CEREBELLUM_PERMISSION_NOTICE_REVIEW_REVISION: permission-notice-ci
         run: |
-          cargo test --locked -p cerebellum -p cerebellum-permissions --lib -- permission_notice permission_windows settings:: module_runtime lifecycle
+          cargo test --locked -p cerebellum -p cerebellum-desktop -p cerebellum-permissions --lib -- permission_notice permission_windows settings:: module_runtime lifecycle
 
       - name: Installed abilities across updates and undo
         run: bash scripts/lib/ability-host-crossing.sh
@@ -187,7 +187,7 @@ jobs:
         env:
           CEREBELLUM_ABILITY_PACKAGE_HOST_REVIEW_REVISION: ability-package-host-ci
         run: |
-          cargo test --locked -p cerebellum -p cerebellum-permissions --lib -- ability
+          cargo test --locked -p cerebellum -p cerebellum-desktop -p cerebellum-permissions --lib -- ability
           cargo test --locked -p cerebellum --features test-support --lib -- ability
           cargo test --locked -p cerebellum-permissions --features module-test-support --lib -- ability
 
@@ -199,8 +199,8 @@ jobs:
           CEREBELLUM_APP_COMMANDS_REVIEW_REVISION: app-commands-ci
           CEREBELLUM_MAIL_ADDRESS_REVIEW_REVISION: mail-address-ci
         run: |
-          cargo clippy --locked -p cerebellum -p cerebellum-permissions --all-targets -- -D warnings
-          cargo test --locked -p cerebellum -p cerebellum-permissions --lib -- mail email ability
+          cargo clippy --locked -p cerebellum -p cerebellum-desktop -p cerebellum-permissions --all-targets -- -D warnings
+          cargo test --locked -p cerebellum -p cerebellum-desktop -p cerebellum-permissions --lib -- mail email ability
 
       # Run cerebellum's build script with the review keys release-build.sh
       # exports, without packaging anything, so a key that no longer matches
@@ -326,7 +326,7 @@ jobs:
           cargo test --locked -p cerebellum-linux --lib identity::tests::native_snap_loop_requires_snapd_backing_and_suid_mount -- --ignored --exact
           cargo test --locked -p cerebellum-linux --lib identity::packages::tests::native_rpm_reads_real_file_digests_from_a_system_database -- --ignored --exact
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER env PATH=/mnt/ck-launch-fixture/home/.local/bin:/usr/bin:/bin" \
-            cargo test --locked -p cerebellum --lib computer_capability::linux::launch_tests::native_open_app_checks_package_grant_scope_lock_and_release -- --ignored --exact
+            cargo test --locked -p cerebellum --lib desktop_tests::linux::launch_tests::native_open_app_checks_package_grant_scope_lock_and_release -- --ignored --exact
 
       - name: Install native GTK and desktop fixture packages
         id: semantic-apt
@@ -491,7 +491,7 @@ jobs:
           rc=0
           cargo test --locked -p cerebellum-computer --lib --features desk-probe virtual_focus_trace_ | tee -a "$log" || rc=1
           cargo test --locked -p cerebellum-computer --lib --features desk-probe windows_focus_trace_reports_if_the_handle_got_a_number_in_this_read | tee -a "$log" || rc=1
-          cargo test --locked -p cerebellum --lib --features desk-probe windows_focus_trace_distinguishes_a_numbered_row_from_a_header_only_id | tee -a "$log" || rc=1
+          cargo test --locked -p cerebellum-desktop --lib --features desk-probe windows_focus_trace_distinguishes_a_numbered_row_from_a_header_only_id | tee -a "$log" || rc=1
           cargo test --locked -p cerebellum-windows --lib --features desk-probe desk_trace::tests:: | tee -a "$log" || rc=1
           cargo test --locked -p cerebellum-computer --features desk-probe --lib windows_launch_owns_cleanup_when_desk_callback_panics -- --nocapture | tee -a "$log" || rc=1
           cargo test --locked -p cerebellum-computer --features desk-probe --lib windows_launch_trace_completion_panic_isolated -- --nocapture | tee -a "$log" || rc=1

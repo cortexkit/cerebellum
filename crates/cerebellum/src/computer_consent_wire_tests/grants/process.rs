@@ -13,13 +13,16 @@ use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
 use subc_protocol::{Flags, Priority, PROTOCOL_VERSION};
 
-impl crate::computer_capability::apps::TargetResolver for AppProcessFixture {
+pub(super) struct ProcessResolver(pub(super) Arc<AppProcessFixture>);
+
+impl crate::computer_capability::apps::TargetResolver for ProcessResolver {
     fn resolve(&self, bundle: &str) -> cerebellum_computer::platform::TargetResolution {
         cerebellum_computer::platform::TargetResolution::Resolved(
             cerebellum_computer::platform::ProcessGrant {
-                pid: self.pid,
+                pid: self.0.pid,
                 bundle_identity: bundle.into(),
                 process_generation_evidence: self
+                    .0
                     .generation
                     .load(std::sync::atomic::Ordering::Relaxed)
                     .to_string(),
@@ -28,7 +31,7 @@ impl crate::computer_capability::apps::TargetResolver for AppProcessFixture {
     }
 
     fn app_code(&self, _: &cerebellum_computer::platform::ProcessGrant) -> Arc<dyn AppCode> {
-        Arc::new(self.clone())
+        Arc::new((*self.0).clone())
     }
 }
 
@@ -42,7 +45,7 @@ async fn windows_exact_process_admission_does_not_depend_on_principal_inventory(
 
     const TARGET: &str = "com.example.Editor";
     struct Resolver {
-        fixture: AppProcessFixture,
+        fixture: ProcessResolver,
         partial: AtomicBool,
         exact_reads: AtomicU32,
     }
@@ -75,11 +78,11 @@ async fn windows_exact_process_admission_does_not_depend_on_principal_inventory(
     let grants = grants();
     let consent = Arc::new(context(TestCarrier::new(&service)));
     let resolver = Arc::new(Resolver {
-        fixture: AppProcessFixture {
+        fixture: ProcessResolver(Arc::new(AppProcessFixture {
             pid: 23,
             generation: Arc::new(1.into()),
             writable: true,
-        },
+        })),
         partial: AtomicBool::new(false),
         exact_reads: AtomicU32::new(0),
     });
@@ -126,7 +129,7 @@ pub(crate) fn writable_app_planes(code: &Arc<AppProcessFixture>) -> Planes {
         Some(&json!({"agentProjectId": "test-project", "sessionKind": "primary"})),
     );
     planes.management = Arc::new(crate::management::ManagementPlane::with_computer_grants(
-        code.clone(),
+        Arc::new(ProcessResolver(code.clone())),
         grants(),
     ));
     install_cards(planes, 1, 1)

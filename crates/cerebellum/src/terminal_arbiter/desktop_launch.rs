@@ -1,16 +1,22 @@
 //! Terminal state for Windows application launch and cleanup.
 
-use super::{rebuild_body, TerminalArbiter, TerminalCause, TerminalState};
+#[cfg(any(windows, test))]
+use super::TerminalState;
+use super::{rebuild_body, TerminalArbiter, TerminalCause};
+#[cfg(any(windows, test))]
+use crate::computer_capability::app_launch::mark_exit_unconfirmed;
 use crate::computer_capability::app_launch::{
-    image_refusal_reply, mark_exit_unconfirmed, CreationCleanup, LaunchPermit, WindowsLaunch,
+    image_refusal_reply, CreationCleanup, LaunchPermit, WindowsLaunch,
 };
 use crate::computer_capability::call::ResumeAttempt;
 use cerebellum_computer::app_state::source::WindowsResumeFailure;
 use cerebellum_computer::app_state::LaunchLatch;
+#[cfg(any(windows, test))]
 use serde_json::json;
 use std::sync::Arc;
 use tokio::time::Instant;
 
+#[cfg(any(windows, test))]
 pub(crate) fn finalize_stop(state: &mut TerminalState, deadline: Option<Instant>, inner: bool) {
     let daemon_no_request = state.daemon_creation
         && state
@@ -54,7 +60,7 @@ impl TerminalArbiter {
                 .open_app_launch
                 .get_or_insert_with(std::sync::Arc::default);
         }
-        LaunchPermit(state.launch_generation)
+        LaunchPermit::of_generation(state.launch_generation)
     }
 
     pub(crate) fn prepare_daemon_launch(&self) -> Option<(LaunchPermit, Arc<LaunchLatch>)> {
@@ -68,7 +74,7 @@ impl TerminalArbiter {
         state.windows_launch = WindowsLaunch::Preparing;
         state.daemon_creation = true;
         let latch = Arc::clone(state.open_app_launch.get_or_insert_with(Arc::default));
-        Some((LaunchPermit(state.launch_generation), latch))
+        Some((LaunchPermit::of_generation(state.launch_generation), latch))
     }
 
     pub(crate) fn begin_windows_creation(&self, permit: LaunchPermit) -> bool {
@@ -81,7 +87,7 @@ impl TerminalArbiter {
 
     fn begin_windows_creation_on(&self, permit: LaunchPermit, daemon: bool) -> bool {
         let mut state = self.state.lock().unwrap();
-        if state.launch_generation != permit.0
+        if !permit.is_of(state.launch_generation)
             || state.chosen.is_some()
             || self.gate.stopped()
             || state.windows_launch != WindowsLaunch::Preparing
@@ -96,7 +102,7 @@ impl TerminalArbiter {
 
     pub(crate) fn daemon_creation_pending(&self, permit: LaunchPermit) -> bool {
         let state = self.state.lock().unwrap();
-        state.launch_generation == permit.0
+        permit.is_of(state.launch_generation)
             && state.chosen.is_none()
             && !self.gate.stopped()
             && state.windows_launch == WindowsLaunch::Preparing
@@ -106,7 +112,7 @@ impl TerminalArbiter {
 
     pub(crate) fn acknowledge_daemon_creation(&self, permit: LaunchPermit, exit_unconfirmed: bool) {
         let mut state = self.state.lock().unwrap();
-        if state.launch_generation == permit.0
+        if permit.is_of(state.launch_generation)
             && state.daemon_creation
             && matches!(
                 state.creation_cleanup,
@@ -124,7 +130,7 @@ impl TerminalArbiter {
 
     pub(crate) fn refuse_windows_launch_image(&self, permit: LaunchPermit) {
         let mut state = self.state.lock().unwrap();
-        if state.launch_generation != permit.0
+        if !permit.is_of(state.launch_generation)
             || state.windows_launch != WindowsLaunch::Preparing
             || state.reply_finalized
         {
@@ -162,7 +168,7 @@ impl TerminalArbiter {
     ) -> Option<Result<(), WindowsResumeFailure>> {
         let launch = {
             let state = self.state.lock().unwrap();
-            if state.launch_generation != permit.0
+            if !permit.is_of(state.launch_generation)
                 || state.chosen.is_some()
                 || self.gate.stopped()
                 || state.windows_launch != WindowsLaunch::Preparing
@@ -174,7 +180,7 @@ impl TerminalArbiter {
         };
         let result = resume(&launch)?.for_latch(&launch)?;
         let mut state = self.state.lock().unwrap();
-        if state.launch_generation == permit.0 {
+        if permit.is_of(state.launch_generation) {
             state.windows_launch = match result {
                 Ok(()) => WindowsLaunch::Resumed,
                 Err(WindowsResumeFailure::AlreadyRunnable) => WindowsLaunch::ResumeIndeterminate,
@@ -194,7 +200,7 @@ impl TerminalArbiter {
 
     fn acknowledge_windows_creation(&self, permit: LaunchPermit, cleanup: CreationCleanup) {
         let mut state = self.state.lock().unwrap();
-        if state.launch_generation == permit.0 {
+        if permit.is_of(state.launch_generation) {
             state.creation_cleanup = cleanup;
         }
     }

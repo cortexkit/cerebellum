@@ -26,8 +26,8 @@ use std::path::{Path, PathBuf};
 /// string literal marks nothing, and brackets inside either do not count
 /// towards an item's extent. `cfg(test)` and `cfg(all(test, ..))` mark an item
 /// test-only; `cfg(any(test, ..))` and `cfg(not(test))` code ships and is kept.
-/// The cfg `permission_fixtures` counts as `test`, because the build script of
-/// cerebellum-permissions sets it for the tests of other crates only.
+/// The fixture cfgs count as `test`, because the permissions and desktop build
+/// scripts set them only for the tests of other crates.
 ///
 /// An out-of-line test module (`#[cfg(test)] mod tests;`) loads a whole file;
 /// [`test_only_module_files`] finds those files so a walk can leave them out.
@@ -359,12 +359,15 @@ fn test_attribute_end(code: &[char], index: usize) -> Option<usize> {
 }
 
 /// Whether a `cfg` predicate, whitespace removed, can hold only in a test
-/// build: `test` or `permission_fixtures` itself, an `all(..)` with such a
+/// build: `test` or a fixture cfg itself, an `all(..)` with such a
 /// predicate among its arguments, or an `any(..)` of such predicates alone.
 /// `any(test, feature = "..")` holds in a feature build too, and `not(test)` in
 /// every shipped one, so neither qualifies.
 fn is_test_only(predicate: &str) -> bool {
-    if matches!(predicate, "test" | "permission_fixtures") {
+    if matches!(
+        predicate,
+        "test" | "permission_fixtures" | "desktop_fixtures"
+    ) {
         return true;
     }
     let list = |name| {
@@ -749,6 +752,16 @@ const SKIPPER_CASES: &[SkipperCase] = &[
         &[1, 2, 3, 4],
     ),
     (
+        "desktop fixtures are test code even if enabled in a dependency",
+        &[
+            "#[cfg(any(test, desktop_fixtures))]",
+            "fn double() {}",
+            "fn shipped() {}",
+        ],
+        &[3],
+        &[1, 2],
+    ),
+    (
         "a brace and a quote in literals inside a marked module",
         &[
             "#[cfg(test)]",
@@ -812,11 +825,13 @@ const SKIPPER_CASES: &[SkipperCase] = &[
         "checked logic of Windows, which the tests of other crates compile too",
         &[
             "#[cfg(any(windows, test, permission_fixtures))]",
+            "fn permission_logic() {}",
+            "#[cfg(any(windows, test, desktop_fixtures))]",
             "fn windows_logic() {}",
             "#[cfg(not(any(test, permission_fixtures)))]",
             "fn shipped() {}",
         ],
-        &[1, 2, 3, 4],
+        &[1, 2, 3, 4, 5, 6],
         &[],
     ),
     (

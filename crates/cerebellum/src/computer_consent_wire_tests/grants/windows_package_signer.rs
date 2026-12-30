@@ -1,6 +1,3 @@
-use crate::computer_capability::windows_identity_card::{
-    package_card_name, package_provenance, program_card_name, program_provenance,
-};
 use crate::computer_grants::tests::cards::{
     approve_settings_fixture_card, grants, publisher_and_app, SignerFixture,
 };
@@ -10,6 +7,9 @@ use crate::computer_grants::{
     question_body, AppCode, AppIdentity, AppIdentityUnreadable, AppProvenance, GrantNeed,
 };
 use cerebellum_computer::platform::windows_principal::{package_requirement, Principal};
+use cerebellum_desktop::for_tests::windows_identity_card::{
+    package_card_name, package_provenance, program_card_name, program_provenance,
+};
 use std::sync::Arc;
 
 const MICROSOFT: &str = "CN=Microsoft Corporation, O=Microsoft Corporation, C=US";

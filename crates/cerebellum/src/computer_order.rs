@@ -88,11 +88,14 @@ pub(crate) fn arrive(
     planes: &ArrivalInputs<'_>,
 ) -> Option<ConversationPosition> {
     let (capability, conversation, position) = arrival_candidate(frame, planes)?;
-    planes.computer?.reserve_arrival(
-        capability,
-        conversation,
-        position,
-        #[cfg(all(test, target_os = "macos"))]
-        planes.computer_for_test,
-    )
+    let computer = planes.computer?;
+    #[cfg(all(test, target_os = "macos"))]
+    if let Some(script) = planes.computer_for_test {
+        return Some(cerebellum_desktop::for_tests::reserve_arrival_on_script(
+            script,
+            conversation,
+            position,
+        ));
+    }
+    computer.reserve_arrival(capability, conversation, position)
 }

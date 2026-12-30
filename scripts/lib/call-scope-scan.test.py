@@ -10,6 +10,7 @@ import unittest
 
 SCANNER = Path(__file__).with_name("call-scope-scan.py")
 OWNER = "crates/cerebellum/src/terminal_arbiter.rs"
+LAUNCH_OWNER = "crates/cerebellum/src/terminal_arbiter/desktop_launch.rs"
 READER = "crates/another-crate/src/platform/nested/reader.rs"
 ABILITY = "crates/cerebellum/src/ability/call.rs"
 PERMISSIONS = "crates/cerebellum-permissions/src/grant_enforcement.rs"
@@ -68,7 +69,7 @@ class CallScopeScanTests(unittest.TestCase):
         self.write(OWNER, OWNER_SOURCE)
         for path, name in (
             ("crates/cerebellum-core/src/call.rs", "CURRENT_CALL"),
-            ("crates/cerebellum/src/computer_capability/call.rs", "DESKTOP_CALL"),
+            ("crates/cerebellum-desktop/src/computer_capability/call.rs", "DESKTOP_CALL"),
             ("crates/cerebellum/src/user_browser/call.rs", "CHROME_CALL"),
             (ABILITY, "ABILITY_CALL"),
             (PERMISSIONS, "PERMISSION_CALL"),
@@ -106,6 +107,53 @@ mod tests {
 
     def test_empty_tree_fails(self):
         self.assert_rejected("crates:1: no Rust source found")
+
+    def test_launch_owner_can_assign_the_launch_generation(self):
+        self.complete_tree()
+        self.write(LAUNCH_OWNER, "fn prepare() { LaunchPermit::of_generation(1); }\n")
+        result = self.scan()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_other_code_cannot_assign_the_launch_generation(self):
+        self.complete_tree()
+        self.write(READER, "fn prepare() { LaunchPermit /* owner only */ ::of_generation(1); }\n")
+        self.assert_rejected(f"{READER}:1: only {LAUNCH_OWNER} may assign a launch permit's generation")
+
+    def test_desktop_fixture_is_available_to_test_modules_and_test_items(self):
+        self.complete_tree()
+        self.write("crates/cerebellum/src/lib.rs", '''\
+#[cfg(all(test, target_os = "linux"))]
+mod outer;
+#[cfg(any(all(test, unix), all(test, windows)))]
+use cerebellum_desktop::for_tests::root;
+''')
+        self.write("crates/cerebellum/src/outer.rs", "mod nested;\n")
+        self.write("crates/cerebellum/src/outer/nested.rs",
+                   "use cerebellum_desktop::for_tests::fronting;\n")
+        result = self.scan()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_desktop_fixture_cannot_be_used_in_a_product_cfg_branch(self):
+        self.complete_tree()
+        path = "crates/cerebellum/src/lib.rs"
+        self.write(path, '''\
+#[cfg(any(test, windows))]
+use cerebellum_desktop::{for_tests::root};
+''')
+        self.assert_rejected(f"{path}:2: desktop for_tests requires cfg(test)")
+
+    def test_desktop_fixture_file_cannot_also_be_included_as_product_code(self):
+        self.complete_tree()
+        self.write("crates/cerebellum/src/lib.rs", '''\
+#[path = "shared.rs"]
+#[cfg(test)]
+mod test_reader;
+#[path = "shared.rs"]
+mod product_reader;
+''')
+        path = "crates/cerebellum/src/shared.rs"
+        self.write(path, "use cerebellum_desktop::for_tests::root;\n")
+        self.assert_rejected(f"{path}:1: desktop for_tests requires cfg(test)")
 
     def test_omitted_slot_declaration_fails(self):
         self.complete_tree()

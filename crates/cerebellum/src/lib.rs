@@ -53,7 +53,7 @@ pub mod ability_helper;
 mod ability_runtime;
 pub mod ability_source;
 mod ability_use;
-mod action_result_line;
+pub use cerebellum_desktop::action_result_line;
 mod agent_data;
 pub mod browser;
 mod browser_choice;
@@ -117,11 +117,13 @@ pub mod cdp;
 pub mod cingulate_client;
 mod cingulate_daemon;
 mod codemode;
-pub mod computer_capability;
+pub use cerebellum_desktop::computer_capability;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 mod computer_order;
 pub mod connector_evidence;
 pub mod consent_drain;
+#[cfg(test)]
+mod desktop_tests;
 #[cfg(any(unix, all(windows, windows_agent_browser_reviewed)))]
 pub mod doctor;
 // The doctor library is a plain Windows dependency so that the review key, an
@@ -179,7 +181,7 @@ mod model_view_tests;
 mod module_liveness;
 mod module_runtime;
 pub mod network;
-mod open_app_history;
+pub use cerebellum_desktop::open_app_history;
 mod open_work;
 pub mod outlook_guard;
 #[cfg(any(test, all(target_os = "macos", permission_notice_reviewed)))]

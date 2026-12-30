@@ -17,12 +17,9 @@ use crate::{
     ModuleError, PendingSettlement, Planes, RequestCancellationGuard,
 };
 
-#[cfg(any(windows, test))]
 use crate::computer_capability::app_launch as windows_launch;
-#[cfg(any(test, all(windows, feature = "desk-probe")))]
-use crate::computer_capability::restore::LateWatchObserver;
 use crate::computer_capability::restore::{
-    finish_restore, Delivery, RestoreCell, OWNER_GONE_AFTER_MS,
+    finish_restore, Delivery, LateWatchObserver, RestoreCell, OWNER_GONE_AFTER_MS,
 };
 use computer_stop::{computer_stop_capability, finish_computer_stop_reply};
 use desktop_restore::TakenRestore;
@@ -31,7 +28,6 @@ mod computer_stop;
 #[cfg(test)]
 mod computer_stop_tests;
 mod desktop_call;
-#[cfg(any(windows, test))]
 pub(crate) mod desktop_launch;
 mod desktop_restore;
 #[cfg(test)]
@@ -203,13 +199,9 @@ pub(crate) struct TerminalState {
     pub(crate) open_app_launch: Option<Arc<cerebellum_computer::app_state::LaunchLatch>>,
     browser_release: Option<Arc<crate::user_browser_bridge::DispatchFence>>,
     opened_tab: Option<Arc<crate::user_browser::opened_tab::OpenedTab>>,
-    #[cfg(any(windows, test))]
     pub(crate) windows_launch: windows_launch::WindowsLaunch,
-    #[cfg(any(windows, test))]
     pub(crate) creation_cleanup: windows_launch::CreationCleanup,
-    #[cfg(any(windows, test))]
     pub(crate) daemon_creation: bool,
-    #[cfg(any(windows, test))]
     pub(crate) launch_generation: u64,
     #[cfg(ability_package_host_reviewed)]
     ability_blocks: Option<ability_blocks::Blocks>,
@@ -286,7 +278,6 @@ pub struct TerminalArbiter {
     /// computer calls draw badges, so a cancel that finds one here cancelled a
     /// computer call and can hide that agent's badge.
     cursor_agent: std::sync::Mutex<Option<String>>,
-    #[cfg(any(test, all(windows, feature = "desk-probe")))]
     pub(crate) late_watch_observer: std::sync::Mutex<Option<LateWatchObserver>>,
     pub(crate) fronting_domain: std::sync::atomic::AtomicUsize,
     pub(crate) route_namespace: std::sync::atomic::AtomicUsize,
@@ -427,13 +418,9 @@ impl TerminalArbiter {
                 open_app_launch: None,
                 browser_release: None,
                 opened_tab: None,
-                #[cfg(any(windows, test))]
                 windows_launch: windows_launch::WindowsLaunch::OtherCall,
-                #[cfg(any(windows, test))]
                 creation_cleanup: windows_launch::CreationCleanup::NotStarted,
-                #[cfg(any(windows, test))]
                 daemon_creation: false,
-                #[cfg(any(windows, test))]
                 launch_generation: 0,
                 #[cfg(ability_package_host_reviewed)]
                 ability_blocks: None,
@@ -456,7 +443,6 @@ impl TerminalArbiter {
             packaged_invocation: std::sync::atomic::AtomicBool::new(false),
             consent_desk: std::sync::Mutex::new(None),
             cursor_agent: std::sync::Mutex::new(None),
-            #[cfg(any(test, all(windows, feature = "desk-probe")))]
             late_watch_observer: std::sync::Mutex::new(None),
             fronting_domain: std::sync::atomic::AtomicUsize::new(0),
             route_namespace: std::sync::atomic::AtomicUsize::new(0),

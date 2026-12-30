@@ -3,7 +3,7 @@
 `vectors.json` holds three creature genomes (`creature.wild`, version 1) and
 the agent colour the Alfonso phone app computes for each. The test
 `avatar_colour_matches_the_phone_for_its_reference_creatures` (in
-`src/computer_capability/cursor/avatar.rs`) checks our reading against them.
+`crates/cerebellum-desktop/src/computer_capability/cursor/avatar.rs`) checks our reading against them.
 
 Where it came from: CKIOS produced the file from the Alfonso app's
 `CreatureTint` (`dominantHue(of:)` and `init(creature:)`), at alfonso-ios

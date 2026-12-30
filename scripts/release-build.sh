@@ -457,13 +457,18 @@ readonly TEST_FEATURES=(
   'cerebellum test-support'
   'cerebellum-computer test-support'
   'cerebellum-core test-support'
+  'cerebellum-desktop test-support'
+  'cerebellum-desktop module-test-support'
+  'cerebellum-desktop desk-probe'
   'cerebellum-permissions test-support'
   'cerebellum-permissions module-test-support'
   'cerebellum-permissions desk-probe'
 )
-# Every program with the permission rules' fixtures for tests contains these bytes
-# (FIXTURES_MARKER in crates/cerebellum-permissions/src/lib.rs).
-readonly TEST_SUPPORT_MARKER=CEREBELLUM_PERMISSIONS_TEST_SUPPORT_V1
+# A program that includes either package's fixtures carries its marker bytes.
+readonly TEST_SUPPORT_MARKERS=(
+  CEREBELLUM_PERMISSIONS_TEST_SUPPORT_V1
+  CEREBELLUM_DESKTOP_TEST_SUPPORT_V1
+)
 
 # Refuse a test feature in what ck-cerebellum is built from on target $1. Cargo
 # resolves the features without the development dependencies here, as it does for
@@ -498,9 +503,17 @@ refuse_test_features() {
 
 # Refuse a built program that has the fixtures, whatever the feature list says.
 refuse_test_program() {
+  local program=$1 marker
+  shift
+  for marker in "$@"; do
+    refuse_fixture_marker "$program" "$marker"
+  done
+}
+
+refuse_fixture_marker() {
   local status=0
   if [[ -f $1 && -s $1 ]]; then
-    LC_ALL=C grep -aqF -- "$TEST_SUPPORT_MARKER" "$1" || status=$?
+    LC_ALL=C grep -aqF -- "$2" "$1" || status=$?
   else
     status=2
   fi
@@ -829,7 +842,7 @@ if [[ $'\n'$ships$'\n' != *$'\n'"$driver_line"$'\n'* ]]; then
   exit 1
 fi
 
-for image in "${images[@]}"; do refuse_test_program "$image"; done
+for image in "${images[@]}"; do refuse_test_program "$image" "${TEST_SUPPORT_MARKERS[@]}"; done
 # Only hand the named products of this successful invocation to the caller.
 install -m 755 -- "${images[@]}" "$output_dir/"
 printf '==> release binaries: %s\n' "$output_dir"

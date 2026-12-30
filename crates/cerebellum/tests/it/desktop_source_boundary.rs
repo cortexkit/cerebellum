@@ -79,7 +79,7 @@ fn violations(source: &str) -> Vec<(usize, String)> {
 
 #[test]
 fn desktop_product_code_does_not_name_the_module() {
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../cerebellum-desktop/src");
     let mut files = Vec::new();
     for relative in ROOTS {
         let path = src.join(relative);
@@ -111,6 +111,31 @@ fn desktop_product_code_does_not_name_the_module() {
     assert!(
         scanned >= 75,
         "desktop source scan checked only {scanned} files"
+    );
+}
+
+#[test]
+fn module_product_code_cannot_name_desktop_fixtures() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    rust_files(&src, &mut files);
+    let test_only = source_scan::test_only_module_files(&files);
+    let mut found = Vec::new();
+    for file in files.iter().filter(|file| !test_only.contains(file)) {
+        let code = source_scan::shipped_code(&std::fs::read_to_string(file).unwrap());
+        let lines: Vec<_> = (1..).zip(code.lines()).collect();
+        for (line, word) in source_scan::tokens(&lines) {
+            if word == "for_tests" {
+                found.push(format!(
+                    "{}:{line}",
+                    file.strip_prefix(&src).unwrap().display()
+                ));
+            }
+        }
+    }
+    assert!(
+        found.is_empty(),
+        "production code names test fixtures: {found:?}"
     );
 }
 

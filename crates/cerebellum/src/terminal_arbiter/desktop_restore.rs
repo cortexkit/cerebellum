@@ -52,20 +52,12 @@ impl TerminalArbiter {
             let namespace = self
                 .route_namespace
                 .load(std::sync::atomic::Ordering::Acquire);
-            #[cfg(any(test, all(windows, feature = "desk-probe")))]
             let completed = self.late_watch_observer.lock().unwrap().take();
             let weak = Arc::downgrade(&cell);
             let start = move || {
                 if let Some(cell) = weak.upgrade() {
                     handoff(
-                        &cell,
-                        request,
-                        domain,
-                        namespace,
-                        cause,
-                        delivery,
-                        #[cfg(any(test, all(windows, feature = "desk-probe")))]
-                        completed,
+                        &cell, request, domain, namespace, cause, delivery, completed,
                     );
                 }
             };
@@ -115,7 +107,6 @@ impl TerminalArbiter {
         Ok(cell)
     }
 
-    #[cfg(windows)]
     pub(crate) fn replace_windows_restore(
         &self,
         previous: &Arc<RestoreCell>,

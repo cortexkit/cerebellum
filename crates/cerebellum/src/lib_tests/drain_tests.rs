@@ -104,11 +104,11 @@ async fn a_panicking_handler_still_releases_its_in_flight_slot() {
 async fn channel_zero_goodbye_stops_live_watches_for_its_connection() {
     let serving = planes();
     let other = planes();
-    let watch = crate::computer_capability::restore::hold_watch_for_test(
+    let watch = cerebellum_desktop::for_tests::restore::hold_watch_for_test(
         serving.cancellations.namespace(),
         42,
     );
-    let other_watch = crate::computer_capability::restore::hold_watch_for_test(
+    let other_watch = cerebellum_desktop::for_tests::restore::hold_watch_for_test(
         other.cancellations.namespace(),
         42,
     );

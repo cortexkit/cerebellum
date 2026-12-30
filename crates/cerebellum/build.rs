@@ -23,7 +23,6 @@ mod readers_review_binding;
 mod readers_review_paths;
 #[path = "../release-cargo-config.rs"]
 mod release_cargo_config;
-mod review_copy_driver;
 mod review_keys;
 #[path = "../windows-program-linking.rs"]
 mod windows_program_linking;
@@ -42,7 +41,6 @@ fn main() {
     bind_takeover_timed_approval_review();
     bind_ability_package_host_review();
     bind_permission_notice_review();
-    bind_review_copy_driver();
     let mac_reviews = MacReviewRevisions::read();
     bind_mail_reviews(&mac_reviews);
     println!("cargo:rustc-check-cfg=cfg(macos_ability_readers_reviewed)");
@@ -105,20 +103,6 @@ fn bind_mail_reviews(revisions: &MacReviewRevisions) {
     println!(
         "cargo:rustc-env=CEREBELLUM_BOUND_HOST_BUILTINS={}",
         reviews.bound_host_builtins()
-    );
-}
-
-/// Compile in the agent that may drive the desktop app's review copy. The
-/// crate reads `CEREBELLUM_BUILD_REVIEW_COPY_DRIVER`, which is always set and
-/// is empty when the build names no agent.
-fn bind_review_copy_driver() {
-    use review_copy_driver::{parse, KEY};
-
-    let value = review_env(KEY).unwrap_or_default();
-    let driver = parse(&value).unwrap_or_else(|message| panic!("{KEY}: {message}"));
-    println!(
-        "cargo:rustc-env=CEREBELLUM_BUILD_REVIEW_COPY_DRIVER={}",
-        driver.unwrap_or_default()
     );
 }
 

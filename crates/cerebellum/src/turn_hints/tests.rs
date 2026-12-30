@@ -2,6 +2,7 @@ use super::notice::{Kind, ThalamusNotice};
 use super::*;
 use crate::computer_capability::cursor::{Coordinator, Identity, SessionScope, TurnOutcome};
 use cerebellum_computer::cursor::{CursorEvent, CursorKind, CursorLine, PictureMotion};
+use cerebellum_desktop::for_tests::cursor::{cursor_identity, with_route_session, CursorFixture};
 use cortexkit_bus_client::ConnectionState;
 use cortexkit_bus_naming::AccountNames;
 use std::sync::{
@@ -103,15 +104,17 @@ fn setup() -> (Coordinator, mpsc::Receiver<CursorLine>, Arc<Fake>) {
 }
 
 fn identity() -> Identity {
-    Identity::for_test(
-        "agent-a",
-        None,
-        Some(SessionScope {
-            scope_ref: "head-a".into(),
-            epoch: 1,
-        }),
+    with_route_session(
+        cursor_identity(
+            "agent-a",
+            None,
+            Some(SessionScope {
+                scope_ref: "head-a".into(),
+                epoch: 1,
+            }),
+        ),
+        BROCA_SESSION,
     )
-    .with_route_session_for_test(BROCA_SESSION)
 }
 
 fn draw(cursor: &Coordinator) {
@@ -321,7 +324,7 @@ fn broca_health_distinguishes_received_missing_session_and_matched() {
 async fn a_preview_without_motion_opens_hints_and_hides_on_either_turn_end() {
     for direct in [false, true] {
         let (cursor, mut lines, transport) = setup();
-        let showing = cursor.show_preview_for_test(&Identity::for_test(
+        let showing = cursor.show_preview_for_test(&cursor_identity(
             "agent-a",
             None,
             Some(SessionScope {
@@ -424,7 +427,7 @@ async fn no_subscription_opens_until_a_badge_is_drawn() {
     tokio::time::advance(Duration::from_secs(3600)).await;
     settle().await;
     assert_eq!(transport.opened.load(Ordering::SeqCst), 0);
-    cursor.draw_for_test(&Identity::for_test("agent-a", None, None));
+    cursor.draw_for_test(&cursor_identity("agent-a", None, None));
     settle().await;
     assert_eq!(
         transport.opened.load(Ordering::SeqCst),

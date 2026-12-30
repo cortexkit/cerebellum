@@ -8,7 +8,8 @@
 mod app_commands_review;
 #[path = "../build-provenance.rs"]
 mod build_provenance;
-mod fixture_request;
+#[path = "../fixture-build.rs"]
+mod fixture_build;
 // The build script reads only the keys, not the package metadata.
 #[allow(dead_code)]
 #[path = "../cerebellum-ability/src/package/builtin/host.rs"]
@@ -27,14 +28,12 @@ mod release_cargo_config;
 #[path = "../cerebellum/review_keys.rs"]
 mod review_keys;
 
-use std::ffi::OsString;
-
 use review_keys::MacReviewRevisions;
 
 fn main() {
     review_keys::refuse_release_desk_probe();
     release_cargo_config::refuse_repository_cargo_config();
-    bind_fixtures();
+    fixture_build::bind_fixtures("cerebellum-permissions", "permission_fixtures");
     let module_test_support = std::env::var_os("CARGO_FEATURE_MODULE_TEST_SUPPORT").is_some();
     bind(
         "takeover_timed_approval_reviewed",
@@ -92,39 +91,4 @@ fn bind_mail_reviews(module_test_support: bool) {
         "cargo:rustc-env=CEREBELLUM_BOUND_HOST_BUILTINS={}",
         reviews.bound_host_builtins()
     );
-}
-
-/// The cfg `permission_fixtures` gives the tests of another crate this crate's
-/// fixtures. No feature does that by itself.
-fn bind_fixtures() {
-    println!("cargo:rustc-check-cfg=cfg(permission_fixtures)");
-    if std::env::var_os("CARGO_FEATURE_TEST_SUPPORT").is_none() {
-        return;
-    }
-    let script = fixture_request::REVIEW_INPUTS;
-    println!("cargo:rerun-if-changed={script}");
-    let text = std::fs::read_to_string(script)
-        .unwrap_or_else(|error| panic!("{script} can't be read: {error}"));
-    let names =
-        fixture_request::review_inputs(&text).unwrap_or_else(|error| panic!("{script}: {error}"));
-    // Watch every input before looking at one, so that a warm build sees a key
-    // that is set later.
-    for name in &names {
-        println!("cargo:rerun-if-env-changed={name}");
-    }
-    let values: Vec<Option<OsString>> = names.iter().map(std::env::var_os).collect();
-    let decision = fixture_request::allowed(
-        std::env::var("PROFILE").ok().as_deref(),
-        std::env::var("OPT_LEVEL").ok().as_deref(),
-        names
-            .iter()
-            .copied()
-            .zip(values.iter().map(Option::as_deref)),
-    );
-    match decision {
-        Ok(()) => println!("cargo:rustc-cfg=permission_fixtures"),
-        Err(reason) => {
-            println!("cargo:warning=the fixtures of cerebellum-permissions are left out: {reason}")
-        }
-    }
 }

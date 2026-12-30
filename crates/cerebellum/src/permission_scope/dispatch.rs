@@ -28,7 +28,6 @@ pub(crate) fn cursor_session(
     });
     BadgeSession {
         scope,
-        #[cfg(any(target_os = "macos", test))]
         route_session: facts.identity.conversation_key.clone(),
     }
 }

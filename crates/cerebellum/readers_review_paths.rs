@@ -14,6 +14,7 @@ pub(crate) const WORKSPACE_CRATES: &[&str] = &[
     "crates/cerebellum-bridge-protocol",
     "crates/cerebellum-computer",
     "crates/cerebellum-core",
+    "crates/cerebellum-desktop",
     "crates/cerebellum-macos",
     "crates/cerebellum-permissions",
 ];
@@ -30,6 +31,7 @@ pub(crate) const OTHER_INPUTS: &[&str] = &[
     "Cargo.toml",
     "Cargo.lock",
     "crates/build-provenance.rs",
+    "crates/fixture-build.rs",
     "crates/release-cargo-config.rs",
     "crates/cerebellum-linux/Cargo.toml",
     "crates/cerebellum-native-host/Cargo.toml",

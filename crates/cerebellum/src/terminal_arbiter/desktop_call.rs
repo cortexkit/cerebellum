@@ -6,11 +6,8 @@ use std::sync::Arc;
 use cerebellum_computer::app_state::LaunchLatch;
 
 use super::TerminalArbiter;
-#[cfg(any(windows, test))]
 use crate::computer_capability::app_launch::LaunchPermit;
-use crate::computer_capability::call::DesktopCall;
-#[cfg(any(windows, test))]
-use crate::computer_capability::call::ResumeAttempt;
+use crate::computer_capability::call::{DesktopCall, ResumeAttempt};
 use crate::computer_capability::restore::{
     RestoreCell, RestoreObligation, RestoreRegistrationRefused,
 };
@@ -27,7 +24,6 @@ impl DesktopCall for TerminalArbiter {
         TerminalArbiter::register_restore(self, obligation)
     }
 
-    #[cfg(windows)]
     fn replace_windows_restore(
         &self,
         previous: &Arc<RestoreCell>,
@@ -56,47 +52,38 @@ impl DesktopCall for TerminalArbiter {
         TerminalArbiter::route(self)
     }
 
-    #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
     fn watch_reply(&self) -> tokio::sync::oneshot::Receiver<bool> {
         TerminalArbiter::watch_reply(self)
     }
 
-    #[cfg(any(windows, test))]
     fn prepare_windows_launch(&self) -> LaunchPermit {
         TerminalArbiter::prepare_windows_launch(self)
     }
 
-    #[cfg(any(windows, test))]
     fn prepare_daemon_launch(&self) -> Option<(LaunchPermit, Arc<LaunchLatch>)> {
         TerminalArbiter::prepare_daemon_launch(self)
     }
 
-    #[cfg(any(windows, test))]
     fn begin_windows_creation(&self, permit: LaunchPermit) -> bool {
         TerminalArbiter::begin_windows_creation(self, permit)
     }
 
-    #[cfg(any(windows, test))]
     fn begin_daemon_creation(&self, permit: LaunchPermit) -> bool {
         TerminalArbiter::begin_daemon_creation(self, permit)
     }
 
-    #[cfg(any(windows, test))]
     fn daemon_creation_pending(&self, permit: LaunchPermit) -> bool {
         TerminalArbiter::daemon_creation_pending(self, permit)
     }
 
-    #[cfg(any(windows, test))]
     fn acknowledge_daemon_creation(&self, permit: LaunchPermit, exit_unconfirmed: bool) {
         TerminalArbiter::acknowledge_daemon_creation(self, permit, exit_unconfirmed);
     }
 
-    #[cfg(windows)]
     fn refuse_windows_launch_image(&self, permit: LaunchPermit) {
         TerminalArbiter::refuse_windows_launch_image(self, permit);
     }
 
-    #[cfg(any(windows, test))]
     fn resume_at_boundary(
         &self,
         permit: LaunchPermit,
@@ -105,12 +92,10 @@ impl DesktopCall for TerminalArbiter {
         TerminalArbiter::resume_at_boundary(self, permit, resume)
     }
 
-    #[cfg(windows)]
     fn note_unconfirmed_windows_exit(&self, permit: LaunchPermit) {
         TerminalArbiter::note_unconfirmed_windows_exit(self, permit);
     }
 
-    #[cfg(windows)]
     fn release_windows_creation(&self, permit: LaunchPermit) {
         TerminalArbiter::release_windows_creation(self, permit);
     }

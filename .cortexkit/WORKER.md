@@ -46,7 +46,7 @@ These still come to the head before you change them:
 
 ## Some computer-plane tests run only on macOS
 
-`crates/cerebellum/src/computer_capability/` compiles on every platform, but many of its tests, and all of `cerebellum-macos`, run only on macOS. The Linux build server runs only the platform-neutral ones. A test that relies on macOS behaviour, such as macOS's own keyboard shortcuts, needs `#[cfg(target_os = "macos")]`, or it fails on Linux.
+`crates/cerebellum-desktop/src/computer_capability/` compiles on every platform. Many of its tests and the module's tests under `crates/cerebellum/src/desktop_tests/`, and all of `cerebellum-macos`, run only on macOS. The Linux build server runs only the platform-neutral ones. A test that relies on macOS behaviour, such as macOS's own keyboard shortcuts, needs `#[cfg(target_os = "macos")]`, or it fails on Linux.
 
 - For any change there, run macOS clippy and the touched macOS tests on the remote Mac (`runon: "macos"`). Tests that drive the window server or synthetic input need a GUI session the remote VM lacks: ask the head before running those anywhere.
 - The test `computer_consent_wire_tests::stack_tests::a_computer_consent_call_fits_half_a_default_thread_stack` runs a real call on a 1 MiB thread. When a future on the serve path grows too large, the whole test binary aborts with "fatal runtime error: stack overflow" and names no test. To find it, run each test alone with the binary's `--exact` flag. Box the future that grew (`Box::pin`) where it is created. Never raise a stack size.

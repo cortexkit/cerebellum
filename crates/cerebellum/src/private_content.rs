@@ -1000,7 +1000,7 @@ fn carries_content(reply: &Value) -> bool {
 /// fields and `detail` fields it may carry. Each is built from fixed strings,
 /// the caller's own argument names and internal step names, never from what
 /// the desktop reports:
-/// - `invalid_request` {field, reason}: `computer_capability/mod.rs`
+/// - `invalid_request` {field, reason}: `cerebellum-desktop/src/computer_capability/mod.rs`
 ///   `invalid_read_state_request`, `element_actions.rs` and `takeover.rs`
 ///   `invalid`; `field` is the caller's argument name, `reason` a fixed code.
 /// - `screen_locked`: `mod.rs` `screen_locked_reply` and, for a call the lock

@@ -93,11 +93,13 @@ async fn fenced_app_card_decline_uses_recovery_and_unfenced_reply_is_unchanged()
         let grants = reopen_settings_fixture_grants(scratch.path());
         let store = Arc::clone(grants.agent_grants());
         let plane = crate::management::ManagementPlane::with_computer_grants(
-            Arc::new(AppProcessFixture {
-                pid: 42,
-                generation: Arc::new(std::sync::atomic::AtomicU32::new(1)),
-                writable: false,
-            }),
+            Arc::new(super::process::ProcessResolver(Arc::new(
+                AppProcessFixture {
+                    pid: 42,
+                    generation: Arc::new(std::sync::atomic::AtomicU32::new(1)),
+                    writable: false,
+                },
+            ))),
             grants,
         );
         let service = CardService::new();

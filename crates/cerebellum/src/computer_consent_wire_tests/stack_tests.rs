@@ -76,7 +76,7 @@ pub(crate) fn future_sizes() -> Vec<(&'static str, usize)> {
             ),
         ),
     ];
-    sizes.extend(computer_capability::future_size_tests::sizes(
+    sizes.extend(cerebellum_desktop::for_tests::future_size_tests::sizes(
         planes.computer.as_ref().unwrap(),
         arguments,
         context,

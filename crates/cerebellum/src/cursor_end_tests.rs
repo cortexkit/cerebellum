@@ -7,9 +7,10 @@
 //! management handler.
 
 use super::*;
-use crate::computer_capability::cursor::{Coordinator, Identity, SessionScope};
+use crate::computer_capability::cursor::{Coordinator, SessionScope};
 use crate::test_support::HANG_GUARD;
 use cerebellum_computer::cursor::CursorLine;
+use cerebellum_desktop::for_tests::cursor::{cursor_identity, CursorFixture};
 use sha2::{Digest, Sha256};
 
 // These tests inspect process-lifetime atomics; serialize every call here so
@@ -70,7 +71,7 @@ fn park_requests_drawing_badges(
             let call = TerminalArbiter::current().expect("a route request has a terminal");
             let (channel, _) = call.route();
             if channel != 9 {
-                cursor.draw_for_test(&Identity::for_test(
+                cursor.draw_for_test(&cursor_identity(
                     &format!("agent-{channel}"),
                     Some(call),
                     None,
@@ -248,7 +249,7 @@ fn body(frame: &Frame) -> Value {
 /// Two head sessions, each of which drew its own agent's badge.
 fn two_sessions(planes: &Planes) {
     for (agent, scope_ref) in [("agent-a", "head-a"), ("agent-b", "head-b")] {
-        cursor(planes).draw_for_test(&Identity::for_test(
+        cursor(planes).draw_for_test(&cursor_identity(
             agent,
             None,
             Some(SessionScope {
