@@ -149,6 +149,8 @@ pub(crate) struct FakeFs {
     pub(crate) prepare_error: Mutex<Option<io::Error>>,
     /// How creating a profile directory fails.
     pub(crate) create_error: Mutex<Option<io::Error>>,
+    /// Exists on the disk, too, for the tests that use the real launcher.
+    pub(crate) real_root: std::sync::OnceLock<cortexkit_test_support::ScratchDir>,
 }
 
 impl FakeFs {
@@ -162,7 +164,17 @@ impl FakeFs {
             removal_delay: Mutex::new(Duration::ZERO),
             prepare_error: Mutex::new(None),
             create_error: Mutex::new(None),
+            real_root: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Give each profile a real directory as well, and return the capture root
+    /// for it. The real launcher writes into a profile before it starts a browser.
+    pub(crate) fn on_disk(&self) -> PathBuf {
+        let root = self
+            .real_root
+            .get_or_init(|| cortexkit_test_support::ScratchDir::new("capture-root"));
+        root.path().to_path_buf()
     }
 
     pub(crate) fn plant(&self, path: &Path, entry: FakeEntry) {
@@ -237,6 +249,9 @@ impl CaptureFs for FakeFs {
         let mut entries = self.entries.lock().unwrap();
         if entries.contains_key(path) {
             return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        if self.real_root.get().is_some() {
+            super::create_private_dir(path)?;
         }
         entries.insert(path.to_path_buf(), FakeEntry::Dir);
         self.events.push("profile_created");

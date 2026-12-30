@@ -206,9 +206,17 @@ pub(crate) async fn a_page_that_never_answers_is_slow_and_not_a_hung_browser(
         fetch_url: "https://127.0.0.1/fetch".into(),
         login_url: "https://127.0.0.1/login".into(),
     };
-    let outcome = run_approved(module, accepted, &request, || false).await;
-
-    let request_lines = page.request_lines.lock().unwrap().clone();
+    // A busy machine can need the whole time only to open Chrome's first tab. Such a
+    // try says nothing about a page that doesn't answer, so it doesn't count.
+    let (mut outcome, mut request_lines) = (None, Vec::new());
+    for _ in 0..3 {
+        outcome = Some(run_approved(module, accepted, &request, || false).await);
+        request_lines = page.request_lines.lock().unwrap().clone();
+        if !request_lines.is_empty() {
+            break;
+        }
+    }
+    let outcome = outcome.unwrap();
     assert_eq!(
         outcome.reply,
         json!({

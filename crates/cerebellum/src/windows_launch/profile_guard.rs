@@ -10,7 +10,7 @@ use cerebellum_windows::profile_fs::{
 };
 
 use crate::browser_launch_shared::password_saving::{
-    self, DEFAULT_PROFILE, PREFERENCES, PREFERENCES_LIMIT,
+    self, DEFAULT_PROFILE, PREFERENCES, PREFERENCES_LIMIT, SET_ASIDE,
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -49,7 +49,8 @@ pub(super) fn check_profile_reparse_points(profile: &Path) -> Result<(), Profile
 /// that `fill_login` types, or that a person types while signing in, would
 /// otherwise be stored in the profile, which any program running as the same
 /// user can read. Only the two password-saving settings change; every other
-/// setting in an existing Preferences file is kept.
+/// setting in an existing Preferences file is kept. A file that Chrome couldn't
+/// read either is put aside.
 pub(super) fn disable_password_saving(profile: &Path) -> Result<(), ProfileGuardError> {
     let directory = profile.join(DEFAULT_PROFILE);
     let existing = match read_bounded_no_follow(&directory.join(PREFERENCES), PREFERENCES_LIMIT) {
@@ -57,11 +58,21 @@ pub(super) fn disable_password_saving(profile: &Path) -> Result<(), ProfileGuard
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(_) => return Err(ProfileGuardError::Io),
     };
-    let Some(merged) = merge_password_settings(existing.as_deref())? else {
+    let replace = |name: &str, bytes: &[u8]| {
+        replace_file_no_follow(&directory, OsStr::new(name), bytes, true)
+            .map_err(|_| ProfileGuardError::Io)
+    };
+    let merged = match merge_password_settings(existing.as_deref()) {
+        Ok(merged) => merged,
+        Err(_) => {
+            replace(SET_ASIDE, existing.as_deref().unwrap_or_default())?;
+            merge_password_settings(None)?
+        }
+    };
+    let Some(merged) = merged else {
         return Ok(());
     };
-    replace_file_no_follow(&directory, OsStr::new(PREFERENCES), &merged, true)
-        .map_err(|_| ProfileGuardError::Io)
+    replace(PREFERENCES, &merged)
 }
 
 fn merge_password_settings(existing: Option<&[u8]>) -> Result<Option<Vec<u8>>, ProfileGuardError> {
@@ -221,14 +232,13 @@ mod tests {
         assert_eq!(written["credentials_enable_service"], false);
         assert_eq!(written["profile"]["password_manager_enabled"], false);
         fs::write(&path, b"{\"profile\":").unwrap();
+        disable_password_saving(&scratch.profile()).unwrap();
+        let written: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(written["credentials_enable_service"], false);
         assert_eq!(
-            disable_password_saving(&scratch.profile()),
-            Err(ProfileGuardError::UnreadablePreferences)
-        );
-        assert_eq!(
-            fs::read(&path).unwrap(),
+            fs::read(path.with_file_name(SET_ASIDE)).unwrap(),
             b"{\"profile\":",
-            "an unreadable file is kept"
+            "an unreadable file is put aside"
         );
     }
 }
