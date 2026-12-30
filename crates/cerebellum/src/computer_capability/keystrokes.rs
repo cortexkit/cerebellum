@@ -785,6 +785,9 @@ pub(crate) fn post_call_made(
 pub(crate) struct TargetFocus {
     pub handle: ElementHandle,
     pub before: Option<String>,
+    /// The element answered that it has no value, as some empty fields do.
+    /// `false` when it has one, or when it couldn't be read.
+    pub had_no_value: bool,
 }
 
 /// Why keystrokes were refused before anything was posted.
@@ -923,8 +926,12 @@ pub(crate) fn read_target_focus(
     let Some(handle) = ordinary_focus(source, grant, ReadBounds::default())? else {
         return Ok(None);
     };
-    let before = source.text_value(&handle).ok().flatten();
-    Ok(Some(TargetFocus { handle, before }))
+    let before = source.text_value(&handle);
+    Ok(Some(TargetFocus {
+        handle,
+        had_no_value: matches!(before, Ok(None)),
+        before: before.ok().flatten(),
+    }))
 }
 
 /// [`read_target_focus`] for a target that a temporary front holds in front:
@@ -1426,19 +1433,20 @@ pub(crate) fn disclose_failed_restore(
 /// Whether this call's typed text shows in the focused element: its value
 /// changed from the one read before posting, and the text is inside the part
 /// that changed. A field that already held the text, and did not change,
-/// proves nothing.
+/// proves nothing. A field that had no value may have held something without
+/// saying so, so there the text has to be all that it holds now.
 pub(crate) fn typed_text_arrived(
     source: &dyn AppStateSource,
     focus: &TargetFocus,
     text: &str,
 ) -> bool {
-    let Some(before) = focus.before.as_deref() else {
-        return false;
-    };
     let Ok(Some(after)) = source.text_value(&focus.handle) else {
         return false;
     };
-    inserted_text_arrived(before, &after, text)
+    match focus.before.as_deref() {
+        Some(before) => inserted_text_arrived(before, &after, text),
+        None => focus.had_no_value && !text.is_empty() && after == text,
+    }
 }
 
 fn inserted_text_arrived(before: &str, after: &str, text: &str) -> bool {

@@ -2534,7 +2534,11 @@ impl LinuxDriver {
         if read_before {
             KEYBOARD_READBACK.with_borrow_mut(|slot| {
                 if let Some(readback) = slot {
-                    readback.focus = Some(super::keystrokes::TargetFocus { handle, before });
+                    readback.focus = Some(super::keystrokes::TargetFocus {
+                        handle,
+                        before,
+                        had_no_value: false,
+                    });
                 }
             });
         }
