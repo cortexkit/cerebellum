@@ -83,7 +83,7 @@ fn body_events(events: &[Event]) -> Vec<Event> {
         .collect()
 }
 
-fn open_events(requests: &[Fact]) -> Vec<Event> {
+fn checked_open_requests(requests: &[Fact]) -> Vec<Event> {
     let mut events = [
         account_events().as_slice(),
         &lists(),
@@ -136,7 +136,7 @@ async fn the_checked_number_controls_open_even_with_two_identical_ids_and_second
     assert!(opened.row.reference.checked == first.checked);
     assert!(opened.row.reference.binding == first.binding);
     assert!(opened.row.reference.revision == first.revision);
-    assert_eq!(trial.events(), open_events(&[Fact::Source]));
+    assert_eq!(trial.events(), checked_open_requests(&[Fact::Source]));
 
     let opened = success(trial.open(second.clone()).await);
     assert_eq!(shown(&opened.body), Some("Other body"));
@@ -215,7 +215,7 @@ async fn empty_and_unusable_source_are_different_and_fallback_uses_its_own_check
             Body::Undecodable => assert!(matches!(opened.body, Body::Undecodable)),
             Body::Text(text) => assert_eq!(shown(&opened.body), Some(text.as_str())),
         }
-        assert_eq!(trial.events(), open_events(requests), "{source:?}");
+        assert_eq!(trial.events(), checked_open_requests(requests), "{source:?}");
     }
 }
 
@@ -606,7 +606,7 @@ async fn optional_metadata_and_self_addressed_mail_use_the_same_checked_open() {
         assert_eq!(opened.row.sender(), expected);
         assert_eq!(opened.row.subject(), "");
         assert_eq!(opened.row.received_second(), 10);
-        assert_eq!(trial.events(), open_events(&[Fact::Source]));
+        assert_eq!(trial.events(), checked_open_requests(&[Fact::Source]));
     }
 }
 

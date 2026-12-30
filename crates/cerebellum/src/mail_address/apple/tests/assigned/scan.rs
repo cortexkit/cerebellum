@@ -1,10 +1,13 @@
 use super::*;
 use crate::mail_address::{
-    assigned::scan::{Continuation, Incomplete, Reference, Revision, Row, Scan, ScanPage},
+    assigned::scan::{
+        Continuation, Incomplete, Reference, ReleasedPage, Revision, Row, Scan, ScanPage,
+    },
     page::Position,
     PAGE_SIZE, SCAN_LIMIT,
 };
 
+mod attended;
 mod open;
 mod time;
 
@@ -23,6 +26,8 @@ const _: fn() = || {
     <Scan as NoDisplay<_>>::check();
     <ScanPage as NoDebug<_>>::check();
     <ScanPage as NoDisplay<_>>::check();
+    <ReleasedPage as NoDebug<_>>::check();
+    <ReleasedPage as NoDisplay<_>>::check();
     <Incomplete as NoDebug<_>>::check();
     <Incomplete as NoDisplay<_>>::check();
     <Continuation as NoDebug<_>>::check();
@@ -71,17 +76,17 @@ impl Trial {
 }
 
 fn complete(page: ScanPage) -> Vec<Row> {
-    let ScanPage::Complete(rows) = page else {
+    let ScanPage::Complete(released) = page else {
         panic!("expected a complete scan of the first listing");
     };
-    rows
+    released.rows
 }
 
 fn more(page: ScanPage) -> (Vec<Row>, Continuation) {
-    let ScanPage::More(rows, next) = page else {
+    let ScanPage::More(released, next) = page else {
         panic!("expected another match beyond the page");
     };
-    (rows, next)
+    (released.rows, next)
 }
 
 fn incomplete(page: ScanPage, expected: Failure) -> Incomplete {

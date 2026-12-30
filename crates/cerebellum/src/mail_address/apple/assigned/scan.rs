@@ -2,7 +2,7 @@ use std::time::{Duration, Instant};
 
 use super::{AppleMail, Failure, Loopback, RawMail, Result, Session, INBOX_LEAST};
 use crate::mail_address::{
-    assigned::scan::{Continuation, Reference, Row, Scan, ScanPage},
+    assigned::scan::{Continuation, Reference, ReleasedPage, Row, Scan, ScanPage},
     page::{Direction, Position},
     PAGE_SIZE, SCAN_LIMIT,
 };
@@ -136,9 +136,10 @@ impl<R: RawMail> Session<'_, R> {
                 },
             })
             .collect();
+        let inbox_count = listing.dates.len();
         Ok(match end {
-            End::Complete => ScanPage::Complete(rows),
-            End::More => ScanPage::More(rows, resume),
+            End::Complete => ScanPage::Complete(ReleasedPage { rows, inbox_count }),
+            End::More => ScanPage::More(ReleasedPage { rows, inbox_count }, resume),
             End::Stopped(reason) => ScanPage::incomplete(reason, resume, rows),
         })
     }

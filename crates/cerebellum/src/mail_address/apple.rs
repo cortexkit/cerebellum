@@ -154,6 +154,8 @@ pub(crate) struct AppleMail<R: RawMail> {
     asked_state: Option<(R::Process, mpsc::Receiver<State>)>,
     #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
     assigned_permission: Option<(R::Process, mpsc::Receiver<State>)>,
+    #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+    attended_process: Option<R::Process>,
     /// Set by a test to let the start of every thread fail, as it does when the
     /// computer has no room for another one.
     #[cfg(test)]
@@ -177,6 +179,8 @@ impl<R: RawMail> AppleMail<R> {
             asked_state: None,
             #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
             assigned_permission: None,
+            #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+            attended_process: None,
             #[cfg(test)]
             no_threads: false,
             #[cfg(test)]
@@ -772,7 +776,13 @@ impl<R: RawMail> MailSource for AppleMail<R> {
     }
 
     fn start_anew(&mut self) {
+        #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+        let attended_process = self.attended_process;
         *self = Self::new(Arc::clone(&self.raw), self.pause.counter());
+        #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+        {
+            self.attended_process = attended_process;
+        }
     }
 
     fn state(&mut self, deadline: Instant) -> Result<State, SourceError> {

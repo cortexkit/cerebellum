@@ -68,9 +68,9 @@ async fn early_stop_releases_progress_over_slow_excluded_mail_but_not_if_nothing
         }
         asked.extend(reads);
         match answer {
-            ScanPage::Complete(rows) => {
+            ScanPage::Complete(released) => {
                 assert!(advanced);
-                assert_eq!(row_numbers(&rows), [LAST]);
+                assert_eq!(row_numbers(&released.rows), [LAST]);
                 assert_eq!(asked, (1..=LAST).chain([LAST]).collect::<Vec<_>>());
                 let limits = trial.raw.limits.lock().unwrap();
                 assert!(limits

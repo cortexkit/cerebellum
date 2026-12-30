@@ -17,7 +17,7 @@ use super::{
     super::{
         assigned::{
             accounts::{Binding, Inventory, Loopback},
-            Decide, Decision, Failure, Result,
+            attended, Decide, Decision, Failure, Result,
         },
         SourceError, State,
     },
@@ -27,6 +27,11 @@ use super::{
 };
 
 impl<R: RawMail> AppleMail<R> {
+    pub(in crate::mail_address) fn for_attended_process(mut self, mail: R::Process) -> Self {
+        self.attended_process = Some(mail);
+        self
+    }
+
     pub(super) fn assigned_question<T>(
         &mut self,
         deadline: Instant,
@@ -57,6 +62,12 @@ impl<R: RawMail> AppleMail<R> {
     }
 
     fn assigned_ready(&mut self, asking: &Asking<'_, R>) -> Result<()> {
+        if self
+            .attended_process
+            .is_some_and(|mail| mail != asking.mail)
+        {
+            return Err(Failure::ProcessChanged);
+        }
         if asking.left().is_zero() {
             return Err(Failure::Deadline);
         }
@@ -129,7 +140,15 @@ impl<'a, R: RawMail> Session<'a, R> {
             .raw
             .assigned_accounts(asking.mail, asking.deadline)
             .map_err(|error| self.event_error(error.error, error.charged, Failure::Inventory))?;
-        Inventory::new(accounts, loopback).map_err(|_| Failure::Inventory)
+        let attended = matches!(loopback, Loopback::AttendedFixture);
+        if attended && !attended::only_fixture(&accounts) {
+            return Err(Failure::Inventory);
+        }
+        let inventory = Inventory::new(accounts, loopback).map_err(|_| Failure::Inventory)?;
+        if attended && inventory.incomplete() {
+            return Err(Failure::Inventory);
+        }
+        Ok(inventory)
     }
 
     pub(in crate::mail_address) fn bind<'b>(

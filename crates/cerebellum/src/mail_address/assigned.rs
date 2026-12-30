@@ -1,4 +1,5 @@
 pub(super) mod accounts;
+pub(super) mod attended;
 pub(super) mod open;
 pub(super) mod scan;
 

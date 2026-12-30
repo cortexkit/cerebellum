@@ -75,9 +75,15 @@ impl Continuation {
 }
 
 pub(crate) enum ScanPage {
-    Complete(Vec<Row>),
-    More(Vec<Row>, Continuation),
+    Complete(ReleasedPage),
+    More(ReleasedPage, Continuation),
     Incomplete(Incomplete),
+}
+
+pub(crate) struct ReleasedPage {
+    pub rows: Vec<Row>,
+    /// The checked first listing, including undated and excluded messages.
+    pub inbox_count: usize,
 }
 
 pub(crate) struct Incomplete {
