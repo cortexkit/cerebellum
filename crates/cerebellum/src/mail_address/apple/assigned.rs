@@ -1,6 +1,8 @@
 //! Account and Inbox checks for a single question. No answer is kept in the
 //! legacy caches or used to skip a later read.
 
+mod scan;
+
 use std::{
     collections::HashMap,
     sync::{mpsc, Arc},
@@ -29,11 +31,20 @@ impl<R: RawMail> AppleMail<R> {
         deadline: Instant,
         run: impl FnOnce(&Session<'_, R>) -> Result<T>,
     ) -> Result<T> {
+        // A typed refusal is delivered to the caller but does not show that Mail answered.
+        self.assigned_question_with_completion(deadline, Result::is_ok, run)
+    }
+
+    fn assigned_question_with_completion<T>(
+        &mut self,
+        deadline: Instant,
+        completed: impl FnOnce(&Result<T>) -> bool,
+        run: impl FnOnce(&Session<'_, R>) -> Result<T>,
+    ) -> Result<T> {
         self.question(
             deadline,
             QuestionMode::Assigned,
-            // A typed refusal is delivered to the caller but does not show that Mail answered.
-            Result::is_ok,
+            completed,
             |source, asking| {
                 Ok(source.assigned_ready(asking).and_then(|()| {
                     let answer = run(&Session { asking });
@@ -175,6 +186,7 @@ pub(in crate::mail_address) struct Bound<'a, R: RawMail> {
 pub(in crate::mail_address) struct Listing {
     inbox: Inbox,
     pub dates: HashMap<u64, Option<i64>>,
+    before_last_event: Duration,
 }
 
 impl<R: RawMail> Bound<'_, R> {
@@ -187,6 +199,7 @@ impl<R: RawMail> Bound<'_, R> {
     }
 
     pub(in crate::mail_address) fn listing(&self) -> Result<Listing> {
+        let started = self.session.scan_now();
         let asking = self.session.asking;
         let event = |error, limit| self.session.event_error(error, limit, Failure::Listing);
         let accounts = || {
@@ -222,6 +235,7 @@ impl<R: RawMail> Bound<'_, R> {
             .assigned_dates(asking.mail, &inbox, limit)
             .map_err(|error| event(error, limit))?;
         let last = numbers()?;
+        let before_last_event = self.session.scan_now().duration_since(started);
         if accounts()? != before || first != last || first.len() != dates.len() {
             return Err(Failure::Listing);
         }
@@ -230,7 +244,11 @@ impl<R: RawMail> Bound<'_, R> {
         if dates.len() != len {
             return Err(Failure::Listing);
         }
-        Ok(Listing { inbox, dates })
+        Ok(Listing {
+            inbox,
+            dates,
+            before_last_event,
+        })
     }
 
     pub(in crate::mail_address) fn read(

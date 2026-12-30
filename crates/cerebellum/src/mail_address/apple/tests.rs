@@ -111,6 +111,8 @@ struct Mail {
     restart_during_permission: bool,
     letters: Vec<Letter>,
     events: Vec<Event>,
+    fact_overrides: BTreeMap<(u64, Fact), Value>,
+    scan_clock: Option<Instant>,
     /// This run of Mail lets everybody wait: an event for all of its time, and
     /// macOS's answer about the permission as long as this is set, even when
     /// another run has begun.
@@ -150,6 +152,8 @@ fn rig(letters: Vec<Letter>) -> Rig {
             restart_during_permission: false,
             letters,
             events: vec![],
+            fact_overrides: BTreeMap::new(),
+            scan_clock: None,
             unresponsive: None,
             permission: Some(State::Ready),
             threads: vec![],
@@ -305,6 +309,9 @@ impl RawMail for Fake {
         limit: Duration,
     ) -> Result<Value, EventError> {
         self.ask(mail, limit, Event::Fact(number, fact), |mail| {
+            if let Some(value) = mail.fact_overrides.get(&(number, fact)) {
+                return Some(value.clone());
+            }
             // Like the real Mail, this doesn't look at the inbox.
             let mail = mail.letters.iter().find(|it| it.number == number)?;
             let texts = |texts: Vec<Option<&str>>| {
@@ -358,6 +365,14 @@ impl RawMail for Fake {
             mail.process += 1;
         }
         permission
+    }
+
+    fn scan_now(&self) -> Instant {
+        self.mail
+            .lock()
+            .unwrap()
+            .scan_clock
+            .unwrap_or_else(Instant::now)
     }
 
     fn assigned_accounts(

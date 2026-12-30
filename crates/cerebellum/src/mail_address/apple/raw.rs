@@ -141,6 +141,12 @@ pub(crate) trait RawMail: Send + Sync + 'static {
     /// Passive permission for exactly this process. Like `state`, it may stall.
     #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
     fn assigned_permission(&self, mail: Self::Process) -> State;
+    /// Lets a scripted source charge time to the scan's estimate without sleeping.
+    /// Actual event timeouts and the worker deadline always use the real clock.
+    #[cfg(test)]
+    fn scan_now(&self) -> Instant {
+        Instant::now()
+    }
     #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
     fn assigned_accounts(
         &self,

@@ -242,7 +242,7 @@ pub(crate) enum Lookup {
     },
 }
 
-/// The five blocking questions the worker can ask. None may launch Mail or
+/// The blocking questions the worker can ask. None may launch Mail or
 /// change read state, flags, selection, windows, or sync. Respect the deadline
 /// across the entire question, including when it spans several accounts.
 ///
@@ -262,6 +262,14 @@ pub(crate) trait MailSource: Send + 'static {
         loopback: assigned::accounts::Loopback,
         deadline: Instant,
     ) -> assigned::Result<assigned::accounts::Inventory>;
+
+    #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+    fn assigned_page(
+        &mut self,
+        scan: assigned::scan::Scan,
+        loopback: assigned::accounts::Loopback,
+        deadline: Instant,
+    ) -> assigned::Result<assigned::scan::ScanPage>;
 
     #[cfg(test)]
     fn assigned_check(

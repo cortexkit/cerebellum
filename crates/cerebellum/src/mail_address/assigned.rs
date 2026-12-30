@@ -1,4 +1,5 @@
 pub(super) mod accounts;
+pub(super) mod scan;
 
 use super::{SourceError, State};
 use accounts::SelectionError;
@@ -21,6 +22,8 @@ pub(crate) enum Failure {
     MessageGone,
     MessageChanged,
     Undecidable,
+    ScanLimit,
+    Continuation,
 }
 
 impl From<SourceError> for Failure {

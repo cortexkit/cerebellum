@@ -321,6 +321,16 @@ impl MailSource for FakeMail {
         Err(super::assigned::Failure::Inventory)
     }
 
+    #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+    fn assigned_page(
+        &mut self,
+        _: super::assigned::scan::Scan,
+        _: super::assigned::accounts::Loopback,
+        _: Instant,
+    ) -> super::assigned::Result<super::assigned::scan::ScanPage> {
+        Err(super::assigned::Failure::Inventory)
+    }
+
     #[cfg(test)]
     fn assigned_check(
         &mut self,

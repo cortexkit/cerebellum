@@ -1,5 +1,7 @@
 use cerebellum_ability::mail_address::incoming::Fact as Incoming;
 
+mod scan;
+
 use super::{
     super::{
         super::assigned::{

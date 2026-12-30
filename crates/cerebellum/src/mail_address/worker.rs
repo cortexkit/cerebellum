@@ -93,6 +93,19 @@ impl MailWorker {
         .await
     }
 
+    #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+    pub(super) async fn assigned_page(
+        &self,
+        scan: super::assigned::scan::Scan,
+        loopback: super::assigned::accounts::Loopback,
+        deadline: Instant,
+    ) -> Result<super::assigned::Result<super::assigned::scan::ScanPage>, SourceError> {
+        self.run(deadline, true, move |source, deadline| {
+            Ok(source.assigned_page(scan, loopback, deadline))
+        })
+        .await
+    }
+
     #[cfg(test)]
     pub(super) async fn assigned_check(
         &self,

@@ -742,6 +742,16 @@ impl<R: RawMail> MailSource for AppleMail<R> {
         self.assigned_question(deadline, |session| session.inventory(loopback))
     }
 
+    #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+    fn assigned_page(
+        &mut self,
+        scan: super::assigned::scan::Scan,
+        loopback: super::assigned::accounts::Loopback,
+        deadline: Instant,
+    ) -> super::assigned::Result<super::assigned::scan::ScanPage> {
+        self.scan_assigned(scan, loopback, deadline)
+    }
+
     #[cfg(test)]
     fn assigned_check(
         &mut self,
