@@ -97,6 +97,37 @@ pub(super) fn hold<'a>(
     }
 }
 
+/// Refreshes between writes and a rule's fresh check share the same wait time.
+/// The rule task runs only while the text worker is waiting for its answer.
+#[derive(Default)]
+pub(super) struct TextWait(Mutex<Duration>);
+
+impl TextWait {
+    pub(super) async fn prepare(
+        &self,
+        context: &super::Context,
+        cutoff: Instant,
+        fresh: bool,
+    ) -> Result<(), Refusal> {
+        let began = Instant::now();
+        let remaining = super::send::ASKED_BEFORE_QUIT.saturating_sub(*self.0.lock().unwrap());
+        let end = cutoff.min(began + remaining);
+        let answer = context.prepare_mail(end, fresh, false).await;
+        *self.0.lock().unwrap() += began.elapsed();
+        answer
+    }
+
+    pub(super) fn check(&self, context: &super::Context, cutoff: Instant) -> Result<(), Refusal> {
+        loop {
+            let result = context.check_local_before(cutoff);
+            if !result.as_ref().is_err_and(|why| why.retryable) || Instant::now() >= cutoff {
+                return result;
+            }
+            tokio::runtime::Handle::current().block_on(self.prepare(context, cutoff, false))?;
+        }
+    }
+}
+
 /// The temporary signature of one call.
 pub(in super::super) struct Temporary {
     pub(super) leftovers: Arc<Leftovers>,
@@ -119,11 +150,16 @@ impl Temporary {
 
     /// Say in the reply when the text of this call or of an earlier one may
     /// still be in the person's list, and see to it that it doesn't stay there.
-    pub(in super::super) fn end(&self, outcome: Outcome) -> Outcome {
+    pub(in super::super) fn end(&self, outcome: Outcome, reached_mail: bool) -> Outcome {
         let name = self.name.get();
         let Some(remains) = self.leftovers.call_ended(name.map(String::as_str)) else {
             return outcome;
         };
+        // A withdrawal while waiting for the text lock did not look at the
+        // other call's signature. It still leaves cleanup to that call.
+        if !reached_mail && name.is_none() && outcome.code() == "withdrawn" {
+            return outcome;
+        }
         Outcome::TextMayRemain {
             outcome: Box::new(outcome),
             signature: name.filter(|_| remains == Remains::Own).cloned(),
@@ -136,6 +172,7 @@ impl<A: Adapter, K: Kind> Work<A, K> {
         &mut self,
         expected: Expected,
         check_before_write: &impl Fn() -> Result<(), Refusal>,
+        while_temporary: &impl Fn() -> Result<(), Refusal>,
     ) -> Result<(), Refusal> {
         check_before_write()?;
         let name = temporary_name()?;
@@ -156,7 +193,7 @@ impl<A: Adapter, K: Kind> Work<A, K> {
         }
         let set = made
             .map_err(|error| self.adapter.refusal(self.budget.deadline, error))
-            .and_then(|()| self.use_signature(&name, &mut left, check_before_write));
+            .and_then(|()| self.use_signature(&name, &mut left, while_temporary));
         // On every way out, also after a withdrawal: the text must not stay in
         // the person's list. What Mail names afterwards decides, because a
         // deletion that wasn't answered in time may still have happened.
@@ -171,7 +208,7 @@ impl<A: Adapter, K: Kind> Work<A, K> {
             let left = leftovers_in(names);
             self.temporary.leftovers.named_in_call(&left);
         }
-        set
+        set.and_then(|()| while_temporary())
     }
 
     /// The deletion, and the question whether it worked.

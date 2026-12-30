@@ -190,7 +190,10 @@ impl Answer {
         }
         context.terminal.rule_save().signed();
         let _ = self.applied.send(());
-        why
+        Refusal {
+            retryable: false,
+            ..why
+        }
     }
 }
 
@@ -213,7 +216,15 @@ fn not_saved(why: Refusal) -> Refusal {
 }
 
 fn says_what_to_do(why: &Refusal) -> bool {
+    use crate::ability_grants::GuardRefusal;
     matches!(why.code, "expired" | RESTART_NEEDED)
+        || [
+            GuardRefusal::Deadline,
+            GuardRefusal::MailLimited,
+            GuardRefusal::MailLimitUnknown { retryable: false },
+        ]
+        .iter()
+        .any(|reason| why.code == reason.code())
 }
 
 /// What Mail said when it was asked for its accounts once more.
@@ -293,6 +304,7 @@ impl Save {
         services: &Services,
         evaluation: &mut Evaluation,
         cutoff: Instant,
+        wait: &super::super::TextWait,
     ) -> Saved {
         let Self {
             sender,
@@ -313,6 +325,12 @@ impl Save {
         let mut checked = accounts
             .and_then(|accounts| check_accounts(&sender, &accounts))
             .map_err(|why| (why, not_saved as WithoutOne));
+        if checked.is_ok() {
+            checked = wait
+                .prepare(context, cutoff, true)
+                .await
+                .map_err(|why| (why, as_it_is as WithoutOne));
+        }
         if let (Ok(()), Some(signed)) = (&checked, &answer.signed) {
             checked = accept(context, services, scope, evaluation, cutoff, signed).await;
         }
@@ -359,6 +377,7 @@ async fn save(
     let rule_save = context.terminal.rule_save();
     let (rules, current_self) = services.lock_rules(context, cutoff).await?;
     let mut refused = None;
+    let mut reservation = None;
     let saved = services
         .management
         .abilities
@@ -373,11 +392,23 @@ async fn save(
                 // Before the check: a stop that arrives between the two then
                 // answers that the rule may be saved, never that it isn't.
                 rule_save.begin();
-                refused = still_live(context, cutoff).err();
-                refused.is_none()
+                match context.reserve_rule(cutoff) {
+                    Ok(reserved) => {
+                        reservation = reserved;
+                        true
+                    }
+                    Err(why) => {
+                        refused = Some(Refusal {
+                            retryable: false,
+                            ..why
+                        });
+                        false
+                    }
+                }
             },
         )
         .await;
+    context.native_returned(reservation);
     let rule = match saved {
         Ok(rule) => rule,
         Err(NotSaved::Unconfirmed) => return Err(Refusal::new("save_unconfirmed")),
@@ -433,6 +464,7 @@ async fn accept(
     let locked = services.lock_rules(context, cutoff).await;
     let (rules, current_self) = locked.map_err(|why| (why, as_it_is as WithoutOne))?;
     let mut refused = None;
+    let mut reservation = None;
     let grants = services.management.agent_grants();
     let accepted = Store::accept_signed_from_card(
         rules,
@@ -444,10 +476,22 @@ async fn accept(
         || {
             // Before the check, as in `save`.
             rule_save.begin();
-            refused = still_live(context, cutoff).err();
-            refused.is_none()
+            match context.reserve_rule(cutoff) {
+                Ok(reserved) => {
+                    reservation = reserved;
+                    true
+                }
+                Err(why) => {
+                    refused = Some(Refusal {
+                        retryable: false,
+                        ..why
+                    });
+                    false
+                }
+            }
         },
     );
+    context.native_returned(reservation);
     accepted.map_err(|why| {
         rule_save.failed();
         if why == NotSaved::Failed {

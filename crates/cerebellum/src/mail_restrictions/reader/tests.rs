@@ -23,6 +23,8 @@ use super::*;
 
 #[cfg(mail_address_reviewed)]
 mod admission;
+#[cfg(all(app_commands_reviewed, mail_reviewed))]
+mod commands;
 mod confirmations;
 #[cfg(mail_address_reviewed)]
 mod release;
@@ -237,6 +239,16 @@ impl Rig {
             hardware.then(|| "synthetic-hardware".into()),
         ));
         store.mail_call_records_opened(records_opened).unwrap();
+        Self::attach(home, store, peer, identity, limit)
+    }
+
+    fn attach(
+        home: Arc<ScratchDir>,
+        store: Arc<AbilityGrants>,
+        peer: Peer,
+        identity: Option<&str>,
+        limit: Option<usize>,
+    ) -> Self {
         let (reader, lease, published) =
             Reader::attach(&store, Arc::new(peer.clone()), identity, limit).unwrap();
         let task = tokio::spawn({

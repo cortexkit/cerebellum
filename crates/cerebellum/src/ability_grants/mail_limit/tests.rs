@@ -110,6 +110,40 @@ fn bound(store: &Arc<AbilityGrants>, owner: &str, mail: bool) -> Arc<InvocationG
     InvocationGuard::bind(store, &row, stamp, version, None, None).unwrap()
 }
 
+#[test]
+fn mail_command_k6_a_retained_guard_releases_only_after_native_work_and_the_record() {
+    for record_first in [false, true] {
+        let store = Arc::new(AbilityGrants::in_memory());
+        for owner in [A, B] {
+            store.enable_unrestricted_mail_fixture(owner);
+        }
+        let command = bound(&store, A, true);
+        let reader = bound(&store, B, true);
+        let call = command.mail_call().unwrap().recorded();
+        let ordinary_call = reader.mail_call().unwrap().recorded();
+        let native = command.command_mail_lifetime(true).unwrap();
+        if record_first {
+            call.command_record_finished(true);
+            assert_eq!(call.flights_for_test(), 1);
+            assert!(command.reserve_source().is_ok());
+            drop(native);
+        } else {
+            drop(native);
+            assert_eq!(call.flights_for_test(), 1);
+            call.command_record_finished(false);
+        }
+        assert_eq!(call.flights_for_test(), 0);
+        assert_eq!(
+            command.reserve_source().err(),
+            Some(GuardRefusal::Ended("withdrawn"))
+        );
+        assert_eq!(ordinary_call.flights_for_test(), 1);
+        assert!(reader.reserve_source().is_ok());
+        drop(reader);
+        assert_eq!(ordinary_call.flights_for_test(), 0);
+    }
+}
+
 #[tokio::test]
 async fn g2_limit_orders_source_reply_and_command_at_the_store_lock() {
     for step in ["source", "reply", "command"] {
@@ -129,7 +163,7 @@ async fn g2_limit_orders_source_reply_and_command_at_the_store_lock() {
                     send.try_send(step).unwrap();
                 }),
                 "reply" => store
-                    .try_mail_release(guard.mail_call().unwrap(), &fresh, step, |payload| {
+                    .try_mail_release(&guard.mail_call().unwrap(), &fresh, step, |payload| {
                         assert!(store.grants.is_locked());
                         racing_writer();
                         send.try_send(payload.unwrap()).unwrap();
@@ -197,7 +231,8 @@ async fn g4_only_the_safe_reply_latches_for_every_delivery() {
             let store = Arc::new(AbilityGrants::in_memory());
             store.enable_unrestricted_mail_fixture(A);
             let guard = bound(&store, A, true);
-            let call = guard.mail_call().unwrap();
+            let admission = guard.mail_call().unwrap();
+            let call = &*admission;
             let fresh = store
                 .fresh_mail_answer(A, Instant::now() + WAIT)
                 .await
@@ -338,8 +373,7 @@ fn dropped_source_reservation_returns_its_count_while_the_store_is_locked() {
     let store = Arc::new(AbilityGrants::in_memory());
     store.enable_unrestricted_mail_fixture(A);
     let guard = bound(&store, A, true);
-    let call = guard.mail_call().unwrap();
-    let old_generation = Arc::clone(&call.permit().generation);
+    let old_generation = Arc::clone(&guard.mail_call().unwrap().permit().generation);
     let question = guard.reserve_source().unwrap().unwrap();
     drop(guard);
     store.observe_mail_limit(A, revision(1)).unwrap();

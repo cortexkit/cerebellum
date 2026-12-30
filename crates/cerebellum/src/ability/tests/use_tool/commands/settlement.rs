@@ -365,6 +365,7 @@ async fn late_worker_ends_its_guard_and_audits_actual_outcome_after_the_outer_te
             let (entered, release, guard) = (entered.clone(), release.clone(), guard.clone());
             move |context, _| {
                 *guard.lock().unwrap() = Some(context.guard.clone());
+                context.take_over_activity_for_test();
                 let (entered, release) = (entered.clone(), release.clone());
                 Box::pin(async move {
                     entered.notify_one();

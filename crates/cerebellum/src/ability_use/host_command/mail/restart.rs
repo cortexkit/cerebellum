@@ -133,8 +133,8 @@ impl<A: Adapter, K: Kind> Work<A, K> {
     /// `still_wanted` checks it right before Mail is asked to quit.
     pub(super) async fn restart_mail<'a, Asked>(
         &'a mut self,
-        context: &Context,
-        still_wanted: impl Fn(&'a MailDraft) -> Asked,
+        context: &Arc<Context>,
+        still_wanted: impl Fn(&'a MailDraft, tokio::sync::oneshot::Sender<bool>, Instant) -> Asked,
     ) -> Result<(), Refusal>
     where
         Asked: Future<Output = Result<(), Refusal>>,
@@ -148,7 +148,11 @@ impl<A: Adapter, K: Kind> Work<A, K> {
         }
         let wait = context.restarts.restart(self.runs_seen);
         let draft = &self.draft;
-        let ended = timeout_at(until, wait.unless(|| still_wanted(draft))).await;
+        let ended = tokio::select! {
+            biased;
+            reason = context.guard.wait_for_mail_end(until) => return Err(super::authority::grant_refusal(reason)),
+            ended = timeout_at(until, wait.answer_with(|question| still_wanted(draft, question, until))) => ended,
+        };
         match ended.unwrap_or(Ok(Ended::Slow))? {
             Ended::Restarted => {}
             Ended::NotAllowed | Ended::NotQuit => return Err(Refusal::restart_needed()),

@@ -232,6 +232,8 @@ pub(crate) struct TerminalState {
     on_terminal: Vec<TerminalHook>,
     /// Told, when the terminal is chosen, whether a stop chose it.
     reply_watchers: Vec<tokio::sync::oneshot::Sender<bool>>,
+    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    mail_draft_possible: bool,
 }
 
 impl TerminalState {
@@ -426,6 +428,8 @@ impl TerminalArbiter {
                 picture_text_receipt: None,
                 on_terminal: Vec::new(),
                 reply_watchers: Vec::new(),
+                #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+                mail_draft_possible: false,
             }),
             request,
             delivery: None,
@@ -698,6 +702,12 @@ impl TerminalArbiter {
             .ability_blocks
             .as_ref()
             .map_or(possible, |blocks| blocks.may_have_acted(&state, &self.gate));
+        let command = self.admitted_mail_command.lock().unwrap();
+        let possible = if command.is_some() {
+            committed
+        } else {
+            possible
+        };
         state.possibly_dispatched = possible;
         state.chosen = Some(result.unwrap_or_else(|| {
             #[cfg(any(windows, test))]
@@ -722,6 +732,15 @@ impl TerminalArbiter {
                 if browser_release_possible == Some(true) {
                     reply["remedy"] = json!(crate::user_browser::RELEASE_TAB_STATUS_REMEDY);
                 }
+                reply
+            } else if let Some(command) = command.as_ref() {
+                let code = if matches!(cause, TerminalCause::Deadline) {
+                    crate::ability_grants::GuardRefusal::Deadline.code()
+                } else {
+                    cause.name()
+                };
+                let mut reply = json!({"outcome":code});
+                command.note_possible_draft(&state, &mut reply);
                 reply
             } else if matches!(cause, TerminalCause::Deadline) {
                 json!({"outcome":"action_deadline_exceeded",

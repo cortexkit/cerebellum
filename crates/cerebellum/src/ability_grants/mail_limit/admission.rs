@@ -179,6 +179,15 @@ impl AdmittedCall {
         limits.hold(self.owner(), &self.current.lock().unwrap())
     }
 
+    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    pub(in crate::ability_grants) fn reserve_command(
+        &self,
+        limits: &Limits,
+    ) -> Result<super::CommandReservation, GuardRefusal> {
+        limits.still_same_call(self.permit())?;
+        limits.reserve_command(self.owner(), &self.current.lock().unwrap())
+    }
+
     pub(crate) fn refuse_unwired(&self, store: &AbilityGrants) -> Result<(), GuardRefusal> {
         #[cfg(any(test, feature = "test-support"))]
         if fixture_may_use_unwired_mail_paths(self.permit()) {

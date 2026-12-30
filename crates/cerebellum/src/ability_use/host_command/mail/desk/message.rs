@@ -410,7 +410,7 @@ impl CommandMessage {
         let accounts = work.reread_accounts()?;
         let sender = Sender::resolve(&accounts, work.draft.from())?;
         let sender = self.sender.insert(sender);
-        work.make_and_set(sender, || Ok(()), Work::check_can_make, || Ok(()))
+        work.make_and_set(None, &Default::default(), sender, Work::check_can_make)
             .and_then(|()| work.read_back(sender))
     }
 

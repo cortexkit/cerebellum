@@ -27,8 +27,10 @@ pub(crate) use admission::hold_cutoff;
 pub(super) use admission::{left, ReadProof};
 use delivery::DeliveryDecision;
 pub(crate) use delivery::{ReleaseStep, ReplayHold, SafeReply};
+#[cfg(any(mail_command_worker, test))]
+pub(crate) use drain::CommandReservation;
 pub(crate) use drain::Flight;
-use drain::{CommandReservation, Drain};
+use drain::{CommandSettlement, Drain};
 
 const APPLE_MAIL: &str = "com.apple.mail";
 
@@ -79,6 +81,38 @@ pub(crate) struct RecordedMail(Arc<CallFacts>);
 struct CallFacts {
     permit: Permit,
     decision: DeliveryDecision,
+    command: std::sync::Mutex<CommandSettlement>,
+}
+
+impl RecordedMail {
+    #[cfg(all(test, app_commands_reviewed, mail_reviewed))]
+    pub(crate) fn command_write_for_test(&self) -> Option<bool> {
+        self.0.command.lock().unwrap().write_seen_for_test()
+    }
+
+    pub(crate) fn command_record_finished(&self, written: bool) {
+        let release = self.0.command.lock().unwrap().record_finished(written);
+        if let Some(release) = release {
+            release();
+        }
+    }
+
+    pub(crate) fn command_worker_returned(&self, keyed: bool, release: drain::ReleaseAdmission) {
+        let release = self
+            .0
+            .command
+            .lock()
+            .unwrap()
+            .worker_returned(keyed, release);
+        if let Some(release) = release {
+            release();
+        }
+    }
+
+    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    pub(crate) fn command_native_returned(&self, reservation: CommandReservation) {
+        self.0.command.lock().unwrap().native_returned(reservation);
+    }
 }
 
 impl std::fmt::Debug for RecordedMail {
@@ -317,6 +351,7 @@ impl Limits {
             recorded: RecordedMail(Arc::new(CallFacts {
                 permit,
                 decision: DeliveryDecision::default(),
+                command: Default::default(),
             })),
             changed: Arc::clone(signal),
             cutoff,
@@ -331,10 +366,7 @@ impl Limits {
         Ok(permit.generation.hold())
     }
 
-    #[allow(
-        dead_code,
-        reason = "the command callback will hold the reservation through settlement"
-    )]
+    #[cfg(any(mail_command_worker, test))]
     fn reserve_command(
         &self,
         owner: &str,
@@ -424,10 +456,6 @@ impl AbilityGrants {
         Ok(())
     }
 
-    #[allow(
-        dead_code,
-        reason = "the CallRecords startup path will report one sticky open result"
-    )]
     pub(crate) fn mail_call_records_opened(&self, opened: bool) -> Result<(), StoreError> {
         self.lock()?.mail.records_opened(opened);
         Ok(())
@@ -460,6 +488,17 @@ impl AbilityGrants {
             .unwrap()
             .mail
             .reserve_command(&permit.owner, permit)
+    }
+
+    #[cfg(all(test, mail_reviewed))]
+    pub(crate) fn mail_limit_drained_for_test(&self, owner: &str, revision: NonZeroU64) -> bool {
+        self.lock().unwrap().mail.drained(
+            owner,
+            Applied {
+                revision,
+                restricted: true,
+            },
+        )
     }
 }
 

@@ -74,7 +74,7 @@ pub(crate) struct InvocationGuard {
     cancel: Option<CancelHandle>,
     ending: OnceLock<&'static str>,
     changed: Arc<Notify>,
-    mail: Option<Arc<AdmittedCall>>,
+    mail: Option<std::sync::Mutex<Option<Arc<AdmittedCall>>>>,
     mail_refresh: tokio::sync::Mutex<()>,
     /// Asked at a launch's last step, which can't wait for the store.
     #[cfg(any(windows, test))]
@@ -168,7 +168,7 @@ impl InvocationGuard {
             cancel,
             ending: OnceLock::new(),
             changed,
-            mail,
+            mail: mail.map(|mail| std::sync::Mutex::new(Some(mail))),
             mail_refresh: tokio::sync::Mutex::new(()),
             #[cfg(any(windows, test))]
             ended_agents: state.ended_agents(),
@@ -189,8 +189,37 @@ impl InvocationGuard {
         &self.reach
     }
 
-    pub(crate) fn mail_call(&self) -> Option<&AdmittedCall> {
-        self.mail.as_deref()
+    pub(crate) fn mail_call(&self) -> Option<Arc<AdmittedCall>> {
+        self.active_mail().ok().flatten()
+    }
+
+    fn active_mail(&self) -> Result<Option<Arc<AdmittedCall>>, GuardRefusal> {
+        self.mail
+            .as_ref()
+            .map(|slot| {
+                slot.lock()
+                    .unwrap()
+                    .clone()
+                    .ok_or(GuardRefusal::Ended("withdrawn"))
+            })
+            .transpose()
+    }
+
+    fn release_admission(&self) {
+        if let Some(slot) = &self.mail {
+            slot.lock().unwrap().take();
+        }
+    }
+
+    pub(crate) fn command_mail_lifetime(
+        self: &Arc<Self>,
+        keyed: bool,
+    ) -> Option<CommandMailLifetime> {
+        Some(CommandMailLifetime {
+            mail: self.mail_call()?.recorded(),
+            guard: Arc::downgrade(self),
+            keyed,
+        })
     }
 
     pub(crate) fn agent_id(&self) -> &str {
@@ -220,7 +249,8 @@ impl InvocationGuard {
         self.check_lifetime()
     }
 
-    fn check_lifetime(&self) -> Result<(), GuardRefusal> {
+    pub(crate) fn check_lifetime(&self) -> Result<(), GuardRefusal> {
+        self.active_mail()?;
         if self.cancel.as_ref().is_some_and(CancelHandle::is_cancelled) {
             self.end("cancelled");
         }
@@ -282,6 +312,15 @@ impl InvocationGuard {
         self.check_mail_locked(&state)
     }
 
+    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    pub(crate) fn check_ordinary_grant(&self) -> Result<(), GuardRefusal> {
+        let mut state = self
+            .store
+            .lock()
+            .map_err(|_| GuardRefusal::StoreUnavailable)?;
+        self.check_grant_locked(&mut state)
+    }
+
     fn check_grant_locked(&self, state: &mut ProcessState) -> Result<(), GuardRefusal> {
         let rows = self
             .store
@@ -301,7 +340,7 @@ impl InvocationGuard {
     }
 
     fn check_mail_locked(&self, state: &ProcessState) -> Result<(), GuardRefusal> {
-        if let Some(mail) = &self.mail {
+        if let Some(mail) = self.active_mail()? {
             mail.check(&state.mail)?;
         }
         Ok(())
@@ -310,7 +349,7 @@ impl InvocationGuard {
     /// Reserve one source question after its queue wait, before handing it to
     /// the reader. The returned hold lives with the dispatch, not the lock.
     pub(crate) fn reserve_source(&self) -> Result<Option<Flight>, GuardRefusal> {
-        let Some(mail) = &self.mail else {
+        let Some(mail) = self.active_mail()? else {
             self.check()?;
             return Ok(None);
         };
@@ -324,22 +363,90 @@ impl InvocationGuard {
     }
 
     pub(crate) async fn check_read(self: &Arc<Self>) -> Result<(), GuardRefusal> {
-        self.read_step(false, None).await.map(drop)
+        self.read_step(false, None, false, false).await.map(drop)
     }
 
     pub(crate) async fn reserve_read(
         self: &Arc<Self>,
         question_end: Option<Instant>,
     ) -> Result<Option<Flight>, GuardRefusal> {
-        self.read_step(true, question_end).await
+        self.read_step(true, question_end, false, false).await
+    }
+
+    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    pub(crate) async fn prepare_mail_command(
+        self: &Arc<Self>,
+        cutoff: Instant,
+        fresh: bool,
+        marked: bool,
+    ) -> Result<(), GuardRefusal> {
+        tokio::time::timeout_at(cutoff, self.read_step(false, Some(cutoff), fresh, marked))
+            .await
+            .map_err(|_| self.mail_command_timeout())?
+            .map(drop)
+    }
+
+    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    pub(crate) fn mail_command_timeout(&self) -> GuardRefusal {
+        if self.store.grants.process_unreadable() {
+            return GuardRefusal::StoreUnavailable;
+        }
+        match self.active_mail() {
+            Ok(Some(mail)) => self.store.mail_refusal(mail.owner()),
+            Ok(None) => GuardRefusal::Deadline,
+            Err(reason) => reason,
+        }
+    }
+
+    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    pub(crate) fn command_native_returned(&self, reservation: mail_limit::CommandReservation) {
+        if let Some(mail) = self.mail_call() {
+            mail.recorded().command_native_returned(reservation);
+        }
+    }
+
+    /// A restart can proceed for another owner. End this wait if authority
+    /// cannot recover for the call, but check for a changed watch marker at
+    /// the last question before Quit.
+    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    pub(crate) async fn wait_for_mail_end(self: &Arc<Self>, cutoff: Instant) -> GuardRefusal {
+        let mail = match self.active_mail() {
+            Ok(Some(mail)) => mail,
+            Ok(None) => return future::pending().await,
+            Err(reason) => return reason,
+        };
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let guard = Arc::clone(self);
+            let check = tokio::task::spawn_blocking(move || {
+                let mail = guard.active_mail()?.expect("Mail restart");
+                let state = guard
+                    .store
+                    .grants
+                    .lock_within(mail_limit::left(cutoff))
+                    .ok_or_else(|| guard.store.mail_refusal(mail.owner()))?;
+                state.mail.still_same_call(mail.permit())
+            });
+            match tokio::time::timeout_at(cutoff, check).await {
+                Ok(Ok(Ok(()))) => {}
+                Ok(Ok(Err(reason))) => return reason,
+                Ok(Err(_)) => return GuardRefusal::StoreUnavailable,
+                Err(_) => return self.store.mail_refusal(mail.owner()),
+            }
+            changed.await;
+        }
     }
 
     async fn read_step(
         self: &Arc<Self>,
         reserve: bool,
         question_end: Option<Instant>,
+        mut fresh: bool,
+        marked: bool,
     ) -> Result<Option<Flight>, GuardRefusal> {
-        let Some(mail) = &self.mail else {
+        let Some(mail) = self.active_mail()? else {
             self.check()?;
             return Ok(None);
         };
@@ -355,14 +462,21 @@ impl InvocationGuard {
         loop {
             let guard = Arc::clone(self);
             let (proof, flight) = tokio::task::spawn_blocking(move || {
-                guard.check_lifetime()?;
-                let mail = guard.mail.as_ref().expect("Mail read");
+                if !marked {
+                    guard.check_lifetime()?;
+                }
+                let mail = guard.active_mail()?.expect("Mail read");
                 let Some(mut state) = guard.store.grants.lock_within(mail_limit::left(cutoff))
                 else {
+                    if guard.store.grants.process_unreadable() {
+                        return Err(GuardRefusal::StoreUnavailable);
+                    }
                     return Err(guard.store.mail_refusal(mail.owner()));
                 };
                 guard.check_grant_locked(&mut state)?;
-                guard.check_lifetime()?;
+                if !marked {
+                    guard.check_lifetime()?;
+                }
                 let proof = mail.proof(&state.mail)?;
                 if reserve && matches!(proof, ReadProof::Current) {
                     match mail.hold(&state.mail) {
@@ -378,23 +492,52 @@ impl InvocationGuard {
             })
             .await
             .map_err(|_| GuardRefusal::StoreUnavailable)??;
-            if matches!(proof, ReadProof::Current) {
+            if matches!(proof, ReadProof::Current) && !fresh {
                 return Ok(flight);
             }
             let owner = mail.owner();
             if Instant::now() >= cutoff {
                 return Err(self.store.mail_refusal(owner));
             }
+            if fresh || matches!(proof, ReadProof::RefreshWatch) {
+                fresh = false;
+                mail.advance(self.store.fresh_mail_answer(owner, cutoff).await?);
+                continue;
+            }
             match proof {
                 ReadProof::Current => unreachable!(),
-                ReadProof::RefreshWatch => {
-                    mail.advance(self.store.fresh_mail_answer(owner, cutoff).await?)
-                }
+                ReadProof::RefreshWatch => unreachable!(),
                 ReadProof::RefreshFiles => {
                     mail.advance_files(self.store.refresh_read_proof(owner, cutoff).await?);
                 }
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_checked_grant<T>(
+        &self,
+        wait: std::time::Duration,
+        issue: impl FnOnce(&str) -> T,
+    ) -> Result<T, GuardRefusal> {
+        self.with_checked_state(wait, |_| issue(&self.pair.agent_id))
+    }
+
+    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    pub(crate) fn with_checked_issue<T>(
+        &self,
+        wait: std::time::Duration,
+        issue: impl FnOnce(&str, GrantIssue<'_>) -> T,
+    ) -> Result<T, GuardRefusal> {
+        self.with_checked_state(wait, |state| {
+            Ok(issue(
+                &self.pair.agent_id,
+                GrantIssue {
+                    mail: self.active_mail()?,
+                    state,
+                },
+            ))
+        })?
     }
 
     /// Run a nonblocking issue step against a grant already checked by
@@ -406,14 +549,11 @@ impl InvocationGuard {
     /// blocks the thread for up to `wait`. The caller must hold nothing that a
     /// holder of the store can wait for, such as the first drain or the list of
     /// Mail handoffs.
-    #[cfg_attr(
-        not(mail_command_worker),
-        allow(dead_code, reason = "this build has no native Mail command adapter")
-    )]
-    pub(crate) fn with_checked_grant<T>(
+    #[cfg(any(mail_command_worker, test))]
+    fn with_checked_state<T>(
         &self,
         wait: std::time::Duration,
-        issue: impl FnOnce(&str) -> T,
+        issue: impl FnOnce(&ProcessState) -> T,
     ) -> Result<T, GuardRefusal> {
         let state = self
             .store
@@ -424,7 +564,7 @@ impl InvocationGuard {
             return Err(GuardRefusal::GrantChanged);
         }
         self.check_mail_locked(&state)?;
-        Ok(issue(&self.pair.agent_id))
+        Ok(issue(&state))
     }
 
     pub(crate) fn check_origin(&self, origin: Option<&str>) -> Result<(), CommitRefused> {
@@ -436,6 +576,43 @@ impl InvocationGuard {
             .filter(|(sites, origin)| sites.iter().any(|site| site == origin))
             .map(|_| ())
             .ok_or(CommitRefused::OutOfReach)
+    }
+}
+
+#[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+pub(crate) struct GrantIssue<'a> {
+    mail: Option<Arc<AdmittedCall>>,
+    state: &'a ProcessState,
+}
+
+/// Held by the handler until a command context takes it over. The context
+/// lives with its last native worker, even if the caller got an early reply.
+pub(crate) struct CommandMailLifetime {
+    mail: mail_limit::RecordedMail,
+    guard: std::sync::Weak<InvocationGuard>,
+    keyed: bool,
+}
+
+impl Drop for CommandMailLifetime {
+    fn drop(&mut self) {
+        let guard = self.guard.clone();
+        self.mail.command_worker_returned(
+            self.keyed,
+            Box::new(move || {
+                if let Some(guard) = guard.upgrade() {
+                    guard.release_admission();
+                }
+            }),
+        );
+    }
+}
+
+#[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+impl GrantIssue<'_> {
+    pub(crate) fn reserve(self) -> Result<Option<mail_limit::CommandReservation>, GuardRefusal> {
+        self.mail
+            .map(|mail| mail.reserve_command(&self.state.mail))
+            .transpose()
     }
 }
 
