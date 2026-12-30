@@ -51,7 +51,6 @@ fn live_accessibility_tree_probe_runs_or_names_why_it_skipped() {
     use cerebellum_computer::platform::{
         native, AccessibilityTreeRequest, MacOs26PlatformDriver, PlatformDriver,
     };
-    use std::time::Duration;
 
     if let Some(reason) = cerebellum_macos::test_support::accessibility_skip_reason(
         cerebellum_macos::accessibility_is_permitted,
