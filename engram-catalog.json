@@ -12,9 +12,16 @@
     {
       "entry_id": "cerebellum/audit-journal",
       "class": "portable",
-      "reason": "This folder keeps call records, permissions and recent revocations, browser start records and unanswered approval cards. CortexKit can restore these records on the same computer. They do not give a new computer access to apps or sites.",
+      "reason": "This folder keeps permissions and recent revocations, browser start records and unanswered approval cards. CortexKit can restore these records on the same computer. They do not give a new computer access to apps or sites.",
       "mechanism": "filetree",
       "path": "journal"
+    },
+    {
+      "entry_id": "cerebellum/recent-calls",
+      "class": "device-local",
+      "reason": "The record of recent actions stays on this computer and isn't part of CortexKit backups, so bringing back a backup can't make an action run twice.",
+      "mechanism": "filetree",
+      "path": "calls"
     },
     {
       "entry_id": "cerebellum/fleet-guard-mark",

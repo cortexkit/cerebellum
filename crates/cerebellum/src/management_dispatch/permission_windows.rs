@@ -3,13 +3,17 @@
 
 use serde::Deserialize;
 use serde_json::json;
-use subc_protocol::{Frame, FrameType, Principal};
+#[cfg(test)]
+use subc_protocol::Principal;
+use subc_protocol::{Frame, FrameType};
 use tokio::sync::mpsc;
 
 use super::ability_access;
 use super::permission_status::Object;
 use crate::permission_notice::OpenQuestion;
-use crate::{AcceptedBindFacts, ModuleError, RouteSurface, TerminalArbiter};
+#[cfg(test)]
+use crate::RouteSurface;
+use crate::{AcceptedBindFacts, ModuleError, TerminalArbiter};
 
 pub(super) const METHOD: &str = "macos.permission_windows";
 
@@ -34,13 +38,7 @@ struct Params {}
 /// which the daemon names no app. The answer holds no more than the same person sees
 /// on the screen: macOS's sentence, the program's cleaned name and a time.
 fn admitted(facts: &AcceptedBindFacts) -> bool {
-    facts.surface == RouteSurface::Management
-        && facts.scope.is_none()
-        && facts.paired_device.is_none()
-        && (ability_access::desktop_operator(facts)
-            || (ability_access::outside_agent_run(facts)
-                && facts.principal == Some(Principal::Direct)
-                && facts.operator_app.is_none()))
+    ability_access::local_operator(facts)
 }
 
 fn well_formed(body: &[u8]) -> bool {

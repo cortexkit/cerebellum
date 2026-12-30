@@ -44,12 +44,13 @@ pub const FORMAT_FLOOR_FILE: &str = "format-floor.json";
 
 /// The data trees under the module's directory that each keep a floor: every
 /// durable store this module writes to the operator's disk lives in one.
-pub const FLOOR_TREES: [&str; 5] = [
+pub const FLOOR_TREES: &[&str] = &[
     "journal",
     "browser",
     "private-content",
     "agent-data",
     "restore-latency",
+    "calls",
 ];
 
 /// The floor file's own format. It is read by staging as well as by the

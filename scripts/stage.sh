@@ -146,8 +146,8 @@ if [ -n "$worktree_status" ]; then
 fi
 
 # THE FORMAT FLOOR GATE, before anything is built for release. Every writer
-# raises a floor in the data tree it writes into (the journal tree and the
-# browser tree each keep one) before it first writes a format, so the floors
+# raises a floor in the data tree it writes into (including the local calls
+# tree that restore never exchanges) before it first writes a format, so the floors
 # name at least every record version on this disk. A build that reads less
 # would refuse those records once placed -- placing a build from before the
 # custody lock's v2 while a browser holds a profile leaves that profile locked

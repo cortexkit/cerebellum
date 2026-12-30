@@ -113,7 +113,7 @@ async fn wait_for_snapshot<T, F: Future<Output = Option<T>>>(
 }
 
 fn record_workers(module: &Path) -> Option<(Option<u64>, Option<u64>)> {
-    let rows = fs::read_to_string(module.join("journal").join(CALL_RECORD_FILE)).ok()?;
+    let rows = fs::read_to_string(module.join("calls").join(CALL_RECORD_FILE)).ok()?;
     let (complete, _) = rows.rsplit_once('\n')?;
     let mut begin = None;
     let mut settle = None;

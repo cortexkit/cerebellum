@@ -16,15 +16,15 @@
 //!
 //! # What is durable and what is not
 //!
-//! The durable file (`call_records.jsonl` beside the audit journal) holds only
+//! The durable file (`calls/call_records.jsonl`, outside the backup) holds only
 //! closed, text-free facts: principal, call_key, the scope identity (from the
 //! daemon's stamp on the call's route, see [`ScopeIdentity`]), the state, the outcome code, a
 //! refusal reason code, `effect_status`, `posts_returned` and timestamps. Login
 //! handoffs also keep a canonical origin, scope and closed settlement codes,
 //! never the observations used to recognize login. It
 //! never holds arguments, element ids, labels, typed text or reply bodies: a
-//! reply to a read or a typing call can carry screen text, and this directory is
-//! backed up. The full reply is held only in a bounded in-memory cache
+//! reply to a read or a typing call can carry screen text. The full reply is
+//! held only in a bounded in-memory cache
 //! ([`CACHE_MAX_REPLIES`], [`CACHE_MAX_BYTES`], [`CACHE_MAX_AGE`]), dropped when
 //! the conversation ends. Once it is gone, or after a restart, a resend or
 //! withdraw is answered from the durable facts, saying the body is no longer
@@ -55,10 +55,9 @@
 //! would need a new vocabulary version.
 
 use std::collections::{HashMap, VecDeque};
-use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -72,31 +71,16 @@ use crate::ability_use::KeptGrant;
 mod browser_resume;
 mod late;
 mod recovery;
+pub(crate) mod startup;
 pub(crate) use browser_resume::{BrowserHold, BrowserResume};
 pub use late::{ConsentEnding, HandoffEnding, HeldHandoff};
 
-/// The file name under the journal data home.
+/// The file name in the local call records directory.
 pub const CALL_RECORD_FILE: &str = "call_records.jsonl";
 
-/// The highest file version this build writes, and the newest it reads.
-///
-/// Version 3 adds text-free login handoff state and acknowledgements. Older
-/// files advance to version 3 only when a handoff is recorded; ordinary calls
-/// still use the version 2 format so placing a build does not close rollback.
-/// Version 4 adds capture handoffs and their closed settlement vocabulary.
-/// Only the first capture handoff requires reader 4; `browser.present` handoffs
-/// remain readable by reader 3.
-/// Version 5 adds consent custody. Only a held consent reply requires reader 5.
-/// Version 6 adds scope-ended and unobserved-deposit settlements. Only the first
-/// entry of either kind requires reader 6; startup and ordinary late-result pulls
-/// do not raise the file's minimum reader version.
-pub const CALL_RECORD_VERSION: u64 = 6;
-
-const ORDINARY_CALL_RECORD_VERSION: u64 = 2;
-const HANDOFF_CALL_RECORD_VERSION: u64 = 3;
-
-/// The oldest file version this build reads.
-const OLDEST_READ_CALL_RECORD_VERSION: u64 = 1;
+/// Version 7 keeps the records outside the audit journal. A header at the
+/// former location makes a journal-only reader refuse keyed calls.
+pub const CALL_RECORD_VERSION: u64 = 7;
 
 /// The file's format, as the format floor and staging name it.
 pub const CALL_RECORD_FORMAT: cerebellum_core::format_floor::DurableFormat =
@@ -319,16 +303,6 @@ impl CallRecord {
         self.handoff = Some(held);
     }
 
-    fn required_version(&self) -> u64 {
-        match &self.handoff {
-            Some(handoff) if handoff.requires_reader_6() => CALL_RECORD_VERSION,
-            Some(handoff) if handoff.is_consent() => 5,
-            Some(handoff) if handoff.is_capture() => 4,
-            Some(_) => HANDOFF_CALL_RECORD_VERSION,
-            None => ORDINARY_CALL_RECORD_VERSION,
-        }
-    }
-
     fn last_written_ms(&self) -> u64 {
         self.settled_at_ms.unwrap_or(self.started_at_ms)
     }
@@ -338,6 +312,7 @@ impl CallRecord {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CallRecordError {
     Unreadable(String),
+    MissingHistory,
     Corrupt(String),
     /// Written by a newer build: this one does not read it and must not
     /// overwrite it.
@@ -352,7 +327,7 @@ pub enum CallRecordError {
 impl CallRecordError {
     pub fn reason_code(&self) -> &'static str {
         match self {
-            Self::Unreadable(_) => "call_records_unreadable",
+            Self::Unreadable(_) | Self::MissingHistory => "call_records_unreadable",
             Self::Corrupt(_) => "call_records_corrupt",
             Self::UnknownVersion(_) => "call_records_version_unknown",
             Self::FormatFloorFailed(_) | Self::WriteFailed(_) | Self::AdmissionTimedOut(_) => {
@@ -366,6 +341,7 @@ impl std::fmt::Display for CallRecordError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Unreadable(detail) => write!(formatter, "call records unreadable: {detail}"),
+            Self::MissingHistory => write!(formatter, "the active call records are missing"),
             Self::Corrupt(detail) => write!(formatter, "call records corrupt: {detail}"),
             Self::UnknownVersion(found) => write!(
                 formatter,
@@ -388,14 +364,13 @@ impl std::fmt::Display for CallRecordError {
 pub trait CallRecordStorage: Send + Sync {
     /// The whole file, or `None` if it was never written.
     fn load(&self) -> Result<Option<Vec<u8>>, CallRecordError>;
-    /// Append and sync bytes after recording `version` as the minimum reader.
-    /// `version` is the log header's version, not this build's reader maximum.
-    fn append(&self, bytes: &[u8], version: u64) -> Result<(), CallRecordError>;
-    /// Replace the file atomically after recording its minimum reader `version`.
-    fn replace(&self, bytes: &[u8], version: u64) -> Result<(), CallRecordError>;
+    /// Append and sync bytes after recording the required reader version in the floor.
+    fn append(&self, bytes: &[u8]) -> Result<(), CallRecordError>;
+    /// Replace the file atomically after recording the required reader version in the floor.
+    fn replace(&self, bytes: &[u8]) -> Result<(), CallRecordError>;
     /// Durably discard an incomplete append, preserving the complete prefix.
-    fn truncate_tail(&self, complete: &[u8], version: u64) -> Result<(), CallRecordError> {
-        self.replace(complete, version)
+    fn truncate_tail(&self, complete: &[u8]) -> Result<(), CallRecordError> {
+        self.replace(complete)
     }
 }
 
@@ -425,7 +400,7 @@ impl CallRecordStorage for InMemoryCallRecordStorage {
         Ok(self.contents())
     }
 
-    fn append(&self, bytes: &[u8], _version: u64) -> Result<(), CallRecordError> {
+    fn append(&self, bytes: &[u8]) -> Result<(), CallRecordError> {
         self.bytes
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -434,7 +409,7 @@ impl CallRecordStorage for InMemoryCallRecordStorage {
         Ok(())
     }
 
-    fn replace(&self, bytes: &[u8], _version: u64) -> Result<(), CallRecordError> {
+    fn replace(&self, bytes: &[u8]) -> Result<(), CallRecordError> {
         *self.bytes.lock().unwrap_or_else(PoisonError::into_inner) = Some(bytes.to_vec());
         Ok(())
     }
@@ -446,8 +421,6 @@ pub struct FilesystemCallRecordStorage {
     path: PathBuf,
     floor: cerebellum_core::format_floor::FormatFloor,
 }
-
-static TEMPORARY_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 impl FilesystemCallRecordStorage {
     /// A file at `path`, raising the format floor that governs that location:
@@ -468,48 +441,29 @@ impl FilesystemCallRecordStorage {
         &self.path
     }
 
-    fn raise_floor(&self, version: u64) -> Result<(), CallRecordError> {
+    fn raise_floor(&self) -> Result<(), CallRecordError> {
         // Before anything is written: a file in this format with no floor
         // naming it would let staging pass a build that cannot read it.
         self.floor
-            .raise(cerebellum_core::format_floor::DurableFormat::new(
-                CALL_RECORD_FORMAT.name,
-                version,
-            ))
+            .raise(CALL_RECORD_FORMAT)
             .map_err(|error| CallRecordError::FormatFloorFailed(error.to_string()))
-    }
-
-    fn directory(&self) -> PathBuf {
-        self.path
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("."))
     }
 }
 
 impl CallRecordStorage for FilesystemCallRecordStorage {
     fn load(&self) -> Result<Option<Vec<u8>>, CallRecordError> {
-        match File::open(&self.path) {
-            Ok(mut file) => {
-                let mut bytes = Vec::new();
-                file.read_to_end(&mut bytes)
-                    .map_err(|error| CallRecordError::Unreadable(error.to_string()))?;
-                Ok(Some(bytes))
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(CallRecordError::Unreadable(error.to_string())),
-        }
+        startup::read_file(&self.path)
     }
 
-    fn append(&self, bytes: &[u8], version: u64) -> Result<(), CallRecordError> {
-        self.raise_floor(version)?;
+    fn append(&self, bytes: &[u8]) -> Result<(), CallRecordError> {
+        self.raise_floor()?;
         let failed = |error: std::io::Error| CallRecordError::WriteFailed(error.to_string());
         let mut file = cerebellum_core::private_fs::open_append(&self.path).map_err(failed)?;
         file.write_all(bytes).map_err(failed)?;
         file.sync_data().map_err(failed)
     }
 
-    fn truncate_tail(&self, complete: &[u8], _version: u64) -> Result<(), CallRecordError> {
+    fn truncate_tail(&self, complete: &[u8]) -> Result<(), CallRecordError> {
         let failed = |error: std::io::Error| CallRecordError::WriteFailed(error.to_string());
         let file = cerebellum_core::private_fs::open_lock(&self.path).map_err(failed)?;
         let len = complete.len() as u64;
@@ -522,33 +476,9 @@ impl CallRecordStorage for FilesystemCallRecordStorage {
         file.sync_all().map_err(failed)
     }
 
-    fn replace(&self, bytes: &[u8], version: u64) -> Result<(), CallRecordError> {
-        self.raise_floor(version)?;
-        let failed = |error: std::io::Error| CallRecordError::WriteFailed(error.to_string());
-        let directory = self.directory();
-        cerebellum_core::private_fs::create_dir_all(&directory).map_err(failed)?;
-        let temporary = directory.join(format!(
-            ".{CALL_RECORD_FILE}.{}.{}.tmp",
-            std::process::id(),
-            TEMPORARY_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-        ));
-        // Written beside the target and renamed over it, so a crash mid-write
-        // leaves the old file or the new one, never half of one.
-        let written = (|| {
-            let mut file = cerebellum_core::private_fs::create_new_file(&temporary)?;
-            file.write_all(bytes)?;
-            file.sync_all()?;
-            drop(file);
-            fs::rename(&temporary, &self.path)?;
-            if let Ok(directory) = File::open(&directory) {
-                let _ = directory.sync_all();
-            }
-            Ok(())
-        })();
-        if written.is_err() {
-            let _ = fs::remove_file(&temporary);
-        }
-        written.map_err(failed)
+    fn replace(&self, bytes: &[u8]) -> Result<(), CallRecordError> {
+        self.raise_floor()?;
+        startup::write_file(&self.path, bytes)
     }
 }
 
@@ -1097,9 +1027,6 @@ struct Inner {
     recovery: Option<recovery::Recovery>,
     retry_after: Option<Instant>,
     retention_start_ms: u64,
-    /// The header actually written, not the highest version this build reads.
-    /// It increases only when a record needs newer fields, and never decreases.
-    file_version: u64,
     appended_since_compaction: usize,
     entries: HashMap<Key, Entry>,
     cached: VecDeque<Key>,
@@ -1146,12 +1073,15 @@ fn line(record: &CallRecord) -> Result<Vec<u8>, CallRecordError> {
 }
 
 /// Decode the complete, newline-terminated prefix and read its header version.
-fn parse_versioned(bytes: &[u8]) -> Result<(u64, Vec<CallRecord>), CallRecordError> {
+fn parse_versioned(
+    bytes: &[u8],
+    versions: std::ops::RangeInclusive<u64>,
+) -> Result<(u64, Vec<CallRecord>), CallRecordError> {
     let text =
         std::str::from_utf8(bytes).map_err(|error| CallRecordError::Corrupt(error.to_string()))?;
     let mut lines = text.split_terminator('\n');
     let Some(first) = lines.next() else {
-        return Ok((ORDINARY_CALL_RECORD_VERSION, Vec::new()));
+        return Err(CallRecordError::Corrupt("the header is missing".into()));
     };
     let header: Value =
         serde_json::from_str(first).map_err(|error| CallRecordError::Corrupt(error.to_string()))?;
@@ -1163,7 +1093,7 @@ fn parse_versioned(bytes: &[u8]) -> Result<(u64, Vec<CallRecord>), CallRecordErr
             "the header names no version".to_string(),
         ));
     };
-    if !(OLDEST_READ_CALL_RECORD_VERSION..=CALL_RECORD_VERSION).contains(&version) {
+    if !versions.contains(&version) {
         return Err(CallRecordError::UnknownVersion(version));
     }
     if header.get("format").and_then(Value::as_str) != Some(CALL_RECORD_FORMAT.name) {
@@ -1180,15 +1110,21 @@ fn parse_versioned(bytes: &[u8]) -> Result<(u64, Vec<CallRecord>), CallRecordErr
         .map(|records| (version, records))
 }
 
-#[cfg(any(unix, all(windows, windows_agent_browser_reviewed)))]
-pub(crate) fn validate_call_record_snapshot(bytes: &[u8]) -> Result<(), CallRecordError> {
-    // Opening the live store tolerates a torn final row by leaving it untouched
-    // until a later write; validate the same complete prefix without truncating it.
+fn complete_prefix(bytes: &[u8]) -> &[u8] {
     let end = bytes
         .iter()
         .rposition(|&byte| byte == b'\n')
         .map_or(0, |index| index + 1);
-    parse_versioned(&bytes[..end]).map(drop)
+    &bytes[..end]
+}
+
+fn parse_active(bytes: &[u8]) -> Result<Vec<CallRecord>, CallRecordError> {
+    parse_versioned(bytes, CALL_RECORD_VERSION..=CALL_RECORD_VERSION).map(|(_, rows)| rows)
+}
+
+#[cfg(any(unix, all(windows, windows_agent_browser_reviewed)))]
+pub(crate) fn validate_call_record_snapshot(bytes: &[u8]) -> Result<(), CallRecordError> {
+    parse_active(complete_prefix(bytes)).map(drop)
 }
 
 impl CallRecords {
@@ -1232,18 +1168,39 @@ impl CallRecords {
         }
     }
 
-    /// The operator's records under the cerebellum data home, beside the audit
-    /// journal so they share its backup enrolment.
-    pub fn open_durable(now_ms: u64) -> Self {
-        let events = Arc::new(crate::event_publish::Publisher::production());
-        match cerebellum_core::journal::journal_data_path(CALL_RECORD_FILE) {
-            Ok(path) => Self::open_with_events(
-                Box::new(FilesystemCallRecordStorage::new(path)),
-                now_ms,
-                events,
-            ),
-            Err(error) => Self::broken(CallRecordError::Unreadable(format!("{error:?}")), events),
+    /// Open the active file selected before the module serves calls. A failed move
+    /// stays unavailable for this process; there is no fallback to the journal.
+    pub(crate) fn open_durable(location: startup::Location, now_ms: u64) -> Self {
+        Self::open_prepared(
+            location,
+            now_ms,
+            Arc::new(crate::event_publish::Publisher::production()),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_prepared_in_test(location: startup::Location, now_ms: u64) -> Self {
+        Self::open_prepared(location, now_ms, Arc::default())
+    }
+
+    fn open_prepared(
+        location: startup::Location,
+        now_ms: u64,
+        events: Arc<crate::event_publish::Publisher>,
+    ) -> Self {
+        match location {
+            Ok(storage) => Self::open_with_events(Box::new(storage), now_ms, events, true),
+            Err(error) => Self::broken(error, events),
         }
+    }
+
+    pub(crate) fn without_startup_location() -> Self {
+        Self::broken(
+            CallRecordError::Unreadable(
+                "the durable call record was not prepared at startup".into(),
+            ),
+            Arc::default(),
+        )
     }
 
     /// Records that start empty and are discarded with the process.
@@ -1261,7 +1218,6 @@ impl CallRecords {
                 recovery: None,
                 retry_after: None,
                 retention_start_ms: 0,
-                file_version: ORDINARY_CALL_RECORD_VERSION,
                 appended_since_compaction: 0,
                 entries: HashMap::new(),
                 cached: VecDeque::new(),
@@ -1284,37 +1240,27 @@ impl CallRecords {
     /// If anything changed the file is rewritten at once, so the reconciled
     /// state is what the next start reads too.
     ///
-    /// Apart from truncating a torn tail, files with headers 1 or 2 stay
-    /// unchanged until a record is written.
-    /// If there is no header, write an ordinary version 2 header now so the
-    /// first keyed call appends rather than creating the journal.
-    /// Ordinary writes keep version 2 (migrating v1 as before), which builds
-    /// with version 2 readers can still read. Present requires reader 3 and
-    /// capture requires reader 4. Saving that minimum reader in the format
-    /// floor makes staging reject an incompatible rollback build, and the file
-    /// header lets an older reader refuse before decoding unfamiliar state.
-    /// Starting or polling must not prevent returning to a compatible build.
-    /// A crashed record can be reconciled in memory again on the next start
-    /// without rewriting the file.
+    /// A new store gets a header before the first keyed call can append.
     pub fn open(storage: Box<dyn CallRecordStorage>, now_ms: u64) -> Self {
-        Self::open_with_events(storage, now_ms, Arc::default())
+        Self::open_with_events(storage, now_ms, Arc::default(), false)
     }
 
     fn open_with_events(
         storage: Box<dyn CallRecordStorage>,
         now_ms: u64,
         events: Arc<crate::event_publish::Publisher>,
+        must_exist: bool,
     ) -> Self {
         let loaded = recovery::read_complete(storage.as_ref());
         let opened = loaded.and_then(|loaded| match loaded {
-            Some((version, records)) => Ok((records, true, version)),
+            Some(records) => Ok(records),
+            None if must_exist => Err(CallRecordError::MissingHistory),
             None => {
-                let version = ORDINARY_CALL_RECORD_VERSION;
-                storage.replace(&header(version), version)?;
-                Ok((Vec::new(), false, version))
+                storage.replace(&header(CALL_RECORD_VERSION))?;
+                Ok(Vec::new())
             }
         });
-        let (records, existed, file_version) = match opened {
+        let records = match opened {
             Ok(opened) => opened,
             Err(error) => {
                 let mut broken = Self::broken(error, events);
@@ -1327,7 +1273,6 @@ impl CallRecords {
             recovery: None,
             retry_after: None,
             retention_start_ms: now_ms,
-            file_version,
             appended_since_compaction: 0,
             entries: HashMap::new(),
             cached: VecDeque::new(),
@@ -1366,11 +1311,8 @@ impl CallRecords {
                 inner.broken = Some(error);
             }
             let dropped = Self::apply_retention(&mut inner, now_ms, None);
-            if existed
-                && file_version >= HANDOFF_CALL_RECORD_VERSION
-                && (reconciled || dropped || line_count != inner.entries.len())
-            {
-                if let Err(error) = records.compact(&mut inner, file_version) {
+            if reconciled || dropped || line_count != inner.entries.len() {
+                if let Err(error) = records.compact_with(&mut inner, None) {
                     inner.broken = Some(error);
                 }
                 if inner.broken.is_none() {
@@ -1458,10 +1400,6 @@ impl CallRecords {
     }
 
     /// Rewrite the file as one line per kept record.
-    fn compact(&self, inner: &mut Inner, version: u64) -> Result<(), CallRecordError> {
-        self.compact_with(inner, version, None)
-    }
-
     /// [`Self::compact`] with `incoming` standing in for its key's entry.
     ///
     /// Writers append a record before installing it in `inner.entries`, so a
@@ -1472,10 +1410,9 @@ impl CallRecords {
     fn compact_with(
         &self,
         inner: &mut Inner,
-        version: u64,
         incoming: Option<&CallRecord>,
     ) -> Result<(), CallRecordError> {
-        let mut bytes = header(version);
+        let mut bytes = header(CALL_RECORD_VERSION);
         let replaced =
             |key: &Key| incoming.is_some_and(|r| r.principal == key.0 && r.call_key == key.1);
         let mut records: Vec<&CallRecord> = inner
@@ -1495,8 +1432,7 @@ impl CallRecords {
         for record in records {
             bytes.extend(line(record)?);
         }
-        self.check_journal_write(inner, self.storage.replace(&bytes, version), incoming)?;
-        inner.file_version = version;
+        self.check_journal_write(inner, self.storage.replace(&bytes), incoming)?;
         inner.appended_since_compaction = 0;
         Ok(())
     }
@@ -1510,21 +1446,13 @@ impl CallRecords {
         if let Some(error) = &inner.broken {
             return Err(error.clone());
         }
-        let version = inner.file_version.max(record.required_version());
-        // Upgrade only for fields the incoming record needs. An unnecessary
-        // version 3 header would record minimum reader 3 in the format floor,
-        // making staging reject an otherwise compatible version 2 build just
-        // because the relay puts a call key on every tool request.
-        if inner.file_version < version {
-            self.compact(inner, version)?;
-        }
         let bytes = line(record)?;
-        self.check_journal_write(inner, self.storage.append(&bytes, version), Some(record))?;
+        self.check_journal_write(inner, self.storage.append(&bytes), Some(record))?;
         inner.appended_since_compaction += 1;
         if inner.appended_since_compaction >= MAX_RECORDS {
             let key: Key = (record.principal.clone(), record.call_key.clone());
             Self::apply_retention(inner, now_ms, Some(&key));
-            self.compact_with(inner, version, Some(record))?;
+            self.compact_with(inner, Some(record))?;
         }
         Ok(())
     }
@@ -1954,6 +1882,10 @@ impl CallRecords {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::sync::atomic::AtomicU64;
+
+    static TEMPORARY_SEQUENCE: AtomicU64 = AtomicU64::new(1);
     use super::*;
     use subc_protocol::{Flags, Priority, PROTOCOL_VERSION};
 
@@ -2032,22 +1964,22 @@ mod tests {
             self.storage.load()
         }
 
-        fn append(&self, bytes: &[u8], version: u64) -> Result<(), CallRecordError> {
+        fn append(&self, bytes: &[u8]) -> Result<(), CallRecordError> {
             if self.fail_next.swap(false, Ordering::SeqCst) {
                 let len = if self.write_full_row.load(Ordering::SeqCst) {
                     bytes.len()
                 } else {
                     bytes.len() / 2
                 };
-                self.storage.append(&bytes[..len], version)?;
+                self.storage.append(&bytes[..len])?;
                 Err(CallRecordError::WriteFailed("partial append".into()))
             } else {
-                self.storage.append(bytes, version)
+                self.storage.append(bytes)
             }
         }
 
-        fn replace(&self, bytes: &[u8], version: u64) -> Result<(), CallRecordError> {
-            self.storage.replace(bytes, version)
+        fn replace(&self, bytes: &[u8]) -> Result<(), CallRecordError> {
+            self.storage.replace(bytes)
         }
     }
 
@@ -2196,7 +2128,7 @@ mod tests {
         assert!(
             matches!(live.begin("direct", "uncertain", "second", 1_007), Begin::NotRetained { outcome: Some(outcome) } if outcome == "handoff_interrupted")
         );
-        let (_, rows) = parse_versioned(&storage.storage.contents().unwrap()).unwrap();
+        let rows = parse_active(&storage.storage.contents().unwrap()).unwrap();
         let saved = rows
             .iter()
             .rev()
@@ -2376,10 +2308,10 @@ mod tests {
         drop(first);
 
         let complete = storage.contents().unwrap();
-        assert!(complete.starts_with(&header(2)));
+        assert!(complete.starts_with(&header(CALL_RECORD_VERSION)));
         let mut torn = complete.clone();
         torn.extend_from_slice(b"{\"principal\":\"dir\xff");
-        storage.replace(&torn, 2).unwrap();
+        storage.replace(&torn).unwrap();
 
         let reopened = CallRecords::open(Box::new(storage.clone()), 2_000);
         let _unfinished = executed(reopened.begin("direct", "new", "c", 2_000));
@@ -2391,7 +2323,10 @@ mod tests {
             Lookup::Own(_)
         ));
         assert!(matches!(final_open.lookup("direct", "new"), Lookup::Own(_)));
-        assert!(storage.contents().unwrap().starts_with(&header(2)));
+        assert!(storage
+            .contents()
+            .unwrap()
+            .starts_with(&header(CALL_RECORD_VERSION)));
     }
 
     #[test]
@@ -2399,7 +2334,7 @@ mod tests {
         let newer = InMemoryCallRecordStorage::new();
         let future_version = CALL_RECORD_VERSION + 1;
         let future_bytes = header(future_version);
-        newer.replace(&future_bytes, future_version).unwrap();
+        newer.replace(&future_bytes).unwrap();
         let records = CallRecords::open(Box::new(newer.clone()), 0);
         assert!(matches!(
             records.begin("direct", "k", "c", 0),
@@ -2411,20 +2346,6 @@ mod tests {
             "a newer build's file was overwritten"
         );
     }
-
-    /// A version 1 file as the previous build wrote it: one settled call and
-    /// one a crash left `started`, which opening reconciles.
-    const V1_FILE: &str = concat!(
-        "{\"format\":\"call-records\",\"version\":1}\n",
-        "{\"principal\":\"reserved:prefrontal-core\",\"call_key\":\"pf:v1\",",
-        "\"scope\":null,\"state\":\"replied\",\"outcome\":\"ok\",",
-        "\"refusal_reason\":null,\"effect_status\":null,\"posts_returned\":null,",
-        "\"started_at_ms\":10,\"settled_at_ms\":20}\n",
-        "{\"principal\":\"reserved:prefrontal-core\",\"call_key\":\"pf:v1-started\",",
-        "\"scope\":null,\"state\":\"started\",\"outcome\":null,",
-        "\"refusal_reason\":null,\"effect_status\":null,\"posts_returned\":null,",
-        "\"started_at_ms\":15,\"settled_at_ms\":null}\n",
-    );
 
     /// A fresh directory for one test, removed when the guard drops, which
     /// includes a test that fails part way: a cleanup line at the end of the
@@ -2450,221 +2371,12 @@ mod tests {
         }
     }
 
-    /// A v1 file on disk with its own format floor, in a fresh directory.
-    fn v1_on_disk(name: &str) -> (ScratchDirectory, PathBuf, PathBuf) {
-        let scratch = ScratchDirectory::new(name);
-        let path = scratch.0.join(CALL_RECORD_FILE);
-        fs::write(&path, V1_FILE).unwrap();
-        let floor = scratch.0.join("floor.json");
-        (scratch, path, floor)
-    }
-
-    fn open_on_disk(path: &Path, floor: &Path, now_ms: u64) -> CallRecords {
-        CallRecords::open(
-            Box::new(
-                FilesystemCallRecordStorage::new(path)
-                    .with_format_floor(cerebellum_core::format_floor::FormatFloor::at(floor)),
-            ),
-            now_ms,
-        )
-    }
-
-    /// Starting this build over a version 1 file, and answering from it,
-    /// writes nothing: the file keeps its bytes and the call-records floor is
-    /// not raised, so the previous build can still be placed again.
-    #[test]
-    fn a_version_1_file_is_read_as_it_stands_while_no_call_is_recorded() {
-        let (_scratch, path, floor) = v1_on_disk("v1-no-call");
-        let records = open_on_disk(&path, &floor, 30);
-
-        // Both records are read, the started one reconciled in memory.
-        assert!(matches!(
-            records.begin("reserved:prefrontal-core", "pf:v1", "c", 40),
-            Begin::NotRetained { outcome } if outcome.as_deref() == Some("ok")
-        ));
-        assert!(matches!(
-            records.begin("reserved:prefrontal-core", "pf:v1-started", "c", 40),
-            Begin::OutcomeUnknown
-        ));
-        drop(records);
-
-        assert_eq!(fs::read_to_string(&path).unwrap(), V1_FILE);
-        assert!(
-            !floor.exists(),
-            "opening raised the floor: {}",
-            fs::read_to_string(&floor).unwrap_or_default()
-        );
-    }
-
-    #[test]
-    fn a_version_2_file_is_not_upgraded_by_startup_or_a_late_pull() {
-        let (_scratch, path, floor) = v1_on_disk("v2-no-call");
-        let v2 = V1_FILE.replacen("\"version\":1", "\"version\":2", 1);
-        fs::write(&path, &v2).unwrap();
-        let records = open_on_disk(&path, &floor, 30);
-        let reply = records
-            .late_results(
-                "reserved:prefrontal-core",
-                &cortexkit_role_tool_provider::late_results::LateResultsRequest::new(),
-                40,
-            )
-            .unwrap();
-        assert!(reply.entries.is_empty());
-        assert_eq!(fs::read_to_string(&path).unwrap(), v2);
-        assert!(
-            !floor.exists(),
-            "a read-only start prevented rollback to version 2"
-        );
-    }
-
-    /// Ordinary calls write no handoff fields, preserving the version 2
-    /// encoding that builds with version 2 readers already understand.
-    #[test]
-    fn an_ordinary_call_moves_a_version_1_file_to_version_2() {
-        let (_scratch, path, floor) = v1_on_disk("v1-one-call");
-        let records = open_on_disk(&path, &floor, 30);
-        let _ticket = executed(records.begin_attributed(
-            "reserved:prefrontal",
-            "pf:v2",
-            "c",
-            None,
-            CallOriginRecord::OriginInvalid,
-            40,
-        ));
-        drop(records);
-
-        let written = fs::read_to_string(&path).unwrap();
-        let mut lines = written.lines();
-        assert_eq!(
-            lines.next(),
-            Some("{\"format\":\"call-records\",\"version\":2}"),
-            "{written}"
-        );
-        let records: Vec<CallRecord> = lines
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        let state_of = |key: &str| {
-            records
-                .iter()
-                .rev()
-                .find(|record| record.call_key == key)
-                .map(|record| (record.state, record.origin.clone()))
-        };
-        assert_eq!(
-            state_of("pf:v1"),
-            Some((CallState::Replied, CallOriginRecord::Absent))
-        );
-        assert_eq!(
-            state_of("pf:v1-started"),
-            Some((CallState::Unknown, CallOriginRecord::Absent))
-        );
-        assert_eq!(
-            state_of("pf:v2"),
-            Some((CallState::Started, CallOriginRecord::OriginInvalid))
-        );
-        let floors = cerebellum_core::format_floor::read_floors(&floor).unwrap();
-        assert_eq!(floors.get("call-records"), Some(&2));
-    }
-
-    #[test]
-    fn a_keyed_non_handoff_call_keeps_a_version_2_file_and_floor() {
-        let (_scratch, path, floor) = v1_on_disk("v2-ordinary-call");
-        let v2 = V1_FILE.replacen("\"version\":1", "\"version\":2", 1);
-        fs::write(&path, &v2).unwrap();
-        let records = open_on_disk(&path, &floor, 30);
-        let ticket = executed(records.begin_attributed(
-            "reserved:prefrontal",
-            "pf:ordinary",
-            "c",
-            None,
-            CallOriginRecord::OriginInvalid,
-            40,
-        ));
-        records.settle(
-            ticket,
-            Settlement::from_reply(&reply(json!({"outcome":"ok"})), ran()),
-            50,
-        );
-        let written = fs::read_to_string(&path).unwrap();
-        assert_eq!(
-            written.lines().next(),
-            Some("{\"format\":\"call-records\",\"version\":2}")
-        );
-        assert!(
-            !written.contains("\"handoff\""),
-            "an ordinary call acquired handoff fields"
-        );
-        assert_eq!(
-            cerebellum_core::format_floor::read_floors(&floor)
-                .unwrap()
-                .get("call-records"),
-            Some(&2)
-        );
-    }
-
-    #[test]
-    fn first_consent_hold_upgrades_the_file_and_floor_without_losing_old_calls() {
-        let (_scratch, path, floor) = v1_on_disk("consent-reader");
-        let records = open_on_disk(&path, &floor, 30);
-        let scope = ScopeIdentity {
-            owner: "reserved:prefrontal".into(),
-            reference: "run".into(),
-            scope_epoch: 1,
-        };
-        let _ticket =
-            executed(records.begin_scoped("reserved:basal", "consent-key", "c", Some(scope), 40));
-        assert_eq!(
-            cerebellum_core::format_floor::read_floors(&floor)
-                .unwrap()
-                .get("call-records"),
-            Some(&2)
-        );
-        records
-            .hold_consent("reserved:basal", "consent-key", "ask", 50)
-            .unwrap();
-        assert_eq!(
-            cerebellum_core::format_floor::read_floors(&floor)
-                .unwrap()
-                .get("call-records"),
-            Some(&5)
-        );
-        assert_eq!(
-            fs::read_to_string(&path).unwrap().lines().next(),
-            Some("{\"format\":\"call-records\",\"version\":5}")
-        );
-        drop(records);
-        let reopened = open_on_disk(&path, &floor, 60);
-        assert!(
-            matches!(reopened.begin("reserved:prefrontal-core", "pf:v1", "c", 70), Begin::NotRetained { outcome } if outcome.as_deref() == Some("ok"))
-        );
-        let late = reopened
-            .late_results(
-                "reserved:basal",
-                &cortexkit_role_tool_provider::late_results::LateResultsRequest::new(),
-                70,
-            )
-            .unwrap();
-        assert_eq!(late.entries[0].extra["detail"]["consent"], "withdrawn");
-    }
-
-    #[test]
-    fn a_fresh_ordinary_call_starts_in_version_2() {
-        let storage = InMemoryCallRecordStorage::new();
-        let records = CallRecords::open(Box::new(storage.clone()), 0);
-        let _ticket = executed(records.begin("reserved:prefrontal", "pf:ordinary", "c", 10));
-        let written = String::from_utf8(storage.contents().unwrap()).unwrap();
-        assert_eq!(
-            written.lines().next(),
-            Some("{\"format\":\"call-records\",\"version\":2}")
-        );
-    }
-
     #[test]
     fn a_fresh_store_writes_its_header_on_open_and_appends_the_first_call() {
         #[derive(Clone, Default)]
         struct RecordingStorage {
             file: InMemoryCallRecordStorage,
-            writes: Arc<Mutex<Vec<(&'static str, u64)>>>,
+            writes: Arc<Mutex<Vec<&'static str>>>,
         }
 
         impl CallRecordStorage for RecordingStorage {
@@ -2672,46 +2384,26 @@ mod tests {
                 self.file.load()
             }
 
-            fn append(&self, bytes: &[u8], version: u64) -> Result<(), CallRecordError> {
-                self.writes.lock().unwrap().push(("append", version));
-                self.file.append(bytes, version)
+            fn append(&self, bytes: &[u8]) -> Result<(), CallRecordError> {
+                self.writes.lock().unwrap().push("append");
+                self.file.append(bytes)
             }
 
-            fn replace(&self, bytes: &[u8], version: u64) -> Result<(), CallRecordError> {
-                self.writes.lock().unwrap().push(("replace", version));
-                self.file.replace(bytes, version)
+            fn replace(&self, bytes: &[u8]) -> Result<(), CallRecordError> {
+                self.writes.lock().unwrap().push("replace");
+                self.file.replace(bytes)
             }
         }
 
         let storage = RecordingStorage::default();
         let records = CallRecords::open(Box::new(storage.clone()), 0);
-        assert_eq!(*storage.writes.lock().unwrap(), [("replace", 2)]);
+        assert_eq!(*storage.writes.lock().unwrap(), ["replace"]);
         assert_eq!(
             storage.file.contents().as_deref(),
-            Some(b"{\"format\":\"call-records\",\"version\":2}\n".as_slice())
+            Some(b"{\"format\":\"call-records\",\"version\":7}\n".as_slice())
         );
         let _ticket = executed(records.begin("reserved:prefrontal", "a", "c", 10));
-        assert_eq!(
-            *storage.writes.lock().unwrap(),
-            [("replace", 2), ("append", 2)]
-        );
-    }
-
-    #[test]
-    fn an_empty_journal_does_not_activate_the_capture_format() {
-        let storage = InMemoryCallRecordStorage::new();
-        storage.replace(b"", 2).unwrap();
-        let records = CallRecords::open(Box::new(storage.clone()), 0);
-        assert_eq!(
-            storage.contents().unwrap(),
-            b"{\"format\":\"call-records\",\"version\":2}\n"
-        );
-        let _ticket = executed(records.begin("reserved:prefrontal", "pf:ordinary", "c", 10));
-        let written = String::from_utf8(storage.contents().unwrap()).unwrap();
-        assert_eq!(
-            written.lines().next(),
-            Some("{\"format\":\"call-records\",\"version\":2}")
-        );
+        assert_eq!(*storage.writes.lock().unwrap(), ["replace", "append"]);
     }
 
     #[test]
@@ -2814,9 +2506,8 @@ mod tests {
     }
 
     fn last_written_call(storage: &InMemoryCallRecordStorage) -> CallRecord {
-        parse_versioned(&storage.contents().unwrap())
+        parse_active(&storage.contents().unwrap())
             .unwrap()
-            .1
             .pop()
             .unwrap()
     }

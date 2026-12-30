@@ -93,9 +93,10 @@ impl ConnectionControl<'_> {
 pub(super) async fn run(
     config: ModuleConfig,
     prepare: impl FnOnce(&mut Planes) + Send + 'static,
-    real_module: bool,
+    calls: Option<journal::call_records::CallRecords>,
     handoff: Option<registration::Handoff>,
 ) -> ModuleEnding {
+    let real_module = calls.is_some();
     // A SIGTERM arriving during connection or startup is held until the
     // module can act on it and join any recovery work it already started.
     #[cfg(unix)]
@@ -154,7 +155,7 @@ pub(super) async fn run(
             config,
             preparing_slot,
             move |config, live| {
-                let mut prepared = prepare_module(config, prepare, real_module);
+                let mut prepared = prepare_module(config, prepare, calls);
                 #[cfg(windows)]
                 if let Ok(plane) = &prepared.planes.computer {
                     plane.install_launch_route(launch_route);

@@ -78,6 +78,7 @@ pub(crate) fn dispatch_before_session(frame: &Frame, facts: &AcceptedBindFacts) 
                     body["method"].as_str().is_some_and(|method| {
                         is_operation(method)
                             || method == crate::management::DETECT_BROWSER
+                            || method == crate::management::RESTORE_HERE
                             || super::is_permission_checklist_operation(method)
                             || super::is_permission_windows(method)
                     })
@@ -113,6 +114,18 @@ pub(super) fn desktop_operator(facts: &AcceptedBindFacts) -> bool {
             .operator_app
             .as_ref()
             .is_some_and(|app| app.app == "alfonso-desktop")
+}
+
+/// Local management queries also accept scripts that the daemon names as
+/// direct callers without an operator app stamp.
+pub(crate) fn local_operator(facts: &AcceptedBindFacts) -> bool {
+    facts.surface == RouteSurface::Management
+        && facts.scope.is_none()
+        && facts.paired_device.is_none()
+        && (desktop_operator(facts)
+            || (outside_agent_run(facts)
+                && facts.principal == Some(Principal::Direct)
+                && facts.operator_app.is_none()))
 }
 
 fn admit(facts: &AcceptedBindFacts, method: &str) -> Option<Caller> {

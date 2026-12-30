@@ -608,13 +608,13 @@ impl Fixture {
 
     fn journal(&self) -> PathBuf {
         fenced_subc_env_dir(&self.directory, "XDG_DATA_HOME")
-            .join("cortexkit/cerebellum/journal/call_records.jsonl")
+            .join("cortexkit/cerebellum/calls/call_records.jsonl")
     }
 
     fn launch_journal(&self) -> Option<Vec<u8>> {
-        let path = self
-            .journal()
-            .with_file_name(cerebellum::browser_launch::LAUNCH_JOURNAL_FILE_NAME);
+        let path = fenced_subc_env_dir(&self.directory, "XDG_DATA_HOME")
+            .join("cortexkit/cerebellum/journal")
+            .join(cerebellum::browser_launch::LAUNCH_JOURNAL_FILE_NAME);
         match fs::read(&path) {
             Ok(bytes) => Some(bytes),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,

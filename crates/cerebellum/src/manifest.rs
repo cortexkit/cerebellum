@@ -211,6 +211,10 @@ fn management_surface() -> ProviderRole {
                  without launching it. Local Desktop operator only.",
             ),
             (
+                crate::management::RESTORE_HERE,
+                "Report whether this computer is ready to restore without losing call records.",
+            ),
+            (
                 crate::management::REVOKE_ACCESS,
                 "Remove the calling agent's own standing browser access: every standing grant, \
                  or the one for origin. Only narrows, so it asks nobody.",

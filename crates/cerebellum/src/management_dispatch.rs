@@ -11,6 +11,7 @@ mod permission_status;
     allow(dead_code, reason = "only the tests call it without the review key")
 )]
 mod permission_windows;
+mod restore_here;
 
 /// Whether the management dispatcher has an explicit arm for this operation.
 pub fn dispatchable_management_operation(name: &str) -> bool {
@@ -21,6 +22,7 @@ pub fn dispatchable_management_operation(name: &str) -> bool {
         || crate::fleet_permissions_route::is_operation(name)
         || ability_access::is_operation(name)
         || name == management::DETECT_BROWSER
+        || name == management::RESTORE_HERE
         || is_permission_checklist_operation(name)
         || is_permission_windows(name)
         || matches!(
@@ -272,6 +274,9 @@ pub(super) async fn handle_management_request_observed(
             .await;
     };
     let method = object.get("method").and_then(Value::as_str);
+    if method == Some(management::RESTORE_HERE) {
+        return Box::pin(restore_here::serve(&frame, writer, facts, &planes.calls)).await;
+    }
     if method == Some(image_handles::RESOLVE) && !private_content::is_broca(&facts.principal) {
         return deny_image_resolve(writer, (ver, channel, epoch, corr)).await;
     }

@@ -234,6 +234,8 @@ CortexKit backs up the record of browser starts, your approvals and which ones w
 
 CortexKit leaves out the entire Fonso browser folder, including the profile index and the list of sites your Fonsos have signed in to. It also leaves out the log of actions, installed abilities, the rows waiting to be shown and how long apps took to return to the front. On a Mac, the backup omits the record of which new permissions prompted Browser and Computer Use to request a restart.
 
+The record of recent actions stays on this computer and isn't part of CortexKit backups, so bringing back a backup can't make an action run twice.
+
 CortexKit also leaves out the `fleet-guard` folder. On macOS, Time Machine leaves it out too. After a restore, shared permissions pause and your Fonsos ask again until Connected Devices reports which permissions you revoked. Copying the data folder or moving to a new computer also pauses shared permissions.
 
 During the pause, your Fonsos ask before sending each email, even to addresses you always allow on this computer. When the check finishes, permissions that Connected Devices knows you revoked stay revoked. If only this computer knew about a revocation and the restore erased it, revoke the permission again.

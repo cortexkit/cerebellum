@@ -11,12 +11,25 @@ use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::journal::call_records::CallRecords;
 
 const NOTE: &str = "restored.json";
 /// Far more than the note of one module can hold.
 const MAX_NOTE_BYTES: u64 = 1024 * 1024;
 /// The backup's entry with everything that a person allowed or refused.
 const PERMISSIONS: &str = "cerebellum/audit-journal";
+
+/// A restore never exchanges the active calls directory. Refuse rather than
+/// letting a restore exchange the only copy when startup could not move it.
+pub(crate) fn here(calls: &CallRecords) -> Value {
+    if calls.file_unavailable() {
+        json!({"here_now": [], "refused": {"code": "records_not_moved"}})
+    } else {
+        json!({"here_now": []})
+    }
+}
 
 #[derive(Deserialize)]
 struct Note {

@@ -2027,11 +2027,13 @@ pub async fn run_entry() -> Result<(), ModuleError> {
     );
     record_engram_catalog_write();
     take_over_restored_data();
+    let records = journal::call_records::startup::prepare(&data_home);
+    let calls = journal::call_records::CallRecords::open_durable(records, wall_clock_ms());
     legacy_activity_files::retire(&data_home);
     cerebellum_computer::dispatch::load_needs_front_restore_predictor(
         cerebellum_core::platform_dirs::data_home().as_deref(),
     );
-    let ending = module_runtime::run(config, |_| {}, true, registration).await;
+    let ending = module_runtime::run(config, |_| {}, Some(calls), registration).await;
     let _ = tokio::task::spawn_blocking(open_app_history::drain_accepted_jobs).await;
     #[cfg(target_os = "macos")]
     drop(cursor_executable);
@@ -2062,7 +2064,7 @@ pub async fn run_entry_prepared_for_test(
             choice: browser_choice::BrowserChoice::Explicit(BrowserSurface::Available(browser)),
         },
     };
-    conclude(module_runtime::run(config, prepare, false, registration).await)
+    conclude(module_runtime::run(config, prepare, None, registration).await)
 }
 
 /// How a module run ended, which decides how the process exits.
@@ -2272,18 +2274,20 @@ impl ModuleConfig {
 fn prepare_module(
     config: &ModuleConfig,
     prepare: impl FnOnce(&mut Planes),
-    real_module: bool,
+    calls: Option<journal::call_records::CallRecords>,
 ) -> module_runtime::Prepared {
+    let real_module = calls.is_some();
     let mut health_config = config.health;
     health_config.in_flight_age_stale_ms = budgets::IN_FLIGHT_AGE_STALE_MS;
     let health_state = Arc::new(HealthState::with_config(health_config));
     let registry = consent_drain::production_registry(real_module);
-    let mut planes = Planes::with_browser_state_impl(
+    let mut planes = Planes::with_browser_state_and_calls(
         health_state,
         JournalPersistence::for_module(real_module),
         None,
         None,
         browser_choice::PlaneInputs::new(config.browser.clone(), real_module),
+        calls,
     )
     .with_cingulate(
         Arc::new(cingulate_daemon::DaemonCingulate::supervised(
