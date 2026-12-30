@@ -4243,6 +4243,7 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
         let mut removed = 0;
         let mut removed_tools = 0;
         let mut removed_detect = 0;
+        let mut removed_restore = 0;
         let mut removed_shared = 0;
         let mut restored_grant_operations = 0;
         for role in manifest["provides"].as_array_mut().unwrap() {
@@ -4258,6 +4259,10 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
                 let before = operations.len();
                 operations.retain(|op| op["name"] != "browser.detect");
                 removed_detect += before - operations.len();
+                // They also predate the question that a restore asks first.
+                let before = operations.len();
+                operations.retain(|op| op["name"] != crate::management::RESTORE_HERE);
+                removed_restore += before - operations.len();
                 let before = operations.len();
                 let shared = [
                     "permissions.record",
@@ -4322,6 +4327,7 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
         assert_eq!(removed, 7);
         assert_eq!(removed_tools, 1 + mail_tool);
         assert_eq!(removed_detect, 1);
+        assert_eq!(removed_restore, 1);
         assert_eq!(removed_shared, 5);
         assert_eq!(restored_grant_operations, 4);
         #[cfg(target_os = "linux")]
@@ -4433,8 +4439,8 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
     let prior_configured = without_press_key(configured.clone());
     #[cfg(target_os = "linux")]
     let configured_pins = [
-        "6cb9d3e2549b1c9ad4525a9f62b09ea26f60935f87b40e7827a1551fdc7b08cd",
-        "6e113fbe175ea3b5f9973c130433a11c54b9a7d475ebe241bc48c25a934577ea",
+        "63b9befa57320ce343e87e90a302181c8dc95fe73374877d14e93db2208d68ff",
+        "20d766513de57467a64377c89253525b142603bd15ca610a392f1518b77ac880",
     ];
     #[cfg(target_os = "macos")]
     let configured_pins = [
@@ -4516,8 +4522,8 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
     ));
     #[cfg(target_os = "linux")]
     let before_read_pins = [
-        "d7d0e2c03ef8ce1c384bf90b2b7eb63ffc7656ee7683619e28f563a3a0f1ac42",
-        "6ca4142bdd23f75e4a1e866eeb4f431ff1bd2a270d7bd6076261187f6b128b63",
+        "7e31cf93aff05066e6057747b36fb780f6972b37c6eea61c67f5acd17a64289e",
+        "5ccb6b3f6e8eb53cec1b5a5e6e572c43e376d0227b731c8271fb07ede73fa77a",
     ];
     #[cfg(target_os = "macos")]
     let before_read_pins = [
