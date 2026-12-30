@@ -1,11 +1,16 @@
 use super::*;
-use crate::agent_grants::{AgentGrant, AgentGrants, GrantDemand, GrantHolder, GrantSubject};
+use crate::agent_grants::{AgentGrants, GrantDemand, GrantUse, TestWebsiteClock};
 use crate::browser_standing_grants::ManualWallClock;
 use crate::computer_capability::app_launch::{
     tests::{open_app_terminal, reply},
     CreationCleanup,
 };
+use crate::computer_grants::{
+    tests::{cards::approve_settings_fixture_card, context, stamp, CardService, TestCarrier},
+    ComputerGrants, ConsentContext, GrantCaller, GrantNeed, SignedByFixtureTeam,
+};
 use crate::grant_enforcement;
+use crate::permission_scope::ScopeKey;
 use crate::terminal_arbiter::{desktop_launch::finalize_stop, TerminalArbiter};
 use std::sync::{atomic::AtomicUsize, mpsc};
 use tokio::sync::{mpsc as writer, oneshot};
@@ -35,9 +40,17 @@ fn capture(
 }
 
 async fn with_app_grant(cancel: CancelHandle, future: impl std::future::Future<Output = ()>) {
-    let (_, grant) = tracked_app_grant();
+    let (_, grant) = tracked_app_grant().await;
+    scope_app_grant(cancel, &grant, future).await;
+}
+
+async fn scope_app_grant(
+    cancel: CancelHandle,
+    grant: &GrantUse,
+    future: impl std::future::Future<Output = ()>,
+) {
     grant_enforcement::scope(cancel, async {
-        grant_enforcement::track(&grant);
+        grant_enforcement::track(grant);
         future.await;
     })
     .await;
@@ -320,50 +333,100 @@ async fn worker_from_finished_ability_block_cannot_touch_the_next_launch() {
     .await;
 }
 
-fn tracked_app_grant() -> (Arc<ManualWallClock>, crate::agent_grants::GrantUse) {
-    let clock = Arc::new(ManualWallClock::at(100));
-    let store = Arc::new(AgentGrants::in_memory(Some("machine".into())).with_clock(clock.clone()));
-    let holder = GrantHolder::Head {
-        agent_id: "head".into(),
-    };
-    let bundle = "com.example.Editor".to_owned();
-    store
-        .seed_grant(
-            AgentGrant {
-                id: String::new(),
-                holder: holder.clone(),
-                subject: GrantSubject::App(bundle.clone()),
-                browser_target: None,
-                machine_uuid: "machine".into(),
-                granted_at_ms: 100,
-                expires_at_ms: Some(200),
-                card_ref: Some("card".into()),
-                max_level: 3,
-                hazards: vec![],
-                team_id: Some("TESTTEAM".into()),
-                designated_requirement: Some(
-                    "certificate leaf[subject.OU] = \"FIXTURE001\"".into(),
-                ),
-            },
-            100,
+const APP: &str = "com.example.Editor";
+const GRANTED_AT_MS: u64 = 100;
+const GRANT_WINDOW_MS: u64 = 30 * 60 * 1_000;
+const EXPIRES_AT_MS: u64 = GRANTED_AT_MS + GRANT_WINDOW_MS;
+const ALLOW_30M: &str = "allow_30m";
+
+#[derive(Clone)]
+struct GrantClock {
+    wall: Arc<ManualWallClock>,
+    uptime: Arc<TestWebsiteClock>,
+}
+
+impl GrantClock {
+    fn new() -> Self {
+        Self {
+            wall: Arc::new(ManualWallClock::at(GRANTED_AT_MS)),
+            uptime: TestWebsiteClock::new(),
+        }
+    }
+
+    fn attach(&self, store: AgentGrants) -> Arc<AgentGrants> {
+        Arc::new(
+            store
+                .with_clock(self.wall.clone())
+                .with_lease_clock(self.uptime.clone()),
         )
-        .unwrap();
-    let grant = store
-        .authorize(
-            &holder,
-            GrantDemand::App {
-                bundle,
-                code: Arc::new(crate::computer_grants::SignedByFixtureTeam),
+    }
+
+    fn advance_ms(&self, ms: u64) {
+        self.wall.advance_ms(ms);
+        self.uptime.advance_ms(ms);
+    }
+}
+
+struct AppApproval {
+    service: Arc<CardService>,
+    grants: Arc<ComputerGrants>,
+    need: GrantNeed,
+    consent: ConsentContext,
+}
+
+impl AppApproval {
+    fn new(store: Arc<AgentGrants>) -> Self {
+        let service = CardService::new();
+        let scope = stamp("head");
+        let mut consent = context(TestCarrier::with_scope(&service, scope.clone()));
+        consent.caller = GrantCaller::new("conversation".into(), "head".into(), true);
+        consent.caller.scope = Some(ScopeKey::from_stamp(&scope));
+        Self {
+            service,
+            grants: Arc::new(ComputerGrants::in_memory().with_agent_grants(store)),
+            need: GrantNeed::App {
+                bundle_identity: APP.into(),
+                display_name: "Editor".into(),
+                code: Arc::new(SignedByFixtureTeam),
             },
+            consent,
+        }
+    }
+
+    async fn approve(&self) -> GrantUse {
+        approve_settings_fixture_card(
+            &self.service,
+            &self.grants,
+            &self.need,
+            &self.consent,
+            ALLOW_30M,
         )
-        .unwrap();
+        .await;
+        let grant = self
+            .grants
+            .agent_grants()
+            .authorize(
+                self.consent.caller.holder.as_ref().unwrap(),
+                GrantDemand::computer(&self.need),
+            )
+            .unwrap();
+        assert_eq!(grant.row().granted_at_ms, GRANTED_AT_MS);
+        assert_eq!(grant.row().expires_at_ms, Some(EXPIRES_AT_MS));
+        grant
+    }
+}
+
+async fn tracked_app_grant() -> (GrantClock, GrantUse) {
+    let clock = GrantClock::new();
+    let store = clock.attach(AgentGrants::in_memory(Some("machine".into())));
+    let grant = AppApproval::new(store).approve().await;
     (clock, grant)
 }
 
 #[tokio::test]
 async fn blocking_worker_rechecks_the_admitted_grant_even_before_the_watcher_runs() {
     let cancel = cancel_for(None);
-    let (clock, grant) = tracked_app_grant();
+    let (clock, grant) = tracked_app_grant().await;
     grant_enforcement::scope(cancel.clone(), async {
         grant_enforcement::track(&grant);
         let (attempt, waiter) = capture(None, &cancel);
@@ -372,7 +435,7 @@ async fn blocking_worker_rechecks_the_admitted_grant_even_before_the_watcher_run
             attempt
                 .handoff(
                     || {
-                        clock.advance_ms(100);
+                        clock.advance_ms(GRANT_WINDOW_MS);
                         assert!(
                             grant_enforcement::commit_current(),
                             "the blocking thread has no task-local grant"
@@ -436,9 +499,10 @@ async fn nested_computer_scope_keeps_the_ability_invocation_in_the_worker_witnes
     )
     .unwrap();
     let cancel = cancel_for(None);
+    let (_, grant) = tracked_app_grant().await;
     grant_enforcement::scope(cancel.clone(), async {
         grant_enforcement::track_invocation(&guard);
-        with_app_grant(cancel.clone(), async {
+        scope_app_grant(cancel.clone(), &grant, async {
             let (attempt, waiter) = capture(None, &cancel);
             guard.check().unwrap();
             store.revoke(&row.agent_id, &row.ability).unwrap();
@@ -464,7 +528,7 @@ async fn nested_computer_scope_keeps_the_ability_invocation_in_the_worker_witnes
 async fn real_grant_loss_stops_an_outstanding_create_in_both_call_shapes() {
     for terminal in [None, Some(open_app_terminal())] {
         let cancel = cancel_for(terminal.as_ref());
-        let (clock, grant) = tracked_app_grant();
+        let (clock, grant) = tracked_app_grant().await;
         grant_enforcement::scope(cancel.clone(), async {
             grant_enforcement::track(&grant);
             let (attempt, waiter) = capture(terminal.as_ref(), &cancel);
@@ -505,7 +569,7 @@ async fn real_grant_loss_stops_an_outstanding_create_in_both_call_shapes() {
             });
             waiting_for_reply.await.unwrap();
             assert_eq!(frames.try_recv().unwrap(), "create");
-            clock.advance_ms(100);
+            clock.advance_ms(GRANT_WINDOW_MS);
             tokio::time::timeout(crate::test_support::HANG_GUARD, cancel.cancelled())
                 .await
                 .unwrap();

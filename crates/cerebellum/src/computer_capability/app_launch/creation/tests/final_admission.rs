@@ -8,14 +8,15 @@ use crate::ability_grants::{
     invocation::InvocationGuard, turn_on::AbilityVersion, AbilityGrants, GrantRow,
 };
 use crate::agent_grants::{
-    AgentGrantStorage, AgentGrantStoreError, AgentGrantStoreState, GrantUse,
+    AgentGrant, AgentGrantStorage, AgentGrantStoreError, AgentGrantStoreState, GrantSubject,
     InMemoryAgentGrantStorage, LegacyGrantSource,
 };
+use crate::cingulate_client::ScriptedAnswer;
 use crate::computer_capability::app_launch::{in_job::InJobLaunch, WindowsLaunch};
+use serde_json::json;
 use std::sync::Mutex;
 
-const GRANTED_AT_MS: u64 = 100;
-const EXPIRES_AT_MS: u64 = 200;
+const RENEWAL_OFFSET_MS: u64 = 60 * 1_000;
 
 type Finish = Box<dyn FnOnce(bool) + Send>;
 type Change = Box<dyn Fn() + Send + Sync>;
@@ -54,92 +55,147 @@ impl LegacyGrantSource for NoLegacy {
 }
 
 struct AppGrant {
-    clock: Arc<ManualWallClock>,
+    clock: GrantClock,
     store: Arc<AgentGrants>,
     storage: Arc<HeldSave>,
     row: AgentGrant,
     grant: GrantUse,
 }
 
-fn app_row(bundle: &str) -> AgentGrant {
-    AgentGrant {
-        id: String::new(),
-        holder: GrantHolder::Head {
-            agent_id: "head".into(),
-        },
-        subject: GrantSubject::App(bundle.into()),
-        browser_target: None,
-        machine_uuid: "machine".into(),
-        granted_at_ms: GRANTED_AT_MS,
-        expires_at_ms: Some(EXPIRES_AT_MS),
-        card_ref: Some("card".into()),
-        max_level: 3,
-        hazards: vec![],
-        team_id: Some("TESTTEAM".into()),
-        designated_requirement: Some("certificate leaf[subject.OU] = \"FIXTURE001\"".into()),
-    }
+async fn app_grant() -> AppGrant {
+    app_grant_setup(false).await.0
 }
 
-fn app_grant() -> AppGrant {
-    let clock = Arc::new(ManualWallClock::at(GRANTED_AT_MS));
+async fn app_grant_setup(renew: bool) -> (AppGrant, Option<Change>) {
+    let clock = GrantClock::new();
     let storage = Arc::new(HeldSave::default());
-    let store = Arc::new(
-        AgentGrants::open(storage.clone(), &NoLegacy, Some("machine".into()))
-            .with_clock(clock.clone()),
-    );
-    let bundle = "com.example.Editor";
-    let mut row = app_row(bundle);
-    row.id = store.seed_grant(row.clone(), GRANTED_AT_MS).unwrap();
-    let grant = store
-        .authorize(
-            &row.holder,
-            GrantDemand::App {
-                bundle: bundle.into(),
-                code: Arc::new(crate::computer_grants::SignedByFixtureTeam),
-            },
-        )
-        .unwrap();
-    assert_eq!(grant.row(), &row);
-    AppGrant {
+    let store = clock.attach(AgentGrants::open(
+        storage.clone(),
+        &NoLegacy,
+        Some("machine".into()),
+    ));
+    let approval = AppApproval::new(store.clone());
+    let pending = if renew {
+        // Once the first row is live, require uses it instead of raising a card.
+        // Open the renewal in a second conversation before answering the first approval.
+        let mut consent = approval.consent.clone();
+        consent.caller.conversation_key = "renewal".into();
+        let grants = approval.grants.clone();
+        let need = approval.need.clone();
+        let (done, result) = mpsc::channel();
+        tokio::spawn(async move {
+            let _ = done.send(
+                grants
+                    .require(&need, &consent, &CancelHandle::pending())
+                    .await,
+            );
+        });
+        let card = approval.service.card(1, 1).await;
+        Some((card.header.corr, Mutex::new(result)))
+    } else {
+        None
+    };
+    let grant = approval.approve().await;
+    let rows = store.live_rows(None, store.now_ms()).unwrap();
+    assert_eq!(rows.as_slice(), std::slice::from_ref(grant.row()));
+    let app = AppGrant {
         clock,
         store,
         storage,
-        row,
+        row: grant.row().clone(),
         grant,
-    }
+    };
+    let renewal = pending.map(|(corr, result)| {
+        let (clock, store, original) = (app.clock.clone(), app.store.clone(), app.grant.clone());
+        let answer: Change = Box::new(move || {
+            clock.advance_ms(RENEWAL_OFFSET_MS);
+            assert!(
+                original.is_live(),
+                "the original still authorizes before renewal"
+            );
+            let now = store.now_ms();
+            assert!(approval.service.answer(
+                corr,
+                ScriptedAnswer::Answered(json!({
+                    "decision": ALLOW_30M,
+                    "answered_at_ms": now,
+                    "answered_uptime_ms": store.accepted_uptime_ms(),
+                })),
+            ));
+            let admission = result
+                .lock()
+                .unwrap()
+                .recv_timeout(crate::test_support::HANG_GUARD)
+                .unwrap()
+                .unwrap();
+            assert!(admission.waited && admission.commit());
+            let renewed = store
+                .authorize(
+                    &original.row().holder,
+                    GrantDemand::computer(&approval.need),
+                )
+                .unwrap();
+            assert_eq!(
+                renewed.row(),
+                &AgentGrant {
+                    granted_at_ms: GRANTED_AT_MS + RENEWAL_OFFSET_MS,
+                    expires_at_ms: Some(EXPIRES_AT_MS + RENEWAL_OFFSET_MS),
+                    card_ref: Some(format!("el_test_{corr}")),
+                    ..original.row().clone()
+                },
+            );
+            assert!(
+                original.is_live(),
+                "the renewed row still covers the original demand"
+            );
+        });
+        answer
+    });
+    (app, renewal)
 }
 
 impl AppGrant {
     /// Expire the tracked row by the store's own clock.
     fn expire(&self) -> Change {
         let clock = self.clock.clone();
-        Box::new(move || clock.advance_ms(EXPIRES_AT_MS - GRANTED_AT_MS))
+        Box::new(move || clock.advance_ms(GRANT_WINDOW_MS))
     }
 
-    /// Replace the stored row in place, keeping its id. The replacement still
-    /// covers the demand; only the exact row the full check proved changes.
-    fn extend(&self) -> Change {
+    /// Make the same row lasting without changing the app or its signer.
+    fn make_lasting(&self) -> Change {
         let (store, row) = (self.store.clone(), self.row.clone());
         Box::new(move || {
-            store
-                .seed_grant(
-                    AgentGrant {
-                        expires_at_ms: Some(EXPIRES_AT_MS + 100),
-                        ..row.clone()
+            let replacement = AgentGrant {
+                expires_at_ms: None,
+                ..row.clone()
+            };
+            let id = store.upsert(replacement.clone(), store.now_ms()).unwrap();
+            assert_eq!(id, row.id);
+            let current = store
+                .authorize(
+                    &row.holder,
+                    GrantDemand::App {
+                        bundle: APP.into(),
+                        code: Arc::new(SignedByFixtureTeam),
                     },
-                    GRANTED_AT_MS,
                 )
                 .unwrap();
+            assert_eq!(current.row(), &replacement);
         })
     }
 
     /// Publish a row for another app. The tracked row is untouched.
     fn publish_unrelated(&self) -> Change {
         let store = self.store.clone();
+        let row = AgentGrant {
+            id: String::new(),
+            subject: GrantSubject::App("com.example.Other".into()),
+            expires_at_ms: None,
+            card_ref: None,
+            ..self.row.clone()
+        };
         Box::new(move || {
-            store
-                .seed_grant(app_row("com.example.Other"), GRANTED_AT_MS)
-                .unwrap();
+            store.upsert(row.clone(), store.now_ms()).unwrap();
         })
     }
 
@@ -364,7 +420,7 @@ async fn an_app_grant_expiring_after_its_read_refuses_create_and_resume_in_both_
     for at in [At::Create, At::Resume] {
         for terminal in [None, Some(open_app_terminal())] {
             let cancel = cancel_for(terminal.as_ref());
-            let app = app_grant();
+            let app = app_grant().await;
             grant_enforcement::scope(cancel.clone(), async {
                 grant_enforcement::track(&app.grant);
                 let (attempt, waiter) = capture(terminal.as_ref(), &cancel);
@@ -377,22 +433,24 @@ async fn an_app_grant_expiring_after_its_read_refuses_create_and_resume_in_both_
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_grant_publication_after_the_full_check_refuses_but_an_earlier_one_is_used() {
     for terminal_call in [false, true] {
         for at in [At::Create, At::Resume] {
-            for unrelated in [false, true] {
+            for (unrelated, renew) in [(true, false), (false, false), (false, true)] {
                 let terminal = terminal_call.then(open_app_terminal);
                 let cancel = cancel_for(terminal.as_ref());
-                let app = app_grant();
+                let (app, renewal) = app_grant_setup(renew).await;
+                let change = renewal.unwrap_or_else(|| {
+                    if unrelated {
+                        app.publish_unrelated()
+                    } else {
+                        app.make_lasting()
+                    }
+                });
                 grant_enforcement::scope(cancel.clone(), async {
                     grant_enforcement::track(&app.grant);
                     let (attempt, waiter) = capture(terminal.as_ref(), &cancel);
-                    let change = if unrelated {
-                        app.publish_unrelated()
-                    } else {
-                        app.extend()
-                    };
                     let run = launch(attempt, at, change, None);
                     assert!(
                         app.grant.is_live(),
@@ -405,17 +463,19 @@ async fn a_grant_publication_after_the_full_check_refuses_but_an_earlier_one_is_
         }
         // An update before the launch is the row the full check proves, so
         // the final check admits it, as ordinary rechecks do.
-        let terminal = terminal_call.then(open_app_terminal);
-        let cancel = cancel_for(terminal.as_ref());
-        let app = app_grant();
-        app.extend()();
-        grant_enforcement::scope(cancel.clone(), async {
-            grant_enforcement::track(&app.grant);
-            let (attempt, waiter) = capture(terminal.as_ref(), &cancel);
-            let run = launch(attempt, At::Resume, Box::new(|| {}), None);
-            assert_launched(run, terminal.as_ref(), &waiter);
-        })
-        .await;
+        for renew in [false, true] {
+            let terminal = terminal_call.then(open_app_terminal);
+            let cancel = cancel_for(terminal.as_ref());
+            let (app, renewal) = app_grant_setup(renew).await;
+            renewal.unwrap_or_else(|| app.make_lasting())();
+            grant_enforcement::scope(cancel.clone(), async {
+                grant_enforcement::track(&app.grant);
+                let (attempt, waiter) = capture(terminal.as_ref(), &cancel);
+                let run = launch(attempt, At::Resume, Box::new(|| {}), None);
+                assert_launched(run, terminal.as_ref(), &waiter);
+            })
+            .await;
+        }
     }
 }
 
@@ -424,7 +484,7 @@ async fn a_grant_publication_in_progress_refuses_final_admission_without_waiting
     for at in [At::Create, At::Resume] {
         for terminal in [None, Some(open_app_terminal())] {
             let cancel = cancel_for(terminal.as_ref());
-            let app = app_grant();
+            let app = app_grant().await;
             grant_enforcement::scope(cancel.clone(), async {
                 grant_enforcement::track(&app.grant);
                 let (attempt, waiter) = capture(terminal.as_ref(), &cancel);
@@ -444,7 +504,7 @@ async fn a_concurrent_grant_reader_does_not_refuse_final_admission() {
     for at in [At::Create, At::Resume] {
         for terminal in [None, Some(open_app_terminal())] {
             let cancel = cancel_for(terminal.as_ref());
-            let app = app_grant();
+            let app = app_grant().await;
             grant_enforcement::scope(cancel.clone(), async {
                 grant_enforcement::track(&app.grant);
                 let (attempt, waiter) = capture(terminal.as_ref(), &cancel);
@@ -557,9 +617,10 @@ async fn a_nested_ability_invocation_is_rechecked_at_final_admission_without_wai
             for terminal in [None, Some(open_app_terminal())] {
                 let (store, row, guard) = ability_invocation();
                 let cancel = cancel_for(terminal.as_ref());
+                let (_, grant) = tracked_app_grant().await;
                 grant_enforcement::scope(cancel.clone(), async {
                     grant_enforcement::track_invocation(&guard);
-                    with_app_grant(cancel.clone(), async {
+                    scope_app_grant(cancel.clone(), &grant, async {
                         let (attempt, waiter) = capture(terminal.as_ref(), &cancel);
                         let (hook, release): (Change, Option<Release>) = match change {
                             Unchanged => (Box::new(|| {}), None),
@@ -616,22 +677,39 @@ async fn a_nested_ability_invocation_is_rechecked_at_final_admission_without_wai
 
 /// A launch without the service: the child already exists suspended, and
 /// `change` runs before resume's full check or right before its final one.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_launch_without_the_service_rechecks_its_grant_before_resume() {
-    type Lapse = fn(&AppGrant) -> (Change, Release);
-    let changes: [(&str, bool, Lapse); 5] = [
-        ("unchanged", true, |_| (Box::new(|| {}), Box::new(|| {}))),
-        ("expired", false, |app| (app.expire(), Box::new(|| {}))),
-        ("replaced", false, |app| (app.extend(), Box::new(|| {}))),
-        ("another row published", false, |app| {
-            (app.publish_unrelated(), Box::new(|| {}))
-        }),
-        ("publishing", false, AppGrant::publication_in_progress),
-    ];
-    for (name, allowed, change) in changes {
+    #[derive(Debug, Clone, Copy)]
+    enum Lapse {
+        Unchanged,
+        Expired,
+        MadeLasting,
+        Renewed,
+        Unrelated,
+        Publishing,
+    }
+    use Lapse::*;
+    for lapse in [
+        Unchanged,
+        Expired,
+        MadeLasting,
+        Renewed,
+        Unrelated,
+        Publishing,
+    ] {
         for terminal in [None, Some(open_app_terminal())] {
             let cancel = cancel_for(terminal.as_ref());
-            let app = app_grant();
+            let allowed = matches!(lapse, Unchanged);
+            let (app, renewal) = app_grant_setup(matches!(lapse, Renewed)).await;
+            let no_release: Release = Box::new(|| {});
+            let (start, release) = match lapse {
+                Unchanged => (Box::new(|| {}) as Change, no_release),
+                Expired => (app.expire(), no_release),
+                MadeLasting => (app.make_lasting(), no_release),
+                Renewed => (renewal.unwrap(), no_release),
+                Unrelated => (app.publish_unrelated(), no_release),
+                Publishing => app.publication_in_progress(),
+            };
             grant_enforcement::scope(cancel.clone(), async {
                 grant_enforcement::track(&app.grant);
                 let latch = terminal
@@ -644,7 +722,6 @@ async fn a_launch_without_the_service_rechecks_its_grant_before_resume() {
                     Instant::now() + crate::test_support::HANG_GUARD,
                 )
                 .unwrap();
-                let (start, release) = change(&app);
                 launch.before_final_admission = Some(start);
                 assert!(launch.begin_creation());
                 let (done, outcome) = mpsc::channel();
@@ -654,10 +731,10 @@ async fn a_launch_without_the_service_rechecks_its_grant_before_resume() {
                     .recv_timeout(crate::test_support::HANG_GUARD)
                     .expect("the worker waited at its final admission check");
                 release();
-                assert_eq!(resumed, allowed.then_some(Ok(())), "{name}");
-                assert_eq!(latch.started(), allowed, "{name}");
-                assert_eq!(latch.stopped(), !allowed, "{name}");
-                assert!(!cancel.is_cancelled(), "{name}: the grant watcher ran");
+                assert_eq!(resumed, allowed.then_some(Ok(())), "{lapse:?}");
+                assert_eq!(latch.started(), allowed, "{lapse:?}");
+                assert_eq!(latch.stopped(), !allowed, "{lapse:?}");
+                assert!(!cancel.is_cancelled(), "{lapse:?}: the grant watcher ran");
             })
             .await;
         }
@@ -693,13 +770,13 @@ impl crate::computer_grants::AppCode for Program {
 /// Nobody stops these launches, so neither route may report a stop.
 #[tokio::test]
 async fn a_launch_whose_program_is_no_longer_confirmed_is_not_reported_as_stopped() {
+    let app = app_grant().await;
     let grant_for = |readable: &Arc<AtomicBool>| {
-        let app = app_grant();
         app.store
             .authorize(
                 &app.row.holder,
                 GrantDemand::App {
-                    bundle: "com.example.Editor".into(),
+                    bundle: APP.into(),
                     code: Arc::new(Program(readable.clone())),
                 },
             )
@@ -743,7 +820,7 @@ async fn a_launch_without_the_service_names_a_stop_and_an_expired_deadline() {
     ] {
         for created in [false, true] {
             let cancel = cancel_for(None);
-            let app = app_grant();
+            let app = app_grant().await;
             grant_enforcement::scope(cancel.clone(), async {
                 grant_enforcement::track(&app.grant);
                 let now = Instant::now();
@@ -771,9 +848,9 @@ async fn a_launch_without_the_service_names_a_stop_and_an_expired_deadline() {
 
 #[tokio::test]
 async fn a_launch_without_the_service_needs_a_grant_that_is_still_valid() {
-    let deadline = Instant::now() + crate::test_support::HANG_GUARD;
     let cancel = cancel_for(None);
-    let app = app_grant();
+    let app = app_grant().await;
+    let deadline = Instant::now() + crate::test_support::HANG_GUARD;
     let capture = |latch: &Arc<LaunchLatch>| {
         InJobLaunch::capture(None, cancel.clone(), latch.clone(), deadline)
     };
@@ -794,9 +871,9 @@ async fn a_launch_without_the_service_needs_a_grant_that_is_still_valid() {
 /// The call was stopped, or its permission taken back, just before the resume.
 #[tokio::test]
 async fn a_launch_without_the_service_ends_when_its_call_may_no_longer_act() {
-    let deadline = Instant::now() + crate::test_support::HANG_GUARD;
     let cancel = cancel_for(None);
-    let app = app_grant();
+    let app = app_grant().await;
+    let deadline = Instant::now() + crate::test_support::HANG_GUARD;
     grant_enforcement::scope(cancel.clone(), async {
         grant_enforcement::track(&app.grant);
         let latch: Arc<LaunchLatch> = Arc::default();
