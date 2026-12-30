@@ -159,7 +159,9 @@ fn legacy_grant_bytes_and_floor_stay_unchanged_until_a_command_grant() {
 #[test]
 fn a_photoshop_permission_survives_loading_and_saving_beside_mail_permissions() {
     let photoshop = command_row_of(
-        crate::ability::host_builtin(PHOTOSHOP_EXPORT)
+        cerebellum_ability::package::HOST_BUILTINS
+            .iter()
+            .find(|builtin| builtin.name == PHOTOSHOP_EXPORT)
             .unwrap()
             .manifest,
     );

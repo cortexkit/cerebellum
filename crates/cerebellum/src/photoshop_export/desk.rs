@@ -132,7 +132,7 @@ fn turn_on(planes: &Planes) {
         .manifest;
     let package = parse_builtin(manifest).expect("the built-in manifest");
     let version = AbilityVersion::from_package(&package);
-    let grants = planes.management.ability_grants.as_ref();
+    let grants = planes.management.abilities.ability_grants.as_ref();
     let grants = grants.expect("an isolated host keeps permissions in memory");
     let stamp = grants
         .snapshot(AGENT, PHOTOSHOP_EXPORT)
@@ -199,8 +199,11 @@ mod tests {
     async fn a_call_of_the_attended_check_reaches_the_commands() {
         let mut planes = crate::isolated_test_planes(&Arc::new(HealthState::new()));
         let management = Arc::get_mut(&mut planes.management).unwrap();
-        management.abilities.platform = Platform::MacOs;
-        management.ability_access_fixture.invoke_app_command = Some(Arc::new(|_, args| {
+        management.abilities.abilities.platform = Platform::MacOs;
+        management
+            .abilities
+            .ability_access_fixture
+            .invoke_app_command = Some(Arc::new(|_, args| {
             let code = match args {
                 CommandArgs::PhotoshopDocuments => "documents reached",
                 CommandArgs::PhotoshopExport(_) => "export reached",

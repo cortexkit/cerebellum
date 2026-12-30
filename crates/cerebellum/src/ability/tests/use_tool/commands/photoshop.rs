@@ -506,7 +506,7 @@ async fn nothing_more_is_sent_or_written_once_the_call_may_not_go_on() {
                     if count.fetch_add(1, Ordering::SeqCst) == at {
                         match cause {
                             "permission" => {
-                                let store = planes.management.ability_grants.as_ref();
+                                let store = planes.management.abilities.ability_grants.as_ref();
                                 let revoked = store.unwrap().revoke(AGENT, PHOTOSHOP_EXPORT);
                                 revoked.unwrap().unwrap();
                             }

@@ -286,7 +286,7 @@ impl Replies {
         let mut audit = Audit::default();
         let counted = Arc::new(self.planes.health.enter_request());
         let run = move |context| run(context, request);
-        let command = host_command::start(&call, true, &guard, &mut audit, run);
+        let command = host_command::start(&call, true, false, &guard, &mut audit, run);
         let command = crate::call_context::ROUTE_GUARD.scope(counted, command);
         let reply = match self.runtime.block_on(Box::pin(command)) {
             Ok(reply) | Err(Failure::Reply(reply)) => reply,

@@ -10,6 +10,7 @@ pub(crate) use release::DeliveryGrant;
 
 use std::sync::{atomic::AtomicBool, Arc};
 
+use cerebellum_ability::package::Package;
 use cerebellum_core::activity::{CallLog, Code, Place};
 use serde_json::{json, Value};
 use subc_protocol::scope::ScopeKind;

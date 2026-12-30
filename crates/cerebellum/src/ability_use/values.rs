@@ -93,7 +93,10 @@ pub(super) fn prepare_reply<'a>(
     #[cfg(mail_address_reviewed)]
     if let PreparedInput::MailReply { text, .. } = &prepared {
         app_command::check_body(text).map_err(|reason| {
-            Failure::Reply(command_invalid_reply(&CommandError::new("/text", reason)))
+            Failure::Reply(command_invalid_reply(&CommandError {
+                field: "/text".into(),
+                reason,
+            }))
         })?;
     }
     Ok(prepared)

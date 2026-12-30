@@ -349,7 +349,7 @@ mod host {
                 add("withdrawn", |f| {
                     let planes = f.planes.clone();
                     f.app().on_request(move |_| {
-                        let grants = planes.management.ability_grants.as_ref().unwrap();
+                        let grants = planes.management.abilities.ability_grants.as_ref().unwrap();
                         let revoked = grants.revoke(AGENT, PHOTOSHOP_EXPORT);
                         revoked.unwrap().unwrap();
                         Act::Answer
