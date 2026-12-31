@@ -34,6 +34,13 @@ use super::{
     worker::{Failure, Worker},
 };
 
+#[cfg(organizer_changes_reviewed)]
+mod changes;
+#[cfg(all(organizer_changes_reviewed, feature = "desk-probe"))]
+pub use changes::change_for_probe;
+#[cfg(organizer_changes_reviewed)]
+pub(crate) use changes::turns as change_turns;
+
 pub(crate) struct NotesSource(Worker<Question>);
 
 pub(crate) fn source() -> Result<Arc<NotesSource>, Refusal> {
@@ -231,6 +238,8 @@ impl Session for NativeSession<'_> {
                     raw_id: folder.id,
                     title: folder.name,
                     account: account.name.clone(),
+                    #[cfg(organizer_changes_reviewed)]
+                    account_id: account.id.clone(),
                     picker_detail: detail,
                     shared: folder.shared,
                 });

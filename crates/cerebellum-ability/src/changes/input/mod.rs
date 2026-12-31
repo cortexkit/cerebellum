@@ -5,7 +5,7 @@ use serde_json::{Map, Value};
 
 use super::{Change, ChangeData, DecodeError, ExistingItem, NullableField, Operation, PlaceKind};
 use crate::package::{parse_json_with_unique_members, PackageReason};
-use fields::{id, text, Text, BODY_BYTES};
+use fields::{id, note_passage, text, Text, BODY_BYTES, OLD_TEXT_BYTES};
 
 const MAX_INPUT_BYTES: usize = 128 * 1024;
 const REMINDERS: &str = "@cortexkit/ability-reminders";
@@ -93,12 +93,14 @@ pub fn decode(ability: &str, action: &str, input: &[u8]) -> Result<Change, Decod
         ContactsCreate | ContactsEdit => {
             ChangeData::Contacts(contacts::parse(input.fields(creating)?, creating)?)
         }
-        NotesCreate | NotesEdit => {
-            ChangeData::Notes(fields::notes(input.fields(creating)?, creating)?)
-        }
+        NotesCreate => ChangeData::Notes(fields::notes(input.fields(true)?)?),
         NotesAppend => {
             ChangeData::AppendText(input.required("text", |v| text(v, BODY_BYTES, Text::Lines))?)
         }
+        NotesEdit => ChangeData::ReplaceText {
+            old: input.required("old_text", |v| note_passage(v, 1, OLD_TEXT_BYTES))?,
+            new: input.required("new_text", |v| note_passage(v, 0, BODY_BYTES))?,
+        },
         RemindersComplete | RemindersReopen | RemindersDelete | EventsDelete | ContactsDelete
         | NotesDelete => ChangeData::None,
     };

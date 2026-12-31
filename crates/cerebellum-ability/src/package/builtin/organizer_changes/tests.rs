@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    changes::reply::REFUSALS,
+    changes::reply::{ORGANIZER_REFUSAL_COUNT, REFUSALS},
     package::{check_guide, codemode_operation_name, load_bytes, parse_builtin, PackageReason},
 };
 
@@ -103,7 +103,7 @@ fn keyed_guides_explain_every_change_and_refusal_and_keep_the_readers_guide() {
             );
             assert!(guide.contains(&heading), "{heading}");
         }
-        for code in REFUSALS {
+        for &code in &REFUSALS[..ORGANIZER_REFUSAL_COUNT] {
             let explained = guide.contains(&format!("`{code}`"));
             let possible = !never_refused_with(token).contains(&code);
             assert_eq!(explained, possible, "{token:?}: {code}");
@@ -134,6 +134,53 @@ fn keyed_guides_explain_every_change_and_refusal_and_keep_the_readers_guide() {
     for token in [Token::Messages, Token::Mail] {
         assert!(builtin_organizer_changes_guide(token).is_none());
     }
+}
+
+#[test]
+fn notes_change_package_exists_only_with_all_review_keys() {
+    let keyed = builtin_organizer_changes_manifest(Token::Notes);
+    let guide = builtin_organizer_changes_guide(Token::Notes);
+    if !cfg!(all(notes_reviewed, organizer_changes_reviewed)) {
+        assert!(keyed.is_none() && guide.is_none());
+        return;
+    }
+    let reader = parse_builtin(builtin_manifest(Token::Notes)).unwrap();
+    let package = parse_builtin(keyed.unwrap()).unwrap();
+    assert_eq!(reader.reach_digest(), package.reach_digest());
+    let mut reading = package.manifest().clone();
+    let ops = reading["operations"].as_array_mut().unwrap();
+    let changes = ops.split_off(3);
+    let item = &mut ops[2]["output"]["properties"]["item"];
+    assert_eq!(
+        item["required"].as_array_mut().unwrap().pop(),
+        Some(json!("revision"))
+    );
+    assert!(item["properties"]
+        .as_object_mut()
+        .unwrap()
+        .remove("revision")
+        .is_some());
+    assert_eq!(&reading, reader.manifest());
+    assert_eq!(changes.len(), 4);
+    for (op, name) in
+        changes
+            .iter()
+            .zip(["notes.create", "notes.append", "notes.edit", "notes.delete"])
+    {
+        assert_eq!(op["name"], name);
+        assert_eq!(op["changes"], true);
+        assert_eq!(
+            op["output"]["anyOf"][2]["properties"]["outcome"]["enum"],
+            json!(&REFUSALS[..])
+        );
+    }
+    let ops = package.manifest()["operations"].as_array().unwrap();
+    check_guide(
+        guide.unwrap().as_bytes(),
+        package.namespace(),
+        ops.iter().map(|op| op["name"].as_str().unwrap()),
+    )
+    .unwrap();
 }
 
 #[test]

@@ -475,7 +475,7 @@ pub(super) fn accessibility_regrant_remedy(os: &str, macos: Option<MacosVersion>
 }
 
 /// `accessibility_regrant_remedy` for the running host.
-pub(super) fn running_accessibility_regrant_remedy() -> String {
+pub fn running_accessibility_regrant_remedy() -> String {
     accessibility_regrant_remedy(std::env::consts::OS, running_macos_version())
 }
 

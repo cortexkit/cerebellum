@@ -146,15 +146,17 @@ fn patches_distinguish_omission_clear_and_value() {
     let note = decode(
         NOTES,
         "notes.edit",
-        br#"{"folder":"L","id":"I","revision":"R","fields":{"body":""}}"#,
+        br#"{"folder":"L","id":"I","revision":"R","old_text":"A","new_text":""}"#,
     )
     .unwrap();
-    assert!(matches!(note.data(), ChangeData::Notes(fields) if fields.body.as_deref() == Some("")));
+    assert!(
+        matches!(note.data(), ChangeData::ReplaceText { old, new } if old == "A" && new.is_empty())
+    );
     assert_eq!(
         decode(
             NOTES,
             "notes.edit",
-            br#"{"folder":"L","id":"I","revision":"R","fields":{"body":null}}"#
+            br#"{"folder":"L","id":"I","revision":"R","old_text":"A","new_text":null}"#
         ),
         Err(Shape)
     );

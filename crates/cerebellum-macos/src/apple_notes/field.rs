@@ -9,7 +9,7 @@ use super::{remaining, NotesError, NotesProcess};
 use crate::ax_actions::{
     self, application, attr_element, attr_pairs, attributed_text_in_range, element_identifier,
     element_list, element_selected_range, element_string, element_text_value, select_element_range,
-    write_element_text, AxTextAttribute,
+    AxTextAttribute,
 };
 use crate::ax_budget::bound_messages_until;
 use crate::AxRetainedElement;
@@ -218,11 +218,30 @@ impl NotesProcess {
     ) -> Result<(), NotesError> {
         let _budget = bound_messages_until(deadline);
         self.field_identity(field, deadline)?;
+        self.write_checked_selected_text(field, text, deadline, || {})
+    }
+
+    /// Send to an element whose current field and selection the caller already
+    /// checked. Don't ask Notes to identify the field again after the caller
+    /// has committed authorization for this one write.
+    pub fn write_checked_selected_text(
+        &self,
+        field: &FieldElement,
+        text: &str,
+        deadline: Instant,
+        issued: impl FnOnce(),
+    ) -> Result<(), NotesError> {
+        if field.process != self.process {
+            return Err(NotesError::ProcessChanged);
+        }
+        self.process.same_process()?;
+        let _budget = bound_messages_until(deadline);
         remaining(deadline)?;
-        Ok(write_element_text(
+        Ok(crate::ax_actions::write_element_text_on_issue(
             &field.element,
             AxTextAttribute::SelectedText,
             text,
+            issued,
         )?)
     }
 

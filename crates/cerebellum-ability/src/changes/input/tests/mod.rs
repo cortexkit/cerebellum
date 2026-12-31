@@ -67,7 +67,12 @@ fn exact_pairs_cover_all_four_abilities() {
             r#", "fields":{"title":"A"}"#,
         ),
         (3, "notes.append", NotesAppend, r#", "text":"A""#),
-        (3, "notes.edit", NotesEdit, r#", "fields":{"body":""}"#),
+        (
+            3,
+            "notes.edit",
+            NotesEdit,
+            r#", "old_text":"A", "new_text":"""#,
+        ),
         (3, "notes.delete", NotesDelete, ""),
     ];
     let abilities = [
@@ -469,19 +474,22 @@ fn event_spans_are_complete_ordered_and_never_mixed() {
 
 #[test]
 fn note_body_can_be_empty_but_not_null_and_append_is_plain_nonempty_text() {
-    let edit = |fields: Value| {
+    let create = |fields: Value| {
         decode_value(
             NOTES,
-            "notes.edit",
-            &json!({"folder":"F","id":"I","revision":"R","fields":fields}),
+            "notes.create",
+            &json!({"folder":"F","fields":fields}),
         )
     };
-    let without_body = edit(json!({"title":"A"})).unwrap();
-    let empty_body = edit(json!({"title":"A","body":""})).unwrap();
+    let without_body = create(json!({"title":"A"})).unwrap();
+    let empty_body = create(json!({"title":"A","body":""})).unwrap();
     assert_ne!(without_body, empty_body);
     assert!(matches!(empty_body.data(), ChangeData::Notes(f) if f.body.as_deref() == Some("")));
-    assert_eq!(edit(json!({"body":null})), Err(DecodeError::Shape));
-    assert_eq!(edit(json!({"title":null})), Err(DecodeError::Shape));
+    assert_eq!(
+        create(json!({"title":"A","body":null})),
+        Err(DecodeError::Shape)
+    );
+    assert_eq!(create(json!({"title":null})), Err(DecodeError::Shape));
 
     let append = |text: &str| {
         decode_value(
@@ -493,6 +501,40 @@ fn note_body_can_be_empty_but_not_null_and_append_is_plain_nonempty_text() {
     let plain = " \t<tag>\n&\n";
     assert!(matches!(append(plain).unwrap().data(), ChangeData::AppendText(text) if text == plain));
     assert_eq!(append(" \t\n\u{3000}"), Err(DecodeError::FieldInvalid));
+}
+
+#[test]
+fn note_edit_requires_two_bounded_passages_and_accepts_literal_whitespace() {
+    let edit = |old: &str, new: &str| {
+        decode_value(
+            NOTES,
+            "notes.edit",
+            &json!({"folder":"F","id":"I","revision":"R","old_text":old,"new_text":new}),
+        )
+    };
+    let replacement = edit("\n ", "[ ] \t\"literal\"").unwrap();
+    assert!(
+        matches!(replacement.data(), ChangeData::ReplaceText { old, new }
+        if old == "\n " && new == "[ ] \t\"literal\"")
+    );
+    assert_eq!(edit("", "A"), Err(DecodeError::FieldInvalid));
+    assert!(edit(&"é".repeat(8192), &"\"".repeat(32768)).is_ok());
+    assert_eq!(edit(&"é".repeat(8193), ""), Err(DecodeError::FieldTooLong));
+    assert_eq!(
+        edit("A", &"é".repeat(16385)),
+        Err(DecodeError::FieldTooLong)
+    );
+    for fields in [
+        r#""fields":{"title":"A"}"#,
+        r#""old_text":"A""#,
+        r#""new_text":"B""#,
+    ] {
+        let input = format!(r#"{{"folder":"F","id":"I","revision":"R",{fields}}}"#);
+        assert_eq!(
+            decode(NOTES, "notes.edit", input.as_bytes()),
+            Err(DecodeError::Shape)
+        );
+    }
 }
 
 #[test]

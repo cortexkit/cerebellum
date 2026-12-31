@@ -16,6 +16,7 @@ pub(crate) mod approval;
 mod handover;
 pub(crate) mod reads;
 pub(crate) mod replies;
+pub(crate) mod source;
 
 use std::{
     collections::BTreeSet,
@@ -35,7 +36,6 @@ use cerebellum_ability::{
     },
     helper_server::pim_changes::{
         expected_result, ChangeRefusal, ExpectedResult, InspectReply, InspectedSubject, Inspection,
-        PimChangeRequest,
     },
     package::Package,
     time::SourceTimeZone,
@@ -47,6 +47,7 @@ use tokio::time::Instant;
 use self::{
     reads::Reads,
     replies::{refused_by_policy, Moment, Refusal, Uncertain},
+    source::{ChangeRequest, ChangeSource, InspectChange},
 };
 use super::{
     host_command::{self, bind::Bind, Outcome},
@@ -58,9 +59,7 @@ use crate::{
         organizer::{ChangeError, ChangeOffer, ChangePermission, ReadItem},
         AbilityGrants,
     },
-    ability_helper::change_turn::{
-        ChangeDeadline, ChangeStop, ChangeTurns, FrameError, InspectFrame,
-    },
+    ability_helper::change_turn::{ChangeDeadline, ChangeStop, FrameError},
     call_context,
     cingulate_client::{desk::ConsentDesk, live_call::LiveCall},
     organizer_wording::preview::{Preview, PreviewError},
@@ -121,10 +120,35 @@ pub(super) async fn invoke(
         .ability_grants
         .as_ref()
         .ok_or_else(|| refused("changes_unavailable"))?;
-    let turns = abilities
-        .abilities
-        .change_turns()
-        .ok_or_else(|| refused("changes_unavailable"))?;
+    let token = organizer_token(&version.ability).ok_or_else(|| refused("changes_unavailable"))?;
+    let turns = match token {
+        #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+        Token::Notes => {
+            #[cfg(test)]
+            let fixture = abilities.ability_access_fixture.notes_turns.clone();
+            #[cfg(not(test))]
+            let fixture = None;
+            let notes = fixture
+                .or_else(|| {
+                    // Unit tests may supply the same worker over a fake desk, but
+                    // never start or send an event to the operator's Notes.
+                    if cfg!(test) {
+                        None
+                    } else {
+                        crate::notes_port::change_turns().ok()
+                    }
+                })
+                .ok_or_else(|| refused("changes_unavailable"))?;
+            ChangeSource::Notes(notes)
+        }
+        _ => ChangeSource::Helper(
+            abilities
+                .abilities
+                .change_turns()
+                .cloned()
+                .ok_or_else(|| refused("changes_unavailable"))?,
+        ),
+    };
     let permission = grants
         .begin_change(
             agent,
@@ -164,7 +188,7 @@ pub(super) async fn invoke(
         grants,
         &call.gate,
         permission.grant(),
-        organizer_token(&version.ability).ok_or_else(|| refused("changes_unavailable"))?,
+        token,
         permission.read_scope().clone(),
     );
     let admission = Admission {
@@ -182,7 +206,7 @@ pub(super) async fn invoke(
         },
         activity: Arc::clone(&activity),
         terminal: Arc::clone(&call.gate),
-        turns: Arc::clone(turns),
+        turns,
         action: action.to_owned(),
         input,
         permission,
@@ -277,7 +301,7 @@ pub(crate) struct Admission {
     fixture: ChangeHooks,
     activity: Arc<cerebellum_core::activity::CallLog>,
     pub(crate) terminal: Arc<dyn AbilityCall>,
-    turns: Arc<ChangeTurns>,
+    turns: ChangeSource,
     action: String,
     /// The decoded input as the Fonso sent it, for the helper's own decoding.
     input: Value,
@@ -495,7 +519,7 @@ impl Admission {
         let frame = self.inspect_frame(token, picks)?;
         let reply = self
             .turns
-            .inspect(&frame, self.deadline, self.terminal.as_ref())
+            .inspect(&frame, self.deadline, &self.terminal)
             .await
             .map_err(|stop| self.stopped_by(stop))?;
         read(reply)
@@ -505,14 +529,19 @@ impl Admission {
         &self,
         token: Token,
         picks: &BTreeSet<String>,
-    ) -> Result<InspectFrame, Refusal> {
-        InspectFrame::new(&PimChangeRequest::Inspect {
+    ) -> Result<InspectChange, Refusal> {
+        self.turns
+            .inspect_frame(self.request(token, picks.clone()))
+            .map_err(refused_frame)
+    }
+
+    fn request(&self, token: Token, scope: BTreeSet<String>) -> ChangeRequest {
+        ChangeRequest {
             token,
             op: self.action.clone(),
-            args: self.input.clone(),
-            scope: json!({token.info().scope_key: picks}),
-        })
-        .map_err(refused_frame)
+            input: self.input.clone(),
+            scope,
+        }
     }
 
     fn stopped_by(&self, stop: ChangeStop) -> Refusal {
@@ -520,6 +549,8 @@ impl Admission {
             ChangeStop::Cancelled => self.stopped(),
             ChangeStop::Expired => Refusal::new("expired"),
             ChangeStop::HelperUnavailable => Refusal::new("helper_unavailable"),
+            #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+            ChangeStop::SourceRefused(code) => Refusal::new(code),
         }
     }
 }
@@ -543,6 +574,8 @@ fn organizer_token(name: &str) -> Option<Token> {
         "@cortexkit/ability-calendar" => Some(Token::Calendar),
         "@cortexkit/ability-contacts" => Some(Token::Contacts),
         "@cortexkit/ability-reminders" => Some(Token::Reminders),
+        #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+        "@cortexkit/ability-notes" => Some(Token::Notes),
         _ => None,
     }
 }
@@ -557,8 +590,7 @@ fn change_error(error: ChangeError) -> Refusal {
     })
 }
 
-/// The complete text of the card. A change that can't be shown in full is
-/// refused before anybody is asked.
+/// A change whose preview doesn't fit is refused before anybody is asked.
 fn preview(
     pending: &Pending,
     inspection: &Inspection,

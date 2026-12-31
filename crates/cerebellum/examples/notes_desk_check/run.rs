@@ -18,6 +18,9 @@ use cerebellum::notes_port::{choices_for_probe, read_for_probe};
 #[cfg(notes_reviewed)]
 use serde_json::{json, Value};
 
+#[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+mod changes;
+
 const CHECKLIST: &str = "cereb shopping\nmilk\napples";
 const SAME: &str = "cereb twins\nidentical";
 const RICH: &str = "<h1>cereb formats</h1><div>😀 é left <b>bold-token</b> right</div><div>remove-this</div><div>tail</div><table><tr><td>red</td><td>blue</td></tr></table><div><img src=\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEUlEQVR4nGNQa32MFTEMLQkAscJjgXEJm8EAAAAASUVORK5CYII=\"></div>";
@@ -65,6 +68,14 @@ const ROWS: &[&str] = &[
     READ_TABLE,
     UNPICKED,
     READ_DELETED,
+    #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+    changes::CREATE,
+    #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+    changes::APPEND,
+    #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+    changes::EDIT,
+    #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+    changes::DELETE,
     "No Notes activation while watching",
     "Fixture cleanup",
 ];
@@ -404,6 +415,8 @@ impl Kit {
         self.measure_events(&notes, &folder, &big, &large_text, &escape, report)?;
         #[cfg(notes_reviewed)]
         self.measure_reading([&first, &checklist, &rich, &escape], &subname, report);
+        #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+        self.measure_changes(report)?;
         let hidden = self.ui("hide", &[&notes.pid().to_string()]).is_ok();
         let hidden_edit = edit(&mut desk, &rich, "tail", "saved in background");
         report.result(

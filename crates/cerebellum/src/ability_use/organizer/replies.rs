@@ -63,13 +63,29 @@ impl Refusal {
 }
 
 fn refusal_text(code: &str, approval_lost: bool) -> Option<String> {
-    let text = message(code);
+    let text = message(code).map(str::to_owned);
+    #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+    let text = text.or_else(|| {
+        let remedy = match code {
+            "screen_locked" => crate::computer_capability::screen_locked_reply()["remedy"]
+                .as_str()
+                .map(str::to_owned),
+            "accessibility_permission_unavailable" => Some(
+                crate::computer_capability::permissions::running_accessibility_regrant_remedy(),
+            ),
+            "permission_missing" => Some(
+                cerebellum_permissions::ability_grants::card_text::NOTES_PERMISSION_REMEDY.into(),
+            ),
+            _ => None,
+        }?;
+        Some(format!("Nothing was changed. {remedy}"))
+    });
     if !approval_lost {
-        return text.map(str::to_owned);
+        return text;
     }
     // The codes shared with Apple Mail have no text of their own. Once there is
     // a text it replaces the words made from the code, so it says why too.
-    let text = text.unwrap_or(match code {
+    let text = text.as_deref().unwrap_or(match code {
         "expired" => "Nothing was changed. The time for this call ran out.",
         "withdrawn" => "Nothing was changed. The permission for it ended.",
         "cancelled" => "Nothing was changed. The call was stopped.",
@@ -136,6 +152,33 @@ fn message(code: &str) -> Option<&'static str> {
         "not_saved" => {
             "Nothing was changed. The app's data store refused to save this change. Don't try the same change again."
         }
+        "text_not_found" => {
+            "Nothing was changed. The note doesn't contain that text. Read it again and copy the words you want to replace."
+        }
+        "text_not_unique" => {
+            "Nothing was changed. That text occurs more than once in the note. Include some words before or after it so it matches only once."
+        }
+        "text_has_marks" => {
+            "Nothing was changed. Leave out the marks at the start of list items. Copy only the words in the note."
+        }
+        "mixed_formatting" => {
+            "Nothing was changed. The text has more than one kind of formatting. Change the parts one by one."
+        }
+        "over_attachment" => {
+            "Nothing was changed. The text to replace crosses a table or attachment. Change the words on either side separately."
+        }
+        "note_not_shown" => {
+            "Nothing was changed. This computer couldn't verify which note was shown. Ask the person to open the note in Notes before trying again."
+        }
+        "notes_in_use" => {
+            "Nothing was changed. Notes is in use, or Computer Use is busy. Wait until it is free before trying again."
+        }
+        "notes_unresponsive" => {
+            "Nothing was changed. Notes didn't answer. Wait a few seconds, then read the note or list the folders before trying again."
+        }
+        "ticks_not_read" => {
+            "Nothing was changed. You read this note without its lists and ticks, so it isn't sure what the change would touch. Read it again with `notes.get` until `ticks` is `read`, then use that `revision`."
+        }
         _ => return None,
     })
 }
@@ -160,6 +203,8 @@ pub(crate) struct Done {
     revision: Option<String>,
     /// The app gave a new item an alert that the change didn't ask for.
     added_alerts: bool,
+    #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+    added_as: Option<cerebellum_ability::helper_server::pim_changes::NoteListItem>,
     approval: StandingApproval,
 }
 
@@ -168,6 +213,10 @@ impl Done {
         let mut result = json!({"status": "done", "id": self.id});
         if let Some(revision) = self.revision {
             result["revision"] = json!(revision);
+        }
+        #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+        if let Some(added_as) = self.added_as {
+            result["added_as"] = json!(added_as);
         }
         let message = if self.added_alerts {
             SAVED_WITH_ALERT
@@ -244,6 +293,20 @@ pub(crate) fn applied(
             id,
             revision,
             added_alerts,
+            #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+            added_as: None,
+            approval,
+        }),
+        #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+        ApplyOutcome::NotesAppended {
+            id,
+            revision,
+            added_as,
+        } => Outcome::ChangeDone(Done {
+            id,
+            revision: Some(revision),
+            added_alerts: false,
+            added_as: Some(added_as),
             approval,
         }),
         ApplyOutcome::Refused(code) => Outcome::ChangeRefused(Refusal {
@@ -254,6 +317,16 @@ pub(crate) fn applied(
             operation,
             approval_lost,
         }),
+    }
+}
+
+#[cfg(all(notes_reviewed, organizer_changes_reviewed, feature = "desk-probe"))]
+pub(crate) fn reply_for_probe(operation: Operation, outcome: ApplyOutcome) -> Value {
+    match applied(operation, outcome, StandingApproval::AsAnswered) {
+        Outcome::ChangeDone(done) => done.reply(),
+        Outcome::ChangeUncertain(uncertain) => uncertain.reply(),
+        Outcome::ChangeRefused(refused) => refused.reply(),
+        _ => unreachable!("organizer apply always answers as a change"),
     }
 }
 
@@ -319,8 +392,7 @@ pub(super) fn refused_by_policy(reason: Refuse, moment: &Moment) -> Refusal {
         Refuse::NotLive => "cancelled",
         Refuse::Declined => "declined",
         Refuse::AlwaysNotOfferable => "consent_unavailable",
-        // The first two are mistakes of the host. The third is only about
-        // Notes, which this path doesn't serve.
+        // Notes inspection refuses a locked note before passing any facts to policy.
         Refuse::ModeMismatch | Refuse::ContextMismatch | Refuse::Locked => "internal_error",
     })
 }

@@ -92,8 +92,6 @@ fn fields() -> Vec<Field> {
             false,
             false,
         ),
-        (NOTES, "notes.edit", "folder", "title", 1024, false, false),
-        (NOTES, "notes.edit", "folder", "body", 32768, true, true),
     ] {
         let input =
             format!(r#"{{"{place}":"P","id":"I","revision":"R","fields":{{"{key}":"%"}}}}"#);
@@ -101,6 +99,29 @@ fn fields() -> Vec<Field> {
             ability,
             action,
             input,
+            cap,
+            multiline,
+            may_be_blank,
+        });
+    }
+    for (input, cap, multiline, may_be_blank) in [
+        (
+            r#"{"folder":"P","fields":{"title":"%"}}"#,
+            1024,
+            false,
+            false,
+        ),
+        (
+            r#"{"folder":"P","fields":{"title":"A","body":"%"}}"#,
+            32768,
+            true,
+            true,
+        ),
+    ] {
+        fields.push(Field {
+            ability: NOTES,
+            action: "notes.create",
+            input: input.into(),
             cap,
             multiline,
             may_be_blank,

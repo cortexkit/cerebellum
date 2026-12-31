@@ -4,6 +4,9 @@ use crate::Token;
 pub(super) mod host;
 #[path = "builtin/mail_address_texts.rs"]
 pub mod mail_address_texts;
+#[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+#[path = "builtin/notes_changes.rs"]
+mod notes_changes;
 #[cfg(any(organizer_changes_reviewed, test))]
 #[path = "builtin/organizer_changes.rs"]
 mod organizer_changes;

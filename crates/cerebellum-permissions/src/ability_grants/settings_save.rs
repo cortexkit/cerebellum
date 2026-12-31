@@ -395,7 +395,8 @@ impl AbilityGrants {
     }
 
     pub(super) fn is_organizer(&self, ability: &str) -> bool {
-        self.has_organizer() && StoredAbility::for_grant(ability).is_some()
+        self.has_organizer()
+            && StoredAbility::for_grant(ability).is_some_and(StoredAbility::is_offered)
     }
 
     /// The state of the change store and the live opt-in of this saved row.
@@ -435,6 +436,7 @@ impl AbilityGrants {
             .map(|row| {
                 let on = changes
                     .as_ref()
+                    .filter(|_| self.is_organizer(&row.ability))
                     .is_some_and(|changes| opted_in(changes, Some(&row)).is_some());
                 (row, on)
             })

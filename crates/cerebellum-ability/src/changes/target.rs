@@ -8,7 +8,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use super::{Ability, Change, ChangeData, ContactFields, EventSpan, NullableField, Refuse};
+use super::{
+    Ability, Change, ChangeData, ContactFields, EventSpan, NullableField, Operation, Refuse,
+};
 
 #[derive(Clone, Eq, PartialEq)]
 pub struct Caller {
@@ -231,9 +233,7 @@ pub struct ContactFacts {
 #[serde(deny_unknown_fields)]
 pub struct NoteFacts {
     pub locked: KnownBool,
-    pub append_preserves_other_content: KnownBool,
-    pub body_plain_representable: KnownBool,
-    pub title_preserves_other_content: KnownBool,
+    pub change_fits: KnownBool,
 }
 
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
@@ -379,6 +379,11 @@ pub fn validate(change: &Change, facts: &TargetFacts) -> Result<ValidatedTarget,
         check_existing(change, request.kind, facts, generation)?
     };
     let (affected_places, sharing) = bind_places(change, picks, places, request, contact)?;
+    let standing_eligible = standing_eligible
+        && (change.ability() != Ability::Notes
+            || sharing
+                .values()
+                .all(|sharing| matches!(sharing, Sharing::VerifiedPrivate(_))));
 
     let mut subject = facts.subject.clone();
     subject.canonicalize_memberships();
@@ -770,15 +775,11 @@ fn check_note(change: &Change, facts: &NoteFacts) -> Result<(), Refuse> {
     if facts.locked != KnownBool::No {
         return Err(Refuse::Locked);
     }
-    let preserves = match change.data() {
-        ChangeData::AppendText(_) => facts.append_preserves_other_content == KnownBool::Yes,
-        ChangeData::Notes(fields) => {
-            (fields.body.is_none() || facts.body_plain_representable == KnownBool::Yes)
-                && (fields.title.is_none() || facts.title_preserves_other_content == KnownBool::Yes)
-        }
-        _ => true,
-    };
-    if !preserves {
+    if matches!(
+        change.operation(),
+        Operation::NotesAppend | Operation::NotesEdit
+    ) && facts.change_fits != KnownBool::Yes
+    {
         return Err(Refuse::Preservation);
     }
     Ok(())
@@ -1055,24 +1056,14 @@ mod tests {
                 contact(&[]),
             ),
             (ContactAccount, "contacts.delete", "", contact(&[])),
-            (
-                Folder,
-                "notes.append",
-                r#", "text":"A""#,
-                note(No, Yes, Unknown, Unknown),
-            ),
+            (Folder, "notes.append", r#", "text":"A""#, note(No, Yes)),
             (
                 Folder,
                 "notes.edit",
-                r#", "fields":{"title":"A"}"#,
-                note(No, Unknown, Unknown, Yes),
+                r#", "old_text":"A", "new_text":"B""#,
+                note(No, Yes),
             ),
-            (
-                Folder,
-                "notes.delete",
-                "",
-                note(No, Unknown, Unknown, Unknown),
-            ),
+            (Folder, "notes.delete", "", note(No, Unknown)),
         ] {
             let change = request(kind, action, members);
             let mut facts = existing(&change, kind, details);
@@ -1200,57 +1191,31 @@ mod tests {
         }
     }
 
-    fn note(
-        locked: KnownBool,
-        append: KnownBool,
-        body: KnownBool,
-        title: KnownBool,
-    ) -> TargetDetails {
+    fn note(locked: KnownBool, change_fits: KnownBool) -> TargetDetails {
         TargetDetails::Notes(NoteFacts {
             locked,
-            append_preserves_other_content: append,
-            body_plain_representable: body,
-            title_preserves_other_content: title,
+            change_fits,
         })
     }
 
     #[test]
-    fn notes_require_unlocked_and_the_preservation_fact_for_each_changed_field() {
+    fn notes_require_unlocked_and_a_plan_for_each_field_change() {
         for (action, members, needs) in [
-            ("notes.append", r#", "text":"A""#, [true, false, false]),
-            (
-                "notes.edit",
-                r#", "fields":{"body":""}"#,
-                [false, true, false],
-            ),
-            (
-                "notes.edit",
-                r#", "fields":{"title":"A"}"#,
-                [false, false, true],
-            ),
-            (
-                "notes.edit",
-                r#", "fields":{"body":"","title":"A"}"#,
-                [false, true, true],
-            ),
-            ("notes.delete", "", [false, false, false]),
+            ("notes.append", r#", "text":"A""#, true),
+            ("notes.edit", r#", "old_text":"A", "new_text":"""#, true),
+            ("notes.edit", r#", "old_text":"A", "new_text":"B""#, true),
+            ("notes.delete", "", false),
         ] {
             let change = request(Folder, action, members);
-            let baseline = needs.map(|needed| if needed { Yes } else { Unknown });
-            let snapshot = |locked, [append, body, title]: [KnownBool; 3]| {
-                existing(&change, Folder, note(locked, append, body, title))
-            };
+            let baseline = if needs { Yes } else { Unknown };
+            let snapshot = |locked, fits| existing(&change, Folder, note(locked, fits));
             assert!(validate(&change, &snapshot(No, baseline)).is_ok());
             for lock in [Yes, Unknown] {
                 refused(&change, &snapshot(lock, baseline), Refuse::Locked);
             }
-            for (index, needed) in needs.into_iter().enumerate() {
-                if needed {
-                    for missing in [No, Unknown] {
-                        let mut flags = [Yes; 3];
-                        flags[index] = missing;
-                        refused(&change, &snapshot(No, flags), Refuse::Preservation);
-                    }
+            if needs {
+                for missing in [No, Unknown] {
+                    refused(&change, &snapshot(No, missing), Refuse::Preservation);
                 }
             }
         }

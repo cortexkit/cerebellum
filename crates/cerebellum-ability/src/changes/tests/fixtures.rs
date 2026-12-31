@@ -32,16 +32,21 @@ impl Request {
 }
 
 pub(super) fn place(id: &str, kind: ResolvedPlaceKind) -> PlaceFact {
+    let sharing = VerifiedSharing {
+        identity: format!("sharing-{id}"),
+        revision: "share-rev-1".into(),
+    };
     PlaceFact {
         id: id.into(),
         resolution: PlaceResolution::Unique(ResolvedPlace {
             source: "synthetic-source".into(),
             kind,
             access: Access::Write,
-            sharing: Sharing::VerifiedShared(VerifiedSharing {
-                identity: format!("sharing-{id}"),
-                revision: "share-rev-1".into(),
-            }),
+            sharing: if kind == ResolvedPlaceKind::Folder {
+                Sharing::VerifiedPrivate(sharing)
+            } else {
+                Sharing::VerifiedShared(sharing)
+            },
         }),
     }
 }
@@ -124,9 +129,7 @@ pub(super) fn existing_at(ability: Ability, id: &str, item: &str, revision: &str
         }),
         Ability::Notes => TargetDetails::Notes(NoteFacts {
             locked: No,
-            append_preserves_other_content: Yes,
-            body_plain_representable: Yes,
-            title_preserves_other_content: Yes,
+            change_fits: Yes,
         }),
     };
     let mut facts = base(

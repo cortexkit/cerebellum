@@ -9,7 +9,7 @@ use crate::{ids::MAX_ID_BYTES, CheckedSchema};
 /// Every code a change can be refused with. Each means that nothing was
 /// changed. Refusals that any ability call can get, such as an invalid input,
 /// are not listed.
-pub const REFUSALS: [&str; 23] = [
+pub const REFUSALS: [&str; 35] = [
     "writes_not_allowed",
     "changes_unavailable",
     "call_key_required",
@@ -33,7 +33,20 @@ pub const REFUSALS: [&str; 23] = [
     "consent_unavailable",
     "helper_unavailable",
     "not_saved",
+    "text_not_found",
+    "text_not_unique",
+    "text_has_marks",
+    "mixed_formatting",
+    "over_attachment",
+    "note_not_shown",
+    "notes_in_use",
+    "notes_unresponsive",
+    "ticks_not_read",
+    "screen_locked",
+    "accessibility_permission_unavailable",
+    "permission_missing",
 ];
+pub(crate) const ORGANIZER_REFUSAL_COUNT: usize = 23;
 
 /// Checks a reply to `operation`, without the names of the ability, its version
 /// and the action that the host adds to a finished call.
@@ -43,6 +56,12 @@ pub fn reply_schema(operation: Operation) -> CheckedSchema {
 
 pub(crate) fn output(operation: Operation) -> Value {
     use Operation::*;
+
+    let refusals = if operation.ability() == super::Ability::Notes {
+        &REFUSALS[..]
+    } else {
+        &REFUSALS[..ORGANIZER_REFUSAL_COUNT]
+    };
 
     let deletion = matches!(
         operation,
@@ -54,6 +73,9 @@ pub(crate) fn output(operation: Operation) -> Value {
         done["revision"] = revision();
         done_required.push("revision");
     }
+    if operation == NotesAppend {
+        done["added_as"] = json!({"type":"string", "enum":["list_item", "unticked_item"]});
+    }
     let (message, flag) = (json!({"type": "string"}), json!({"type": "boolean"}));
     json!({"anyOf": [
         object(json!({
@@ -64,7 +86,7 @@ pub(crate) fn output(operation: Operation) -> Value {
             "effect_status": literal("effect_indeterminate"), "message": message
         }), &["result", "effect_status"]),
         object(json!({
-            "outcome": {"type": "string", "enum": REFUSALS},
+            "outcome": {"type": "string", "enum": refusals},
             "message": message, "retryable": flag
         }), &["outcome"])
     ]})

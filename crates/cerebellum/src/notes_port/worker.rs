@@ -64,6 +64,16 @@ impl<S: Send + 'static> Worker<S> {
         Ok(Self(sender))
     }
 
+    #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+    pub(super) fn submit(
+        &self,
+        work: impl FnOnce(&mut S, &mut Pause) + Send + 'static,
+    ) -> Result<(), Refusal> {
+        self.0
+            .send(Box::new(work))
+            .map_err(|_| Refusal::SourceFailed)
+    }
+
     /// The caller holds its source lease until the question really returns,
     /// even if the outer request hits its deadline or is stopped.
     pub(super) fn run<T: Send + 'static>(

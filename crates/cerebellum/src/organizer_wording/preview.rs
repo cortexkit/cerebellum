@@ -23,6 +23,8 @@ use cerebellum_ability::{
     time::{NaiveDate, SourceTimeZone},
 };
 
+#[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+mod notes;
 #[cfg(test)]
 mod tests;
 
@@ -158,6 +160,10 @@ impl Preview<'_> {
             ExpectedResult::Present { values } => Some(values.as_ref()),
             ExpectedResult::Deleted => None,
         };
+        #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+        if self.change.ability() == Ability::Notes {
+            return self.notes_text(head, before, after);
+        }
         let mut body = Vec::new();
         match (before, after) {
             (Some(before), Some(after)) => {
@@ -343,6 +349,8 @@ impl Preview<'_> {
                 Field::list("Alerts", self.alerts(&item.alerts)?),
             ],
             ItemValues::Contact(item) => contact_fields(item),
+            #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+            ItemValues::Note(_) => return Err(PreviewError::Unknown),
         })
     }
 
@@ -470,6 +478,7 @@ impl Preview<'_> {
                     "group"
                 }
             }
+            Ability::Notes if cfg!(all(notes_reviewed, organizer_changes_reviewed)) => "folder",
             Ability::Notes => return Err(PreviewError::Unknown),
         })
     }
@@ -534,6 +543,7 @@ fn item_noun(ability: Ability) -> Shown<&'static str> {
         Ability::Reminders => "reminder",
         Ability::Calendar => "event",
         Ability::Contacts => "contact",
+        Ability::Notes if cfg!(all(notes_reviewed, organizer_changes_reviewed)) => "note",
         Ability::Notes => return Err(PreviewError::Unknown),
     })
 }

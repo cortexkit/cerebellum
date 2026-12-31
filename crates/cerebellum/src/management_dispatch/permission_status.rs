@@ -21,6 +21,8 @@ const ALL_FEATURES: &[&str] = &[
     "contacts",
     "mail",
     "messages",
+    #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+    "notes",
 ];
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -33,10 +35,14 @@ pub(super) enum Row {
     Contacts,
     MailFullDiskAccess,
     MessagesFullDiskAccess,
+    #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+    NotesAutomation,
+    #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+    NotesAccessibility,
 }
 
 impl Row {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 8 + 2 * cfg!(all(notes_reviewed, organizer_changes_reviewed)) as usize] = [
         Self::Accessibility,
         Self::ScreenRecording,
         Self::InputMonitoring,
@@ -45,6 +51,10 @@ impl Row {
         Self::Contacts,
         Self::MailFullDiskAccess,
         Self::MessagesFullDiskAccess,
+        #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+        Self::NotesAutomation,
+        #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+        Self::NotesAccessibility,
     ];
 
     fn pair(self) -> (&'static str, &'static str) {
@@ -57,6 +67,10 @@ impl Row {
             Self::Contacts => ("contacts", "contacts"),
             Self::MailFullDiskAccess => ("mail", "full-disk-access"),
             Self::MessagesFullDiskAccess => ("messages", "full-disk-access"),
+            #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+            Self::NotesAutomation => ("notes", "automation"),
+            #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+            Self::NotesAccessibility => ("notes", "accessibility"),
         }
     }
 
@@ -165,7 +179,11 @@ fn bounded_rows<'de, D: de::Deserializer<'de>>(
         type Value = Vec<Object<Pair>>;
 
         fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            formatter.write_str("an array of one to eight permission pairs")
+            write!(
+                formatter,
+                "an array of one to {} permission pairs",
+                Row::ALL.len()
+            )
         }
 
         fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {

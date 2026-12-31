@@ -14,16 +14,23 @@ pub enum StoredAbility {
     Calendar,
     Contacts,
     Reminders,
+    Notes,
 }
 
 impl StoredAbility {
-    pub(crate) const ALL: [Self; 3] = [Self::Calendar, Self::Contacts, Self::Reminders];
+    pub(crate) const ALL: [Self; 4] =
+        [Self::Calendar, Self::Contacts, Self::Reminders, Self::Notes];
+
+    pub(crate) fn is_offered(self) -> bool {
+        self != Self::Notes || cfg!(all(notes_reviewed, organizer_changes_reviewed))
+    }
 
     pub(crate) fn for_grant(name: &str) -> Option<Self> {
         match name {
             "@cortexkit/ability-calendar" => Some(Self::Calendar),
             "@cortexkit/ability-contacts" => Some(Self::Contacts),
             "@cortexkit/ability-reminders" => Some(Self::Reminders),
+            "@cortexkit/ability-notes" => Some(Self::Notes),
             _ => None,
         }
     }
@@ -37,7 +44,7 @@ impl TryFrom<Ability> for StoredAbility {
             Ability::Calendar => Ok(Self::Calendar),
             Ability::Contacts => Ok(Self::Contacts),
             Ability::Reminders => Ok(Self::Reminders),
-            Ability::Notes => Err(()),
+            Ability::Notes => Ok(Self::Notes),
         }
     }
 }
@@ -48,6 +55,7 @@ impl From<StoredAbility> for Ability {
             StoredAbility::Calendar => Self::Calendar,
             StoredAbility::Contacts => Self::Contacts,
             StoredAbility::Reminders => Self::Reminders,
+            StoredAbility::Notes => Self::Notes,
         }
     }
 }
@@ -92,6 +100,9 @@ stored_operations! {
     ContactsCreate => "contacts.create",
     ContactsEdit => "contacts.edit",
     ContactsDelete => "contacts.delete",
+    NotesCreate => "notes.create",
+    NotesAppend => "notes.append",
+    NotesEdit => "notes.edit",
 }
 
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]

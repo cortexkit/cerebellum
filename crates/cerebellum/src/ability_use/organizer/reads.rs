@@ -73,13 +73,15 @@ impl Reads {
     /// The new revision of an item that was just changed, so that the next
     /// change to it needs no new read. A deletion has none.
     pub(crate) fn record_saved(&self, place: &str, outcome: &ApplyOutcome) {
-        let ApplyOutcome::Done {
-            id,
-            revision: Some(revision),
-            ..
-        } = outcome
-        else {
-            return;
+        let (id, revision) = match outcome {
+            ApplyOutcome::Done {
+                id,
+                revision: Some(revision),
+                ..
+            } => (id, revision),
+            #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+            ApplyOutcome::NotesAppended { id, revision, .. } => (id, revision),
+            _ => return,
         };
         let item = ReadItem {
             place: place.into(),
@@ -110,7 +112,9 @@ fn returned(ability: Token, item: &Value) -> Vec<(ReadItem, bool)> {
         Token::Calendar => std::slice::from_ref(&item["calendar"]),
         Token::Reminders => std::slice::from_ref(&item["list"]),
         Token::Contacts => item["groups"].as_array().map_or(&[][..], Vec::as_slice),
-        Token::Mail | Token::Messages | Token::Notes => return Vec::new(),
+        #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+        Token::Notes => std::slice::from_ref(&item["folder"]),
+        _ => return Vec::new(),
     };
     let uncut = item["truncated"].as_array().is_some_and(Vec::is_empty);
     places

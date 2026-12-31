@@ -21,6 +21,10 @@ fn need(row: Row) -> Option<Need> {
         // upgrade. Do not start a helper or use its cached availability here.
         Row::Calendars | Row::Reminders | Row::Contacts => None,
         Row::MailFullDiskAccess | Row::MessagesFullDiskAccess => None,
+        #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+        Row::NotesAutomation => None,
+        #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+        Row::NotesAccessibility => Some(Need::Accessibility),
     }
 }
 
@@ -109,8 +113,13 @@ where
     F: Future<Output = Result<BTreeMap<Need, SetupPermissionStatus>, ()>>,
     G: Future<Output = Option<Grants>>,
 {
-    let needs: Vec<_> = rows.iter().copied().filter_map(need).collect();
-    let mut readings = if needs.is_empty() {
+    let mut needs = Vec::new();
+    for service in rows.iter().copied().filter_map(need) {
+        if !needs.contains(&service) {
+            needs.push(service);
+        }
+    }
+    let readings = if needs.is_empty() {
         BTreeMap::new()
     } else {
         check(needs.clone()).await?
@@ -128,10 +137,19 @@ where
     };
     let mut result = Vec::with_capacity(rows.len());
     for row in rows {
+        #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+        if row == Row::NotesAutomation {
+            result.push(Reading {
+                row,
+                state: notes_automation().await,
+                relaunch_required: None,
+            });
+            continue;
+        }
         result.push(match need(row) {
             Some(key) => computer_reading(
                 row,
-                state(readings.remove(&key).ok_or(())?),
+                state(*readings.get(&key).ok_or(())?),
                 copy.is_some_and(|grants| grants.allows(key)),
             ),
             None => Reading {
@@ -142,6 +160,26 @@ where
         });
     }
     Ok(result)
+}
+
+#[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+async fn notes_automation() -> State {
+    if cfg!(test) {
+        return State::Unknown;
+    }
+    tokio::task::spawn_blocking(|| {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        let process = cerebellum_macos::apple_notes::NotesProcess::running(end);
+        // A status read doesn't start Notes or make macOS show a question.
+        match process.and_then(|process| process.automation_status(false)) {
+            Ok(0) => State::Granted,
+            Ok(-1743) => State::Denied,
+            Ok(-1744) => State::NotRequested,
+            _ => State::Unknown,
+        }
+    })
+    .await
+    .unwrap_or(State::Unknown)
 }
 
 #[cfg(test)]

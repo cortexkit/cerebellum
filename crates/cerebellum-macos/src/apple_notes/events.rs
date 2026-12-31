@@ -371,19 +371,42 @@ impl NotesProcess {
         text: &str,
         deadline: Instant,
     ) -> Result<String, NotesError> {
-        self.make_in(
+        self.make_note_on_issue(folder, text, deadline, || {})
+    }
+
+    /// Call `issued` at the send boundary, after preflight can no longer refuse.
+    pub fn make_note_on_issue(
+        &self,
+        folder: &str,
+        text: &str,
+        deadline: Instant,
+        issued: impl FnOnce(),
+    ) -> Result<String, NotesError> {
+        self.make_in_on_issue(
             NOTE,
             Some(&Container::Folder(folder.to_owned())),
             BODY,
             &html(text),
             deadline,
+            issued,
         )
     }
 
     pub fn delete_note(&self, id: &str, deadline: Instant) -> Result<(), NotesError> {
-        self.delete_in(NOTE, id, deadline)
+        self.delete_note_on_issue(id, deadline, || {})
     }
 
+    /// Call `issued` at the send boundary, after preflight can no longer refuse.
+    pub fn delete_note_on_issue(
+        &self,
+        id: &str,
+        deadline: Instant,
+        issued: impl FnOnce(),
+    ) -> Result<(), NotesError> {
+        self.delete_in_on_issue(NOTE, id, deadline, issued)
+    }
+
+    #[cfg(feature = "desk-probe")]
     fn make_in(
         &self,
         class: Code,
@@ -391,6 +414,18 @@ impl NotesProcess {
         key: Code,
         value: &str,
         deadline: Instant,
+    ) -> Result<String, NotesError> {
+        self.make_in_on_issue(class, into, key, value, deadline, || {})
+    }
+
+    fn make_in_on_issue(
+        &self,
+        class: Code,
+        into: Option<&Container>,
+        key: Code,
+        value: &str,
+        deadline: Instant,
+        issued: impl FnOnce(),
     ) -> Result<String, NotesError> {
         let event = || {
             make(
@@ -401,13 +436,25 @@ impl NotesProcess {
                 value,
             )
         };
-        let reply = self.exchange(event(), deadline.min(Instant::now() + MAKE_TIME))?;
+        let reply =
+            self.exchange_on_issue(event(), deadline.min(Instant::now() + MAKE_TIME), issued)?;
         object_id(&direct(&reply)?, class)
     }
 
+    #[cfg(feature = "desk-probe")]
     fn delete_in(&self, class: Code, id: &str, deadline: Instant) -> Result<(), NotesError> {
+        self.delete_in_on_issue(class, id, deadline, || {})
+    }
+
+    fn delete_in_on_issue(
+        &self,
+        class: Code,
+        id: &str,
+        deadline: Instant,
+        issued: impl FnOnce(),
+    ) -> Result<(), NotesError> {
         let event = || delete(self.process.pid(), named(class, id)?);
-        self.exchange(event(), deadline.min(Instant::now() + ONE_NOTE))?;
+        self.exchange_on_issue(event(), deadline.min(Instant::now() + ONE_NOTE), issued)?;
         Ok(())
     }
 
@@ -445,13 +492,25 @@ impl NotesProcess {
     }
 
     fn exchange(&self, event: Result<Desc, i32>, deadline: Instant) -> Result<Desc, NotesError> {
+        self.exchange_on_issue(event, deadline, || {})
+    }
+
+    fn exchange_on_issue(
+        &self,
+        event: Result<Desc, i32>,
+        deadline: Instant,
+        issued: impl FnOnce(),
+    ) -> Result<Desc, NotesError> {
         if let Some(error) = self.send_error.get() {
             return Err(error);
         }
         let event = event.map_err(|_| NotesError::Build)?;
         self.process.same_process()?;
         let ticks = Ticks::within(remaining(deadline)?).ok_or(NotesError::Expired)?;
-        let reply = match event.send(ticks, self.may_ask, || Ok::<_, SendError>(())) {
+        let reply = match event.send(ticks, self.may_ask, || {
+            issued();
+            Ok::<_, SendError>(())
+        }) {
             Ok(reply) => reply,
             Err(error) => {
                 // This handle never sends again after it loses a reply.

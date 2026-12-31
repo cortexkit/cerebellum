@@ -5,6 +5,9 @@
 use std::future::Future;
 
 use super::*;
+
+#[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+mod notes;
 use crate::{
     ability_grants::organizer::fixture::{Phase, Step},
     ability_use::organizer::replies::Refusal,

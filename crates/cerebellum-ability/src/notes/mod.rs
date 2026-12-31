@@ -3,12 +3,16 @@
 mod change;
 mod desk;
 mod render;
+#[cfg(any(test, all(notes_reviewed, organizer_changes_reviewed)))]
+pub mod revision;
 
 pub use change::{plan_change, AddedAs, Change, EditPlan, PlanError};
 pub use desk::{
-    change_field, read_field, read_field_until, ChangeResult, DeskError, NotesDesk, Position,
-    Shown, UNNAMED_FIELD,
+    change_field, read_field, read_field_until, ChangeResult, DeskError, FieldReadback, NotesDesk,
+    Position, Shown, UNNAMED_FIELD,
 };
+#[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+pub use desk::{with_change_field, HeldField};
 pub use render::{fold_search_text, render_field};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

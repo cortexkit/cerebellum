@@ -54,8 +54,10 @@ target=${CARGO_TARGET_DIR:-$repo/target}
 bin=$scratch/bin
 sw_vers -productVersion
 if [[ $mode != --run ]]; then
-  # The rows about reading need the ability itself in the build.
+  # Enable the Notes change operations to check real requests and replies.
   export CEREBELLUM_NOTES_REVIEW_REVISION=desk-check-only/notes-check
+  export CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION=desk-check-only/ci
+  export CEREBELLUM_ORGANIZER_CHANGES_REVIEW_REVISION=organizer-changes-ci
   cargo build --locked --target-dir "$target" -p cerebellum --features desk-probe --example notes_desk_check
   cargo build --locked --target-dir "$target" -p cerebellum-macos --features desk-probe --example disclaim_launch
   cp -- "$target/debug/examples/notes_desk_check" "$target/debug/examples/disclaim_launch" "$bin/"

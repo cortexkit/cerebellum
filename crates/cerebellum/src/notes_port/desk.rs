@@ -10,28 +10,54 @@ use cerebellum_macos::{
     EventSourceStateTable,
 };
 
-pub struct NativeDesk<'a>(&'a NotesProcess, &'a NotesWords, bool);
+pub struct NativeDesk<'a> {
+    process: &'a NotesProcess,
+    words: &'a NotesWords,
+    checks_permission: bool,
+    can_write: bool,
+}
 
 impl<'a> NativeDesk<'a> {
     #[cfg(feature = "desk-probe")]
     pub fn for_probe(process: &'a NotesProcess, words: &'a NotesWords) -> Self {
-        Self(process, words, false)
+        Self {
+            process,
+            words,
+            checks_permission: false,
+            can_write: true,
+        }
     }
 
     #[cfg(notes_reviewed)]
     pub(super) fn reader(process: &'a NotesProcess, words: &'a NotesWords) -> Self {
-        Self(process, words, true)
+        Self {
+            process,
+            words,
+            checks_permission: true,
+            can_write: false,
+        }
+    }
+
+    #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+    pub(super) fn writer(process: &'a NotesProcess, words: &'a NotesWords) -> Self {
+        Self {
+            process,
+            words,
+            checks_permission: true,
+            can_write: true,
+        }
     }
 
     fn check_field(&self) -> Result<(), DeskError> {
-        if self.2
-            && (cerebellum_macos::screen_is_locked() != Some(false)
-                || !cerebellum_macos::accessibility_is_permitted())
-        {
-            Err(DeskError::Unavailable)
-        } else {
-            Ok(())
+        if self.checks_permission {
+            if cerebellum_macos::screen_is_locked() != Some(false) {
+                return Err(DeskError::ScreenLocked);
+            }
+            if !cerebellum_macos::accessibility_is_permitted() {
+                return Err(DeskError::ControlPermission);
+            }
         }
+        Ok(())
     }
 }
 
@@ -39,28 +65,32 @@ impl NotesDesk for NativeDesk<'_> {
     type Element = FieldElement;
 
     fn selection(&mut self, deadline: Instant) -> Result<Vec<String>, DeskError> {
-        self.0.selection(deadline).map_err(error)
+        self.process.selection(deadline).map_err(error)
     }
 
     fn select(&mut self, ids: &[String], deadline: Instant) -> Result<(), DeskError> {
         self.check_field()?;
-        self.0.set_selection(ids, deadline).map_err(error)
+        self.process.set_selection(ids, deadline).map_err(error)
     }
 
     fn plaintext(&mut self, id: &str, deadline: Instant) -> Result<String, DeskError> {
-        self.0.readback_plaintext(id, deadline).map_err(error)
+        self.process.readback_plaintext(id, deadline).map_err(error)
     }
 
     fn position(&mut self, deadline: Instant) -> Result<Option<Position<FieldElement>>, DeskError> {
         self.check_field()?;
-        let Some(element) = self.0.field_element(deadline).map_err(error)? else {
+        let Some(element) = self.process.field_element(deadline).map_err(error)? else {
             return Ok(None);
         };
         let identifier = element.identifier().to_owned();
-        let caret = self.0.caret(&element, deadline).map_err(error)?.map(range);
+        let caret = self
+            .process
+            .caret(&element, deadline)
+            .map_err(error)?
+            .map(range);
         let unnamed_text = element
             .is_unnamed()
-            .then(|| self.0.field_text(&element, deadline).map_err(error))
+            .then(|| self.process.field_text(&element, deadline).map_err(error))
             .transpose()?;
         Ok(Some(Position {
             element,
@@ -72,10 +102,10 @@ impl NotesDesk for NativeDesk<'_> {
 
     fn shown(&mut self, deadline: Instant) -> Result<Option<Shown<FieldElement>>, DeskError> {
         self.check_field()?;
-        let Some(element) = self.0.field_element(deadline).map_err(error)? else {
+        let Some(element) = self.process.field_element(deadline).map_err(error)? else {
             return Ok(None);
         };
-        let native = self.0.read_field(&element, deadline).map_err(error)?;
+        let native = self.process.read_field(&element, deadline).map_err(error)?;
         let field = Field {
             identifier: element.identifier().to_owned(),
             text: native.text,
@@ -88,7 +118,7 @@ impl NotesDesk for NativeDesk<'_> {
                         .as_ref()
                         .is_some_and(|attachment| attachment.role.as_deref() == Some("AXButton"));
                     let list = list(
-                        self.1,
+                        self.words,
                         run.list_prefix.as_deref(),
                         run.list_level,
                         has_button,
@@ -130,7 +160,7 @@ impl NotesDesk for NativeDesk<'_> {
             Err(_) if front.is_some() => None,
             Err(_) => return Err(DeskError::Unavailable),
         };
-        let notes = i32::try_from(self.0.pid()).map_err(|_| DeskError::Unavailable)?;
+        let notes = i32::try_from(self.process.pid()).map_err(|_| DeskError::Unavailable)?;
         if ![front, focused].contains(&Some(notes)) {
             return Ok(None);
         }
@@ -149,7 +179,7 @@ impl NotesDesk for NativeDesk<'_> {
         deadline: Instant,
     ) -> Result<(), DeskError> {
         self.check_field()?;
-        self.0
+        self.process
             .set_range(element, (range.start, range.len), deadline)
             .map_err(error)
     }
@@ -159,13 +189,20 @@ impl NotesDesk for NativeDesk<'_> {
         element: &FieldElement,
         plan: &EditPlan,
         deadline: Instant,
+        issued: impl FnOnce(),
     ) -> Result<(), DeskError> {
-        if self.2 {
+        if !self.can_write {
             return Err(DeskError::NoCommit);
         }
-        self.0
-            .write_selected_text(element, &plan.replacement, deadline)
-            .map_err(error)
+        if self.checks_permission {
+            self.process
+                .write_checked_selected_text(element, &plan.replacement, deadline, issued)
+        } else {
+            issued();
+            self.process
+                .write_selected_text(element, &plan.replacement, deadline)
+        }
+        .map_err(error)
     }
 }
 
@@ -202,6 +239,11 @@ fn list(
 
 fn error(error: NotesError) -> DeskError {
     match error {
+        // kAXErrorCannotComplete can mean the app didn't answer the AX message.
+        NotesError::Unanswered
+        | NotesError::Ax(cerebellum_macos::AxElementActionError::Failed { ax_error: -25204 }) => {
+            DeskError::Unanswered
+        }
         NotesError::Locked => DeskError::Locked,
         NotesError::ProcessChanged => DeskError::FieldChanged,
         _ => DeskError::Unavailable,

@@ -268,6 +268,8 @@ impl<W: Write> Run<'_, W> {
                 added_alerts,
             } => (id, revision, added_alerts),
             ApplyOutcome::Refused(code) => return Err(failed(refusal(code))),
+            #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+            ApplyOutcome::NotesAppended { id, revision, .. } => (id, Some(revision), false),
             ApplyOutcome::Uncertain => {
                 return Err(failed("uncertain, so it may have been saved".into()));
             }

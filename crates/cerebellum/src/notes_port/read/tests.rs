@@ -13,6 +13,7 @@ struct Fake<'a> {
     locks_after_text: bool,
     stop_after_text: Option<&'a Cell<bool>>,
     field: NoteTicksReason,
+    shown: Option<Field>,
     rows: usize,
     text: String,
 }
@@ -28,6 +29,7 @@ impl Default for Fake<'_> {
             locks_after_text: false,
             stop_after_text: None,
             field: NoteTicksReason::NotesInUse,
+            shown: None,
             rows: 0,
             text: "Title\nCrème brûlée".into(),
         }
@@ -43,6 +45,8 @@ impl Session for Fake<'_> {
                 raw_id: id.into(),
                 title: id.into(),
                 account: "Account".into(),
+                #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+                account_id: "account".into(),
                 picker_detail: if id == "child" {
                     "Account › picked"
                 } else {
@@ -97,7 +101,7 @@ impl Session for Fake<'_> {
         if self.moves_in_field {
             self.container = self.moved_to;
         }
-        Ok(Err(self.field))
+        Ok(self.shown.clone().ok_or(self.field))
     }
 
     fn flags(&mut self, _: &str, _: Instant) -> Result<Vec<Flag>, Refusal> {
@@ -303,6 +307,12 @@ fn notes_get_gives_plaintext_for_each_field_refusal() {
         assert_eq!(value["item"]["text"], "Title\nCrème brûlée");
         assert_eq!(value["item"]["ticks"], "not_read");
         assert_eq!(value["item"]["ticks_reason"], reason);
+        let revision = value["item"]["revision"].as_str();
+        if cfg!(all(notes_reviewed, organizer_changes_reviewed)) {
+            assert!(revision.is_some_and(|revision| revision.ends_with(".-")));
+        } else {
+            assert!(!value["item"].as_object().unwrap().contains_key("revision"));
+        }
         assert_eq!(
             f.events,
             [
@@ -319,5 +329,60 @@ fn notes_get_gives_plaintext_for_each_field_refusal() {
                 "lock"
             ]
         );
+    }
+}
+
+#[test]
+fn notes_get_with_ticks_changes_revision_when_only_a_tick_changes() {
+    use cerebellum_ability::notes::{Format, ListItem, ListKind, Run, TextRange};
+
+    let mut f = Fake {
+        text: "Milk".into(),
+        shown: Some(Field {
+            identifier: "field".into(),
+            text: "Milk".into(),
+            runs: vec![Run {
+                range: TextRange { start: 0, len: 4 },
+                format: Format {
+                    list: Some(ListItem {
+                        kind: ListKind::Checklist,
+                        level: Some(0),
+                        checked: Some(false),
+                    }),
+                    ..Format::default()
+                },
+            }],
+            caret: None,
+        }),
+        ..Default::default()
+    };
+    let get = |f: &mut Fake<'_>| {
+        call(f, "notes.get", json!({"id":"n"}), &["picked"], || false)
+            .unwrap()
+            .unwrap()
+    };
+    let unchecked = get(&mut f);
+    f.shown.as_mut().unwrap().runs[0]
+        .format
+        .list
+        .as_mut()
+        .unwrap()
+        .checked = Some(true);
+    let checked = get(&mut f);
+    assert_eq!(unchecked["item"]["ticks"], "read");
+    assert_eq!(checked["item"]["ticks"], "read");
+    let revision = |value: &Value| value["item"]["revision"].as_str().map(str::to_owned);
+    if cfg!(all(notes_reviewed, organizer_changes_reviewed)) {
+        let first = revision(&unchecked).unwrap();
+        let second = revision(&checked).unwrap();
+        assert_eq!(
+            first.rsplit_once('.').unwrap().0,
+            second.rsplit_once('.').unwrap().0
+        );
+        assert_ne!(first, second);
+    } else {
+        for value in [unchecked, checked] {
+            assert!(!value["item"].as_object().unwrap().contains_key("revision"));
+        }
     }
 }

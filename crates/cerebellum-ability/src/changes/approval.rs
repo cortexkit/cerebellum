@@ -508,9 +508,7 @@ mod tests {
                     complete: KnownBool::Yes,
                     details: TargetDetails::Notes(NoteFacts {
                         locked: KnownBool::No,
-                        append_preserves_other_content: KnownBool::Unknown,
-                        body_plain_representable: KnownBool::Unknown,
-                        title_preserves_other_content: KnownBool::Unknown,
+                        change_fits: KnownBool::Unknown,
                     }),
                 })),
             },
