@@ -46,22 +46,23 @@ if ($StartupDiagnostics) {
     return
 }
 
-function Get-OptimizedUnitTests {
+# The workspace's profile leaves the libraries under the module at level 0.
+function Get-OptimizedUnitTests([string] $Package, [string] $OptLevel) {
     # Cargo filters test names after compiling the entire unit-test crate.
     # Keep that executable separate from the server we sign below.
-    $messages = @(cargo test --locked --profile test-optimized -p cerebellum --lib --no-run --message-format=json-render-diagnostics)
+    $messages = @(cargo test --locked --profile test-optimized -p $Package --lib --no-run --message-format=json-render-diagnostics)
     if ($LASTEXITCODE -ne 0) { throw 'Could not compile the optimized browser unit tests.' }
     $artifacts = @($messages | ForEach-Object { ConvertFrom-Json $_ } | Where-Object {
-        $_.reason -eq 'compiler-artifact' -and $_.target.name -ceq 'cerebellum' -and $_.executable
+        $_.reason -eq 'compiler-artifact' -and $_.target.name -ceq $Package.Replace('-', '_') -and $_.executable
     })
-    if ($artifacts.Count -ne 1) { throw 'Expected one module unit test executable.' }
+    if ($artifacts.Count -ne 1) { throw "Expected one unit test executable for $Package." }
     $artifact = $artifacts[0]
     $path = [System.IO.FileInfo]::new($artifact.executable)
     # Cargo places this executable under build/<crate>/<hash>/out in the
     # profile directory. Check the profile, not Cargo's internal layout.
     $target = [System.IO.DirectoryInfo]::new($env:CARGO_TARGET_DIR)
     $relative = [System.IO.Path]::GetRelativePath($target.FullName, $path.FullName)
-    if (!$artifact.profile.test -or $artifact.profile.opt_level -cne '3' -or
+    if (!$artifact.profile.test -or $artifact.profile.opt_level -cne $OptLevel -or
         $artifact.profile.debug_assertions -ne $false -or $artifact.target.kind -cnotcontains 'lib' -or
         !$path.Exists -or !$relative.StartsWith('test-optimized\', [StringComparison]::Ordinal)) {
         throw "Not the optimized library test executable: $relative, $($artifact.profile | ConvertTo-Json -Compress)"
@@ -78,12 +79,12 @@ if ($FramePrivacy) {
         node --test (Join-Path $PSScriptRoot 'frame-privacy.mjs')
         if ($LASTEXITCODE -ne 0) { throw "Windows Chrome frame privacy fixture failed (exit $LASTEXITCODE)." }
         $cases = @(
-            'user_browser::tests::frame_privacy::unapproved_frame_pixels_are_blank_in_the_viewport_and_region'
-            'user_browser::tests::frame_privacy::whole_capture_blackout_covers_a_panned_scaled_viewport_and_region'
-            'user_browser::tests::image_frames::chromes_webp_at_quality_100_is_lossless_and_leaves_as_it_is'
+            'user_browser_tests::frame_privacy::unapproved_frame_pixels_are_blank_in_the_viewport_and_region'
+            'user_browser_tests::frame_privacy::whole_capture_blackout_covers_a_panned_scaled_viewport_and_region'
+            'user_browser_tests::image_frames::chromes_webp_at_quality_100_is_lossless_and_leaves_as_it_is'
         )
         # Build once. A renamed or ignored test must not turn a filter into a green no-op.
-        $unitTests = Get-OptimizedUnitTests
+        $unitTests = Get-OptimizedUnitTests 'cerebellum' '3'
         & $unitTests --exact --color never --test-threads=1 @cases |
             Tee-Object -Variable results
         if ($LASTEXITCODE -ne 0) { throw "Windows Chrome mask verification failed (exit $LASTEXITCODE)." }
@@ -191,7 +192,7 @@ try {
     & $env:CK_IMAGE_TEST_TRAILER test-key-list (Join-Path $scratch 'data')
     if ($LASTEXITCODE -ne 0) { throw "Could not store the test key list (exit $LASTEXITCODE)." }
 
-    $unitTests = Get-OptimizedUnitTests
+    $unitTests = Get-OptimizedUnitTests 'cerebellum-chrome' '0'
     $pipeSuite = 'user_browser_bridge::windows::tests::'
     & $unitTests $pipeSuite --color never | Tee-Object -Variable pipeResults
     if ($LASTEXITCODE -ne 0) { throw "Windows bridge pipe tests failed (exit $LASTEXITCODE)." }

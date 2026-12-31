@@ -117,7 +117,7 @@ pub(super) async fn scan(log: &Log) {
     };
     let mistyped = format!("{TYPED} <{TYPED}@example.net>");
     let refused = settings(&f, "grant", save(AGENT, &mistyped)).await;
-    assert_eq!(refused["detail"]["reason"], "address_invalid");
+    assert_eq!(refused["detail"]["reason"], "address_invalid", "{refused}");
     refusals.push(refused);
     let saved = json!({"result": {"state": "granted"}});
     assert_eq!(settings(&f, "grant", save(AGENT, ADDRESS)).await, saved);

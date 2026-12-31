@@ -958,11 +958,25 @@ jobs:
           python -c 'import json, sys; print(json.dumps({"root": open(sys.argv[1]).read(), "key_list": open(sys.argv[2]).read()}))' \
             "$CK_BRIDGE_REHEARSAL_ROOT" "$PEER_KEY_LIST" > assets/bridge-rehearsal-keys.json
 
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      # GitHub's storage can refuse every try of one step. All packages have to
+      # come from one run, so a second step saves an hour and a half.
+      - id: upload
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ github.event_name == 'push' && needs.preflight.outputs.open_platforms == '{}' && matrix.platform || format('platform-{0}-{1}', github.run_attempt, matrix.platform) }}
           path: assets/
           if-no-files-found: error
+          # Anyone signed in to GitHub can download them, and a rehearsal's programs
+          # belong to no release.
+          retention-days: ${{ github.event_name == 'push' && 90 || 1 }}
+      - if: ${{ steps.upload.outcome == 'failure' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ github.event_name == 'push' && needs.preflight.outputs.open_platforms == '{}' && matrix.platform || format('platform-{0}-{1}', github.run_attempt, matrix.platform) }}
+          path: assets/
+          if-no-files-found: error
+          overwrite: true
           # Anyone signed in to GitHub can download them, and a rehearsal's programs
           # belong to no release.
           retention-days: ${{ github.event_name == 'push' && 90 || 1 }}
