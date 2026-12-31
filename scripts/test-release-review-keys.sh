@@ -822,8 +822,8 @@ PATH="$release_path" rustc --edition=2021 "$scratch/test-inputs.rs" -o "$scratch
 test_inputs=()
 while IFS= read -r line; do test_inputs+=("$line"); done < <("$scratch/test-inputs")
 checks=$((checks + 1))
-if [[ ${#test_inputs[@]} != 20 || $(printf '%s\n' "${test_inputs[@]}" | sort -u | grep -c .) != 20 ]]; then
-  printf 'Expected the 20 approved test values of review keys, got %s:\n%s\n' \
+if [[ ${#test_inputs[@]} != 21 || $(printf '%s\n' "${test_inputs[@]}" | sort -u | grep -c .) != 21 ]]; then
+  printf 'Expected the 21 approved test values of review keys, got %s:\n%s\n' \
     "${#test_inputs[@]}" "${test_inputs[*]}" >&2
   failures=$((failures + 1))
 fi
