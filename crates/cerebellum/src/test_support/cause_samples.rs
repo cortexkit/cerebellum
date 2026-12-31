@@ -2,22 +2,31 @@
 //! `tests/vectors/causes-v1/`, and what it was before it had any `causes`. The README
 //! there says how to record them.
 
+#[cfg(test)]
 use std::{collections::BTreeMap, fs, path::PathBuf};
 
+#[cfg(test)]
 use cortexkit_causes::Cause;
 use serde_json::Value;
+#[cfg(test)]
 use subc_protocol::{ErrorBody, FrameType};
 
+#[cfg(test)]
 use super::mail_vectors::{check_sums, vectors};
 
+#[cfg(test)]
 const SET: &str = "causes-v1";
+#[cfg(test)]
 const RECORD: &str = "CEREBELLUM_RECORD_CAUSES";
 
 /// Bodies from before the replies had `causes`. Never record these again.
+#[cfg(test)]
 const BEFORE: &str = include_str!("../../tests/fixtures/replies-before-causes.json");
+#[cfg(test)]
 pub(crate) const CATCHING_UP_MESSAGE: &str = "This permission is on hold while this computer checks for changes. Revocation isn’t confirmed yet. Try again in a minute.";
 
 /// Keep comparing the whole historical reply except for the revised revocation wording.
+#[cfg(test)]
 fn with_current_message(name: &str, before: &str) -> String {
     if name != "permissions.revoke.catching_up" {
         return before.to_owned();
@@ -30,6 +39,7 @@ fn with_current_message(name: &str, before: &str) -> String {
 }
 
 /// The body as it is sent. The members of an error stand in the order of its type.
+#[cfg(test)]
 fn body(ty: FrameType, reply: Value) -> String {
     if ty == FrameType::Error {
         let error: ErrorBody = serde_json::from_value(reply).unwrap();
@@ -65,6 +75,7 @@ pub(crate) fn without_causes(mut reply: Value) -> Value {
 /// Checks that the reply is the recorded one, that it says only what the published list has,
 /// and that without its causes it matches the historical reply except for revised wording.
 /// Or writes it down while recording.
+#[cfg(test)]
 pub(crate) fn sample(name: &str, ty: FrameType, reply: &Value) {
     let sent = body(ty, reply.clone());
     let mut count = 0;
@@ -93,6 +104,7 @@ pub(crate) fn sample(name: &str, ty: FrameType, reply: &Value) {
     assert_eq!(recorded, sent, "{name}");
 }
 
+#[cfg(test)]
 fn each_cause(value: &Value, found: &mut impl FnMut(&Value)) {
     match value {
         Value::Object(members) => {

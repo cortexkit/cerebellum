@@ -682,8 +682,9 @@ jobs:
           scratch=$(mktemp -d /tmp/ck-automatic-browser.XXXXXXXX)
           trap 'rm -rf -- "$scratch"' EXIT
           artifact=crates/cerebellum-native-host/tests/real_browser_ci/cargo-executable.py
-          cargo test --locked -p cerebellum -p cerebellum-browser --lib --no-run --message-format=json > "$scratch/cargo.json"
-          module_tests=$(python3 "$artifact" cerebellum < "$scratch/cargo.json")
+          cargo test --locked -p cerebellum --test browsers --no-run --message-format=json > "$scratch/cargo.json"
+          cargo test --locked -p cerebellum-browser --lib --no-run --message-format=json >> "$scratch/cargo.json"
+          module_tests=$(python3 "$artifact" browsers < "$scratch/cargo.json")
           browser_tests=$(python3 "$artifact" cerebellum_browser < "$scratch/cargo.json")
           run_as=()
           if [[ $(id -u) == 0 ]]; then
@@ -696,8 +697,8 @@ jobs:
             run_as=(runuser -u ck-browser-ci --)
           fi
           cases=(
-            "browser_tests::native_tests::${AUTOMATIC_CASE:?missing Automatic test name}"
-            browser_tests::capture::real_browser_tests::linux_browser_real_capture_tells_a_silent_page_from_a_hung_browser
+            "own::native_tests::${AUTOMATIC_CASE:?missing Automatic test name}"
+            own::capture::real_browser_tests::linux_browser_real_capture_tells_a_silent_page_from_a_hung_browser
             browser::navigation::input_focus_tests::real_chrome::linux_browser_real_page_cannot_send_input_to_an_embedded_page
             browser::navigation::input_focus_tests::real_chrome::linux_browser_real_input_that_missed_the_page_is_noticed
             browser::navigation::input_focus_tests::real_chrome::linux_browser_real_press_guard_stops_a_row_inserted_after_the_last_look
@@ -710,7 +711,7 @@ jobs:
           failed=0
           for test_case in "${cases[@]}"; do
             case "$test_case" in
-              browser_tests::*) test_binary=$module_tests ;;
+              own::*) test_binary=$module_tests ;;
               *) test_binary=$browser_tests ;;
             esac
             if ! "${run_as[@]}" xvfb-run -a "$test_binary" "$test_case" --exact --ignored --color never | tee "$scratch/native.log" ||
@@ -727,8 +728,8 @@ jobs:
         run: |
           set -euo pipefail
           artifact=crates/cerebellum-native-host/tests/real_browser_ci/cargo-executable.py
-          cargo test --locked -p cerebellum --lib --no-run --message-format=json > "$RUNNER_TEMP/debian-cargo.json"
-          test_binary=$(python3 "$artifact" cerebellum < "$RUNNER_TEMP/debian-cargo.json")
+          cargo test --locked -p cerebellum --test browsers --no-run --message-format=json > "$RUNNER_TEMP/debian-cargo.json"
+          test_binary=$(python3 "$artifact" browsers < "$RUNNER_TEMP/debian-cargo.json")
           install -m 755 -- "$test_binary" "$RUNNER_TEMP/debian-automatic-tests"
       - name: Upload Debian Automatic test executable
         if: ${{ !cancelled() && steps.debian-automatic-build.outcome == 'success' }}

@@ -78,7 +78,7 @@ debian=(chroot "$root" /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL
 "${debian[@]}" useradd --create-home ck-browser-ci
 install -m 0555 -- "$scratch/native-tests" "$root/opt/debian-automatic-tests"
 
-test_case=browser_tests::native_tests::linux_browser_real_automatic_launches_debian_chromium
+test_case=own::native_tests::linux_browser_real_automatic_launches_debian_chromium
 if ! "${debian[@]}" GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
     runuser -u ck-browser-ci -- xvfb-run -a /opt/debian-automatic-tests "$test_case" --exact --ignored --color never \
     | tee "$scratch/native.log" || ! grep -Fxq "test $test_case ... ok" "$scratch/native.log"; then

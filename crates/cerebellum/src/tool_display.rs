@@ -80,7 +80,7 @@ pub(crate) struct Records {
     state: Mutex<State>,
     /// Every write handed to the display store, in order, so tests can check
     /// record contents without reaching into the store.
-    #[cfg(test)]
+    #[cfg(any(test, all(module_fixtures, windows, windows_agent_browser_reviewed)))]
     recorded: Mutex<Vec<DisplayWrite>>,
 }
 
@@ -704,12 +704,12 @@ impl Records {
         if !valid_for_delivery(&write) {
             return;
         }
-        #[cfg(test)]
+        #[cfg(any(test, all(module_fixtures, windows, windows_agent_browser_reviewed)))]
         self.recorded.lock().unwrap().push(write.clone());
         self.events.tool_display(&write);
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, all(module_fixtures, windows, windows_agent_browser_reviewed)))]
     pub(crate) fn recorded(&self) -> std::sync::MutexGuard<'_, Vec<DisplayWrite>> {
         self.recorded.lock().unwrap()
     }

@@ -1,8 +1,8 @@
 pub use cerebellum_permissions::test_support::HANG_GUARD;
 
-#[cfg(test)]
+#[cfg(any(test, module_fixtures))]
 pub(crate) mod cause_samples;
-#[cfg(test)]
+#[cfg(any(test, module_fixtures))]
 pub(crate) mod live_call;
 #[cfg(test)]
 pub(crate) mod mail_address_samples;
@@ -14,7 +14,9 @@ pub(crate) mod organizer_vectors;
 pub mod mail_privacy;
 
 #[cfg(test)]
-pub(crate) use cerebellum_permissions::test_support::{contains_uuid, head_website_facts};
+pub(crate) use cerebellum_permissions::test_support::contains_uuid;
+#[cfg(any(test, module_fixtures))]
+pub(crate) use cerebellum_permissions::test_support::head_website_facts;
 pub mod photoshop_vectors;
 #[cfg(all(unix, photoshop_export_reviewed))]
 pub(crate) mod pretend_photoshop;

@@ -61,13 +61,13 @@ pub(crate) async fn resolve_worker(
 #[path = "dispatch_tests.rs"]
 mod dispatch_tests;
 
-#[cfg(test)]
+#[cfg(any(test, module_fixtures))]
 pub(crate) mod test_support {
     use std::sync::{Arc, Mutex};
 
     use serde_json::{json, Value};
 
-    pub(crate) fn live_head() -> Value {
+    pub fn live_head() -> Value {
         json!({
             "op":"scope.describe", "status":"live", "scope_epoch":7,
             "daemon_incarnation":"daemon-test", "owner_synced":true, "owner_configured":true,
@@ -78,7 +78,7 @@ pub(crate) mod test_support {
     }
 
     /// Exercise the production channel-0 request tracker with a scripted daemon.
-    pub(crate) fn describe(
+    pub fn describe(
         planes: &crate::Planes,
         answer: Value,
     ) -> (Arc<Mutex<Value>>, Arc<Mutex<Vec<Value>>>) {

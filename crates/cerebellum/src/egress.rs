@@ -70,14 +70,14 @@ pub(crate) struct ConnectionDeadlines {
     next: AtomicU64,
     display: OnceLock<Arc<crate::tool_display::Records>>,
     attachments: Attachments,
-    #[cfg(test)]
+    #[cfg(any(test, module_fixtures))]
     pub(crate) stored_test_barrier: std::sync::Mutex<Option<StoredTestBarrier>>,
     #[cfg(test)]
     pub(crate) mail_before_queue: std::sync::Mutex<Option<MailBeforeQueue>>,
 }
 
-#[cfg(test)]
-pub(crate) type StoredTestBarrier = Arc<
+#[cfg(any(test, module_fixtures))]
+pub type StoredTestBarrier = Arc<
     dyn Fn(bool) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync,
 >;
 
@@ -183,7 +183,7 @@ impl ConnectionDeadlines {
         id: Option<DeliveryId>,
         ack: Option<FlushAck>,
     ) -> Result<(), ModuleError> {
-        #[cfg(test)]
+        #[cfg(any(test, module_fixtures))]
         self.stored_test_barrier(false).await;
         let Some(id) = id else {
             drop(ack);
@@ -195,7 +195,7 @@ impl ConnectionDeadlines {
             .await
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, module_fixtures))]
     async fn stored_test_barrier(&self, rebuilding: bool) {
         let hook = self.stored_test_barrier.lock().unwrap().clone();
         if let Some(hook) = hook {
@@ -272,7 +272,7 @@ struct WriterQueue {
     rx: mpsc::Receiver<Frame>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, all(module_fixtures, windows, windows_agent_browser_reviewed)))]
 pub(crate) fn drain_writer<W>(
     write_half: W,
     rx: mpsc::Receiver<Frame>,

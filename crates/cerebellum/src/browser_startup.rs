@@ -21,10 +21,9 @@ use crate::{
 ))]
 use cerebellum_core::journal::JournalPersistence;
 
-pub(crate) static MODULE_RESULT_SCHEMAS: ResultSchemas =
-    ResultSchemas::new(additional_result_schemas);
+pub static MODULE_RESULT_SCHEMAS: ResultSchemas = ResultSchemas::new(additional_result_schemas);
 
-pub(crate) fn additional_result_schemas() -> Vec<BrowserToolDefinition> {
+pub fn additional_result_schemas() -> Vec<BrowserToolDefinition> {
     vec![BrowserToolDefinition {
         name: management::WOULD_ASK,
         description: "Check standing per-agent grants without elicitation.",

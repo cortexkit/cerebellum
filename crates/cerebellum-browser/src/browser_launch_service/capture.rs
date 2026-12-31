@@ -30,6 +30,8 @@ impl CaptureLauncher for ChosenLaunchService {
         placement: &CapturePlacement,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Box<dyn CaptureBrowser>, (CaptureLaunchRefusal, CaptureScratch)> {
+        #[cfg(any(test, browser_fixtures))]
+        self.assert_fixture_launcher();
         self.service
             .launch_capture_browser(
                 &self.choice,

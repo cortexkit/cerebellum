@@ -193,19 +193,26 @@ impl Coverage {
                     "cerebellum" | "cerebellum-browser" | "cerebellum-windows"
                 )
             });
-        if windows_lib.is_some_and(|package| {
-            self.workflows.get(WINDOWS_BROWSER).is_some_and(|workflow| {
+        let windows_browsers = path.starts_with("crates/cerebellum/tests/browsers/");
+        if (windows_browsers || windows_lib.is_some())
+            && self.workflows.get(WINDOWS_BROWSER).is_some_and(|workflow| {
                 workflow.lines().any(|line| {
                     line.contains("windows-cargo-test.ps1 -Ignored")
                         && line.contains("$prefixes[$phase]")
-                        && line.contains("'--lib'")
-                        && line.contains(&format!("'-p', '{package}'"))
+                        && if windows_browsers {
+                            line.contains("'-p', 'cerebellum', '--test', 'browsers'")
+                        } else {
+                            line.contains("'--lib'")
+                                && windows_lib.is_some_and(|package| {
+                                    line.contains(&format!("'-p', '{package}'"))
+                                })
+                        }
                 }) && ((name.starts_with("windows_browser_real_")
                     && workflow.contains("real = 'windows_browser_real_'"))
                     || (name.starts_with("windows_browser_headful_")
                         && workflow.contains("headful = 'windows_browser_headful_'")))
             })
-        }) {
+        {
             return true;
         }
 

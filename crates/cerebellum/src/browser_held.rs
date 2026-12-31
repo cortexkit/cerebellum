@@ -36,7 +36,7 @@ pub(crate) fn reply_release() -> Option<Arc<grant_enforcement::reply_release::Co
         .ok()
 }
 
-#[cfg(test)]
+#[cfg(any(test, module_fixtures))]
 pub(crate) fn resume_context_for_test() -> ResumeContext {
     ResumeContext {
         ask_id: "resume-test".into(),

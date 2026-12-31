@@ -47,7 +47,7 @@ const COMPUTER_DESCRIPTION: &str = "Drive a named application through its access
 /// The digest of the `browser_use` definition (name, description and input
 /// schema) as it was last reviewed. Every test that checks those bytes, on any
 /// platform and with any review key, compares with this one value.
-#[cfg(test)]
+#[cfg(any(test, module_fixtures))]
 pub(crate) const REVIEWED_BROWSER_DEFINITION_SHA256: &str =
     "e2d416198c2600da8eb4b26e0b10865de81a32fa58283f4270d4b570781dccc7";
 

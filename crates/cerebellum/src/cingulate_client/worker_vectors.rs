@@ -4,9 +4,6 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use subc_protocol::scope::{ScopeKind, ScopeParent, ScopeStamp};
-use subc_protocol::Principal;
-
 use super::card::{fixtures::FixtureCard, GrantCardRequest};
 use super::desk::{ConsentDesk, Ending};
 use super::double::{vector, vector_reply, ScriptedCingulate};
@@ -14,15 +11,7 @@ use super::tests::RaiseFixture;
 use super::wire;
 use crate::test_support::live_call::inbound_call;
 
-pub(crate) fn worker_stamp() -> ScopeStamp {
-    let owner = Principal::Reserved {
-        module_id: "prefrontal".into(),
-    };
-    let mut stamp = ScopeStamp::new(owner.clone(), "sc_worker", 3, ScopeKind::Worker)
-        .with_owner_authorized(true);
-    stamp.parent = Some(ScopeParent::new(owner, "sc_head_alf", 7));
-    stamp
-}
+pub(crate) use crate::agent_data::test_fixture::worker_stamp;
 
 #[tokio::test]
 async fn worker_request_and_read_use_the_served_vectors() {

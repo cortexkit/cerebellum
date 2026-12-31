@@ -84,6 +84,10 @@ pub struct Hooks {
 
 #[cfg(any(test, browser_fixtures))]
 impl Hooks {
+    pub(super) fn substitutes_launcher(&self) -> bool {
+        self.resolve.is_some()
+    }
+
     pub fn report_absence_before_profile_setup() -> Self {
         Self {
             // If a reader actually starts, it must differ from the refusal

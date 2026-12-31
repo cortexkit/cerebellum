@@ -14,54 +14,10 @@ fn vectors() -> Value {
     serde_json::from_str(cortexkit_role_tool_provider::vectors::HELD_REPLY_V1_JSON).unwrap()
 }
 
-pub(crate) async fn exchange(planes: &Planes, channel: u16, corr: u64, body: Value) -> Frame {
-    let (tx, mut rx) = mpsc::channel(16);
-    handle_frame_for_test(request(channel, corr, body), &tx, planes)
-        .await
-        .unwrap();
-    tokio::time::timeout(HANG_GUARD, rx.recv())
-        .await
-        .expect("the provider must answer; consent may not park for 120 seconds")
-        .unwrap()
-}
-
-async fn bind_held(planes: &Planes) {
-    bind_head(planes).await;
-    let mut bind = run_bind(run_stamp());
-    if let ModuleControlRequest::RouteBind {
-        consumer_capabilities,
-        ..
-    } = &mut bind
-    {
-        *consumer_capabilities = Some(vec![TOOL_RESULT_V1_CAPABILITY.into(), HELD_REPLY_V1.into()]);
-    }
-    assert_eq!(
-        exchange(planes, 0, 2, serde_json::to_value(bind).unwrap())
-            .await
-            .header
-            .ty,
-        FrameType::Response
-    );
-}
-
-pub(crate) fn decode(frame: Frame) -> Value {
-    assert_eq!(
-        frame.header.ty,
-        FrameType::Response,
-        "{}",
-        String::from_utf8_lossy(&frame.body)
-    );
-    serde_json::from_slice(&frame.body).unwrap()
-}
-
-pub(crate) fn assert_held(reply: &Value, reason: &str) {
-    assert_eq!(reply["held"]["reason"], reason, "{reply}");
-    assert_ne!(reply["isError"], true, "{reply}");
-    assert!(reply.get("errorCode").is_none(), "{reply}");
-    let decoded: result::ToolResult = serde_json::from_value(reply.clone()).unwrap();
-    result::validate(&decoded).unwrap();
-    assert_eq!(serde_json::to_value(decoded).unwrap(), *reply);
-}
+pub(crate) use crate::for_tests::held_browser::{
+    assert_held, decode, exchange_held as exchange, late_key,
+};
+use crate::for_tests::held_browser::{bind_held, late, Cleanup};
 
 fn grant_request(key: Option<&str>) -> Value {
     let mut request = json!({"name":"browser_use","arguments":{
@@ -70,37 +26,6 @@ fn grant_request(key: Option<&str>) -> Value {
         request["call_key"] = json!(key);
     }
     request
-}
-
-async fn late(planes: &Planes, channel: u16) -> Value {
-    decode(
-        exchange(
-            planes,
-            channel,
-            50,
-            json!({"name":"late_results","arguments":{"since":null}}),
-        )
-        .await,
-    )
-}
-
-pub(crate) async fn late_key(planes: &Planes, channel: u16, key: &str) -> Value {
-    tokio::time::timeout(HANG_GUARD, async {
-        loop {
-            let reply = late(planes, channel).await;
-            if reply["entries"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|entry| entry["call_key"] == key)
-            {
-                return reply;
-            }
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-    })
-    .await
-    .expect("the original held call settles")
 }
 
 async fn capture_waiting(planes: &Planes) {
@@ -822,14 +747,6 @@ impl browser_session::OwnedBrowserProcess for LoginBrowser {
     }
     fn wait_until_reaped(&mut self) -> Result<(), browser_session::ProcessControlFailure> {
         Ok(())
-    }
-}
-struct Cleanup;
-impl browser_session::SessionCleanup for Cleanup {
-    fn after_reap(
-        &mut self,
-    ) -> Result<browser_session::SessionCleanupOutcome, browser_session::CleanupStage> {
-        Ok(browser_session::SessionCleanupOutcome::Complete)
     }
 }
 

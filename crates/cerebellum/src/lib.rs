@@ -63,8 +63,6 @@ pub use cerebellum_browser::{
     browser, browser_config, browser_crash_reports, browser_executable_identity,
 };
 mod browser_consent;
-#[cfg(all(test, windows, windows_agent_browser_reviewed))]
-pub(crate) use cerebellum_browser::for_tests::browser_fixture_outline_refs;
 mod browser_held;
 #[cfg(any(
     target_os = "macos",
@@ -141,7 +139,7 @@ mod fleet_permissions_route;
 mod fleet_permissions_wire_tests;
 mod fleet_transport;
 mod image_handles;
-#[cfg(test)]
+#[cfg(any(test, module_fixtures))]
 mod isolated_grants_tests;
 pub mod journal;
 mod launch_nonce;
@@ -204,9 +202,7 @@ pub mod scope_watch;
 mod settings;
 pub use cerebellum_browser::snapshot_store;
 mod terminal_arbiter;
-#[cfg(all(test, windows, windows_agent_browser_reviewed))]
-pub(crate) use cerebellum_browser::for_tests::test_browser;
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(test, feature = "test-support", module_fixtures))]
 #[doc(hidden)]
 pub mod test_support;
 mod tool_display;
@@ -218,17 +214,13 @@ mod turn_ended;
 // lifetime with a fake transport rather than a live NATS bus.
 #[cfg(any(target_os = "macos", test))]
 mod turn_hints;
-#[cfg(test)]
+#[cfg(any(test, module_fixtures))]
 #[path = "../tests/support/turn_stop_vectors.rs"]
 mod turn_stop_vectors;
 use cerebellum_chrome as user_browser;
 pub use cerebellum_chrome::user_browser_bridge;
-#[cfg(test)]
-mod user_browser_tests;
 #[doc(hidden)]
 pub mod vault_transport;
-#[cfg(test)]
-mod website_access_tests;
 pub mod wire;
 
 use std::collections::BTreeMap;
@@ -275,7 +267,7 @@ use subc_protocol::{
 };
 use subc_transport::{read_frame, write_frame};
 use tokio::io::AsyncRead;
-#[cfg(test)]
+#[cfg(any(test, all(unix, module_fixtures)))]
 use tokio::io::AsyncWrite;
 #[cfg(test)]
 use tokio::io::AsyncWriteExt;
@@ -2288,6 +2280,11 @@ fn prepare_module(
         config.module_id.clone(),
     )));
     prepare(&mut planes);
+    #[cfg(module_fixtures)]
+    assert!(
+        !real_module || !planes.browser_fixture,
+        "browser fixtures must not start a listener on the person's bridge endpoint",
+    );
     // Test entry points never bind the operator's runtime socket. While the
     // extension listener retries, the Chrome extension stays disconnected;
     // the daemon-owned browser and browser_use advertisement are unaffected.
@@ -2439,7 +2436,7 @@ async fn end_on_disconnect_or_sigterm(
 /// `run` builds its teardown itself, because SIGTERM must be able to join it,
 /// and calls [`serve_then_tear_down`] directly; this wrapper is what the
 /// in-process connection tests drive, and it runs that same function.
-#[cfg(test)]
+#[cfg(any(test, all(unix, module_fixtures)))]
 async fn serve_until_disconnect<R, W>(
     read_half: &mut R,
     write_half: W,
@@ -2499,7 +2496,7 @@ fn planes_booked_keys(planes: &Planes) -> Option<computer_capability::BookedKeys
 
 /// The connection-ending half of [`serve_until_disconnect`], sharing its
 /// teardown with whatever else can end the module.
-#[cfg(test)]
+#[cfg(any(test, all(unix, module_fixtures)))]
 async fn serve_then_tear_down<R, W>(
     read_half: &mut R,
     write_half: W,
@@ -2620,7 +2617,7 @@ fn report_writer_first(writer_result: WriterTaskResult) -> Result<(), ModuleErro
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, all(unix, module_fixtures)))]
 async fn run_connection<R, W>(
     read_half: &mut R,
     write_half: W,
@@ -2671,7 +2668,7 @@ impl IdleWake for PeriodicIdleWake {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, all(unix, module_fixtures)))]
 async fn module_loop<R>(
     read_half: &mut R,
     writer: mpsc::Sender<Frame>,
@@ -2709,12 +2706,20 @@ where
     planes.scopes.control.connect(&writer);
     let _registration = registration::connect(connection_control.origin, &writer)?;
     #[cfg(not(test))]
-    planes
-        .calls
-        .events
-        .connect_and_reconcile(Arc::new(event_publish::BusTransport {
-            connection_file: config.connection_file_path.clone(),
-        }));
+    {
+        #[cfg(module_fixtures)]
+        let reconcile = !planes.browser_fixture;
+        #[cfg(not(module_fixtures))]
+        let reconcile = true;
+        if reconcile {
+            planes
+                .calls
+                .events
+                .connect_and_reconcile(Arc::new(event_publish::BusTransport {
+                    connection_file: config.connection_file_path.clone(),
+                }));
+        }
+    }
     #[cfg(target_os = "macos")]
     if let Some(cursor) = planes_cursor(&planes) {
         let transport = Arc::new(turn_hints::LiveTransport::new(
@@ -3018,7 +3023,7 @@ async fn send_hello(
     send(writer, frame).await
 }
 
-#[cfg(test)]
+#[cfg(any(test, all(unix, module_fixtures)))]
 async fn expect_hello_ack<R>(reader: &mut R) -> Result<ModuleHelloAckBody, ModuleError>
 where
     R: AsyncRead + Unpin,

@@ -1,22 +1,26 @@
 use std::sync::Arc;
 
 use crate::agent_grants::{AgentGrant, AgentGrants, BrowserTarget, GrantHolder, GrantSubject};
-use crate::authorization::{HazardClass, MUTATE_DURABLE};
+use crate::authorization::HazardClass;
+#[cfg(test)]
+use crate::authorization::MUTATE_DURABLE;
 use crate::browser_standing_grants::ManualWallClock;
 use crate::cingulate_client::card::GrantCardRequest;
 use crate::cingulate_client::desk::{ConsentDesk, Ending, UserBrowserGrant};
 use crate::cingulate_client::double::{Reply, ScriptedCingulate};
 use crate::cingulate_client::live_call::LiveCall;
 use crate::cingulate_client::wire::Record;
+#[cfg(test)]
 use crate::management::ManagementPlane;
 use crate::test_support::live_call::inbound_call;
 use crate::website_grants::{BrowserGrantChoice, BrowserGrantSettlement, WebsiteAnswer, Websites};
-use crate::{JournalPersistence, Planes};
-use cerebellum_core::health::HealthState;
+#[cfg(test)]
+use crate::{HealthState, JournalPersistence, Planes};
 use serde_json::json;
 
 /// Ask for a 30-minute site grant on `management`, answer it at once, and
 /// settle the answer as the in-call wait does. Returns the card's id.
+#[cfg(test)]
 async fn answer_thirty_minutes(management: &ManagementPlane) -> String {
     let facts = crate::test_support::head_website_facts("conversation", "test-agent");
     let (live, _guard) = inbound_call(Some(&crate::computer_grants::tests::stamp("test-agent")));
@@ -33,7 +37,7 @@ async fn answer_thirty_minutes(management: &ManagementPlane) -> String {
 
 /// A separate consent service answers a real card. The test can then count
 /// just the requests made by the call it is exercising.
-pub(crate) async fn approve_site(
+pub async fn approve_site(
     store: &Arc<AgentGrants>,
     holder: &GrantHolder,
     target: BrowserTarget,
@@ -51,7 +55,7 @@ pub(crate) async fn approve_site(
     .await
 }
 
-pub(crate) async fn approve_website(
+pub async fn approve_website(
     store: &Arc<AgentGrants>,
     holder: &GrantHolder,
     target: BrowserTarget,
@@ -72,7 +76,7 @@ pub(crate) async fn approve_website(
     let stamp = match holder {
         GrantHolder::Head { .. } => crate::computer_grants::tests::stamp(agent),
         GrantHolder::Worker { scope_ref, .. } => {
-            let mut stamp = crate::cingulate_client::worker_vectors::worker_stamp();
+            let mut stamp = crate::agent_data::test_fixture::worker_stamp();
             stamp.scope_ref.clone_from(scope_ref);
             stamp
         }
@@ -119,7 +123,7 @@ pub(crate) async fn approve_website(
                     replacing,
                 )
                 .await
-                .settle(crate::cingulate_client::answer_time::THIRTY_MINUTES_MS),
+                .settle(cerebellum_permissions::cingulate_client::answer_time::THIRTY_MINUTES_MS),
             }
         })
         .await;
@@ -132,7 +136,7 @@ pub(crate) async fn approve_website(
 }
 
 /// Read the approval now. A replay test can let its lease age before settlement.
-pub(crate) async fn accept_site<'a>(store: &'a AgentGrants, origin: &str) -> ChromeReceipt<'a> {
+pub async fn accept_site<'a>(store: &'a AgentGrants, origin: &str) -> ChromeReceipt<'a> {
     let stamp = crate::computer_grants::tests::stamp("test-project");
     let (live, _guard) = inbound_call(Some(&stamp));
     ask_chrome(
@@ -149,7 +153,7 @@ pub(crate) async fn accept_site<'a>(store: &'a AgentGrants, origin: &str) -> Chr
     .await
 }
 
-pub(crate) struct ChromeReceipt<'a> {
+pub struct ChromeReceipt<'a> {
     store: &'a AgentGrants,
     desk: ConsentDesk,
     card: crate::cingulate_client::desk::RaisedCard,
@@ -158,7 +162,7 @@ pub(crate) struct ChromeReceipt<'a> {
 }
 
 impl ChromeReceipt<'_> {
-    pub(crate) fn settle(self, expected_remaining_ms: u64) -> AgentGrant {
+    pub fn settle(self, expected_remaining_ms: u64) -> AgentGrant {
         let settlement = self.desk.settlement_lock(&self.card.session);
         let _guard = settlement.try_lock().unwrap();
         assert!(self

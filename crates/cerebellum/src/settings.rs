@@ -359,7 +359,7 @@ fn schema_declaration() -> Value {
 
 /// Tell the daemon where to find the user's configuration file. Cerebellum
 /// consumes the resolved settings sent by the daemon.
-pub(crate) fn config_declaration(path: &Path) -> Option<ConfigDeclareRequest> {
+pub fn config_declaration(path: &Path) -> Option<ConfigDeclareRequest> {
     Some(ConfigDeclareRequest::new(
         SCHEMA.0.clone(),
         path.to_str()?,
@@ -407,7 +407,7 @@ fn browser_refusal(error: browser_config::BrowserConfigError) -> ConfigReviewRef
     refusal("value_invalid", &[&path], error.reason.reason_code())
 }
 
-pub(crate) fn config_review(module_id: &str, request: ConfigReviewRequest) -> ConfigReviewReply {
+pub fn config_review(module_id: &str, request: ConfigReviewRequest) -> ConfigReviewReply {
     match review(module_id, request) {
         Ok(fields) => ConfigReviewReply::new(fields, vec![]),
         Err(refusal) => ConfigReviewReply::new(vec![], vec![refusal]),

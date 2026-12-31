@@ -90,6 +90,8 @@ pub struct Planes {
     pub(super) computer_for_test: Option<Arc<computer_capability::ScriptedComputerPlane>>,
     #[cfg(module_fixtures)]
     pub(super) desktop_fixture: bool,
+    #[cfg(module_fixtures)]
+    pub(super) browser_fixture: bool,
     pub health: Arc<HealthState>,
     /// What the Fonsos did, to find faults. No action waits for it or is refused
     /// because of it.
@@ -113,7 +115,7 @@ pub struct Planes {
     pub browser: Arc<BrowserPlane>,
     pub(crate) browser_choice: browser_choice::BrowserChoice,
     pub(super) browser_timing: browser_choice::BrowserTiming,
-    #[cfg(test)]
+    #[cfg(any(test, all(module_fixtures, windows, windows_agent_browser_reviewed)))]
     pub(super) browser_detection_for_test:
         Option<management_dispatch::browser_detect::TestDetector>,
     pub browser_config: Option<BrowserConfig>,
@@ -299,7 +301,7 @@ impl Planes {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, module_fixtures))]
     pub(super) fn with_synthetic_browser_dispatch(mut self) -> Self {
         self.synthetic_browser_dispatch = true;
         self
@@ -322,7 +324,7 @@ impl Planes {
         #[cfg(test)]
         let desk = desk.with_store_clock(self.management.agent_grants());
         #[cfg(all(module_fixtures, not(test)))]
-        let desk = if self.desktop_fixture {
+        let desk = if self.desktop_fixture || self.browser_fixture {
             desk.with_store_clock(self.management.agent_grants())
         } else {
             desk
@@ -791,7 +793,7 @@ impl Planes {
             computer_admitted: Arc::default(),
             #[cfg(any(test, mail_source_reviewed))]
             assigned_mail: None,
-            #[cfg(test)]
+            #[cfg(any(test, all(module_fixtures, windows, windows_agent_browser_reviewed)))]
             browser_detection_for_test: None,
             #[cfg(any(test, module_fixtures))]
             synthetic_browser_dispatch: false,
@@ -803,6 +805,8 @@ impl Planes {
             computer_for_test: None,
             #[cfg(module_fixtures)]
             desktop_fixture: false,
+            #[cfg(module_fixtures)]
+            browser_fixture: false,
             draining: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             drain_signal: Arc::new(tokio::sync::watch::channel(false).0),
             drain_notice: Arc::new(std::sync::OnceLock::new()),
@@ -887,6 +891,8 @@ impl Clone for Planes {
             computer_for_test: self.computer_for_test.clone(),
             #[cfg(module_fixtures)]
             desktop_fixture: self.desktop_fixture,
+            #[cfg(module_fixtures)]
+            browser_fixture: self.browser_fixture,
             health: Arc::clone(&self.health),
             activity: self.activity.clone(),
             private_content: Arc::clone(&self.private_content),
@@ -917,7 +923,7 @@ impl Clone for Planes {
             browser: Arc::clone(&self.browser),
             browser_choice: self.browser_choice.clone(),
             browser_timing: self.browser_timing,
-            #[cfg(test)]
+            #[cfg(any(test, all(module_fixtures, windows, windows_agent_browser_reviewed)))]
             browser_detection_for_test: self.browser_detection_for_test.clone(),
             browser_config: self.browser_config.clone(),
             #[cfg(any(test, module_fixtures))]
@@ -963,7 +969,7 @@ impl Planes {
     }
 }
 
-#[cfg(all(test, windows, windows_agent_browser_reviewed))]
+#[cfg(all(any(test, module_fixtures), windows, windows_agent_browser_reviewed))]
 impl Planes {
     pub(crate) fn with_windows_browser_test_root(
         health: Arc<HealthState>,
@@ -971,6 +977,7 @@ impl Planes {
         home: &std::path::Path,
         roots: windows_launch::discovery::DiscoveryRoots,
         environment: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+        hosted: bool,
     ) -> Result<
         (Self, Arc<browser_launch_service::ProductionLaunchService>),
         browser_launch::BrowserLaunchRecoveryFailure,
@@ -1004,8 +1011,12 @@ impl Planes {
                 ..Default::default()
             },
         );
-        let planes =
-            Self::with_browser_state_impl(health, JournalPersistence::Isolated, None, None, input);
+        use crate::for_tests::browsers::{construct_browser_planes, hosted_browser_planes};
+        let planes = if hosted {
+            hosted_browser_planes(health, input)
+        } else {
+            construct_browser_planes(health, input)
+        };
         Ok((planes, service))
     }
 }

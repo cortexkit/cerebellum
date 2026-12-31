@@ -4,7 +4,7 @@ use crate::{
     HealthState, JournalPersistence,
 };
 use cerebellum_browser::for_tests::resolution::{
-    DetectionHooks, ResolutionBudget, ResolutionFailure, ResolutionWorkers, TEST_LOCK,
+    ResolutionBudget, ResolutionFailure, ResolutionWorkers, TEST_LOCK,
 };
 use std::{
     sync::{
@@ -19,7 +19,7 @@ use subc_protocol::{
     config::{ConfigStatus, ConfigView, Layer},
     peer::OperatorApp,
     scope::{ScopeAttributes, ScopeKind, ScopeStamp},
-    BindIdentity, FrameType, Principal, RouteTarget,
+    FrameType, Principal, RouteTarget,
 };
 
 #[cfg(any(
@@ -30,36 +30,9 @@ use subc_protocol::{
 mod bounds;
 mod vectors;
 
-pub(crate) const CHANNEL: u16 = 19;
-pub(crate) const METHOD: &str = "browser.detect";
-
-pub(crate) fn target() -> RouteTarget {
-    RouteTarget::ManagementSurface {
-        module_id: "cerebellum".into(),
-    }
-}
-
-fn reserved(module: &str) -> Principal {
-    Principal::Reserved {
-        module_id: module.into(),
-    }
-}
-
-fn facts(principal: Principal, target: &RouteTarget) -> AcceptedBindFacts {
-    AcceptedBindFacts::from_bind(
-        &BindIdentity::new("", ""),
-        Some(principal),
-        None,
-        None,
-        target,
-    )
-}
-
-pub(crate) fn desktop() -> AcceptedBindFacts {
-    let mut facts = facts(Principal::Direct, &target());
-    facts.operator_app = Some(OperatorApp::new("alfonso-desktop", 42));
-    facts
-}
+pub(crate) use super::fixture::desktop;
+pub(crate) use super::fixture::{body, inject, query, query_reply, status, CHANNEL};
+use super::fixture::{exchange, facts, request, reserved, target, METHOD};
 
 pub(crate) fn view(mode: Option<&str>, status: ConfigStatus) -> ConfigView {
     let declaration =
@@ -95,73 +68,6 @@ pub(crate) fn planes(browser: BrowserSettings) -> Planes {
     );
     planes.routes.insert(CHANNEL, 1, desktop());
     planes
-}
-
-pub(crate) fn inject(
-    planes: &mut Planes,
-    supported: bool,
-    resolve: impl Fn(BrowserProduct, ResolutionBudget) -> Result<(), ResolutionFailure>
-        + Send
-        + Sync
-        + 'static,
-) {
-    planes.browser_detection_for_test = Some(TestDetector {
-        hooks: DetectionHooks {
-            supported,
-            workers: ResolutionWorkers::shared(),
-        },
-        resolve: Arc::new(resolve),
-    });
-}
-
-pub(crate) fn request(corr: u64, body: Value) -> Frame {
-    Frame::build(
-        FrameType::Request,
-        crate::control_flags(),
-        CHANNEL,
-        1,
-        corr,
-        serde_json::to_vec(&body).unwrap(),
-    )
-    .unwrap()
-}
-
-pub(crate) fn query(corr: u64) -> Frame {
-    request(corr, json!({"method": METHOD, "params": {}}))
-}
-
-async fn exchange(planes: &Planes, frame: Frame) -> Frame {
-    let header = frame.header;
-    let (writer, mut outgoing) = mpsc::channel(8);
-    Box::pin(crate::handle_route_request(frame, &writer, planes))
-        .await
-        .unwrap();
-    let reply = outgoing
-        .try_recv()
-        .expect("one terminal reply on the route");
-    assert_eq!(reply.header.corr, header.corr);
-    assert_eq!(reply.header.channel, header.channel);
-    assert_eq!(reply.header.epoch, header.epoch);
-    assert!(outgoing.try_recv().is_err());
-    reply
-}
-
-pub(crate) fn body(frame: &Frame) -> Value {
-    serde_json::from_slice(&frame.body).unwrap()
-}
-
-pub(crate) async fn query_reply(planes: &Planes) -> Frame {
-    let reply = exchange(planes, query(7)).await;
-    assert_eq!(reply.header.ty, FrameType::Response, "{}", body(&reply));
-    reply
-}
-
-pub(crate) fn status(status: &str) -> Value {
-    if status == "detected" {
-        json!({"result":{"status":"detected","product":"Google Chrome"}})
-    } else {
-        json!({"result":{"status":status}})
-    }
 }
 
 #[tokio::test]

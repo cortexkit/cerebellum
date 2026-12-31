@@ -52,7 +52,7 @@ pub(crate) fn is_operation(name: &str) -> bool {
     is_discovery(name) || matches!(name, ops::LATE_RESULTS | ops::LATE_RESULTS_ACK)
 }
 
-pub(crate) fn browser_tools() -> Vec<subc_protocol::manifest::Tool> {
+pub fn browser_tools() -> Vec<subc_protocol::manifest::Tool> {
     manifest::browser_control_tools()
         .into_iter()
         .chain(manifest::browser_wire_tools())

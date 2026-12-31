@@ -13,7 +13,7 @@ use crate::{
     AcceptedBindFacts, ModuleError, Planes, TerminalArbiter,
 };
 
-#[cfg(test)]
+#[cfg(any(test, all(module_fixtures, windows, windows_agent_browser_reviewed)))]
 type TestResolve = dyn Fn(
         crate::browser_choice::BrowserProduct,
         cerebellum_browser::for_tests::resolution::ResolutionBudget,
@@ -21,7 +21,7 @@ type TestResolve = dyn Fn(
     + Send
     + Sync;
 
-#[cfg(test)]
+#[cfg(any(test, all(module_fixtures, windows, windows_agent_browser_reviewed)))]
 #[derive(Clone)]
 pub(crate) struct TestDetector {
     pub(crate) hooks: cerebellum_browser::for_tests::resolution::DetectionHooks,
@@ -81,7 +81,7 @@ async fn detect(planes: &Planes) -> Detection {
         },
     };
     let config = planes.browser_timing.into_pathless_config();
-    #[cfg(test)]
+    #[cfg(any(test, all(module_fixtures, windows, windows_agent_browser_reviewed)))]
     if let Some(detector) = &planes.browser_detection_for_test {
         let resolve = detector.resolve.clone();
         return cerebellum_browser::for_tests::resolution::detect(
@@ -108,5 +108,7 @@ async fn detect(planes: &Planes) -> Detection {
     }
 }
 
+#[cfg(any(test, all(module_fixtures, windows, windows_agent_browser_reviewed)))]
+pub(crate) mod fixture;
 #[cfg(test)]
 pub(crate) mod tests;

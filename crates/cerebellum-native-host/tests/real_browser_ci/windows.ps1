@@ -46,15 +46,14 @@ if ($StartupDiagnostics) {
     return
 }
 
-function Get-OptimizedUnitTests([string] $Package) {
-    # Cargo filters test names after compiling the entire unit-test crate.
-    # Keep that executable separate from the server we sign below.
-    $messages = @(cargo test --locked --profile test-optimized -p $Package --lib --no-run --message-format=json-render-diagnostics)
-    if ($LASTEXITCODE -ne 0) { throw 'Could not compile the optimized browser unit tests.' }
+function Get-BrowserTestExecutable {
+    # Keep the browser integration tests separate from the server we sign below.
+    $messages = @(cargo test --locked --profile test-optimized -p cerebellum --test browsers --no-run --message-format=json-render-diagnostics)
+    if ($LASTEXITCODE -ne 0) { throw 'Could not compile the browser integration tests.' }
     $artifacts = @($messages | ForEach-Object { ConvertFrom-Json $_ } | Where-Object {
-        $_.reason -eq 'compiler-artifact' -and $_.target.name -ceq $Package.Replace('-', '_') -and $_.executable
+        $_.reason -eq 'compiler-artifact' -and $_.target.name -ceq 'browsers' -and $_.executable
     })
-    if ($artifacts.Count -ne 1) { throw "Expected one unit test executable for $Package." }
+    if ($artifacts.Count -ne 1) { throw 'Expected one browsers test executable.' }
     $artifact = $artifacts[0]
     $path = [System.IO.FileInfo]::new($artifact.executable)
     # Cargo places this executable under build/<crate>/<hash>/out in the
@@ -62,9 +61,9 @@ function Get-OptimizedUnitTests([string] $Package) {
     $target = [System.IO.DirectoryInfo]::new($env:CARGO_TARGET_DIR)
     $relative = [System.IO.Path]::GetRelativePath($target.FullName, $path.FullName)
     if (!$artifact.profile.test -or $artifact.profile.opt_level -cne '0' -or
-        $artifact.profile.debug_assertions -ne $false -or $artifact.target.kind -cnotcontains 'lib' -or
+        $artifact.profile.debug_assertions -ne $false -or $artifact.target.kind -cnotcontains 'test' -or
         !$path.Exists -or !$relative.StartsWith('test-optimized\', [StringComparison]::Ordinal)) {
-        throw "Not the optimized library test executable: $relative, $($artifact.profile | ConvertTo-Json -Compress)"
+        throw "Not the browsers executable in the test-optimized profile: $relative, $($artifact.profile | ConvertTo-Json -Compress)"
     }
     return $path.FullName
 }
@@ -78,13 +77,13 @@ if ($FramePrivacy) {
         node --test (Join-Path $PSScriptRoot 'frame-privacy.mjs')
         if ($LASTEXITCODE -ne 0) { throw "Windows Chrome frame privacy fixture failed (exit $LASTEXITCODE)." }
         $cases = @(
-            'user_browser_tests::frame_privacy::unapproved_frame_pixels_are_blank_in_the_viewport_and_region'
-            'user_browser_tests::frame_privacy::whole_capture_blackout_covers_a_panned_scaled_viewport_and_region'
-            'user_browser_tests::image_frames::chromes_webp_at_quality_100_is_lossless_and_leaves_as_it_is'
+            'person::frame_privacy::unapproved_frame_pixels_are_blank_in_the_viewport_and_region'
+            'person::frame_privacy::whole_capture_blackout_covers_a_panned_scaled_viewport_and_region'
+            'person::image_frames::chromes_webp_at_quality_100_is_lossless_and_leaves_as_it_is'
         )
         # Build once. A renamed or ignored test must not turn a filter into a green no-op.
-        $unitTests = Get-OptimizedUnitTests 'cerebellum'
-        & $unitTests --exact --color never --test-threads=1 @cases |
+        $browserTests = Get-BrowserTestExecutable
+        & $browserTests --exact --color never --test-threads=1 @cases |
             Tee-Object -Variable results
         if ($LASTEXITCODE -ne 0) { throw "Windows Chrome mask verification failed (exit $LASTEXITCODE)." }
         foreach ($case in $cases) {

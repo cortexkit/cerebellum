@@ -220,7 +220,10 @@ pub mod automatic {
     pub use crate::browser_launch_service::automatic::fixtures::*;
     pub use crate::browser_launch_service::automatic::Hooks;
 }
-pub use crate::browser_choice::{fixtures::set_hooks, ConstructionHooks};
+pub use crate::browser_choice::{
+    fixtures::{block_native_launch, set_hooks},
+    ConstructionHooks,
+};
 pub mod resolution {
     #[cfg(any(
         target_os = "linux",

@@ -292,7 +292,7 @@ impl ConnectionDeadlines {
         planes: &Planes,
         terminal: Option<(Option<DeliveryId>, Option<FlushAck>, Instant)>,
     ) -> Result<(), ModuleError> {
-        #[cfg(test)]
+        #[cfg(any(test, module_fixtures))]
         self.stored_test_barrier(false).await;
         if let Disclosure::Mail(mail) = reply.check {
             return Box::pin(self.send_mail(writer, reply.frame, *mail, planes, terminal)).await;
@@ -410,7 +410,7 @@ impl ConnectionDeadlines {
             };
             // Each retry permanently removes at least one overlay. Reuse the
             // frame allocation and rebuild outside both grant locks.
-            #[cfg(test)]
+            #[cfg(any(test, module_fixtures))]
             self.stored_test_barrier(true).await;
             frame = Some(page.assemble(frame.take().unwrap())?);
         }
