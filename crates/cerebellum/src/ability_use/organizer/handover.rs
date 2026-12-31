@@ -9,18 +9,19 @@
 //! A change is refused only if no byte of its `apply` was written or the helper
 //! said that it saved nothing. It is never sent again.
 
-use cerebellum_ability::helper_server::pim_changes::{ApplyArgs, ExpectedResult};
+use cerebellum_ability::helper_server::pim_changes::ExpectedResult;
 use cerebellum_core::activity::{Begun, Code};
 
 use super::{
     approval::{refusal_of_stop, Finalized},
+    source::{ApplyChange, OpenChange},
     *,
 };
 #[cfg(test)]
 use crate::ability_helper::change_turn::ApplyOutcome;
 use crate::{
     ability_grants::organizer::{ChangeHandoff, HandoffError},
-    ability_helper::change_turn::{ApplyFrame, ChangeSession, NotSent},
+    ability_helper::change_turn::NotSent,
     terminal_arbiter::MutationDenied,
 };
 
@@ -69,7 +70,7 @@ impl Finalized {
         outcome
     }
 
-    async fn send(self, session: ChangeSession) -> Outcome {
+    async fn send(self, session: OpenChange) -> Outcome {
         let Self {
             admission,
             inspection,
@@ -109,24 +110,16 @@ impl Admission {
         &self,
         expected: ExpectedResult,
         approved: &Inspection,
-    ) -> Result<ApplyFrame, Refusal> {
+    ) -> Result<ApplyChange, Refusal> {
         let token = self.token().ok_or(Refusal::new("internal_error"))?;
-        ApplyFrame::new(&PimChangeRequest::Apply {
-            token,
-            op: self.action.clone(),
-            args: Box::new(ApplyArgs {
-                input: self.input.clone(),
-                expected,
-                approved: approved.clone(),
-            }),
-            scope: json!({token.info().scope_key: self.picks(token)}),
-        })
-        .map_err(refused_frame)
+        self.turns
+            .apply_frame(self.request(token, self.picks(token)), expected, approved)
+            .map_err(refused_frame)
     }
 
     /// Wait for the turn, take the helper from its readers and read the facts
     /// for the final check.
-    async fn look_again(&self) -> Result<(ChangeSession, Box<Inspection>), Refusal> {
+    async fn look_again(&self) -> Result<(OpenChange, Box<Inspection>), Refusal> {
         let looked = async {
             let token = self.token().ok_or(Refusal::new("internal_error"))?;
             let frame = self.inspect_frame(token, &self.picks(token))?;

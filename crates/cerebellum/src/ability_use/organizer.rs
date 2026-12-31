@@ -16,6 +16,7 @@ pub(crate) mod approval;
 mod handover;
 pub(crate) mod reads;
 pub(crate) mod replies;
+mod source;
 
 use std::{
     collections::BTreeSet,
@@ -35,7 +36,6 @@ use cerebellum_ability::{
     },
     helper_server::pim_changes::{
         expected_result, ChangeRefusal, ExpectedResult, InspectReply, InspectedSubject, Inspection,
-        PimChangeRequest,
     },
     package::Package,
     time::SourceTimeZone,
@@ -47,6 +47,7 @@ use tokio::time::Instant;
 use self::{
     reads::Reads,
     replies::{refused_by_policy, Moment, Refusal, Uncertain},
+    source::{ChangeRequest, ChangeSource, InspectChange},
 };
 use super::{
     host_command::{self, bind::Bind, Outcome},
@@ -58,9 +59,7 @@ use crate::{
         organizer::{ChangeError, ChangeOffer, ChangePermission, ReadItem},
         AbilityGrants,
     },
-    ability_helper::change_turn::{
-        ChangeDeadline, ChangeStop, ChangeTurns, FrameError, InspectFrame,
-    },
+    ability_helper::change_turn::{ChangeDeadline, ChangeStop, FrameError},
     call_context,
     cingulate_client::{desk::ConsentDesk, live_call::LiveCall},
     organizer_wording::preview::{Preview, PreviewError},
@@ -182,7 +181,7 @@ pub(super) async fn invoke(
         },
         activity: Arc::clone(&activity),
         terminal: Arc::clone(&call.gate),
-        turns: Arc::clone(turns),
+        turns: ChangeSource::Helper(Arc::clone(turns)),
         action: action.to_owned(),
         input,
         permission,
@@ -277,7 +276,7 @@ pub(crate) struct Admission {
     fixture: ChangeHooks,
     activity: Arc<cerebellum_core::activity::CallLog>,
     pub(crate) terminal: Arc<dyn AbilityCall>,
-    turns: Arc<ChangeTurns>,
+    turns: ChangeSource,
     action: String,
     /// The decoded input as the Fonso sent it, for the helper's own decoding.
     input: Value,
@@ -505,14 +504,19 @@ impl Admission {
         &self,
         token: Token,
         picks: &BTreeSet<String>,
-    ) -> Result<InspectFrame, Refusal> {
-        InspectFrame::new(&PimChangeRequest::Inspect {
+    ) -> Result<InspectChange, Refusal> {
+        self.turns
+            .inspect_frame(self.request(token, picks.clone()))
+            .map_err(refused_frame)
+    }
+
+    fn request(&self, token: Token, scope: BTreeSet<String>) -> ChangeRequest {
+        ChangeRequest {
             token,
             op: self.action.clone(),
-            args: self.input.clone(),
-            scope: json!({token.info().scope_key: picks}),
-        })
-        .map_err(refused_frame)
+            input: self.input.clone(),
+            scope,
+        }
     }
 
     fn stopped_by(&self, stop: ChangeStop) -> Refusal {
