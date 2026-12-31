@@ -533,7 +533,7 @@ async fn u5_each_silent_read_closes_its_route_at_the_absolute_budget() {
         wire::read_access(&peer, A, deadline)
     );
     assert_eq!(Instant::now() - start, CHECK_READ_BUDGET);
-    assert!(inventory.is_none() && access.is_err());
+    assert!(inventory.is_none() && access.is_none());
     assert_eq!(peer.0.lock().unwrap().dropped_routes, 2);
 }
 

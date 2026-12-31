@@ -133,6 +133,28 @@ async fn w2_unmarked_and_unsettled_residence_are_unknown_and_dispatch_nothing() 
 }
 
 #[tokio::test]
+async fn w2_another_live_error_asks_for_the_list_but_cannot_replace_it() {
+    for offline_available in [true, false] {
+        let desk = Desk::new();
+        let peer = Peer::default();
+        let rig = after_current(&desk, &peer).await;
+        live_reply(&peer, A, Reply::Refused); // unknown_method rather than hub_not_ready
+        peer.0.lock().unwrap().default_inventory = Some(if offline_available {
+            Reply::Body(offline(2, &[]))
+        } else {
+            Reply::Lost
+        });
+        let answer = rig.result(A).await;
+        if offline_available {
+            assert!(answer.is_ok());
+        } else {
+            assert_eq!(answer.err(), Some(UNKNOWN));
+        }
+        assert_eq!(peer.count(RESTRICTIONS), 2);
+    }
+}
+
+#[tokio::test]
 async fn w3_wrong_damaged_newer_or_unverifiable_mark_is_unknown() {
     let desk = Desk::new();
     let peer = Peer::default();

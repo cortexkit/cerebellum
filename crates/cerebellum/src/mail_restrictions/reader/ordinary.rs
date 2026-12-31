@@ -1,8 +1,6 @@
 use std::time::Duration;
 
-use super::{
-    wire::AccessError, Arc, CheckedAccess, Instant, Inventory, Published, Reader, WatchStamp,
-};
+use super::{Arc, CheckedAccess, Instant, Inventory, Published, Reader, WatchStamp};
 
 const QUIET_LIST_DELAY: Duration = Duration::from_millis(400);
 
@@ -37,7 +35,7 @@ impl Reader {
         let mut live = Box::pin({
             let reader = Arc::clone(self);
             let owner = owner.to_owned();
-            async move { reader.live_result(stamp, &owner, cutoff).await }
+            async move { reader.live(stamp, &owner, cutoff).await }
         });
         let mut answer = None;
         if cached.is_some() {
@@ -48,12 +46,9 @@ impl Reader {
                 result = &mut live => answer = Some(result),
                 () = tokio::time::sleep(QUIET_LIST_DELAY) => {},
             }
-            if answer
-                .as_ref()
-                .is_some_and(|result| !matches!(result, Err(AccessError::HubNotReady)))
-            {
+            if answer.as_ref().is_some_and(Option::is_some) {
                 return self
-                    .finish_pair(stamp, owner, cutoff, cached, answer.and_then(Result::ok))
+                    .finish_pair(stamp, owner, cutoff, cached, answer.flatten())
                     .await
                     .map(|(inventory, access)| Evidence::Current(inventory, access));
             }
@@ -73,7 +68,7 @@ impl Reader {
             .as_ref()
             .is_some_and(|p| p.inventory.as_ref().is_some_and(|i| i.offline()));
         if offline {
-            if answer.as_ref().is_some_and(Result::is_ok) {
+            if answer.as_ref().is_some_and(Option::is_some) {
                 // A live answer cannot be paired with an offline list.
                 return None;
             }
@@ -93,7 +88,7 @@ impl Reader {
             owner,
             cutoff,
             snapshot.and_then(|p| p.inventory),
-            result.ok(),
+            result,
         )
         .await
         .map(|(inventory, access)| Evidence::Current(inventory, access))

@@ -465,31 +465,21 @@ impl Reader {
     }
 
     async fn live(&self, stamp: WatchStamp, owner: &str, cutoff: Instant) -> Option<CheckedAccess> {
-        self.live_result(stamp, owner, cutoff).await.ok()
-    }
-
-    async fn live_result(
-        &self,
-        stamp: WatchStamp,
-        owner: &str,
-        cutoff: Instant,
-    ) -> Result<CheckedAccess, wire::AccessError> {
-        use wire::AccessError::Unavailable;
         if Instant::now() >= cutoff {
-            return Err(Unavailable);
+            return None;
         }
         let mut lease = self.lease.clone();
         if *lease.borrow_and_update() != stamp {
-            return Err(Unavailable);
+            return None;
         }
         let began = self.next_order();
         let deadline = cutoff.min(Instant::now() + CHECK_READ_BUDGET);
         let answer = tokio::select! {
             biased;
-            _ = lease.changed() => return Err(Unavailable),
+            _ = lease.changed() => return None,
             answer = wire::read_access(&*self.route, owner, deadline) => answer?,
         };
-        let store = self.store.upgrade().ok_or(Unavailable)?;
+        let store = self.store.upgrade()?;
         let owner = owner.to_owned();
         let arrived = self.next_order();
         let result = spawn_blocking(move || {
@@ -497,8 +487,7 @@ impl Reader {
         })
         .await
         .ok()
-        .flatten()
-        .ok_or(Unavailable);
+        .flatten();
         #[cfg(test)]
         self.live_completed.fetch_add(1, Ordering::Relaxed);
         result
