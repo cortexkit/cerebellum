@@ -15,7 +15,7 @@ use cerebellum_ability::helper_server::pim_changes::{
 };
 use tokio::{
     sync::{oneshot, Mutex, OwnedMutexGuard},
-    time::{sleep, sleep_until, Instant},
+    time::{sleep, sleep_until, timeout_at},
 };
 
 use crate::{
@@ -59,10 +59,13 @@ impl NotesTurns {
         deadline: ChangeDeadline,
         gate: Arc<dyn AbilityCall>,
     ) -> Result<InspectReply, ChangeStop> {
-        let inspection = self
-            .submit(request, deadline, gate, None)?
-            .await
-            .map_err(|_| unavailable())??;
+        let inspection = timeout_at(
+            deadline.last_start(),
+            self.submit(request, deadline, gate, None)?,
+        )
+        .await
+        .map_err(|_| ChangeStop::Expired)?
+        .map_err(|_| unavailable())??;
         Ok(InspectReply::Inspected { inspection })
     }
 
@@ -154,10 +157,13 @@ impl NotesSession {
             outcome,
             _guard: guard,
         };
-        let inspection = source
-            .submit(request, deadline, gate, Some(final_turn))?
-            .await
-            .map_err(|_| unavailable())??;
+        let inspection = timeout_at(
+            deadline.last_start(),
+            source.submit(request, deadline, gate, Some(final_turn))?,
+        )
+        .await
+        .map_err(|_| ChangeStop::Expired)?
+        .map_err(|_| unavailable())??;
         let expected = expected_result(&change, &inspection)
             .map_err(|_| ChangeStop::SourceRefused("item_changed"))?;
         self.exchange = Some(Exchange {

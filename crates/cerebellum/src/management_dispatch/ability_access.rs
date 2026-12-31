@@ -860,6 +860,8 @@ pub(crate) struct Fixtures {
     pub(crate) fail_app_command_spawn: bool,
     #[cfg(test)]
     pub(crate) serve_changes: bool,
+    #[cfg(all(test, notes_reviewed, organizer_changes_reviewed))]
+    pub(crate) notes_turns: Option<std::sync::Arc<crate::notes_port::turns::NotesTurns>>,
     #[cfg(test)]
     pub(crate) finish_change: Option<crate::ability_use::organizer::TestFinish>,
     #[cfg(test)]

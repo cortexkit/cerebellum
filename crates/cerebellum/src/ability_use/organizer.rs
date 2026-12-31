@@ -120,10 +120,35 @@ pub(super) async fn invoke(
         .ability_grants
         .as_ref()
         .ok_or_else(|| refused("changes_unavailable"))?;
-    let turns = abilities
-        .abilities
-        .change_turns()
-        .ok_or_else(|| refused("changes_unavailable"))?;
+    let token = organizer_token(&version.ability).ok_or_else(|| refused("changes_unavailable"))?;
+    let turns = match token {
+        #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+        Token::Notes => {
+            #[cfg(test)]
+            let fixture = abilities.ability_access_fixture.notes_turns.clone();
+            #[cfg(not(test))]
+            let fixture = None;
+            let notes = fixture
+                .or_else(|| {
+                    // Unit tests may supply the same worker over a fake desk, but
+                    // never start or send an event to the operator's Notes.
+                    if cfg!(test) {
+                        None
+                    } else {
+                        crate::notes_port::change_turns().ok()
+                    }
+                })
+                .ok_or_else(|| refused("changes_unavailable"))?;
+            ChangeSource::Notes(notes)
+        }
+        _ => ChangeSource::Helper(
+            abilities
+                .abilities
+                .change_turns()
+                .cloned()
+                .ok_or_else(|| refused("changes_unavailable"))?,
+        ),
+    };
     let permission = grants
         .begin_change(
             agent,
@@ -163,7 +188,7 @@ pub(super) async fn invoke(
         grants,
         &call.gate,
         permission.grant(),
-        organizer_token(&version.ability).ok_or_else(|| refused("changes_unavailable"))?,
+        token,
         permission.read_scope().clone(),
     );
     let admission = Admission {
@@ -181,7 +206,7 @@ pub(super) async fn invoke(
         },
         activity: Arc::clone(&activity),
         terminal: Arc::clone(&call.gate),
-        turns: ChangeSource::Helper(Arc::clone(turns)),
+        turns,
         action: action.to_owned(),
         input,
         permission,
@@ -549,6 +574,8 @@ fn organizer_token(name: &str) -> Option<Token> {
         "@cortexkit/ability-calendar" => Some(Token::Calendar),
         "@cortexkit/ability-contacts" => Some(Token::Contacts),
         "@cortexkit/ability-reminders" => Some(Token::Reminders),
+        #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+        "@cortexkit/ability-notes" => Some(Token::Notes),
         _ => None,
     }
 }

@@ -15,6 +15,7 @@ use cerebellum_ability::{
     Token,
 };
 use serde_json::json;
+use tokio::time::Instant;
 
 use super::{job::decode, *};
 use crate::{
@@ -193,7 +194,14 @@ impl ChangeDesk for Fake {
     }
 }
 
-fn arrange(script: Write) -> (Arc<NotesTurns>, Arc<StdMutex<Fake>>) {
+type FakeState = Arc<StdMutex<Fake>>;
+
+fn arrange(script: Write) -> (Arc<NotesTurns>, FakeState) {
+    let (source, fake, _) = arrange_with_reads(script);
+    (source, fake)
+}
+
+fn arrange_with_reads(script: Write) -> (Arc<NotesTurns>, FakeState, Arc<Worker<FakeState>>) {
     let fake = Arc::new(StdMutex::new(Fake {
         field: field("Milk"),
         selected: "n".into(),
@@ -204,7 +212,8 @@ fn arrange(script: Write) -> (Arc<NotesTurns>, Arc<StdMutex<Fake>>) {
         unresponsive: false,
         using: Arc::default(),
     }));
-    let worker = Worker::start(fake.clone()).unwrap();
+    let worker = Arc::new(Worker::start(fake.clone()).unwrap());
+    let reads = worker.clone();
     let source = NotesTurns::new(move |job| {
         worker
             .submit(move |fake, pause| {
@@ -212,7 +221,7 @@ fn arrange(script: Write) -> (Arc<NotesTurns>, Arc<StdMutex<Fake>>) {
             })
             .map_err(|_| unavailable())
     });
-    (Arc::new(source), fake)
+    (Arc::new(source), fake, reads)
 }
 
 fn request(op: &str, with_field: bool) -> ChangeRequest {
@@ -362,4 +371,61 @@ async fn notes_first_inspect_never_writes_and_plain_revision_allows_only_delete(
         .await;
     assert!(matches!(out, Ok(InspectReply::Inspected { .. })));
     assert_eq!(fake.lock().unwrap().writes, 0);
+}
+
+#[tokio::test]
+async fn notes_queued_read_cannot_enter_the_worker_between_inspect_and_write() {
+    let (source, _, reads) = arrange_with_reads(Write::Exact);
+    let (session, expected) = ready(&source, &request("notes.append", true)).await;
+    let (seen, mut read) = oneshot::channel();
+    reads
+        .submit(move |fake, _| {
+            let _ = seen.send(fake.lock().unwrap().writes);
+        })
+        .unwrap();
+    assert!(matches!(
+        read.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    let ends = Ends::default();
+    let outcome = session
+        .apply(expected, async { Ok::<_, ()>(ends.clone()) })
+        .await;
+    assert!(matches!(outcome, Ok(ApplyOutcome::Done { .. })));
+    assert_eq!(read.await.unwrap(), 1);
+    assert_eq!(&*ends.0.lock().unwrap(), &[HandoffEnd::Done]);
+}
+
+#[tokio::test]
+async fn notes_drop_before_handoff_does_not_write_and_drop_after_handoff_still_proves() {
+    let (source, _, reads) = arrange_with_reads(Write::Exact);
+    let request = request("notes.edit", true);
+    let (session, _) = ready(&source, &request).await;
+    drop(session);
+    let (seen, read) = oneshot::channel();
+    reads
+        .submit(move |fake, _| {
+            let _ = seen.send(fake.lock().unwrap().writes);
+        })
+        .unwrap();
+    assert_eq!(read.await.unwrap(), 0);
+
+    let (session, expected) = ready(&source, &request).await;
+    let ends = Ends::default();
+    let handoff = ends.clone();
+    let (committed, delivered) = oneshot::channel();
+    let task = tokio::spawn(session.apply(expected, async {
+        let _ = committed.send(());
+        Ok::<_, ()>(handoff)
+    }));
+    delivered.await.unwrap();
+    task.abort();
+    let (seen, read) = oneshot::channel();
+    reads
+        .submit(move |fake, _| {
+            let _ = seen.send(fake.lock().unwrap().writes);
+        })
+        .unwrap();
+    assert_eq!(read.await.unwrap(), 1);
+    assert_eq!(&*ends.0.lock().unwrap(), &[HandoffEnd::Done]);
 }

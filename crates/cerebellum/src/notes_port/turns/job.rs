@@ -78,6 +78,10 @@ impl Job {
 
     pub(in crate::notes_port) fn stopped(&self) -> bool {
         self.gate.stopped()
+            || self
+                .inspected
+                .as_ref()
+                .is_some_and(oneshot::Sender::is_closed)
     }
 
     pub(in crate::notes_port) fn last_start(&self) -> Instant {
@@ -435,6 +439,9 @@ fn plan(field: &Field, change: &Change) -> Result<EditPlan> {
 fn desk_refusal(error: DeskError) -> ChangeStop {
     match error {
         DeskError::Locked => refused("item_not_found"),
+        DeskError::Unanswered => refused("notes_unresponsive"),
+        DeskError::ScreenLocked => refused("screen_locked"),
+        DeskError::ControlPermission => refused("accessibility_permission_unavailable"),
         DeskError::NotesInUse => refused("notes_in_use"),
         DeskError::FieldChanged => refused("item_changed"),
         DeskError::NoCommit => ChangeStop::Expired,

@@ -17,6 +17,9 @@ const IDLE: Duration = Duration::from_secs(2);
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DeskError {
     Unavailable,
+    Unanswered,
+    ScreenLocked,
+    ControlPermission,
     Locked,
     NotesInUse,
     FieldNotFound,

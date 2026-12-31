@@ -218,6 +218,23 @@ impl NotesProcess {
     ) -> Result<(), NotesError> {
         let _budget = bound_messages_until(deadline);
         self.field_identity(field, deadline)?;
+        self.write_checked_selected_text(field, text, deadline)
+    }
+
+    /// Send to an element whose current field and selection the caller already
+    /// checked. Don't ask Notes to identify the field again after the caller
+    /// has committed authorization for this one write.
+    pub fn write_checked_selected_text(
+        &self,
+        field: &FieldElement,
+        text: &str,
+        deadline: Instant,
+    ) -> Result<(), NotesError> {
+        if field.process != self.process {
+            return Err(NotesError::ProcessChanged);
+        }
+        self.process.same_process()?;
+        let _budget = bound_messages_until(deadline);
         remaining(deadline)?;
         Ok(write_element_text(
             &field.element,

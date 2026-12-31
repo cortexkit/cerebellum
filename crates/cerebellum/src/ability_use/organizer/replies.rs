@@ -317,6 +317,16 @@ pub(crate) fn applied(
     }
 }
 
+#[cfg(all(notes_reviewed, organizer_changes_reviewed, feature = "desk-probe"))]
+pub(crate) fn reply_for_probe(operation: Operation, outcome: ApplyOutcome) -> Value {
+    match applied(operation, outcome, StandingApproval::AsAnswered) {
+        Outcome::ChangeDone(done) => done.reply(),
+        Outcome::ChangeUncertain(uncertain) => uncertain.reply(),
+        Outcome::ChangeRefused(refused) => refused.reply(),
+        _ => unreachable!("organizer apply always answers as a change"),
+    }
+}
+
 /// The text of `reply` if it is one from here. The model reads it in place of
 /// words made from the reply's codes.
 pub(crate) fn own_text(reply: &Map<String, Value>) -> Option<&str> {
