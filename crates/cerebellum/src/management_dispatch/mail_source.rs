@@ -36,6 +36,11 @@ pub(super) enum Operation {
     Batch,
 }
 
+#[cfg(test)]
+pub(crate) fn is_operation(name: &str) -> bool {
+    Operation::named(name).is_some()
+}
+
 impl Operation {
     pub(super) fn named(method: &str) -> Option<Self> {
         Some(match method {

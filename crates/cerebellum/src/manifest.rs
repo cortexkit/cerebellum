@@ -1672,7 +1672,7 @@ mod tests {
             panic!("expected one browser.detect")
         };
         assert_eq!(detect.kind, ManagementOperationKind::Query);
-        let expected = vec![
+        let mut expected = vec![
             cortexkit_role_tool_display::DISPLAY_READ,
             "ability_access.choices",
             "ability_access.grant",
@@ -1703,15 +1703,28 @@ mod tests {
             crate::private_content::QUERY,
             crate::management::SESSION_TURN_ENDED,
         ];
+        if cfg!(mail_source_reviewed) {
+            expected.extend([
+                "mail.source_addresses",
+                "mail.source_state",
+                "mail.source_state_watch",
+                "mail.gap_seen",
+                "mail.next_batch",
+            ]);
+        }
         assert_eq!(advertised, expected);
+        // The assigned Mail operations have a dispatcher of their own, which
+        // sees each request before the ordinary one does.
+        let served = |name: &str| {
+            crate::dispatchable_management_operation(name)
+                || crate::management_dispatch::mail_source::is_operation(name)
+        };
         let dispatchable = crate::management::OPERATIONS
             .into_iter()
-            .filter(|name| crate::dispatchable_management_operation(name))
+            .filter(|name| served(name))
             .collect::<Vec<_>>();
         assert_eq!(advertised, dispatchable);
-        assert!(advertised
-            .iter()
-            .all(|name| crate::dispatchable_management_operation(name)));
+        assert!(advertised.iter().all(|name| served(name)));
     }
 
     #[test]
@@ -1904,7 +1917,7 @@ mod tests {
     fn browser_tool_count(tools: &[Tool]) -> usize {
         tools
             .iter()
-            .filter(|tool| tool.name != "ability_use")
+            .filter(|tool| !["ability_use", "mail_apple"].contains(&tool.name.as_str()))
             .count()
     }
 
