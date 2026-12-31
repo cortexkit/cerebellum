@@ -470,7 +470,6 @@ async fn exclusions_only_skip_checked_nonmatches_until_number_or_rule_changes() 
     let mut assignment = row(A, ONE, "a", ADDRESS, 2);
     assignment["rule"] = json!({"subject_contains":"Keep"});
     let registry = Registry::new(&[(A, 1, true)], &[(A, reply(1, assignment))]).await;
-    // A busy hosted Mac needs more than the call's time to parse a thousand.
     let fixture = Fixture::new(
         &registry,
         (1..=201)
