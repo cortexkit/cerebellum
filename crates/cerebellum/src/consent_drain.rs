@@ -129,7 +129,7 @@ pub(crate) fn live_call_on(
     live_call_for_route(facts, &planes.routes, route)
 }
 
-fn live_call_for_route(
+pub(crate) fn live_call_for_route(
     facts: &AcceptedBindFacts,
     routes: &Arc<crate::RouteBindings>,
     (channel, epoch): (u16, u32),

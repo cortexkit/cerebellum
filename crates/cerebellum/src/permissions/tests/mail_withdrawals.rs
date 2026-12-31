@@ -355,7 +355,7 @@ mod outstanding {
         Arc::get_mut(&mut f.planes.management)
             .unwrap()
             .abilities
-            .abilities
+            .reader_mut()
             .pretend(cerebellum_ability::Platform::MacOs);
         let rule = f.allow().await;
         let outstanding = f.outstanding_send(&rule, &[&rule.rule_id]);

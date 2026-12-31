@@ -112,7 +112,7 @@ impl World {
         Arc::get_mut(&mut planes.management)
             .unwrap()
             .abilities
-            .abilities
+            .reader_mut()
             .pretend(platform);
         if known == Known::Unreadable {
             planes.catalog = Some(Arc::new(Consumer {

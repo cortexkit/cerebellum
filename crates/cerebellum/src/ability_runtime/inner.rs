@@ -4,8 +4,8 @@ use std::sync::Arc;
 use super::{SeamOutcome, SeamResult};
 use crate::ability_grants::InvocationGuard;
 use crate::computer_grants::ExpectedApp;
-use crate::flat_tools;
 use crate::{AcceptedBindFacts, RouteIdentity, Value};
+use cerebellum_browser::browser_tool_schema::BROWSER_USE;
 use cerebellum_core::flat_dispatch::InvalidFlatRequest;
 use cerebellum_core::private_content::{ReplyPlane, Source};
 
@@ -13,6 +13,10 @@ type Future<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Sen
 pub(crate) type FlatDispatch =
     cerebellum_core::flat_dispatch::FlatDispatch<cerebellum_browser::browser::keys::Key>;
 type Admission = dyn Fn(&AcceptedBindFacts, Kind) -> Result<(), SeamOutcome> + Send + Sync;
+type Translate = dyn Fn(Kind, &Value) -> Result<FlatDispatch, InvalidFlatRequest> + Send + Sync;
+#[cfg(windows)]
+type WindowsRefusal = dyn Fn(Kind, &Value) -> Option<SeamOutcome> + Send + Sync;
+type TrackInvocation = dyn Fn(&Arc<InvocationGuard>) + Send + Sync;
 type Dispatch = dyn for<'a> Fn(
         Request<'a>,
         &'a AdmittedBlock,
@@ -38,9 +42,11 @@ pub(crate) struct Request<'a> {
 #[derive(Clone)]
 pub(crate) struct Host {
     pub(crate) admit: Arc<Admission>,
+    pub(crate) translate: Arc<Translate>,
+    pub(crate) track_invocation: Arc<TrackInvocation>,
     pub(crate) dispatch: Arc<Dispatch>,
     #[cfg(windows)]
-    pub(crate) windows_refusals: bool,
+    pub(crate) windows_refusal: Arc<WindowsRefusal>,
     #[cfg(ability_package_host_reviewed)]
     pub(crate) launch: Arc<Launch>,
     pub(crate) classify: Arc<Classify>,
@@ -58,8 +64,8 @@ impl Kind {
     pub(crate) fn tool(self) -> &'static str {
         match self {
             #[cfg(ability_package_host_reviewed)]
-            Self::Computer => flat_tools::COMPUTER_USE,
-            Self::OwnBrowser => flat_tools::BROWSER_USE,
+            Self::Computer => cerebellum_core::reply_notes::COMPUTER_USE,
+            Self::OwnBrowser => BROWSER_USE,
         }
     }
 }
@@ -87,22 +93,10 @@ impl AdmittedBlock {
         // The outer ability grant, not the route's flat-tool scope, admits
         // individual actions. All remaining refusals still use the flat name.
         #[cfg(windows)]
-        if let Some(refusal) = host
-            .windows_refusals
-            .then(|| crate::windows_withheld::tool_dispatch_refusal(kind.tool(), arguments))
-            .flatten()
-        {
-            return Err(AdmissionRefusal::Seam(SeamOutcome::error(
-                refusal.code,
-                refusal.message,
-            )));
+        if let Some(refusal) = (host.windows_refusal)(kind, arguments) {
+            return Err(AdmissionRefusal::Seam(refusal));
         }
-        let dispatch = match kind {
-            #[cfg(ability_package_host_reviewed)]
-            Kind::Computer => flat_tools::translate_computer(arguments),
-            Kind::OwnBrowser => flat_tools::translate_browser(arguments),
-        }
-        .map_err(AdmissionRefusal::Invalid)?;
+        let dispatch = (host.translate)(kind, arguments).map_err(AdmissionRefusal::Invalid)?;
         match dispatch {
             FlatDispatch::UserBrowser { .. } | FlatDispatch::Management { .. } => {
                 Err(AdmissionRefusal::ActionNotAllowed)
@@ -132,7 +126,7 @@ impl AdmittedBlock {
         expected_app: Option<ExpectedApp>,
     ) -> InnerReply {
         let identity = call.facts.identity.clone();
-        crate::grant_enforcement::track_invocation(guard);
+        (host.track_invocation)(guard);
         let mut result = (host.dispatch)(call, self, guard, expected_app).await;
         if let SeamOutcome::Reply { value, .. } = &mut result.outcome {
             strip_host_fields(value);

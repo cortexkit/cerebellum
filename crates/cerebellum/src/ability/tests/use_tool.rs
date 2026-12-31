@@ -366,7 +366,9 @@ async fn native_events_read_rechecks_its_original_grant_before_reading() {
         .as_ref()
         .unwrap()
         .clone();
-    management.abilities.abilities.before_read = Some(Arc::new(move || {
+    Arc::get_mut(&mut management.abilities.abilities)
+        .unwrap()
+        .before_read = Some(Arc::new(move || {
         let mut row = store.snapshot(AGENT, CALENDAR).unwrap().row.unwrap();
         store.revoke(AGENT, CALENDAR).unwrap();
         row.picks

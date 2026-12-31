@@ -253,7 +253,8 @@ impl Planes {
                 browser_config: self.browser_config.clone(),
                 sessions: self.sessions.clone(),
             },
-            stores: self.management.clone(),
+            store_reader: self.management.abilities.abilities.clone(),
+            apps: self.management.apps.clone(),
             computer: self.computer.as_ref().ok().cloned(),
             #[cfg(all(any(test, module_fixtures), target_os = "macos"))]
             scripted_computer: self.computer_for_test.clone(),

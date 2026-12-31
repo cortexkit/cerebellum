@@ -68,7 +68,9 @@ impl AbilityCall for TerminalArbiter {
         self: std::sync::Arc<Self>,
         block: crate::ability::call::BlockFuture,
     ) -> crate::ability::call::BlockFuture {
-        Box::pin(super::scope_call(self, block))
+        Box::pin(crate::grant_enforcement::inherit(super::scope_call(
+            self, block,
+        )))
     }
 
     #[cfg(any(mail_command_worker, test, organizer_changes_reviewed))]

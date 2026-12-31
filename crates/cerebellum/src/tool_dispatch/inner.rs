@@ -33,10 +33,18 @@ pub(crate) fn host(planes: &Planes) -> Host {
     let admission = shared.clone();
     let dispatch = shared.clone();
     let classify = shared.clone();
+    #[cfg(windows)]
+    let windows_refusals = planes.enforce_windows_browser_refusals();
     #[cfg(ability_package_host_reviewed)]
     let launch = shared.clone();
     Host {
         admit: Arc::new(move |facts, kind| admit(&admission, facts, kind)),
+        translate: Arc::new(|kind, arguments| match kind {
+            #[cfg(ability_package_host_reviewed)]
+            Kind::Computer => crate::flat_tools::translate_computer(arguments),
+            Kind::OwnBrowser => crate::flat_tools::translate_browser(arguments),
+        }),
+        track_invocation: Arc::new(crate::grant_enforcement::track_invocation),
         dispatch: Arc::new(move |request: Request<'_>, block, guard, expected_app| {
             let planes = dispatch.clone();
             Box::pin(async move {
@@ -58,7 +66,12 @@ pub(crate) fn host(planes: &Planes) -> Host {
             })
         }),
         #[cfg(windows)]
-        windows_refusals: planes.enforce_windows_browser_refusals(),
+        windows_refusal: Arc::new(move |kind, arguments| {
+            windows_refusals
+                .then(|| crate::windows_withheld::tool_dispatch_refusal(kind.tool(), arguments))
+                .flatten()
+                .map(|refusal| SeamOutcome::error(refusal.code, refusal.message))
+        }),
         #[cfg(ability_package_host_reviewed)]
         launch: Arc::new(move |facts| {
             let planes = launch.clone();

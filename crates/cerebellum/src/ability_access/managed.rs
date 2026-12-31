@@ -5,7 +5,7 @@ use std::sync::{Arc, OnceLock};
 use crate::ability_grants::card_text::FleetIdentity;
 
 pub struct Abilities {
-    pub(crate) abilities: crate::ability::AbilityPlane,
+    pub(crate) abilities: Arc<crate::ability::AbilityPlane>,
     pub(crate) ability_grants: Option<Arc<crate::ability_grants::AbilityGrants>>,
     pub(crate) email_rules: Arc<crate::email_rules::Store>,
     pub(crate) email_computer: Arc<MailComputer>,
@@ -66,6 +66,11 @@ impl MailComputer {
 }
 
 impl Abilities {
+    #[cfg(test)]
+    pub(crate) fn reader_mut(&mut self) -> &mut crate::ability::AbilityPlane {
+        Arc::get_mut(&mut self.abilities).expect("install the fixture before sharing the reader")
+    }
+
     pub(crate) fn read_offers(&self) -> crate::ability_catalog::reconcile::resolve::ReadOffers<'_> {
         let offers = crate::ability_catalog::reconcile::resolve::ReadOffers::new(
             self.abilities.offered(),

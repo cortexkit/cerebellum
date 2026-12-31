@@ -198,7 +198,9 @@ mod tests {
     async fn a_call_of_the_attended_check_reaches_the_commands() {
         let mut planes = crate::isolated_test_planes(&Arc::new(HealthState::new()));
         let management = Arc::get_mut(&mut planes.management).unwrap();
-        management.abilities.abilities.platform = Platform::MacOs;
+        Arc::get_mut(&mut management.abilities.abilities)
+            .unwrap()
+            .platform = Platform::MacOs;
         management
             .abilities
             .ability_access_fixture

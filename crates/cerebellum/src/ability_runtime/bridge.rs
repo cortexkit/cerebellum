@@ -79,9 +79,10 @@ impl CallHandler for Handler {
 #[derive(Clone)]
 pub(crate) struct InvocationServices {
     pub(crate) host: Host,
-    pub(crate) routes: Arc<crate::RouteBindings>,
+    pub(crate) routes: Arc<dyn crate::ability::routes::AbilityRoutes>,
     pub(crate) browser: own_browser::BrowserServices,
-    pub(crate) stores: Arc<crate::management::ManagementPlane>,
+    pub(crate) store_reader: Arc<crate::ability::AbilityPlane>,
+    pub(crate) apps: Arc<cerebellum_desktop::computer_capability::apps::Apps>,
     pub(crate) computer: Option<Arc<crate::computer_capability::RunningComputerPlane>>,
     #[cfg(all(any(test, module_fixtures), target_os = "macos"))]
     pub(crate) scripted_computer: Option<Arc<crate::computer_capability::ScriptedComputerPlane>>,
@@ -334,61 +335,59 @@ impl Invocation<'_> {
             .ok();
         #[cfg(test)]
         let fake_windows_launch = tests::FAKE_WINDOWS_LAUNCH.try_with(Arc::clone).ok();
-        let job = crate::grant_enforcement::inherit(terminal.clone().scope_block(Box::pin(
-            BLOCK_COMMIT.scope(
-                Arc::clone(&commit),
-                crate::call_context::CALL_DEADLINE.scope(self.deadline, async move {
-                    match kind {
-                        CallKind::Store => BlockReply::answer(
-                            Box::pin(store(&services.stores, terminal, &guard, &args)).await,
-                        ),
-                        CallKind::Computer | CallKind::Browser => {
-                            #[cfg(test)]
-                            if let Some(fake) = fake_windows_launch {
-                                return fake(args, facts.identity).await;
-                            }
-                            let kind = if matches!(kind, CallKind::Computer) {
-                                Kind::Computer
-                            } else {
-                                Kind::OwnBrowser
-                            };
-                            let observation = cerebellum_core::call::CallObservation::default();
-                            let call = InnerRequest {
-                                conversation_key: &conversation_key,
-                                facts: &facts,
-                                address: request_key,
-                                observation: &observation,
-                            };
-                            if matches!(kind, Kind::OwnBrowser) {
-                                crate::call_context::CALL_MODE
-                                    .scope(
-                                        facts.call_mode.clone(),
-                                        BROWSER_CONSENT_PARK_LIMIT.scope(
-                                            browser_park_limit,
-                                            crate::permission_scope::WORKER_HOLDER.scope(
-                                                worker_holder,
-                                                Box::pin(plane(
-                                                    &services, call, &guard, kind, &args, &browser,
-                                                )),
-                                            ),
+        let job = terminal.clone().scope_block(Box::pin(BLOCK_COMMIT.scope(
+            Arc::clone(&commit),
+            crate::call_context::CALL_DEADLINE.scope(self.deadline, async move {
+                match kind {
+                    CallKind::Store => BlockReply::answer(
+                        Box::pin(store(&services.store_reader, terminal, &guard, &args)).await,
+                    ),
+                    CallKind::Computer | CallKind::Browser => {
+                        #[cfg(test)]
+                        if let Some(fake) = fake_windows_launch {
+                            return fake(args, facts.identity).await;
+                        }
+                        let kind = if matches!(kind, CallKind::Computer) {
+                            Kind::Computer
+                        } else {
+                            Kind::OwnBrowser
+                        };
+                        let observation = cerebellum_core::call::CallObservation::default();
+                        let call = InnerRequest {
+                            conversation_key: &conversation_key,
+                            facts: &facts,
+                            address: request_key,
+                            observation: &observation,
+                        };
+                        if matches!(kind, Kind::OwnBrowser) {
+                            crate::call_context::CALL_MODE
+                                .scope(
+                                    facts.call_mode.clone(),
+                                    BROWSER_CONSENT_PARK_LIMIT.scope(
+                                        browser_park_limit,
+                                        crate::permission_scope::WORKER_HOLDER.scope(
+                                            worker_holder,
+                                            Box::pin(plane(
+                                                &services, call, &guard, kind, &args, &browser,
+                                            )),
                                         ),
-                                    )
-                                    .await
-                            } else {
-                                let block =
-                                    Box::pin(plane(&services, call, &guard, kind, &args, &browser));
-                                #[cfg(test)]
-                                if let Some(limit) = computer_park_limit {
-                                    return crate::COMPUTER_CONSENT_PARK_LIMIT_FOR_TEST
-                                        .scope(limit, block)
-                                        .await;
-                                }
-                                block.await
+                                    ),
+                                )
+                                .await
+                        } else {
+                            let block =
+                                Box::pin(plane(&services, call, &guard, kind, &args, &browser));
+                            #[cfg(test)]
+                            if let Some(limit) = computer_park_limit {
+                                return crate::COMPUTER_CONSENT_PARK_LIMIT_FOR_TEST
+                                    .scope(limit, block)
+                                    .await;
                             }
+                            block.await
                         }
                     }
-                }),
-            ),
+                }
+            }),
         )));
         #[cfg(test)]
         let job = tests::inherit_job_observer(job);
@@ -554,7 +553,10 @@ async fn plane(
             }
             let mut reply = Box::pin(block.dispatch(&services.host, call, guard, None)).await;
             Box::pin(browser.check_action_reply(guard, &block, &mut reply.result)).await;
-            if own_browser::suppressed(&services.routes, call) {
+            if services
+                .routes
+                .suppress_nested_browser(call.address, call.conversation_key)
+            {
                 reply.result.outcome = SeamOutcome::Suppressed;
             }
             return plane_reply(reply, Vocabulary::Browser, reach);
@@ -587,7 +589,7 @@ async fn plane(
             let resolution = if let Some(scripted) = &services.scripted_computer {
                 scripted
                     .ability_app_target(
-                        &services.stores.apps,
+                        &services.apps,
                         call.conversation_key,
                         servable.capability(),
                         arguments,
@@ -599,7 +601,7 @@ async fn plane(
                 crate::for_tests::assert_substitute_desktop(services.desktop_fixture, plane);
                 plane
                     .ability_app_target(
-                        &services.stores.apps,
+                        &services.apps,
                         call.conversation_key,
                         servable.capability(),
                         arguments,
@@ -610,7 +612,7 @@ async fn plane(
             #[cfg(not(all(any(test, module_fixtures), target_os = "macos")))]
             let resolution = plane
                 .ability_app_target(
-                    &services.stores.apps,
+                    &services.apps,
                     call.conversation_key,
                     servable.capability(),
                     arguments,
@@ -695,7 +697,7 @@ fn plane_reply(
 }
 
 async fn store(
-    stores: &crate::management::ManagementPlane,
+    reader: &crate::ability::AbilityPlane,
     terminal: Arc<dyn AbilityCall>,
     guard: &Arc<InvocationGuard>,
     args: &Value,
@@ -706,12 +708,7 @@ async fn store(
         Ok(call) => call,
         Err(reason) => return Answer::Abort(reason),
     };
-    match stores
-        .abilities
-        .abilities
-        .read_checked(terminal, call, guard, || {})
-        .await
-    {
+    match reader.read_checked(terminal, call, guard, || {}).await {
         Ok(Some(reply)) => Answer::Ok(reply),
         Ok(None) => Answer::Abort(Ending::from_code("ability_suppressed")),
         Err(crate::ability::Refusal::Guard(reason)) => Answer::Abort(reason.into()),

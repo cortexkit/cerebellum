@@ -48,6 +48,12 @@ pub(crate) struct LookupServices<'a> {
 }
 
 type ConsentContext<'a> = dyn Fn() -> crate::computer_grants::ConsentContext + Send + Sync + 'a;
+type Observe<'a> = dyn Fn(cerebellum_core::permission_feature::Feature, &Value) + Send + Sync + 'a;
+type CancelFor<'a> =
+    dyn Fn(cerebellum_core::call::RequestId) -> Option<CancelHandle> + Send + Sync + 'a;
+#[cfg(any(mail_command_worker, test, organizer_changes_reviewed))]
+type HoldMove<'a> =
+    dyn Fn(&AcceptedBindFacts) -> Box<dyn crate::ability::call::MoveHold> + Send + Sync + 'a;
 type ListUnknown<'a> = dyn Fn(
         &crate::ability_grants::AbilityGrants,
         Option<&reconcile::Reconciler>,
@@ -68,15 +74,18 @@ pub(crate) struct Services<'a> {
     pub(crate) lookup: LookupServices<'a>,
     pub(crate) activity: &'a cerebellum_core::activity::ActivityLog,
     #[cfg(any(mail_command_worker, test, organizer_changes_reviewed))]
-    pub(crate) agent_data: &'a crate::agent_data::Participant,
+    pub(crate) hold_move: Box<HoldMove<'a>>,
     pub(crate) calls: &'a Arc<crate::journal::call_records::CallRecords>,
-    pub(crate) cancellations: &'a crate::request_cancellations::RequestCancellations,
+    pub(crate) cancel_for: Box<CancelFor<'a>>,
     pub(crate) consent: &'a Arc<crate::cingulate_client::desk::ConsentDesk>,
     pub(crate) consent_drain: &'a Arc<crate::consent_drain::ConsentDrain>,
     #[cfg(any(mail_command_worker, test, organizer_changes_reviewed))]
     pub(crate) agent_grants: &'a Arc<crate::agent_grants::AgentGrants>,
-    pub(crate) permission_setup: &'a Arc<crate::permission_setup::Signals>,
-    pub(crate) routes: &'a Arc<crate::RouteBindings>,
+    pub(crate) observe: Box<Observe<'a>>,
+    pub(crate) routes: Arc<dyn crate::ability::routes::AbilityRoutes>,
+    pub(crate) unowned_call: Box<dyn Fn() -> Arc<dyn AbilityCall> + Send + Sync + 'a>,
+    #[cfg(any(test, organizer_changes_reviewed))]
+    pub(crate) flow_consent_refusal: fn(&str) -> Value,
     pub(crate) consent_context: Box<ConsentContext<'a>>,
     pub(crate) list_unknown: Box<ListUnknown<'a>>,
     pub(crate) send_stored: Box<SendStored<'a>>,
@@ -290,9 +299,7 @@ pub(super) async fn handle<'a, 'services>(
 ) -> Result<(), ModuleError> {
     let terminal = ABILITY_CALL.try_with(Arc::clone).ok();
     let arbitrated = terminal.is_some();
-    let gate = terminal.unwrap_or_else(|| {
-        crate::terminal_arbiter::ability_call::unowned_ability_call(frame.clone())
-    });
+    let gate = terminal.unwrap_or_else(planes.unowned_call.as_ref());
     let call = Call {
         frame,
         facts,
@@ -302,11 +309,7 @@ pub(super) async fn handle<'a, 'services>(
         ingress,
         started: Instant::now(),
         deadline: crate::call_context::CALL_DEADLINE.try_with(|end| *end).ok(),
-        cancel: planes.cancellations.get((
-            frame.header.channel,
-            frame.header.epoch,
-            frame.header.corr,
-        )),
+        cancel: (planes.cancel_for)((frame.header.channel, frame.header.epoch, frame.header.corr)),
     };
     let mut audit = Audit::default();
     let mut result = call.run(arguments, &mut audit).await;
@@ -363,10 +366,9 @@ pub(super) async fn handle<'a, 'services>(
         call.gate.has_chosen()
     } else {
         call.gate.stopped()
-            || planes
+            || !planes
                 .routes
-                .get(frame.header.channel, frame.header.epoch)
-                .is_none()
+                .is_bound(frame.header.channel, frame.header.epoch)
     };
     if suppress {
         if deferred_audit {
@@ -454,9 +456,7 @@ pub(super) async fn handle<'a, 'services>(
         rule.disclose(&mut reply);
     }
     if let Some(feature) = audit.setup_feature {
-        planes.permission_setup.observe(facts, feature, || {
-            crate::permission_setup::reader_observation(feature, &reply)
-        });
+        (planes.observe)(feature, &reply);
     }
     let h = &frame.header;
     let address = (h.ver, h.channel, h.epoch, h.corr);
@@ -579,6 +579,28 @@ impl<'a> Ingress<'a> {
 }
 
 impl Call<'_, '_> {
+    fn live(
+        &self,
+    ) -> Result<
+        cerebellum_permissions::cingulate_client::live_call::LiveCall,
+        cerebellum_permissions::cingulate_client::live_call::NotLive,
+    > {
+        let header = &self.frame.header;
+        self.planes
+            .routes
+            .clone()
+            .live(self.facts, (header.channel, header.epoch))
+    }
+
+    #[cfg(any(mail_command_worker, test, organizer_changes_reviewed))]
+    fn bind_proof(&self) -> Box<dyn crate::ability::routes::BindProof> {
+        let header = &self.frame.header;
+        self.planes
+            .routes
+            .clone()
+            .bind(self.facts, (header.channel, header.epoch))
+    }
+
     async fn run(&self, arguments: Option<&Value>, audit: &mut Audit) -> Result<Value, Failure> {
         let agent = agent(self.facts).ok_or_else(|| refusal("ability_agent_required"))?;
         if let Some(name) = arguments.and_then(|args| args["ability"].as_str()) {
@@ -617,9 +639,7 @@ impl Call<'_, '_> {
                 .and_then(|consumer| consumer.installations()),
         };
         let live = if self.facts.flow_id.is_none() {
-            crate::consent_drain::live_call_with_routes(self.frame, self.facts, self.planes.routes)
-                .ok()
-                .map(Arc::new)
+            self.live().ok().map(Arc::new)
         } else {
             None
         };

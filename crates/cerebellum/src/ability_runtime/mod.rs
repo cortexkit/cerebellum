@@ -17,8 +17,6 @@ pub(crate) mod test_guest;
 #[cfg(any(test, ability_package_host_reviewed))]
 pub(crate) mod inner;
 
-#[cfg(ability_package_host_reviewed)]
-use crate::tool_dispatch::plane;
 #[cfg(test)]
 use crate::tool_dispatch::plane::PlaneCall;
 pub(crate) use dispatch_reply::{SeamOutcome, SeamResult};

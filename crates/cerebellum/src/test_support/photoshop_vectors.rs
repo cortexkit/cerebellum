@@ -97,7 +97,7 @@ mod host {
             ));
 
             let management = Arc::get_mut(&mut planes.management).unwrap();
-            management.abilities.abilities = AbilityPlane::for_mail_privacy_test();
+            management.abilities.abilities = Arc::new(AbilityPlane::for_mail_privacy_test());
             let grants = AbilityGrants::in_memory();
             // A wide Mail permission is only saved once the limits are known.
             grants.enable_unrestricted_mail_fixture(AGENT);

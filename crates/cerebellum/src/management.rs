@@ -150,7 +150,7 @@ impl ManagementPlane {
     ) -> Self {
         Self {
             abilities: Abilities {
-                abilities: crate::ability::AbilityPlane::default(),
+                abilities: Arc::default(),
                 ability_grants: Some(Arc::new(crate::ability_grants::AbilityGrants::in_memory())),
                 email_rules: Default::default(),
                 email_computer: Default::default(),

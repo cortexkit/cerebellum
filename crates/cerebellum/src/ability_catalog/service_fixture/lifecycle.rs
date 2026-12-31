@@ -68,7 +68,7 @@ impl Rig {
         Arc::get_mut(&mut planes.management)
             .unwrap()
             .abilities
-            .abilities = crate::ability::fake_calendar_plane();
+            .abilities = crate::ability::fake_calendar_plane().into();
         let offline_attempts = Arc::default();
         planes.catalog = Some(consumer(&install, Offline(Arc::clone(&offline_attempts))));
         let consent = ScriptedCingulate::new().accept_execution_reports();

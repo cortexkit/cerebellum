@@ -28,6 +28,10 @@ pub(crate) trait CheckedMutation: Send {
     ) -> Result<(), cerebellum_core::call::MutationDenied>;
 }
 
+/// Keeps an admitted call counted on this computer until its worker finishes.
+#[cfg(any(mail_command_worker, test, organizer_changes_reviewed))]
+pub(crate) trait MoveHold: Send + Sync {}
+
 pub(crate) trait AbilityCall: Call {
     fn answered_by_cancel(&self) -> bool;
     fn begin_own_browser_startup(&self) -> bool;

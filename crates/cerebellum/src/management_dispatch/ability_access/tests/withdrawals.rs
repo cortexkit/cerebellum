@@ -100,7 +100,8 @@ fn make_messages_unreadable(f: &mut Fixture) {
     Arc::get_mut(&mut f.planes.management)
         .unwrap()
         .abilities
-        .abilities = crate::ability::AbilityPlane::unreadable_for_access_tests(Platform::MacOs);
+        .abilities =
+        crate::ability::AbilityPlane::unreadable_for_access_tests(Platform::MacOs).into();
 }
 
 #[tokio::test]

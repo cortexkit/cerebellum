@@ -115,10 +115,10 @@ fn choice(id: impl Into<String>, label: impl Into<String>, account: Option<Strin
 
 async fn offer(choices: Vec<ScopeChoice>) -> (Result<Vec<ScopeChoice>, PickError>, Calls) {
     let mut planes = fixture(Arc::new(FakeStatus::default()), Platform::MacOs);
-    let abilities = &mut Arc::get_mut(&mut planes.management)
+    let abilities = Arc::get_mut(&mut planes.management)
         .unwrap()
         .abilities
-        .abilities;
+        .reader_mut();
     let calls = Calls::default();
     abilities.helpers = Some(Helpers::new(
         COMMIT.into(),

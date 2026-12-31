@@ -128,7 +128,10 @@ impl OwnBrowser {
         guard: &Arc<InvocationGuard>,
         block: &AdmittedBlock,
     ) -> Result<(), Answer> {
-        if suppressed(&services.routes, call) {
+        if services
+            .routes
+            .suppress_nested_browser(call.address, call.conversation_key)
+        {
             return Err(Answer::Abort(Ending::from_code("ability_suppressed")));
         }
         guard
@@ -238,7 +241,7 @@ impl OwnBrowser {
         call: Request<'_>,
         guard: &Arc<InvocationGuard>,
     ) -> Result<(), Answer> {
-        crate::grant_enforcement::track_invocation(guard);
+        (host.track_invocation)(guard);
         let reply = (host.launch)(call.facts).await;
         if reply["outcome"] != "launched" {
             // The launcher sees a stopped grant check as cancellation. Use
@@ -276,10 +279,6 @@ impl OwnBrowser {
         Arc::clone(self).start_close(id.to_owned());
         Err(Answer::Abort(Ending::from_code("ability_suppressed")))
     }
-}
-
-pub(super) fn suppressed(routes: &crate::RouteBindings, call: Request<'_>) -> bool {
-    super::plane::suppressed(routes, call.address, call.conversation_key, true, true)
 }
 
 fn check_url(guard: &InvocationGuard, url: &str) -> Result<(), CommitRefused> {

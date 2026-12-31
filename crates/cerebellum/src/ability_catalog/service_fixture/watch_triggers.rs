@@ -179,7 +179,7 @@ impl Rig {
         planes.catalog = Some(consumer.clone());
         let management = Arc::get_mut(&mut planes.management).unwrap();
         management.abilities.ability_grants = Some(grant_store(&install).clone());
-        management.abilities.abilities = crate::ability::fake_calendar_plane();
+        management.abilities.abilities = Arc::new(crate::ability::fake_calendar_plane());
         Self {
             _home: home,
             install,

@@ -50,7 +50,7 @@ use self::{
     source::{ChangeRequest, ChangeSource, InspectChange},
 };
 use super::{
-    host_command::{self, bind::Bind, Outcome},
+    host_command::{self, Outcome},
     refusal, AbilityVersion, Audit, Call, Failure, InvocationGuard, KeptGrant,
 };
 use crate::{
@@ -103,7 +103,7 @@ pub(super) async fn invoke(
     audit.operation = Some(action.to_owned());
     let original = call.begin_host_work()?;
     if call.facts.flow_id.is_some() {
-        return Err(Failure::Reply(crate::tool_dispatch::flow_consent_refusal(
+        return Err(Failure::Reply((call.planes.flow_consent_refusal)(
             "unattended_flow",
         )));
     }
@@ -216,22 +216,17 @@ pub(super) async fn invoke(
         guard: Arc::clone(&guard),
         cancel: call.cancel.clone(),
         desk: Arc::clone(call.planes.consent),
-        live: crate::consent_drain::live_call_with_routes(
-            call.frame,
-            call.facts,
-            call.planes.routes,
-        )
-        .ok(),
+        live: call.live().ok(),
         gave_approval: Arc::clone(&gave_approval),
         route: Route {
-            bind: Bind::new(call),
+            bind: call.bind_proof(),
             address: (header.channel, header.epoch),
             in_flight: call_context::ROUTE_GUARD.try_with(Arc::clone).ok(),
         },
     };
     // The worker can outlive the call, which must still count as running when
     // the Fonso is moved to another computer.
-    let running = call.planes.agent_data.extend_call(call.facts);
+    let running = (call.planes.hold_move)(call.facts);
     let operation = change.operation();
     let lost = move || {
         let lost_approval = gave_approval.load(Ordering::Acquire);
@@ -330,7 +325,7 @@ struct ChangeHooks {
 
 /// The connection the call came over.
 struct Route {
-    bind: Bind,
+    bind: Box<dyn crate::ability::routes::BindProof>,
     address: (u16, u32),
     /// Keeps the call counted as running until the change has ended.
     in_flight: Option<Arc<cerebellum_core::dispatch::InFlightGuard>>,

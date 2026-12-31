@@ -124,7 +124,7 @@ impl Module {
                     crate::computer_capability::apps::PlatformResolver::new(),
                 ));
                 management.abilities.ability_grants = Some(store);
-                management.abilities.abilities = plane;
+                management.abilities.abilities = Arc::new(plane);
                 planes.management = Arc::new(management);
                 let desk = ScriptedCingulate::new().accept_execution_reports();
                 planes.consent = Arc::new(ConsentDesk::new(Arc::new(desk)));

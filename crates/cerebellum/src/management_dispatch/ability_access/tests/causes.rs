@@ -29,7 +29,7 @@ fn refusing(platform: Platform, reason: &'static str) -> Fixture {
     Arc::get_mut(&mut f.planes.management)
         .unwrap()
         .abilities
-        .abilities = AbilityPlane::for_refused_access_tests(platform, reason);
+        .abilities = AbilityPlane::for_refused_access_tests(platform, reason).into();
     f
 }
 

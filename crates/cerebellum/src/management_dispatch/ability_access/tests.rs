@@ -206,11 +206,11 @@ impl Fixture {
         )));
         let choices = Arc::new(Mutex::new(choices));
         let source_calls = Arc::new(AtomicUsize::new(0));
-        management.abilities.abilities = crate::ability::AbilityPlane::for_access_tests(
+        management.abilities.abilities = Arc::new(crate::ability::AbilityPlane::for_access_tests(
             platform,
             choices.clone(),
             source_calls.clone(),
-        );
+        ));
         planes.routes.insert(19, 1, desktop());
         Self {
             planes,

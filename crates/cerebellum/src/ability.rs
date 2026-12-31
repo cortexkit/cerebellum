@@ -40,6 +40,7 @@ pub(crate) mod activity;
 pub(crate) mod choices;
 pub(crate) mod operations;
 mod outlook;
+pub(crate) mod routes;
 pub(crate) mod serving;
 use serving::{ReadOperation, ReadReply, ReadRequest, ReadResult, ReadStage, ScopeChoice};
 

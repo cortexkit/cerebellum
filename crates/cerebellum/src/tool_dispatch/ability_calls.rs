@@ -5,6 +5,9 @@ use crate::{AcceptedBindFacts, Frame, ModuleError, Planes, Value};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
+#[cfg(any(mail_command_worker, test, organizer_changes_reviewed))]
+impl crate::ability::call::MoveHold for crate::agent_data::released::Hold {}
+
 impl Planes {
     pub(crate) fn ability_lookup(&self) -> LookupServices<'_> {
         LookupServices {
@@ -23,15 +26,24 @@ impl Planes {
             lookup: self.ability_lookup(),
             activity: &self.activity,
             #[cfg(any(mail_command_worker, test, organizer_changes_reviewed))]
-            agent_data: &self.agent_data,
+            hold_move: Box::new(|facts| Box::new(self.agent_data.extend_call(facts))),
             calls: &self.calls,
-            cancellations: &self.cancellations,
+            cancel_for: Box::new(|address| self.cancellations.get(address)),
             consent: &self.consent,
             consent_drain: &self.consent_drain,
             #[cfg(any(mail_command_worker, test, organizer_changes_reviewed))]
             agent_grants: self.management.agent_grants(),
-            permission_setup: &self.permission_setup,
-            routes: &self.routes,
+            observe: Box::new(|feature, reply| {
+                self.permission_setup.observe(facts, feature, || {
+                    crate::permission_setup::reader_observation(feature, reply)
+                });
+            }),
+            routes: self.routes.clone(),
+            unowned_call: Box::new(|| {
+                crate::terminal_arbiter::ability_call::unowned_ability_call(frame.clone())
+            }),
+            #[cfg(any(test, organizer_changes_reviewed))]
+            flow_consent_refusal: crate::tool_dispatch::flow_consent_refusal,
             consent_context: Box::new(move || {
                 let h = &frame.header;
                 crate::consent_context(self, facts, writer, h.channel, h.epoch)

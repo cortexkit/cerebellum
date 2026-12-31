@@ -216,8 +216,9 @@ impl Rig {
         let home = ScratchDir::new("organizer-changes-call");
         let f = Fixture::with_source(Platform::MacOs, FakeStore::default());
         let mut rig = Self { f, home, helper };
-        rig.management().abilities.abilities.helpers =
-            Some(Helpers::new("build".into(), launcher).past_startup());
+        Arc::get_mut(&mut rig.management().abilities.abilities)
+            .unwrap()
+            .helpers = Some(Helpers::new("build".into(), launcher).past_startup());
         rig.management()
             .abilities
             .ability_access_fixture

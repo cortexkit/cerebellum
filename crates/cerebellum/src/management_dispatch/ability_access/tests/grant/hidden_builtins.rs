@@ -70,7 +70,7 @@ async fn readers_that_windows_does_not_offer_keep_every_saved_permission() {
     Arc::get_mut(&mut f.planes.management)
         .unwrap()
         .abilities
-        .abilities = crate::ability::AbilityPlane::as_built_for(Platform::Windows);
+        .abilities = crate::ability::AbilityPlane::as_built_for(Platform::Windows).into();
     for token in Platform::Windows.tokens() {
         let row = stored_version(&f, builtin_manifest(*token));
         let mut other = row.clone();
@@ -127,7 +127,7 @@ async fn only_abilities_with_a_reader_are_offered() {
         Arc::get_mut(&mut f.planes.management)
             .unwrap()
             .abilities
-            .abilities = crate::ability::AbilityPlane::as_built_for(platform);
+            .abilities = crate::ability::AbilityPlane::as_built_for(platform).into();
         let listed = call(&f.planes, LIST, json!({"agent_id": AGENT})).await;
         let listed: Vec<_> = listed["result"]["abilities"]
             .as_array()

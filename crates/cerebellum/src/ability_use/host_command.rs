@@ -100,8 +100,6 @@ pub(crate) mod mail;
     all(unix, photoshop_export_reviewed, any(test, app_commands_test_support))
 ))]
 use crate::photoshop_export::command as photoshop;
-#[cfg(any(test, organizer_changes_reviewed))]
-pub(super) mod bind;
 
 // Spawned tasks do not inherit task-locals. Pass the original arbiter so the
 // worker marks the dispatch witness that the keyed call record observes.
@@ -121,7 +119,7 @@ pub(crate) struct Context {
     #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
     activity: Arc<CommandActivity>,
     #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
-    bind: mail::Bind,
+    bind: Box<dyn crate::ability::routes::BindProof>,
     #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
     commit: mail::Commit,
     #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
@@ -142,7 +140,7 @@ pub(crate) struct Context {
     /// Releasing the agent to another computer waits for this. The native Mail
     /// work owns the context, so it is held after an early uncertain reply.
     #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
-    _running: crate::agent_data::released::Hold,
+    _running: Box<dyn crate::ability::call::MoveHold>,
     /// Only an export uses this.
     #[cfg(any(
         target_os = "macos",
@@ -483,7 +481,7 @@ where
         #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
         activity: Arc::clone(&activity),
         #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
-        bind: mail::Bind::new(call),
+        bind: call.bind_proof(),
         #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
         commit: Default::default(),
         #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
@@ -499,7 +497,7 @@ where
         #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
         automation_end: (call.facts.flow_id.as_ref()).map(|_| call.started + mail::AUTOMATION_TIME),
         #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
-        _running: call.planes.agent_data.extend_call(call.facts),
+        _running: (call.planes.hold_move)(call.facts),
         #[cfg(any(
             target_os = "macos",
             all(unix, photoshop_export_reviewed, any(test, app_commands_test_support))

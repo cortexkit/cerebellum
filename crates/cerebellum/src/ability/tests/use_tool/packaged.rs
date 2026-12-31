@@ -46,7 +46,7 @@ fn fixture_with_source(folder: &Path, source: FakeStore) -> Fixture {
     Arc::get_mut(&mut planes.management)
         .unwrap()
         .abilities
-        .abilities = AbilityPlane::new(Platform::Linux, source.clone(), true);
+        .abilities = AbilityPlane::new(Platform::Linux, source.clone(), true).into();
     let fixture = Fixture::with_planes(planes, source);
     fixture.head();
     fixture

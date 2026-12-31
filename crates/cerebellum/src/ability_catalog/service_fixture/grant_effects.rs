@@ -152,7 +152,9 @@ async fn live_applied_write_failure_blocks_catalog_use_and_list_until_detached_r
     let management = Arc::get_mut(&mut planes.management).unwrap();
     management.abilities.ability_grants = Some(grant_store(&install).clone());
     // Windows offers no built-in ability to ask for.
-    management.abilities.abilities.pretend(Platform::Linux);
+    Arc::get_mut(&mut management.abilities.abilities)
+        .unwrap()
+        .pretend(Platform::Linux);
 
     let cingulate = ScriptedCingulate::new().accept_execution_reports();
     cingulate.report_features(Some(CingulateFeatures {

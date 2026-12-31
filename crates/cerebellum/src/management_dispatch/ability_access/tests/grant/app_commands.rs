@@ -21,7 +21,8 @@ pub(super) fn fixture(platform: Platform) -> Fixture {
         platform,
         Arc::clone(&f.choices),
         Arc::clone(&f.source_calls),
-    );
+    )
+    .into();
     f
 }
 

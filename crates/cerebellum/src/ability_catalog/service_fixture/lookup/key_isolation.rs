@@ -143,7 +143,7 @@ async fn package_host_release_key_isolated() {
     Arc::get_mut(&mut planes.management)
         .unwrap()
         .abilities
-        .abilities = crate::ability::fake_calendar_plane();
+        .abilities = crate::ability::fake_calendar_plane().into();
     let consent = ScriptedCingulate::new();
     planes.consent = Arc::new(ConsentDesk::new(Arc::new(consent.clone())));
 

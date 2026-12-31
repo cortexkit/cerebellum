@@ -10,7 +10,7 @@ async fn permission_setup_standing_head_grant_needs_no_card_and_never_awaits_dae
     Arc::get_mut(&mut fixture.planes.management)
         .unwrap()
         .abilities
-        .abilities = reader;
+        .abilities = reader.into();
     fixture.head();
     fixture.seed(AGENT);
     let (signals, mut calls) = setup::scripted_signals();
@@ -515,7 +515,9 @@ async fn activity_has_one_note_per_call_and_no_requested_or_read_text() {
         &home.0,
         Some("fixture-machine".into()),
     )));
-    management.abilities.abilities.before_read = Some(Arc::new({
+    Arc::get_mut(&mut management.abilities.abilities)
+        .unwrap()
+        .before_read = Some(Arc::new({
         let path = path.clone();
         let corrupt_before_read = corrupt_before_read.clone();
         move || {

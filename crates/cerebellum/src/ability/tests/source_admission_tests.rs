@@ -210,7 +210,7 @@ async fn stop_before_read_starts_no_source() {
     Arc::get_mut(&mut planes.management)
         .unwrap()
         .abilities
-        .abilities
+        .reader_mut()
         .before_read = Some(Arc::new(move || {
         assert!(stop.stop(TerminalCause::Cancelled));
     }));
@@ -352,7 +352,8 @@ async fn unsupported_os_refuses_before_the_busy_unit_and_status_omits_its_tokens
     let source = Arc::new(FakeStatus::default());
     let mut planes = fixture(source.clone(), Platform::MacOs);
     let management = Arc::get_mut(&mut planes.management).unwrap();
-    management.abilities.abilities = AbilityPlane::new(Platform::MacOs, source.clone(), false);
+    management.abilities.abilities =
+        Arc::new(AbilityPlane::new(Platform::MacOs, source.clone(), false));
     let unit = planes
         .management
         .abilities

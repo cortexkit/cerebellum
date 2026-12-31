@@ -84,9 +84,7 @@ impl Approval {
 impl Services {
     pub(in super::super) fn new(call: &super::super::super::Call<'_, '_>) -> Self {
         let live = if call.facts.flow_id.is_none() {
-            crate::consent_drain::live_call_with_routes(call.frame, call.facts, call.planes.routes)
-                .ok()
-                .map(Arc::new)
+            call.live().ok().map(Arc::new)
         } else {
             None
         };

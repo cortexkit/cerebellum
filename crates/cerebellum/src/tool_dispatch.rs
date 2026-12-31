@@ -3125,6 +3125,7 @@ pub(super) fn agent_run_consent_refusal() -> Value {
 
 pub(super) use crate::runtime::replies::{flow_parent_refusal, session_flow_refusal};
 pub(crate) mod ability_calls;
+mod ability_routes;
 #[cfg(any(test, ability_package_host_reviewed))]
 pub(crate) mod inner;
 pub(crate) mod plane;

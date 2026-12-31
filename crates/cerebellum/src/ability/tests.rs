@@ -277,7 +277,7 @@ fn fixture(source: Arc<dyn StatusSource>, platform: Platform) -> Planes {
     let mut management = crate::management::ManagementPlane::new(Arc::new(
         crate::computer_capability::apps::PlatformResolver::new(),
     ));
-    management.abilities.abilities = AbilityPlane::new(platform, source, true);
+    management.abilities.abilities = Arc::new(AbilityPlane::new(platform, source, true));
     planes.management = Arc::new(management);
     planes
 }
