@@ -1,5 +1,6 @@
 use std::future::{pending, ready};
 mod catalog;
+mod mail_limits;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -42,6 +43,10 @@ impl CallHold for Held {
 }
 
 fn live(scope: &str) -> LiveCall {
+    live_for(scope, AGENT)
+}
+
+fn live_for(scope: &str, agent: &str) -> LiveCall {
     let stamp = ScopeStamp::new(
         Principal::Reserved {
             module_id: "prefrontal".into(),
@@ -50,7 +55,7 @@ fn live(scope: &str) -> LiveCall {
         1,
         ScopeKind::Head,
     )
-    .with_attributes(ScopeAttributes::new().with_agent_id(Some(AGENT.into())))
+    .with_attributes(ScopeAttributes::new().with_agent_id(Some(agent.into())))
     .with_owner_authorized(true);
     LiveCall::new(Some(&stamp), Arc::new(Held)).unwrap()
 }

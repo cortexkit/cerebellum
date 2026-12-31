@@ -15,7 +15,8 @@ use crate::ability_catalog::{
 };
 use crate::ability_grants::{
     card_picks::{OfferedPicks, PickError, PickRequest, Target},
-    AbilityGrants, CommittedChange, GrantCommit, GrantRow, NamedResolution, Picks, StoreError,
+    mail_limit::AdmittedCall,
+    AbilityGrants, CommittedChange, GrantRow, GuardRefusal, NamedResolution, Picks, StoreError,
 };
 use crate::cingulate_client::{
     desk::{
@@ -202,10 +203,14 @@ pub enum CallAnswer {
     Denied(Option<Settlement>),
     Store(StoreError),
     Desk(InCall),
+    Mail(Value),
 }
 
 impl CallAnswer {
     pub fn denial_reply(&self) -> Option<Value> {
+        if let Self::Mail(reply) = self {
+            return Some(reply.clone());
+        }
         let Self::Denied(reason) = self else {
             return None;
         };
@@ -226,6 +231,7 @@ enum Prepare {
 enum SettleError {
     Store(StoreError),
     Stopped,
+    Deferred(GuardRefusal),
 }
 
 impl From<StoreError> for SettleError {
@@ -235,8 +241,49 @@ impl From<StoreError> for SettleError {
 }
 
 impl TurnOnSettlement<'_> {
+    pub(crate) async fn drain_for_mail_lookup(
+        &self,
+        (drain, desk, live): (&ConsentDrain, &ConsentDesk, &LiveCall),
+        calls: Option<&crate::journal::call_records::CallRecords>,
+        store: &Arc<AbilityGrants>,
+        ability: Option<&str>,
+        cutoff: tokio::time::Instant,
+    ) -> Result<DrainReport, Ending> {
+        let agent = live.agent_id();
+        let eligible = self.grants.lock().is_ok_and(|mut state| {
+            state.offers.prune();
+            state.offers.0.values().any(|offer| {
+                !offer.provisional
+                    && offer.settled.is_none()
+                    && !offer.retired()
+                    && &offer.filing.session == live.session()
+                    && Some(offer.filing.pair.agent_id.as_str()) == agent
+                    && Some(offer.filing.pair.ability.as_str()) == ability
+                    && offer.filing.mail.is_some()
+                    && !self.stale(&state, offer)
+            })
+        });
+        let mail = if eligible {
+            store
+                .admit_mail(agent.expect("matching offer owner"), cutoff)
+                .await
+                .ok()
+        } else {
+            None
+        };
+        let adapter = DrainAnswers {
+            settlement: self,
+            ability,
+            mail: mail.as_deref(),
+        };
+        drain
+            .run_with_ability(desk, live, calls, Some(&adapter))
+            .await
+    }
+
     /// Drain from the raising session before an attended call looks up its
     /// grant. Other calls use the ordinary drain without an ability adapter.
+    #[cfg(test)]
     pub async fn drain_before_lookup(
         &self,
         drain: &ConsentDrain,
@@ -258,6 +305,98 @@ impl TurnOnSettlement<'_> {
     ) -> CallAnswer {
         let id = filing.ask_id();
         let (ending, record) = session.park_recording(id, park, cancelled).await;
+        self.finish_filed(session, filing, ending, record, None)
+            .await
+    }
+
+    pub(crate) async fn await_mail_filed(
+        &self,
+        session: &mut DeskSession<'_>,
+        filing: &FiledTurnOn,
+        park: Duration,
+        cancelled: impl Future<Output = LetGo>,
+        store: &Arc<AbilityGrants>,
+        mail: &Arc<AdmittedCall>,
+    ) -> CallAnswer {
+        let mut refused = None;
+        let id = filing.ask_id();
+        let cancelled = async {
+            tokio::select! {
+                biased;
+                reason = store.wait_for_mail_review_end(mail) => {
+                    refused = Some(reason);
+                    self.retire_filed_offer(id);
+                    LetGo::MailEnded
+                },
+                cancelled = cancelled => cancelled,
+            }
+        };
+        let (ending, record) = session.park_recording(id, park, cancelled).await;
+        if let Some(reason) = refused {
+            return CallAnswer::Mail(mail_reply(reason));
+        }
+        if matches!(ending, InCall::Settled(Ending::Granted { .. })) {
+            if let Err(reason) = store.prepare_mail_review(mail, true).await {
+                // An unchanged established offer can wait for a later attended call.
+                if self
+                    .grants
+                    .lock()
+                    .is_ok_and(|state| state.mail.still_same_call(mail.permit()).is_err())
+                {
+                    self.retire_filed_offer(id);
+                }
+                return CallAnswer::Mail(mail_reply(reason));
+            }
+        }
+        let settlement = session.settlement_lock();
+        let _settling = if matches!(
+            ending,
+            InCall::Settled(Ending::Granted { .. } | Ending::Declined { .. })
+        ) {
+            Some(settlement.lock().await)
+        } else {
+            None
+        };
+        let answer = self
+            .finish_filed(session, filing, ending, record, Some(mail))
+            .await;
+        if matches!(answer, CallAnswer::Denied(Some(Settlement::AbilityChanged))) {
+            if let Some(reason) = store
+                .lock()
+                .ok()
+                .and_then(|state| state.mail.still_same_call(mail.permit()).err())
+            {
+                return CallAnswer::Mail(mail_reply(reason));
+            }
+        }
+        answer
+    }
+
+    fn retire_filed_offer(&self, id: &str) {
+        if let Ok(mut state) = self.grants.lock() {
+            if let Some(offer) = state
+                .offers
+                .0
+                .get_mut(id)
+                .filter(|offer| offer.settled.is_none())
+            {
+                if let Some(ending) = &offer.ending {
+                    ending.retire();
+                }
+                offer.finish(Settlement::AbilityChanged);
+            }
+        }
+    }
+
+    async fn finish_filed(
+        &self,
+        session: &mut DeskSession<'_>,
+        filing: &FiledTurnOn,
+        ending: InCall,
+        record: Option<Record>,
+        mail: Option<&AdmittedCall>,
+    ) -> CallAnswer {
+        let id = filing.ask_id();
         if record
             .as_ref()
             .is_some_and(|record| record.elicitation_id != id)
@@ -269,10 +408,22 @@ impl TurnOnSettlement<'_> {
                 let Some(record) = record else {
                     return CallAnswer::Desk(InCall::Settled(Ending::DeliveryFailed));
                 };
-                let result = match self.settle(session, id, Some(record)).await {
+                let result = match self
+                    .settle(
+                        session,
+                        id,
+                        Some(record),
+                        Some(&filing.version.ability),
+                        mail,
+                    )
+                    .await
+                {
                     Ok(result) => result,
                     Err(SettleError::Store(error)) => return CallAnswer::Store(error),
                     Err(SettleError::Stopped) => return CallAnswer::Desk(InCall::Cancelled),
+                    Err(SettleError::Deferred(reason)) => {
+                        return CallAnswer::Mail(mail_reply(reason))
+                    }
                 };
                 session
                     .record_ability_answer(id, Some(result == Settlement::Saved))
@@ -368,26 +519,42 @@ impl TurnOnSettlement<'_> {
         }))
     }
 
-    fn prepare(&self, id: &str, session: &SessionKey) -> Result<Prepare, StoreError> {
+    fn prepare(
+        &self,
+        id: &str,
+        session: &DeskSession<'_>,
+        ability: Option<&str>,
+        mail: Option<&AdmittedCall>,
+    ) -> Result<Prepare, SettleError> {
         let mut state = self.grants.lock()?;
         state.offers.prune();
         let Some(offer) = state
             .offers
             .0
             .get(id)
-            .filter(|offer| &offer.filing.session == session)
+            .filter(|offer| &offer.filing.session == session.session_key())
         else {
             return Ok(Prepare::Finished(Settlement::AbilityChanged));
         };
-        if !builtin(&offer.filing.pair.ability) {
-            if let Some(catalog) = self.catalog {
-                catalog.check_serving()?;
-            }
+        self.check_allow_owner(offer, session)?;
+        if offer.provisional {
+            return Err(SettleError::Deferred(
+                state.mail.refusal(&offer.filing.pair.agent_id),
+            ));
         }
         if let Some(result) = offer.settled {
             return Ok(Prepare::Finished(result));
         }
-        if self.stale(&state, offer) {
+        let stale = self.stale(&state, offer);
+        if !stale {
+            self.check_allow(&state, offer, ability, mail)?;
+        }
+        if !(stale && offer.filing.mail.is_some()) && !builtin(&offer.filing.pair.ability) {
+            if let Some(catalog) = self.catalog {
+                catalog.check_serving()?;
+            }
+        }
+        if stale {
             state
                 .offers
                 .0
@@ -401,7 +568,47 @@ impl TurnOnSettlement<'_> {
 
     fn stale(&self, state: &crate::ability_grants::ProcessState, offer: &Offer) -> bool {
         let filing = &offer.filing;
-        filing.machine != self.grants.machine_uuid || state.stamp(&filing.pair) != filing.stamp
+        filing.machine != self.grants.machine_uuid
+            || state.stamp(&filing.pair) != filing.stamp
+            || offer.retired()
+            || filing
+                .mail
+                .as_ref()
+                .is_some_and(|permit| state.mail.still_same_call(permit).is_err())
+    }
+
+    fn check_allow_owner(
+        &self,
+        offer: &Offer,
+        session: &DeskSession<'_>,
+    ) -> Result<(), SettleError> {
+        if offer.filing.mail.is_some() && session.agent_id() != Some(&offer.filing.pair.agent_id) {
+            return Err(SettleError::Deferred(GuardRefusal::MailLimitUnknown {
+                retryable: true,
+            }));
+        }
+        Ok(())
+    }
+
+    fn check_allow(
+        &self,
+        state: &crate::ability_grants::ProcessState,
+        offer: &Offer,
+        ability: Option<&str>,
+        mail: Option<&AdmittedCall>,
+    ) -> Result<(), SettleError> {
+        if offer.filing.mail.is_some() {
+            let pair = &offer.filing.pair;
+            let mail = mail
+                .filter(|mail| {
+                    mail.owner() == pair.agent_id
+                        && ability == Some(&pair.ability)
+                        && tokio::time::Instant::now() < mail.cutoff
+                })
+                .ok_or_else(|| SettleError::Deferred(state.mail.refusal(&pair.agent_id)))?;
+            mail.check(&state.mail).map_err(SettleError::Deferred)?;
+        }
+        Ok(())
     }
 
     fn settled_without_allow(&self, id: &str, session: &SessionKey) -> Result<(), StoreError> {
@@ -428,11 +635,13 @@ impl TurnOnSettlement<'_> {
         session: &mut DeskSession<'_>,
         id: &str,
         record: Option<Record>,
+        ability: Option<&str>,
+        mail: Option<&AdmittedCall>,
     ) -> Result<Settlement, SettleError> {
         if !session.is_held() {
             return Err(SettleError::Stopped);
         }
-        let mapping = match self.prepare(id, session.session_key())? {
+        let mapping = match self.prepare(id, session, ability, mail)? {
             Prepare::Finished(result) => return Ok(result),
             Prepare::Validate(mapping) => mapping,
         };
@@ -452,7 +661,7 @@ impl TurnOnSettlement<'_> {
             Ok(picks) => self.fresh_picks(picks).await?,
             Err(reason) => Err(reason),
         };
-        let (result, change) = self.commit(session, id, &mapping, picks)?;
+        let (result, change) = self.commit(session, id, &mapping, picks, (ability, mail))?;
         if let Some(change) = change {
             (self.publish)(change);
         }
@@ -481,6 +690,7 @@ impl TurnOnSettlement<'_> {
         id: &str,
         mapping: &Arc<OfferedPicks>,
         picks: Result<Picks, Settlement>,
+        (ability, mail): (Option<&str>, Option<&AdmittedCall>),
     ) -> Result<(Settlement, Option<CommittedChange>), SettleError> {
         // First identify which store owns the offer; never take the commit lock
         // while holding the grant-store lock. Recheck the offer under both locks.
@@ -504,6 +714,10 @@ impl TurnOnSettlement<'_> {
         };
         if let Some(result) = offer.settled {
             return Ok((result, None));
+        }
+        self.check_allow_owner(offer, session)?;
+        if !self.stale(&state, offer) {
+            self.check_allow(&state, offer, ability, mail)?;
         }
         let filing = &offer.filing;
         let identity = filing.identity.clone();
@@ -551,13 +765,18 @@ impl TurnOnSettlement<'_> {
                     granted_at_ms: crate::wall_clock_ms(),
                     machine_uuid: None,
                 };
-                match self
-                    .grants
-                    .commit_settings_grant_locked(&mut state, row, stamp, || session.is_held())?
-                {
-                    GrantCommit::Saved(change) => (Settlement::Saved, Some(change)),
-                    GrantCommit::Stale => (Settlement::AbilityChanged, None),
-                    GrantCommit::Stopped => return Err(SettleError::Stopped),
+                if !session.is_held() {
+                    return Err(SettleError::Stopped);
+                }
+                match self.grants.compare_and_write_checked(
+                    &mut state,
+                    row,
+                    stamp,
+                    crate::ability_grants::GrantMailProof::TurnOn(mail),
+                )? {
+                    Ok(Some(change)) => (Settlement::Saved, Some(change)),
+                    Ok(None) => (Settlement::AbilityChanged, None),
+                    Err(reason) => return Err(SettleError::Deferred(reason)),
                 }
             }
         };
@@ -579,23 +798,75 @@ impl TurnOnSettlement<'_> {
     }
 }
 
+fn mail_reply(reason: GuardRefusal) -> Value {
+    let mut reply = json!({"outcome": reason.code()});
+    if matches!(reason, GuardRefusal::MailLimitUnknown { retryable: true }) {
+        reply["retryable"] = json!(true);
+    }
+    reply
+}
+
+struct DrainAnswers<'a, 'services> {
+    settlement: &'a TurnOnSettlement<'services>,
+    ability: Option<&'a str>,
+    mail: Option<&'a AdmittedCall>,
+}
+
+impl AbilityAnswers for DrainAnswers<'_, '_> {
+    fn allow<'a>(
+        &'a self,
+        session: &'a mut DeskSession<'_>,
+        card: &'a RaisedCard,
+    ) -> BoxFuture<'a, Result<Option<bool>, ApplyFailed>> {
+        Box::pin(async move {
+            let result = self
+                .settlement
+                .settle(session, &card.elicitation_id, None, self.ability, self.mail)
+                .await;
+            match result {
+                Ok(result) => Ok(Some(result == Settlement::Saved)),
+                Err(SettleError::Deferred(_)) => Ok(None),
+                Err(SettleError::Store(error)) => Err(ApplyFailed(error.code().into())),
+                Err(SettleError::Stopped) => {
+                    Err(ApplyFailed("no live checked answer could be read".into()))
+                }
+            }
+        })
+    }
+
+    fn provisional(&self, card: &RaisedCard) -> bool {
+        self.settlement.grants.lock().is_ok_and(|state| {
+            state
+                .offers
+                .0
+                .get(&card.elicitation_id)
+                .is_some_and(|offer| offer.provisional)
+        })
+    }
+
+    fn non_allow(&self, card: &RaisedCard) -> Result<(), ApplyFailed> {
+        self.settlement.non_allow(card)
+    }
+
+    fn acknowledged(&self, id: &str) {
+        self.settlement.acknowledged(id);
+    }
+}
+
 impl AbilityAnswers for TurnOnSettlement<'_> {
     fn allow<'a>(
         &'a self,
         session: &'a mut DeskSession<'_>,
         card: &'a RaisedCard,
-    ) -> BoxFuture<'a, Result<bool, ApplyFailed>> {
+    ) -> BoxFuture<'a, Result<Option<bool>, ApplyFailed>> {
         Box::pin(async move {
-            let result = self.settle(session, &card.elicitation_id, None).await;
-            result
-                .map(|result| result == Settlement::Saved)
-                .map_err(|error| {
-                    let reason = match error {
-                        SettleError::Store(error) => error.code(),
-                        SettleError::Stopped => "no live checked answer could be read",
-                    };
-                    ApplyFailed(reason.into())
-                })
+            DrainAnswers {
+                settlement: self,
+                ability: None,
+                mail: None,
+            }
+            .allow(session, card)
+            .await
         })
     }
 

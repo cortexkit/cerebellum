@@ -122,7 +122,7 @@ impl ConsentDrain {
         let mut answerable = Vec::new();
         let mut failed = Vec::new();
         for card in desk.all_unapplied() {
-            if card.kind == CardKind::AbilityTurnOn {
+            if card.kind == CardKind::AbilityTurnOn && !desk.is_lost_to_a_call(&card) {
                 continue;
             }
             // Whoever is filing or settling this card is done with it after this.
@@ -137,7 +137,12 @@ impl ConsentDrain {
             if desk.is_lost_to_a_call(&card) {
                 // An earlier withdrawal didn't get through. An answer that came
                 // before it is acknowledged below.
-                let _ = session.withdraw(id).await;
+                if card.kind != CardKind::AbilityTurnOn || !card.lifecycle.answered {
+                    let _ = session.withdraw(id).await;
+                }
+                continue;
+            }
+            if card.kind == CardKind::AbilityTurnOn {
                 continue;
             }
             if super::sweep_card(&effects, &mut session, desk, calls, &card, &mut failed)
@@ -174,6 +179,16 @@ impl ConsentDrain {
             self.look();
         }
         Ok(Some(report))
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn card_look_for_test(&self) {
+        self.own.wanted.notified().await;
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn sweep_cards_for_test(&self, desk: &ConsentDesk) -> DrainReport {
+        self.run_own(desk, None, None, None).await.unwrap().unwrap()
     }
 }
 

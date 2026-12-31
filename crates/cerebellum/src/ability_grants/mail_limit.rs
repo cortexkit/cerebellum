@@ -24,6 +24,7 @@ use tokio::{sync::Notify, time::Instant};
 use super::{AbilityGrants, GuardRefusal, Reach, StoreError};
 use crate::mail_restrictions::wire::{Inventory, Residence};
 pub(crate) use admission::hold_cutoff;
+pub(crate) use admission::SettingsMailProof;
 pub(super) use admission::{left, ReadProof};
 use delivery::DeliveryDecision;
 pub(crate) use delivery::{ReleaseStep, ReplayHold, SafeReply};
@@ -68,6 +69,7 @@ pub(crate) struct Permit {
 pub(crate) struct AdmittedCall {
     recorded: RecordedMail,
     current: std::sync::Mutex<Permit>,
+    review_refresh: tokio::sync::Mutex<()>,
     _in_flight: Flight,
     pub(super) changed: Arc<Notify>,
     pub(super) cutoff: Instant,
@@ -183,6 +185,7 @@ struct Owner {
     staged: Option<NonZeroU64>,
     confirmed: Option<(u64, Applied)>,
     signals: Vec<std::sync::Weak<Notify>>,
+    offers: Vec<std::sync::Weak<super::turn_on::MailOfferEnd>>,
     #[cfg(any(test, feature = "test-support"))]
     fixture: bool,
 }
@@ -197,6 +200,9 @@ impl Owner {
             .retirement
             .checked_add(1)
             .expect("Mail retirement mark exhausted");
+        for offer in self.offers.drain(..).filter_map(|offer| offer.upgrade()) {
+            offer.retire();
+        }
         self.signal();
     }
 
@@ -259,6 +265,12 @@ enum RecordOpen {
 }
 
 impl Limits {
+    pub(super) fn watch_offer(&mut self, owner: &str, offer: &Arc<super::turn_on::MailOfferEnd>) {
+        let state = self.owners.get_mut(owner).expect("checked Mail owner");
+        state.offers.retain(|offer| offer.strong_count() > 0);
+        state.offers.push(Arc::downgrade(offer));
+    }
+
     pub(super) fn refusal(&self, owner: &str) -> GuardRefusal {
         if self.owners.get(owner).is_some_and(Owner::limited) {
             GuardRefusal::MailLimited
@@ -350,6 +362,7 @@ impl Limits {
         Ok(AdmittedCall {
             _in_flight: state.generation.hold(),
             current: std::sync::Mutex::new(permit.clone()),
+            review_refresh: tokio::sync::Mutex::new(()),
             recorded: RecordedMail(Arc::new(CallFacts {
                 reply_watch: std::sync::Mutex::new(delivery::ReplyWatch::new(permit.watch)),
                 permit,
@@ -494,7 +507,7 @@ impl AbilityGrants {
             .reserve_command(&permit.owner, permit)
     }
 
-    #[cfg(all(test, mail_reviewed))]
+    #[cfg(test)]
     pub(crate) fn mail_limit_drained_for_test(&self, owner: &str, revision: NonZeroU64) -> bool {
         self.lock().unwrap().mail.drained(
             owner,

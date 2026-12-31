@@ -513,6 +513,7 @@ async fn dispatch(
     params: Params<'_>,
     (frame, writer): (&Frame, &mpsc::Sender<Frame>),
 ) -> Result<Option<Value>, StoreError> {
+    let started = tokio::time::Instant::now();
     let pressed_at = crate::wall_clock_ms();
     crate::ability_catalog::reconcile_in_call(planes.catalog.as_deref()).await;
     let store = planes
@@ -545,6 +546,7 @@ async fn dispatch(
         planes,
         gate: gate.clone(),
         pressed_at,
+        started,
     };
     if let Some(items) = params.items {
         return call.run_items(store, params.agent_id, items).await;

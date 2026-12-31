@@ -150,6 +150,11 @@ pub(crate) enum GrantCommit {
     Stopped,
 }
 
+enum GrantMailProof<'a> {
+    Settings(Option<&'a mail_limit::SettingsMailProof>),
+    TurnOn(Option<&'a mail_limit::AdmittedCall>),
+}
+
 impl CommittedChange {
     fn new(pair: Pair, state: AccessState, row_removed: bool) -> Self {
         Self {
@@ -376,6 +381,7 @@ impl AbilityGrants {
 
     /// Settings grants must still own a live request once they acquire the
     /// store lock. A request can end while waiting for another writer.
+    #[cfg(test)]
     pub(crate) fn commit_settings_grant(
         &self,
         row: GrantRow,
@@ -386,6 +392,27 @@ impl AbilityGrants {
         self.commit_settings_grant_locked(&mut state, row, expected, live)
     }
 
+    pub(crate) fn commit_settings_grant_checked(
+        &self,
+        row: GrantRow,
+        expected: Stamp,
+        mail: Option<&mail_limit::SettingsMailProof>,
+        live: impl FnOnce() -> bool,
+    ) -> Result<Result<GrantCommit, GuardRefusal>, StoreError> {
+        let mut state = self.lock()?;
+        if !live() {
+            return Ok(Ok(GrantCommit::Stopped));
+        }
+        self.compare_and_write_checked(&mut state, row, expected, GrantMailProof::Settings(mail))
+            .map(|result| {
+                result.map(|change| match change {
+                    Some(change) => GrantCommit::Saved(change),
+                    None => GrantCommit::Stale,
+                })
+            })
+    }
+
+    #[cfg(test)]
     fn commit_settings_grant_locked(
         &self,
         state: &mut ProcessState,
@@ -408,10 +435,37 @@ impl AbilityGrants {
     /// `admit` runs under the store lock and may not reenter the store. It
     /// receives whether each row's stamp is stale, in the order given.
     /// `Ok(None)` means it declined or a stamp was stale: nothing was written.
+    #[cfg(test)]
     pub(crate) fn commit_settings_grants(
         &self,
         grants: Vec<(GrantRow, Stamp)>,
         admit: impl FnOnce(&[bool]) -> bool,
+    ) -> Result<Option<Vec<CommittedChange>>, StoreError> {
+        self.commit_settings_grants_inner(grants, None, true, |stale, reasons| {
+            let stale: Vec<_> = stale
+                .iter()
+                .zip(reasons)
+                .map(|(stale, reason)| *stale || reason.is_some())
+                .collect();
+            admit(&stale)
+        })
+    }
+
+    pub(crate) fn commit_settings_grants_checked(
+        &self,
+        grants: Vec<(GrantRow, Stamp)>,
+        mail: Option<&mail_limit::SettingsMailProof>,
+        admit: impl FnOnce(&[bool], &[Option<GuardRefusal>]) -> bool,
+    ) -> Result<Option<Vec<CommittedChange>>, StoreError> {
+        self.commit_settings_grants_inner(grants, mail, false, admit)
+    }
+
+    fn commit_settings_grants_inner(
+        &self,
+        grants: Vec<(GrantRow, Stamp)>,
+        mail: Option<&mail_limit::SettingsMailProof>,
+        legacy: bool,
+        admit: impl FnOnce(&[bool], &[Option<GuardRefusal>]) -> bool,
     ) -> Result<Option<Vec<CommittedChange>>, StoreError> {
         let mut state = self.lock()?;
         let stored = self.load_locked(&mut state)?;
@@ -423,15 +477,68 @@ impl AbilityGrants {
                 state.removal_owed(&pair.ability)
                     || state.stamp(&pair) != *expected
                     || state.ended(&pair.agent_id)
-                    || (mail_limit::broad(&row.reach)
-                        && state.mail.entry_permit(&row.agent_id).is_err())
             })
             .collect();
-        if !admit(&stale) || stale.contains(&true) {
+        let reasons: Vec<_> = grants
+            .iter()
+            .map(|(row, _)| {
+                if legacy && mail_limit::broad(&row.reach) {
+                    state.mail.entry_permit(&row.agent_id).err()
+                } else {
+                    Self::check_mail_grant(&state, row, GrantMailProof::Settings(mail)).err()
+                }
+            })
+            .collect();
+        if !admit(&stale, &reasons) || stale.contains(&true) || reasons.iter().any(Option::is_some)
+        {
             return Ok(None);
         }
         let rows = grants.into_iter().map(|(row, _)| row).collect();
         self.save_grants_locked(&mut state, stored, rows).map(Some)
+    }
+
+    fn check_mail_grant(
+        state: &ProcessState,
+        row: &GrantRow,
+        mail: GrantMailProof<'_>,
+    ) -> Result<(), GuardRefusal> {
+        if !mail_limit::broad(&row.reach) {
+            return Ok(());
+        }
+        let refused = || state.mail.refusal(&row.agent_id);
+        match mail {
+            GrantMailProof::Settings(proof) => {
+                proof.ok_or_else(refused)?.check(&state.mail, &row.agent_id)
+            }
+            GrantMailProof::TurnOn(call) => call
+                .filter(|call| {
+                    call.owner() == row.agent_id && tokio::time::Instant::now() < call.cutoff
+                })
+                .ok_or_else(refused)?
+                .check(&state.mail),
+        }
+    }
+
+    fn compare_and_write_checked(
+        &self,
+        state: &mut ProcessState,
+        row: GrantRow,
+        expected: Stamp,
+        mail: GrantMailProof<'_>,
+    ) -> Result<Result<Option<CommittedChange>, GuardRefusal>, StoreError> {
+        let stored = self.load_locked(state)?;
+        let pair = Pair::from(&row);
+        if let Err(reason) = Self::check_mail_grant(state, &row, mail) {
+            return Ok(Err(reason));
+        }
+        if state.removal_owed(&pair.ability) {
+            return Err(StoreError::RemovalOwed);
+        }
+        if state.stamp(&pair) != expected || state.ended(&pair.agent_id) {
+            return Ok(Ok(None));
+        }
+        let mut changes = self.save_grants_locked(state, stored, vec![row])?;
+        Ok(Ok(changes.pop()))
     }
 
     fn compare_and_write_locked(

@@ -14,24 +14,162 @@ pub(crate) fn hold_cutoff(started: Instant, deadline: Option<Instant>) -> Instan
     )
 }
 
+/// A settings write names a Fonso but does not execute its Mail ability.
+/// Keep the facts from before confirmation, without holding that Fonso's drain.
+pub(crate) struct SettingsMailProof {
+    original: Permit,
+    current: Permit,
+    cutoff: Instant,
+}
+
+impl SettingsMailProof {
+    pub(in crate::ability_grants) fn check(
+        &self,
+        limits: &Limits,
+        owner: &str,
+    ) -> Result<(), GuardRefusal> {
+        if Instant::now() >= self.cutoff {
+            return Err(limits.refusal(owner));
+        }
+        limits.still_same_call(&self.original)?;
+        limits.check(owner, &self.current)
+    }
+}
+
 impl AbilityGrants {
+    pub(crate) async fn settings_mail_proof(
+        self: &Arc<Self>,
+        owner: &str,
+        cutoff: Instant,
+    ) -> Result<SettingsMailProof, GuardRefusal> {
+        let current = self.initial_mail_answer(owner, cutoff).await?;
+        let mut proof = SettingsMailProof {
+            original: current.clone(),
+            current,
+            cutoff,
+        };
+        self.check_settings_mail_proof(&mut proof).await?;
+        Ok(proof)
+    }
+
+    pub(crate) async fn refresh_settings_mail_proof(
+        self: &Arc<Self>,
+        proof: &mut SettingsMailProof,
+    ) -> Result<(), GuardRefusal> {
+        proof.current = self
+            .fresh_mail_answer(&proof.original.owner, proof.cutoff)
+            .await?;
+        self.check_settings_mail_proof(proof).await
+    }
+
+    async fn check_settings_mail_proof(
+        self: &Arc<Self>,
+        proof: &mut SettingsMailProof,
+    ) -> Result<(), GuardRefusal> {
+        let cutoff = proof.cutoff;
+        let owner = &proof.original.owner;
+        loop {
+            let store = Arc::clone(self);
+            let (original, current) = (proof.original.clone(), proof.current.clone());
+            let task = tokio::task::spawn_blocking(move || {
+                let owner = &original.owner;
+                let state = store
+                    .grants
+                    .lock_within(left(cutoff))
+                    .ok_or_else(|| store.mail_refusal(owner))?;
+                if state.ended(owner) {
+                    return Err(GuardRefusal::GrantChanged);
+                }
+                if Instant::now() >= cutoff {
+                    return Err(state.mail.refusal(owner));
+                }
+                state.mail.still_same_call(&original)?;
+                state.mail.read_proof(&current)
+            });
+            match tokio::time::timeout_at(cutoff, task)
+                .await
+                .map_err(|_| self.mail_refusal(owner))?
+                .map_err(|_| GuardRefusal::StoreUnavailable)??
+            {
+                ReadProof::Current => return Ok(()),
+                ReadProof::RefreshWatch => {
+                    proof.current = self.fresh_mail_answer(owner, cutoff).await?
+                }
+                ReadProof::RefreshFiles => {
+                    proof.current.disk = Some(self.refresh_read_proof(owner, cutoff).await?)
+                }
+            }
+        }
+    }
+
+    /// Refresh authority for an operation that has not acquired its commit lock.
+    /// A shared marker can be renewed, but never a changed owner or generation.
+    pub(crate) async fn prepare_mail_review(
+        self: &Arc<Self>,
+        call: &Arc<AdmittedCall>,
+        mut fresh: bool,
+    ) -> Result<(), GuardRefusal> {
+        let owner = call.owner();
+        let cutoff = call.cutoff;
+        let _refresh = tokio::time::timeout_at(cutoff, call.review_refresh.lock())
+            .await
+            .map_err(|_| self.mail_refusal(owner))?;
+        loop {
+            let store = Arc::clone(self);
+            let review = Arc::clone(call);
+            let task = tokio::task::spawn_blocking(move || {
+                let owner = review.owner();
+                let state = store
+                    .grants
+                    .lock_within(left(cutoff))
+                    .ok_or_else(|| store.mail_refusal(owner))?;
+                if Instant::now() >= cutoff {
+                    return Err(state.mail.refusal(owner));
+                }
+                review.proof(&state.mail)
+            });
+            let proof = tokio::time::timeout_at(cutoff, task)
+                .await
+                .map_err(|_| self.mail_refusal(owner))?
+                .map_err(|_| GuardRefusal::StoreUnavailable)??;
+            match proof {
+                ReadProof::Current if !fresh => return Ok(()),
+                ReadProof::RefreshFiles if !fresh => {
+                    call.advance_files(self.refresh_read_proof(owner, cutoff).await?);
+                }
+                _ => {
+                    fresh = false;
+                    call.advance(self.fresh_mail_answer(owner, cutoff).await?);
+                }
+            }
+        }
+    }
+
+    pub(crate) async fn wait_for_mail_review_end(
+        self: &Arc<Self>,
+        call: &Arc<AdmittedCall>,
+    ) -> GuardRefusal {
+        let recorded = call.recorded();
+        loop {
+            let changed = call.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if let Err(reason) = self.prepare_mail_review(call, false).await {
+                return reason;
+            }
+            tokio::select! {
+                () = &mut changed => {},
+                () = recorded.command_reply_invalidated(true) => {},
+            }
+        }
+    }
+
     pub(crate) async fn admit_mail(
         self: &Arc<Self>,
         owner: &str,
         cutoff: Instant,
     ) -> Result<Arc<AdmittedCall>, GuardRefusal> {
-        if self.mail_answers.get().is_none() {
-            // Until the reader is available, a saved restriction still applies.
-            // No file on its own can authorize a broad Mail call.
-            let store = Arc::clone(self);
-            let _ = tokio::time::timeout_at(
-                cutoff,
-                tokio::task::spawn_blocking(move || store.check_mail_files()),
-            )
-            .await;
-            return Err(self.mail_refusal(owner));
-        }
-        let mut permit = self.fresh_mail_answer(owner, cutoff).await?;
+        let mut permit = self.initial_mail_answer(owner, cutoff).await?;
         loop {
             let store = Arc::clone(self);
             let result = tokio::task::spawn_blocking(move || {
@@ -78,6 +216,25 @@ impl AbilityGrants {
                 }
             };
         }
+    }
+
+    async fn initial_mail_answer(
+        self: &Arc<Self>,
+        owner: &str,
+        cutoff: Instant,
+    ) -> Result<Permit, GuardRefusal> {
+        if self.mail_answers.get().is_none() {
+            // Until the reader is available, a saved restriction still applies.
+            // No file on its own can authorize a broad Mail call.
+            let store = Arc::clone(self);
+            let _ = tokio::time::timeout_at(
+                cutoff,
+                tokio::task::spawn_blocking(move || store.check_mail_files()),
+            )
+            .await;
+            return Err(self.mail_refusal(owner));
+        }
+        self.fresh_mail_answer(owner, cutoff).await
     }
 
     pub(in crate::ability_grants) async fn refresh_read_proof(
@@ -199,22 +356,6 @@ impl AdmittedCall {
         self.recorded.accept_reply_watch(current.watch, final_event);
         Ok(reservation)
     }
-
-    pub(crate) fn refuse_unwired(&self, store: &AbilityGrants) -> Result<(), GuardRefusal> {
-        #[cfg(any(test, feature = "test-support"))]
-        if fixture_may_use_unwired_mail_paths(self.permit()) {
-            return Ok(());
-        }
-        Err(store.mail_refusal(self.owner()))
-    }
-}
-
-// Only the named unrestricted fixture (Owner::fixture) mints a permit without
-// a watch. Each reply, command and card path stops using this exception when
-// it gains its own final check; remove it once all those paths are wired.
-#[cfg(any(test, feature = "test-support"))]
-fn fixture_may_use_unwired_mail_paths(permit: &Permit) -> bool {
-    permit.watch.is_none()
 }
 
 impl RecordedMail {

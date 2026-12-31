@@ -156,6 +156,7 @@ pub(super) struct Registry {
     order: AtomicUsize,
     residence_revision: AtomicUsize,
     silent: AtomicBool,
+    refuse: AtomicBool,
     read: mpsc::UnboundedSender<Instant>,
 }
 
@@ -172,6 +173,9 @@ impl FreshAnswers for Arc<Registry> {
                 std::future::pending::<()>().await;
             }
             let unknown = || store.mail_refusal(owner);
+            if self.refuse.load(Ordering::Acquire) {
+                return Err(unknown());
+            }
             let stamp = *self.watch.borrow();
             let began = self.order.fetch_add(2, Ordering::SeqCst) as u64 + 1;
             let access = store
@@ -239,6 +243,7 @@ pub(super) fn watched_store(home: &std::path::Path) -> WatchedStore {
         order: AtomicUsize::new(0),
         residence_revision: AtomicUsize::new(0),
         silent: AtomicBool::new(false),
+        refuse: AtomicBool::new(false),
         read,
     });
     assert!(store
@@ -252,6 +257,73 @@ pub(super) fn watched_store(home: &std::path::Path) -> WatchedStore {
         .unwrap());
     assert!(store.publish_mail_inventory(stamp, Some(registry.inventory.clone())));
     (store, registry, watch, reads)
+}
+
+#[tokio::test]
+async fn mail_c19_a_send_filing_with_an_early_allow_is_withdrawn_if_refresh_fails() {
+    use crate::ability_use::host_command::mail::tests::{Fake, Step};
+    use crate::cingulate_client::{features::CingulateFeatures, wire, Reply};
+
+    let home = cortexkit_test_support::ScratchDir::new("mail-send-filing");
+    let (store, registry, watch, _reads) = watched_store(home.path());
+    let fake = Fake::sole_owner();
+    let f = send::with_store(&fake, store.clone(), AGENT);
+    f.service.report_features(Some(CingulateFeatures {
+        transient_preview_once: true,
+        ..Default::default()
+    }));
+    let (called, started) = oneshot::channel();
+    let (reply, response) = oneshot::channel();
+    let (withdrawing, withdrawn) = oneshot::channel();
+    let (withdraw_reply, withdraw_response) = oneshot::channel();
+    f.service.then(
+        wire::CONSENT_REQUEST,
+        Reply::Controlled {
+            called,
+            reply: response,
+        },
+    );
+    f.service.then(
+        wire::CONSENT_WITHDRAW,
+        Reply::Controlled {
+            called: withdrawing,
+            reply: withdraw_response,
+        },
+    );
+    let call = wire_call(
+        &f,
+        command("send", send::SEND, "", Some("send-failed-refresh")),
+    );
+    tokio::pin!(call);
+    tokio::select! {
+        _ = &mut call => panic!("the review must be filed"),
+        started = tokio::time::timeout(HANG_GUARD, started) => started.unwrap().unwrap(),
+    }
+    let current = *watch.borrow();
+    let next = WatchStamp {
+        observation: current.observation + 1,
+        ..current
+    };
+    registry.refuse.store(true, Ordering::Release);
+    watch.send_replace(next);
+    assert!(store.publish_mail_inventory(next, Some(registry.inventory.clone())));
+    let answered = json!({"elicitation_id":"mail-review-synthetic", "state":"answered", "answered_choice_id":"approve"});
+    reply.send(answered.clone()).unwrap();
+    let (_, reply) = tokio::time::timeout(HANG_GUARD, &mut call).await.unwrap();
+    tokio::time::timeout(HANG_GUARD, withdrawn)
+        .await
+        .unwrap()
+        .unwrap();
+    withdraw_reply.send(answered).unwrap();
+    assert_eq!(
+        reply["outcome"],
+        GuardRefusal::MailLimitUnknown { retryable: true }.code()
+    );
+    assert!(!fake
+        .steps()
+        .iter()
+        .any(|step| matches!(step, Step::Make | Step::Send)));
+    assert!(!f.service.methods().contains(&wire::CONSENT_DETACH.into()));
 }
 
 #[tokio::test]
