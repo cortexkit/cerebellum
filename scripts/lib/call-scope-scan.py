@@ -32,6 +32,7 @@ MODE_INSTALLERS = {
     MODULE / "lib.rs",
     MODULE / "ability_runtime/bridge.rs",
 }
+FILING_OWNER = MODULE / "ability_use/filing_scope.rs"
 MODE_SCOPE = [".", "scope", "(", "facts", ".", "call_mode", ".", "clone", "(", ")", ","]
 SLOTS = (*tuple(path.rsplit("::", 1)[-1] for path in SLOT_PATHS), "CALL_MODE")
 INSTALLERS = {"scope_call": "scope", "scope_call_sync": "sync_scope"}
@@ -41,6 +42,18 @@ OPENERS = {"(", "[", "{"}
 def words_of(tokens):
     # A literal is neither punctuation nor an identifier, even if its text is.
     return [text if kind != "lit" else "<literal>" for kind, text, _ in tokens]
+
+
+# Mail filing runs in a task of its own. A new task loses the call's mode;
+# this helper may copy that same mode, but may not accept or invent one.
+FILING_MODE = words_of(RUST.tokenize("""
+fn inherit_mode(task: BoxFuture<'static, ()>) -> BoxFuture<'static, ()> {
+    match CALL_MODE.try_with(Clone::clone) {
+        Ok(mode) => Box::pin(CALL_MODE.scope(mode, task)),
+        Err(_) => task,
+    }
+}
+"""))
 
 
 # Only this list of slots may reach the recursive installer. Pin the recursion
@@ -108,6 +121,18 @@ def owner_uses(tokens, words, report):
         else:
             allowed.add(calls[0])
     return allowed
+
+
+def filing_mode_uses(tokens, words, report):
+    top = level_indices(tokens, words, 0, len(words))
+    starts = [i for i in top if words[i:i + 2] == ["fn", "inherit_mode"]]
+    if len(starts) == 1:
+        start = starts[0]
+        end = start + len(FILING_MODE)
+        if words[start:end] == FILING_MODE:
+            return set(range(start, end))
+    report(starts[0] if starts else 0, "expected inherit_mode to scope only the inherited CALL_MODE")
+    return set()
 
 
 def imported_slots(tokens, words, start):
@@ -182,7 +207,7 @@ def scan(root):
         except (OSError, UnicodeError) as error:
             errors.append(f"{relative}:1: could not read Rust source: {error}")
             continue
-        if relative != OWNER and not any(
+        if relative not in (OWNER, FILING_OWNER) and not any(
                 name in source for name in (*SLOTS, "call_scope", "of_generation")):
             continue
         tokens = RUST.tokenize(source)
@@ -193,6 +218,8 @@ def scan(root):
             errors.append(f"{relative}:{line}: {message}")
 
         allowed = owner_uses(tokens, words, report) if relative == OWNER else set()
+        if relative == FILING_OWNER:
+            allowed.update(filing_mode_uses(tokens, words, report))
         for i, word in enumerate(words):
             if word == "use":
                 allowed.update(imported_slots(tokens, words, i))
@@ -221,6 +248,8 @@ def scan(root):
 
     if not (root / OWNER).is_file():
         errors.append(f"{OWNER}:1: missing call-scope owner")
+    if not (root / FILING_OWNER).is_file():
+        errors.append(f"{FILING_OWNER}:1: missing Mail filing mode owner")
     for path, count in sorted(mode_scopes.items()):
         if count != 1:
             errors.append(f"{path}:1: expected one CALL_MODE scope using the accepted call mode")
@@ -234,7 +263,7 @@ def scan(root):
         print("\n".join(errors), file=sys.stderr)
         return 1
     print(f"Call-scope scan passed: {len(SLOTS)} slots, 2 arbiter installers, "
-          f"{len(MODE_INSTALLERS)} mode installers, {len(paths)} Rust source files")
+          f"{len(MODE_INSTALLERS) + 1} mode installers, {len(paths)} Rust source files")
     return 0
 
 
