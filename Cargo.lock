@@ -349,6 +349,7 @@ dependencies = [
  "cerebellum-ability-pim",
  "cerebellum-bridge-protocol",
  "cerebellum-browser",
+ "cerebellum-chrome",
  "cerebellum-computer",
  "cerebellum-core",
  "cerebellum-desktop",
@@ -494,6 +495,32 @@ dependencies = [
  "subc-transport",
  "tokio",
  "zeroize",
+]
+
+[[package]]
+name = "cerebellum-chrome"
+version = "0.4.0"
+dependencies = [
+ "cerebellum-bridge-protocol",
+ "cerebellum-browser",
+ "cerebellum-computer",
+ "cerebellum-core",
+ "cerebellum-linux",
+ "cerebellum-macos",
+ "cerebellum-permissions",
+ "cerebellum-windows",
+ "cortexkit-paths",
+ "getrandom 0.2.17",
+ "jpeg-encoder",
+ "png",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subc-os",
+ "subc-protocol",
+ "tokio",
+ "url",
 ]
 
 [[package]]

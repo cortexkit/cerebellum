@@ -128,50 +128,6 @@ async fn frame_rects_terminal_reply_needs_the_new_revision() {
     assert_eq!(refused["detail"]["required_revision"], 18, "{refused}");
 }
 
-#[test]
-fn hidden_frame_paint_covers_both_endpoint_rectangles() {
-    let before = json!({"rects":[[0, 0, 3, 3]], "mappings":[]});
-    let after = json!({"rects":[[4, 4, 7, 7]], "mappings":[]});
-    assert_eq!(
-        screenshot::screenshot_mask(&before, &after, 1).unwrap(),
-        screenshot::Mask::Rectangles(vec![[0., 0., 3., 3.], [4., 4., 7., 7.]])
-    );
-}
-
-#[test]
-fn hidden_frame_paint_refuses_a_document_change_between_geometry_reads() {
-    let before =
-        json!({"rects":[[0, 0, 3, 3]], "mappings":[{"frame_id":"foreign","loader_id":"first"}]});
-    let after =
-        json!({"rects":[[0, 0, 7, 7]], "mappings":[{"frame_id":"foreign","loader_id":"second"}]});
-    let refused = screenshot::screenshot_mask(&before, &after, 1).unwrap_err();
-    assert_eq!(refused["reason"], "screenshot_not_ready", "{refused}");
-}
-
-#[test]
-fn full_capture_marker_does_not_skip_validation_of_either_sample() {
-    let full = json!({"rects":["full_capture"], "mappings":[]});
-    let rect = json!({"rects":[[0, 0, 3, 3]], "mappings":[]});
-    for (before, after) in [(&full, &rect), (&rect, &full)] {
-        assert_eq!(
-            screenshot::screenshot_mask(before, after, 1).unwrap(),
-            screenshot::Mask::FullCapture
-        );
-    }
-    for invalid in [
-        json!({"rects":["full_capture"]}),
-        json!({"rects":["full_capture"], "mappings":[{"frame_id":"changed"}]}),
-        json!({"rects":[], "mappings":[]}),
-        json!({"rects":[null], "mappings":[]}),
-        json!({"rects":[{"full_capture":true}], "mappings":[]}),
-        json!({"rects":[[0,0,3]], "mappings":[]}),
-        json!({"rects":[[0,0,0,3]], "mappings":[]}),
-    ] {
-        let refused = screenshot::screenshot_mask(&full, &invalid, 1).unwrap_err();
-        assert_eq!(refused["reason"], "screenshot_not_ready", "{invalid}");
-    }
-}
-
 #[tokio::test]
 async fn unapproved_frame_is_hidden_across_text_modes_and_filters() {
     let fixture = Fixture::new();
@@ -288,16 +244,15 @@ async fn separately_approved_cross_origin_fields_are_readable_and_zoomable() {
             .unwrap()
             .contains("Child message"));
     }
-    let state = fixture.planes.user_browser.target().state();
-    let retained = &state.snapshots[snapshot["snapshot_id"].as_str().unwrap()];
-    assert!(retained
-        .refs
-        .values()
-        .any(
-            |reference| reference.frame.parent_id.as_deref() == Some("main")
-                && reference.frame.frame_id == "foreign"
-                && reference.frame.session_id == "child-target"
-        ));
+    let state = fixture.planes.user_browser.target().state_for_test();
+    let retained = &state.snapshots_for_test()[snapshot["snapshot_id"].as_str().unwrap()];
+    assert!(retained.refs_for_test().values().any(|reference| reference
+        .frame_for_test()
+        .parent_id
+        .as_deref()
+        == Some("main")
+        && reference.frame_for_test().frame_id == "foreign"
+        && reference.frame_for_test().session_id == "child-target"));
 }
 
 #[tokio::test]
@@ -498,17 +453,14 @@ async fn a_landed_page_whose_peer_changes_while_it_is_read_is_left_out_of_the_re
         };
         let cancellation = |request| fixture.planes.cancellations.get(request);
         let services = fixture.planes.chrome_services(&cancellation);
-        let context = Context {
-            waited_for_revoke_drain: Default::default(),
-            planes: &services,
-            facts: &facts,
+        let context = PolicyContext::new(
+            &services,
+            &facts,
             route,
-            inbound: route,
-            cancel: CancelHandle::pending(),
-            connection: fixture.epoch,
-            action: "snapshot",
-            key: None,
-        };
+            CancelHandle::pending(),
+            fixture.epoch,
+            "snapshot",
+        );
         // The reply is built under the approval of the page that was clicked,
         // which is not the page the tab shows now.
         let result = crate::grant_enforcement::scope(CancelHandle::pending(), async {
@@ -520,17 +472,9 @@ async fn a_landed_page_whose_peer_changes_while_it_is_read_is_left_out_of_the_re
                 )
                 .await
                 .unwrap();
-            assert!(!clicked.is_all_sites());
+            assert!(!clicked.is_all_sites_for_test());
             let document = context.observed_document(&tab).await.unwrap();
-            capture(
-                &context,
-                &tab,
-                &json!({}),
-                &document,
-                (&clicked).into(),
-                None,
-            )
-            .await
+            context.capture(&tab, &json!({}), &document, &clicked).await
         })
         .await;
         if readable {

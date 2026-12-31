@@ -138,7 +138,7 @@ impl VerificationWorkers {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, all(unix, chrome_fixtures)))]
     pub(super) fn isolated(gauges: &'static ConnectionGauges) -> Self {
         Self {
             waiting: Arc::new(Semaphore::new(VERIFICATION_SLOTS)),

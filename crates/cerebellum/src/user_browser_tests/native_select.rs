@@ -292,8 +292,7 @@ fn legacy_fixture(revision: u64) -> Fixture {
         .planes
         .user_browser
         .target()
-        .strict_document_peers
-        .store(false, Ordering::Relaxed);
+        .require_document_peers_for_test(false);
     fixture.state.lock().unwrap().extension_revision = Some(Some(revision));
     fixture
 }

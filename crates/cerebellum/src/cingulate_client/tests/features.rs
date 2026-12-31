@@ -90,7 +90,7 @@ async fn check_filed_cards(reported: Option<CingulateFeatures>, full: bool) {
 #[tokio::test]
 async fn changed_website_grant_choices_are_not_sent_to_the_peer() {
     use crate::website_grants::BrowserGrantChoice::{AllSitesThirtyMinutes, SiteThirtyMinutes};
-    let body = crate::user_browser::website_offer::requested_site_question(
+    let body = cerebellum_chrome::for_tests::policy::requested_site_question(
         "https://example.com",
         1,
         &Default::default(),
@@ -99,7 +99,7 @@ async fn changed_website_grant_choices_are_not_sent_to_the_peer() {
     let card = request_for(
         CardKind::UserBrowserSite,
         &body,
-        crate::user_browser::CONSENT_DEADLINE,
+        cerebellum_chrome::for_tests::policy::CONSENT_DEADLINE,
     );
     let service = ScriptedCingulate::new();
     let desk = ConsentDesk::new(Arc::new(service.clone()));

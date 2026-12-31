@@ -9,7 +9,7 @@ use super::*;
 /// of. If the extension doesn't confirm the end within `DETACH_PROOF_DEADLINE`
 /// (20 seconds), the bridge closes the connection, and the extension needs half
 /// a minute to come back. So a longer wait means that the tab isn't coming back.
-pub(crate) const TAB_BUSY_REMEDY: &str = "An earlier action in this tab is still running, so this call wasn't started. Wait a few seconds, then call again. If it stays busy for more than half a minute, work in another tab.";
+pub const TAB_BUSY_REMEDY: &str = "An earlier action in this tab is still running, so this call wasn't started. Wait a few seconds, then call again. If it stays busy for more than half a minute, work in another tab.";
 /// The refusal of a call without a tab, such as `status`, while an earlier call
 /// of the same agent that named no tab either hasn't ended.
 pub(crate) const CHROME_BUSY_REMEDY: &str = "An earlier call in the person's Chrome is still running, so this call wasn't started. Wait a few seconds, then call again.";

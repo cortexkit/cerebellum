@@ -1,7 +1,28 @@
-use super::*;
+use crate::authorization::{self, HazardClass, Severity};
+use crate::browser_standing_grants::StandingBrowserGrants;
+use crate::cingulate_client::card::CardKind;
+use crate::cingulate_client::desk::{Detach, Ending, RaisedCard};
+use crate::cingulate_client::{subject, wire::Record};
+use crate::snapshot_store::BackendNodeIdentity;
+use crate::user_browser_bridge::{ClaimRelease, Route, UserBrowserBridge};
+use crate::CancelHandle;
 use crate::Planes;
+use cerebellum_browser::browser::navigation::classify_flattened_document;
+use cerebellum_browser::browser::shared_reply::UNKNOWN_DISPATCH_REMEDY;
+use cerebellum_chrome::for_tests::policy::*;
+use cerebellum_core::refusal_text::{self, CDP_ERROR_REMEDY};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use subc_protocol::Frame;
+use tokio::sync::mpsc;
 
 mod activity;
+#[cfg(unix)]
+mod bridge_eof;
+mod bridge_wire;
 mod checked_edit;
 pub(crate) mod click_regressions;
 mod late_proof;
@@ -17,65 +38,6 @@ mod tool_call;
 mod unconfirmed_read;
 use click_regressions::click;
 use tool_call::tool_frame;
-#[test]
-fn user_actions_require_explicit_tabs_and_closed_arguments() {
-    for action in [
-        "snapshot",
-        "screenshot",
-        "navigate",
-        "click",
-        "type",
-        "click_point",
-    ] {
-        assert!(validate(action, &json!({})).is_err(), "{action}");
-    }
-    assert!(validate("open_tab", &json!({})).is_ok());
-    assert!(validate("claim_tab", &json!({"tab":"t"})).is_ok());
-    assert!(validate("close", &json!({})).is_ok());
-    assert!(validate("snapshot", &json!({"tab":"t","unexpected":true})).is_err());
-}
-
-#[test]
-fn snapshot_and_ref_reuse_is_scoped_to_route_tab_and_connection() {
-    let target = UserBrowser::new(Arc::new(StandingBrowserGrants::in_memory()));
-    let route = Route {
-        channel: 1,
-        epoch: 1,
-    };
-    let other = Route {
-        channel: 2,
-        epoch: 1,
-    };
-    let snapshot = Snapshot {
-        route,
-        tab: "tab1".into(),
-        connection: 7,
-        interaction: 2,
-        observer_continuity: 0,
-        document: CommittedDocument::new("https://example.com/", 1, "loader"),
-        refs: BTreeMap::new(),
-        outline: None,
-        outline_refs: Default::default(),
-        image: None,
-    };
-    target.synchronize(7);
-    target.retain("us1".into(), snapshot);
-    assert!(target
-        .snapshot(route, "tab1", 7, &json!({"snapshot_id":"us1"}))
-        .is_ok());
-    assert!(target
-        .snapshot(other, "tab1", 7, &json!({"snapshot_id":"us1"}))
-        .is_err());
-    assert!(target
-        .snapshot(route, "tab2", 7, &json!({"snapshot_id":"us1"}))
-        .is_err());
-    assert!(target
-        .snapshot(route, "tab1", 8, &json!({"snapshot_id":"us1"}))
-        .is_err());
-    assert!(target
-        .snapshot(route, "tab1", 7, &json!({"snapshot_id":"own-snapshot"}))
-        .is_err());
-}
 
 use crate::cingulate_client::desk::FileRegistryStore;
 use crate::cingulate_client::route::CingulateOpener;
@@ -483,7 +445,7 @@ impl Fixture {
         let worker = tokio::spawn(async move {
             let mut pending = BTreeMap::new();
             while let Some(message) = commands.recv().await {
-                if !bridge.should_send(&message) {
+                if !bridge.should_send_for_test(&message) {
                     continue;
                 }
                 match message.body {
@@ -2538,27 +2500,6 @@ async fn observer_loss_after_a_delivered_click_reports_unknown_and_requires_a_fr
     }
 }
 
-#[test]
-fn a_post_dispatch_refusal_is_unknown_without_discarding_the_reason() {
-    let reply = dispatched_outcome(prior_input(observer::unavailable(None), true));
-    assert_eq!(reply["outcome"], "outcome_unknown");
-    assert_eq!(reply["reason"], "observer_unavailable");
-    assert_eq!(reply["input_dispatched"], true);
-    assert_eq!(
-        dispatched_outcome(observer::unavailable(None))["outcome"],
-        "refused"
-    );
-    // Without the field nothing says that a plan ran.
-    assert_eq!(
-        dispatched_outcome(json!({"outcome":"refused"}))["outcome"],
-        "refused"
-    );
-    assert_eq!(
-        dispatched_outcome(json!({"outcome":"refused","input_dispatched":null}))["outcome"],
-        "outcome_unknown"
-    );
-}
-
 #[tokio::test]
 async fn observer_continuity_loss_requires_a_new_read_not_a_person_change() {
     let fixture = Fixture::new();
@@ -2687,8 +2628,8 @@ async fn handed_tab_claims_refs_and_snapshots_are_route_tab_and_epoch_scoped() {
         .planes
         .user_browser
         .target()
-        .state()
-        .snapshots
+        .state_for_test()
+        .snapshots_for_test()
         .is_empty());
     assert!(fixture.state.lock().unwrap().inputs.is_empty());
 }
@@ -3055,45 +2996,6 @@ async fn screenshot_points_use_echoed_pixels_and_refuse_changed_viewports_and_fr
     let (changed, _) = fixture.call(1, point, "allow_30m").await;
     assert_eq!(changed["reason"], "viewport_changed");
     assert!(fixture.state.lock().unwrap().inputs.is_empty());
-}
-
-#[test]
-fn screenshot_point_approval_result_schema_is_closed_and_never_dispatches() {
-    let approved = json!({"browser":"user","outcome":"not_started",
-        "detail":{"consent":"approved","ask_id":"opaque-approval"},
-        "input_dispatched":false,"remedy":"Approved; call again to run it."});
-    assert!(crate::browser::validate_user_browser_result("click_point", &approved).is_ok());
-    for (pointer, value) in [
-        ("/input_dispatched", json!(true)),
-        ("/input_dispatched", Value::Null),
-        ("/detail/consent", json!("denied")),
-        ("/detail/unreviewed", json!("page text")),
-        ("/unreviewed", json!("page text")),
-    ] {
-        let mut invalid = approved.clone();
-        if let Some(slot) = invalid.pointer_mut(pointer) {
-            *slot = value;
-        } else if pointer == "/detail/unreviewed" {
-            invalid["detail"]["unreviewed"] = value;
-        } else {
-            invalid["unreviewed"] = value;
-        }
-        assert!(
-            crate::browser::validate_user_browser_result("click_point", &invalid).is_err(),
-            "{invalid}"
-        );
-    }
-    for required in ["detail", "input_dispatched"] {
-        let mut invalid = approved.clone();
-        invalid.as_object_mut().unwrap().remove(required);
-        assert!(
-            crate::browser::validate_user_browser_result("click_point", &invalid).is_err(),
-            "{invalid}"
-        );
-    }
-    let mut invalid = approved;
-    invalid["detail"].as_object_mut().unwrap().remove("ask_id");
-    assert!(crate::browser::validate_user_browser_result("click_point", &invalid).is_err());
 }
 
 #[tokio::test]
@@ -3503,68 +3405,6 @@ async fn payment_field_typing_is_hard_refused_even_with_site_consent() {
     assert!(fixture.state.lock().unwrap().inputs.is_empty());
 }
 
-#[test]
-fn late_snapshot_results_cannot_restore_goodbye_handles_or_cross_connection_refs() {
-    let target = UserBrowser::new(Arc::new(StandingBrowserGrants::in_memory()));
-    let route = Route {
-        channel: 1,
-        epoch: 1,
-    };
-    target.synchronize(7);
-    let snapshot = Snapshot {
-        route,
-        tab: "t".into(),
-        connection: 7,
-        interaction: 1,
-        observer_continuity: 0,
-        document: CommittedDocument::new("https://example.com/", 1, "l"),
-        refs: BTreeMap::new(),
-        outline: None,
-        outline_refs: Default::default(),
-        image: None,
-    };
-    // The late result belongs to work still in flight when its route ends,
-    // as every published snapshot comes from inside its own call.
-    let work = target.begin_work(route);
-    target.end_route(route);
-    target.retain("late".into(), snapshot.clone());
-    assert!(target.state().snapshots.is_empty());
-    target.synchronize(8);
-    target.retain("old-connection".into(), snapshot);
-    assert!(target.state().snapshots.is_empty());
-    drop(work);
-}
-
-#[test]
-fn user_result_envelopes_are_closed_and_target_tagged() {
-    let valid = json!({"browser":"user","outcome":"ok","tab":"t","state_text":"page","snapshot_id":"s","interaction_epoch":1,"connection_epoch":7});
-    assert!(crate::browser::validate_user_browser_result("snapshot", &valid).is_ok());
-    let authorized = json!({"browser":"user","outcome":"ok","origin":"https://example.test","input_dispatched":false});
-    assert!(crate::browser::validate_user_browser_result("open_grant", &authorized).is_ok());
-    let mut unknown_origin = authorized.clone();
-    unknown_origin["unexpected"] = json!(true);
-    assert!(crate::browser::validate_user_browser_result("open_grant", &unknown_origin).is_err());
-
-    let mut partial = valid.clone();
-    partial["truncated"] = json!(true);
-    partial["refs_truncated"] = json!(false);
-    assert!(crate::browser::validate_user_browser_result("snapshot", &partial).is_ok());
-    partial["truncated"] = json!("true");
-    assert!(crate::browser::validate_user_browser_result("snapshot", &partial).is_err());
-    let mut invalid = valid.clone();
-    invalid["undeclared"] = json!(true);
-    assert!(crate::browser::validate_user_browser_result("snapshot", &invalid).is_err());
-    let mut untagged = valid;
-    untagged.as_object_mut().unwrap().remove("browser");
-    assert!(crate::browser::validate_user_browser_result("snapshot", &untagged).is_err());
-    let cdp_error = json!({"browser":"user","outcome":"refused","reason":"cdp_error","input_dispatched":false,
-        "detail":{"method":"DOM.getContentQuads","code":-32000,"message":"Could not compute content quads."}});
-    assert!(crate::browser::validate_user_browser_result("click", &cdp_error).is_ok());
-    let mut with_data = cdp_error;
-    with_data["detail"]["data"] = json!("page text");
-    assert!(crate::browser::validate_user_browser_result("click", &with_data).is_err());
-}
-
 #[tokio::test]
 async fn user_target_preserves_unattended_flow_admission() {
     let fixture = Fixture::new();
@@ -3922,7 +3762,7 @@ async fn the_drain_leaves_a_held_site_card_and_withdraws_an_abandoned_one() {
         )
         .then(wire::CONSENT_ACK, Reply::Result(json!({"cursor":1})));
     {
-        let _held = SiteCardHold::enter(&planes.user_browser_cards, &card.elicitation_id);
+        let _held = hold_site_card_for_test(&planes.user_browser_cards, &card.elicitation_id);
         crate::computer_grants_wire_tests::drain_call(&planes, 1, 1).await;
     }
     assert_eq!(
@@ -4356,16 +4196,17 @@ async fn ambiguous_child_pair_keeps_top_level_and_normal_child_readable() {
     let state = fixture.state.lock().unwrap();
     assert_eq!(state.captures, vec!["main", "foreign"]);
     assert!(state.inputs.is_empty());
-    let retained = fixture.planes.user_browser.target().state();
+    let retained = fixture.planes.user_browser.target().state_for_test();
     let refs = &retained
-        .snapshots
+        .snapshots_for_test()
         .get(snapshot["snapshot_id"].as_str().unwrap())
         .unwrap()
-        .refs;
-    assert!(refs
-        .values()
-        .all(|reference| !reference.frame.frame_id.starts_with("pair-")
-            && ![7, 8].contains(&reference.identity.backend_node_id)));
+        .refs_for_test();
+    assert!(refs.values().all(|reference| !reference
+        .frame_for_test()
+        .frame_id
+        .starts_with("pair-")
+        && ![7, 8].contains(&reference.identity_for_test().backend_node_id)));
 }
 
 #[tokio::test]
@@ -4470,11 +4311,11 @@ async fn dom_full_keeps_omission_markers_without_unreadable_child_documents() {
         .planes
         .user_browser
         .target()
-        .state()
-        .snapshots
+        .state_for_test()
+        .snapshots_for_test()
         .get(snapshot["snapshot_id"].as_str().unwrap())
         .unwrap()
-        .refs
+        .refs_for_test()
         .is_empty());
 }
 
@@ -4491,10 +4332,11 @@ async fn a_child_without_an_accessibility_tree_does_not_hide_the_top_page() {
     assert!(text.contains("[embedded frame not readable: stale]"));
     assert!(!text.contains("Child message"));
     assert!(!text.contains("Embedded page"));
-    let state = fixture.planes.user_browser.target().state();
-    let retained = &state.snapshots[snapshot["snapshot_id"].as_str().unwrap()];
-    assert!(retained.refs.values().all(|reference| {
-        reference.frame.frame_id == "main" && reference.identity.backend_node_id != 6
+    let state = fixture.planes.user_browser.target().state_for_test();
+    let retained = &state.snapshots_for_test()[snapshot["snapshot_id"].as_str().unwrap()];
+    assert!(retained.refs_for_test().values().all(|reference| {
+        reference.frame_for_test().frame_id == "main"
+            && reference.identity_for_test().backend_node_id != 6
     }));
 }
 
@@ -4529,12 +4371,12 @@ async fn an_iframe_owner_without_a_discovered_child_is_marked_unreadable() {
         } else {
             "Message"
         }));
-        let state = fixture.planes.user_browser.target().state();
-        let retained = &state.snapshots[snapshot["snapshot_id"].as_str().unwrap()];
+        let state = fixture.planes.user_browser.target().state_for_test();
+        let retained = &state.snapshots_for_test()[snapshot["snapshot_id"].as_str().unwrap()];
         assert!(retained
-            .refs
+            .refs_for_test()
             .values()
-            .all(|reference| reference.identity.backend_node_id != 6));
+            .all(|reference| reference.identity_for_test().backend_node_id != 6));
     }
 }
 
@@ -4645,97 +4487,6 @@ async fn user_cancel_after_a_mutating_plan_reports_outcome_unknown() {
     assert_eq!(reply["detail"]["dispatched"], true);
 }
 
-#[test]
-fn user_plan_mutation_classification_pins_every_admitted_method() {
-    let methods = [
-        ("Page.getNavigationHistory", false),
-        ("Page.getFrameTree", false),
-        ("Page.captureScreenshot", false),
-        ("Page.getLayoutMetrics", false),
-        ("Accessibility.enable", false),
-        ("Accessibility.getFullAXTree", false),
-        ("DOM.enable", false),
-        ("DOM.getFlattenedDocument", false),
-        ("DOM.getOuterHTML", false),
-        ("DOM.getContentQuads", false),
-        ("DOM.getNodeForLocation", false),
-        ("DOM.getFrameOwner", false),
-        ("DOM.resolveNode", false),
-        ("Runtime.enable", false),
-        ("Input.dispatchMouseEvent", true),
-        ("Input.dispatchKeyEvent", true),
-        ("Input.insertText", true),
-        ("DOM.focus", true),
-        ("Emulation.setFocusEmulationEnabled", true),
-        ("Extension.wait", true),
-        ("Extension.settle", false),
-        (typing::HAS_FOCUS_METHOD, false),
-        (typing::TYPE_CLEAR_STATE_METHOD, false),
-        (typing::PREPARE_TYPE_CLEAR_METHOD, true),
-        ("Page.navigate", true),
-    ];
-    for (method, expected) in methods {
-        for child in [false, true] {
-            let mut command = command(method, json!({}));
-            if child {
-                command["frame_id"] = json!("foreign");
-                command["loader_id"] = json!("foreign-loader");
-                command["session_id"] = json!("child-target");
-            }
-            assert_eq!(
-                mutating_plan(&json!({"action":"cdp", "commands":[command]})),
-                expected,
-                "{method}, child={child}"
-            );
-        }
-    }
-    for declaration in [
-        functions::SELECT,
-        functions::APPEND_CARET,
-        functions::HAS_FOCUS,
-        "function() { return true; }",
-    ] {
-        assert!(
-            mutating_plan(
-                &json!({"action":"cdp", "commands":[command("Runtime.callFunctionOn", json!({"functionDeclaration":declaration}))]})
-            ),
-            "{declaration}"
-        );
-    }
-    for method in ["DOM.getDocument", "DOM.describeNode", "DOM.getBoxModel"] {
-        assert!(!mutating_plan(
-            &json!({"action":"cdp", "commands":[command(method, json!({}))]})
-        ));
-    }
-    assert!(!mutating_plan(&json!({"action":"status"})));
-    for action in ["open_tab", "claim_tab", "close", "unknown"] {
-        assert!(mutating_plan(&json!({"action":action})), "{action}");
-    }
-    for method in [
-        "DOM.newReadMethod",
-        "Runtime.evaluate",
-        "Target.setAutoAttach",
-        "Page.createIsolatedWorld",
-        "",
-    ] {
-        for child in [false, true] {
-            let mut command = command(method, json!({}));
-            if child {
-                command["frame_id"] = json!("foreign");
-                command["loader_id"] = json!("foreign-loader");
-                command["session_id"] = json!("child-target");
-            }
-            assert!(
-                mutating_plan(&json!({"action":"cdp", "commands":[command]})),
-                "{method}, child={child}"
-            );
-        }
-    }
-    assert!(mutating_plan(
-        &json!({"action":"cdp","commands":[command("Page.getFrameTree", json!({})), command("Input.insertText", json!({}))]})
-    ));
-}
-
 #[tokio::test]
 async fn user_stuck_mouse_plan_quarantines_the_tab_before_the_next_call() {
     let f = Fixture::new();
@@ -4803,7 +4554,7 @@ async fn user_first_claim_keeps_quarantine_until_a_new_connection() {
         .planes
         .user_browser
         .target()
-        .owned(
+        .owned_for_test(
             Route {
                 channel: 1,
                 epoch: 1,
@@ -5012,19 +4763,6 @@ async fn child_type_keeps_the_same_deadline_after_switching_sessions() {
                 && command["session_id"] == "child-target")));
 }
 
-#[test]
-fn required_extension_revision_matches_the_extension_source() {
-    let source = include_str!("../../../../extension/revision.mjs");
-    let declared = source
-        .lines()
-        .find_map(|line| {
-            line.strip_prefix("export const EXTENSION_REVISION = ")?
-                .strip_suffix(';')
-        })
-        .expect("revision.mjs declares EXTENSION_REVISION");
-    assert_eq!(declared.parse::<u64>().unwrap(), EXTENSION_REVISION);
-}
-
 /// The plans the double executed whose `action` is `name`.
 fn sent(fixture: &Fixture, name: &str) -> Vec<Value> {
     fixture
@@ -5175,21 +4913,6 @@ async fn an_undecodable_current_reply_names_the_step_and_missing_field() {
         json!({"step":"cdp_reply","field":"observer_available","problem":"missing_field"})
     );
     assert!(crate::browser::validate_user_browser_result("snapshot", &reply).is_ok());
-}
-
-#[test]
-fn decode_errors_never_quote_reply_values() {
-    let Err(error) = serde_json::from_value::<Claimed>(
-        json!({"tab":"t","interaction_epoch":"page secret","connection_epoch":1}),
-    ) else {
-        panic!("a string epoch must not decode");
-    };
-    let reply = protocol_error("tab_reply", Some(&error));
-    assert_eq!(
-        reply["detail"],
-        json!({"step":"tab_reply","problem":"wrong_type"})
-    );
-    assert!(!reply.to_string().contains("page secret"));
 }
 
 #[tokio::test]

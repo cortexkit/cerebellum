@@ -23,7 +23,7 @@ grep -v -E '^export CEREBELLUM_(MACOS_ABILITY_READERS|MACOS_PICTURE_TEXT|APP_COM
   "$here/release-build.sh" > scripts/release-build.sh
 cat > Cargo.toml <<'EOF'
 [workspace]
-members = ["crates/cerebellum", "crates/cerebellum-ability-fda", "crates/cerebellum-ability-pim", "crates/cerebellum-browser", "crates/cerebellum-desktop", "crates/cerebellum-permissions"]
+members = ["crates/cerebellum", "crates/cerebellum-ability-fda", "crates/cerebellum-ability-pim", "crates/cerebellum-browser", "crates/cerebellum-chrome", "crates/cerebellum-desktop", "crates/cerebellum-permissions"]
 resolver = "2"
 EOF
 cat > crates/cerebellum/Cargo.toml <<'EOF'
@@ -92,6 +92,18 @@ test-support = []
 path = "fixture.rs"
 EOF
 : > crates/cerebellum-browser/fixture.rs
+cat > crates/cerebellum-chrome/Cargo.toml <<'EOF'
+[package]
+name = "cerebellum-chrome"
+version = "0.0.0"
+edition = "2021"
+autotests = false
+[features]
+test-support = []
+[lib]
+path = "fixture.rs"
+EOF
+: > crates/cerebellum-chrome/fixture.rs
 for role in fda pim; do
   cat > "crates/cerebellum-ability-$role/Cargo.toml" <<EOF
 [package]
@@ -594,6 +606,10 @@ browser_check() {
   CARGO_BUILD_BUILD_DIR="$build_output" \
     cargo check --color never --target-dir "$build_output" -p cerebellum-browser --lib --offline --locked --verbose "$@"
 }
+chrome_check() {
+  CARGO_BUILD_BUILD_DIR="$build_output" \
+    cargo check --color never --target-dir "$build_output" -p cerebellum-chrome --lib --offline --locked --verbose "$@"
+}
 expect_fresh() {
   local label=$1 output
   shift
@@ -741,11 +757,12 @@ done
 expect_fixtures() {
   local wanted=$1 label=$2 cfg checker output found
   shift 2
-  for cfg in permission_fixtures desktop_fixtures browser_fixtures; do
+  for cfg in permission_fixtures desktop_fixtures browser_fixtures chrome_fixtures; do
     case $cfg in
       permission_fixtures) checker=rules_check ;;
       desktop_fixtures) checker=desktop_check ;;
       browser_fixtures) checker=browser_check ;;
+      chrome_fixtures) checker=chrome_check ;;
     esac
     found=no
     output=$("$checker" --features test-support --message-format=json "$@")
@@ -787,6 +804,21 @@ else
   printf 'FAIL browser build did not notice %s:\n%s\n' "$browser_input" "$change" >&2
   failures=$((failures + 1))
 fi
+
+# These keys are read in the bridge on Linux and Windows. An empty
+# fixture can only observe them through the build script's subscriptions.
+for chrome_input in CEREBELLUM_LINUX_USER_BROWSER_REVIEW_REVISION CEREBELLUM_WINDOWS_USER_BROWSER_REVIEW_REVISION; do
+  unset "$chrome_input"
+  chrome_check > /dev/null 2>&1
+  expect_fresh "Chrome build before $chrome_input changes" chrome_check
+  change=$(export "$chrome_input=ci-unreviewed"; chrome_check 2>&1)
+  if [[ $change == *"the env variable $chrome_input changed"* ]]; then
+    printf 'ok   Chrome rebuilds when %s changes\n' "$chrome_input"
+  else
+    printf 'FAIL Chrome build did not notice %s:\n%s\n' "$chrome_input" "$change" >&2
+    failures=$((failures + 1))
+  fi
+done
 
 # Read the inputs at the consumers, not at the build script being checked.
 # The fixture library is empty, so only a build-script subscription can make

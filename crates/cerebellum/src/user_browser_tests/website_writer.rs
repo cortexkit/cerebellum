@@ -225,8 +225,7 @@ async fn website_escalation_headline_uses_live_browse_grants() {
             .planes
             .user_browser
             .target()
-            .strict_document_peers
-            .store(matches!(case, SiteOnlyPeer), Ordering::Relaxed);
+            .require_document_peers_for_test(matches!(case, SiteOnlyPeer));
         let subject = match case {
             EligiblePeer | SiteOnlyPeer => GrantSubject::AllSites,
             OtherSite => GrantSubject::Origin(SIBLING.into()),

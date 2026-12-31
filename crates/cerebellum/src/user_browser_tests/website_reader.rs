@@ -202,7 +202,7 @@ pub(super) async fn detach_offers(
             }});
             let request = crate::cingulate_client::card::GrantCardRequest::user_browser_site(
                 &body,
-                crate::user_browser::CONSENT_DEADLINE,
+                CONSENT_DEADLINE,
                 None,
                 None,
             )
@@ -239,8 +239,7 @@ pub(crate) fn require_connected_peers(fixture: &Fixture) {
         .planes
         .user_browser
         .target()
-        .strict_document_peers
-        .store(true, std::sync::atomic::Ordering::Relaxed);
+        .require_document_peers_for_test(true);
 }
 
 /// The module was stopped, with an answer that nobody had read. Then the person removed a
@@ -1213,7 +1212,7 @@ fn start_classification_holder(
     fixture: &Fixture,
     corr: u64,
 ) -> tokio::task::JoinHandle<crate::agent_grants::GrantUse> {
-    use super::super::agent_enforcement::SiteUse;
+    use cerebellum_chrome::for_tests::policy::agent_enforcement::SiteUse;
     let planes = fixture.planes.clone();
     let registration = planes.cancellations.register((1, 1, corr));
     tokio::spawn(crate::computer_grants::tests::with_live(async move {
@@ -1224,17 +1223,14 @@ fn start_classification_holder(
         };
         let cancellation = |request| planes.cancellations.get(request);
         let services = planes.chrome_services(&cancellation);
-        let context = Context {
-            waited_for_revoke_drain: Default::default(),
-            planes: &services,
-            facts: &facts,
+        let context = PolicyContext::new(
+            &services,
+            &facts,
             route,
-            inbound: route,
-            cancel: registration.handle().clone(),
-            connection: planes.user_browser.connected_epoch().unwrap(),
-            action: "type",
-            key: None,
-        };
+            registration.handle().clone(),
+            planes.user_browser.connected_epoch().unwrap(),
+            "type",
+        );
         // The browser queue serializes input calls. Exercise the consent seam
         // directly so both calls can hold the card before either sees its answer.
         crate::grant_enforcement::scope(registration.handle().clone(), async {
@@ -1254,12 +1250,12 @@ fn start_classification_holder(
                     Severity::new(3, false, false),
                     BTreeSet::new(),
                     PeerScope::Eligible,
-                    SiteUse::Upgrade(read.classification.as_ref()),
+                    SiteUse::Upgrade(read.classification_for_test()),
                 )
                 .await
                 .unwrap();
             assert!(crate::grant_enforcement::commit_current());
-            edit.authorizing_row.unwrap()
+            edit.into_authorizing_row_for_test().unwrap()
         })
         .await
     }))
@@ -1298,12 +1294,10 @@ async fn both_classifying_holders_can_use_the_same_answer_but_the_live_drain_can
             .received_at(store.arrival_uptime_ns());
         // Background answer processing must defer to the two waiting calls.
         // The old permission remains live until a waiting call applies the answer.
-        assert!(SiteCardEffects {
-            holders: Arc::clone(&fixture.planes.user_browser_cards),
-            agent_grants: Arc::downgrade(fixture.planes.management.agent_grants()),
-            desk: Arc::downgrade(desk),
-        }
-        .apply(
+        assert!(apply_site_card_for_test(
+            Arc::clone(&fixture.planes.user_browser_cards),
+            fixture.planes.management.agent_grants(),
+            desk,
             &card,
             &record,
             &Ending::Granted {
@@ -1531,7 +1525,7 @@ async fn restarting_while_an_upgrade_is_held_does_not_apply_its_delayed_approval
         .await
         .unwrap()
         .unwrap();
-    assert!(fixture.planes.user_browser_cards.holds(ID));
+    assert!(fixture.planes.user_browser_cards.holds_for_test(ID));
     let desk = &fixture.planes.consent;
     let current = desk.raised(ID).unwrap();
     assert!(current.grant_ids.iter().any(|id| id == SITE));
@@ -1638,7 +1632,7 @@ async fn restarting_after_publishing_a_timed_successor_before_watcher_rearm_leav
             _ = &mut held => panic!("the input call finished before waiting for approval"),
             entered = waiting => entered.unwrap(),
         }
-        assert!(fixture.planes.user_browser_cards.holds(ID));
+        assert!(fixture.planes.user_browser_cards.holds_for_test(ID));
 
         let desk = &fixture.planes.consent;
         let card = desk.raised(ID).unwrap();
@@ -1813,8 +1807,8 @@ async fn only_the_last_site_holder_can_save_detach_proof() {
             let (cancel, last) = start_site_holder(&fixture, 11);
             last_waiting.await.unwrap();
             assert_eq!(
-                fixture.planes.user_browser_cards.0.lock().unwrap().get(ID),
-                Some(&2)
+                fixture.planes.user_browser_cards.holders_for_test(ID),
+                Some(2)
             );
             let registered = desk.raised(ID).unwrap();
             assert!(registered.lifecycle.user_browser_grant.is_some());
@@ -1829,7 +1823,7 @@ async fn only_the_last_site_holder_can_save_detach_proof() {
                 .expect_err("detachment does not authorize the call");
             assert_eq!(reply["outcome"], "consent_pending", "{reply}");
             assert_eq!(reply["ask_id"], ID);
-            assert!(fixture.planes.user_browser_cards.holds(ID));
+            assert!(fixture.planes.user_browser_cards.holds_for_test(ID));
             assert_eq!(desk.raised(ID), Some(registered.clone()));
             let [held] = registry.load().unwrap().try_into().unwrap();
             assert_eq!(held.elicitation_id, ID);
@@ -1875,7 +1869,7 @@ async fn only_the_last_site_holder_can_save_detach_proof() {
                 assert_eq!(reply["ask_id"], ID);
                 wire::CONSENT_DETACH
             };
-            assert!(!fixture.planes.user_browser_cards.holds(ID));
+            assert!(!fixture.planes.user_browser_cards.holds_for_test(ID));
             assert_eq!(
                 script.methods(),
                 [

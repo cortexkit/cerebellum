@@ -127,7 +127,7 @@ async fn click_without_observer(commit: Commit, replaced: bool) -> (Value, Durat
 
 #[tokio::test]
 async fn an_observer_that_never_comes_leaves_the_result_unknown() {
-    let read = super::super::super::unconfirmed_read::LIMIT;
+    let read = UNCONFIRMED_READ_LIMIT;
     let clock_step = Duration::from_millis(200);
     for commit in COMMITS {
         let case = format!("{commit:?}");

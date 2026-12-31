@@ -4,10 +4,10 @@
 
 use super::*;
 
-pub(super) const METHOD: &str = "Extension.editText";
+pub const METHOD: &str = "Extension.editText";
 
 /// Whether an extension must know about checked edits to run `command`.
-pub(crate) fn needed(command: &Value) -> bool {
+pub fn needed(command: &Value) -> bool {
     command["commands"]
         .as_array()
         .is_some_and(|commands| commands.iter().any(|command| command["method"] == METHOD))

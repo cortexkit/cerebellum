@@ -91,7 +91,7 @@ class CallScopeScanTests(unittest.TestCase):
         for path, name in (
             ("crates/cerebellum-core/src/call.rs", "CURRENT_CALL"),
             ("crates/cerebellum-desktop/src/computer_capability/call.rs", "DESKTOP_CALL"),
-            ("crates/cerebellum/src/user_browser/call.rs", "CHROME_CALL"),
+            ("crates/cerebellum-chrome/src/user_browser/call.rs", "CHROME_CALL"),
             (ABILITY, "ABILITY_CALL"),
             (PERMISSIONS, "PERMISSION_CALL"),
             (MODE, "CALL_MODE"),

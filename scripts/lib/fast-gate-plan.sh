@@ -300,6 +300,7 @@ cerebellum_tests = {
 permission_root = "crates/cerebellum-permissions/"
 desktop_root = "crates/cerebellum-desktop/"
 browser_root = "crates/cerebellum-browser/"
+chrome_root = "crates/cerebellum-chrome/"
 
 
 def select_module():
@@ -337,6 +338,13 @@ if any(path.startswith((browser_root, "crates/cerebellum/tests/fixtures/",
         selected_packages.add("cerebellum-browser")
     if cerebellum_tests:
         select_module()
+if any(path.startswith(chrome_root) or path in (
+           "crates/fixture-build.rs", "crates/cerebellum-permissions/fixture_request.rs",
+       ) for path in files):
+    if "cerebellum-chrome" in test_targets:
+        selected_packages.add("cerebellum-chrome")
+    if cerebellum_tests:
+        select_module()
 # These common helpers also exercise cerebellum's dispatch and lifecycle suites.
 core_lifecycle = {"runtime/clock.rs", "runtime/error.rs", "runtime/result_schema.rs"}
 core_dispatch = core_lifecycle | {"blocking_permits.rs", "call.rs", "call_context.rs", "call_queue.rs"}
@@ -358,13 +366,14 @@ if core_sources & core_lifecycle:
     ) if suite in cerebellum_tests)
 all_cerebellum_suites = workspace_wide or any(
     path in files for path in ("crates/cerebellum/Cargo.toml", permission_root + "Cargo.toml",
-                               desktop_root + "Cargo.toml", browser_root + "Cargo.toml")
+                               desktop_root + "Cargo.toml", browser_root + "Cargo.toml",
+                               chrome_root + "Cargo.toml")
 )
 # Extracted sources kept their paths below src/ and their suites.
 module_sources = {
     path.removeprefix(prefix) for path in files
     for prefix in ("crates/cerebellum/src/", permission_root + "src/", desktop_root + "src/",
-                   browser_root + "src/")
+                   browser_root + "src/", chrome_root + "src/")
     if path.startswith(prefix)
 }
 module_sources.update({path.replace("desktop_tests/", "computer_capability/", 1)
@@ -375,8 +384,10 @@ if "browser_tests/launch_nonce.rs" in module_sources:
 # module sources. Keep each origin here so their ordinary rules stay in force.
 core_source_origins = {
     "action_result_line.rs": ("computer_capability/mod.rs", "browser/state_text/action_report.rs"),
+    "argument_check.rs": ("tool_provider.rs", "user_browser.rs"),
     "artifact_bytes.rs": ("custody.rs",),
     "backup_exclusion.rs": ("login_capture/mod.rs",),
+    "browser_queue_refusal.rs": ("browser_queue.rs", "user_browser.rs"),
     "budgets.rs": ("budgets.rs",),
     "consent_ending.rs": ("journal/call_records/late.rs",),
     "file_replace.rs": ("private_content.rs", "private_content/format_tests.rs"),
@@ -430,17 +441,17 @@ permission_source_origins = {
     "ability_catalog/reconcile/resolve/packaged.rs": ("ability_catalog/lookup/packaged.rs",),
     "ability_grants/invocation/commit.rs": ("tool_dispatch/plane.rs",),
     "agent_grants/agent_names.rs": ("computer_capability/cursor/agent_names.rs",),
-    "agent_grants/frame_samples.rs": ("user_browser/tests.rs", "user_browser/tests/frame_privacy.rs",
-                                     "user_browser/tests/website_reader/image_permission.rs"),
+    "agent_grants/frame_samples.rs": ("user_browser_tests.rs", "user_browser_tests/frame_privacy.rs",
+                                     "user_browser_tests/website_reader/image_permission.rs"),
     "agent_grants/listing.rs": ("permissions/tests.rs", "permissions/tests/app_names.rs", "permissions/tests/labels.rs", "permissions/tests/retained.rs"),
     "agent_grants/app_use_approval.rs": ("computer_capability/operator_confirm.rs", "computer_capability/app_use_approval.rs"),
     "agent_grants/app_use_approval/operator_confirm.rs": ("computer_capability/operator_confirm.rs",),
     "agent_grants/app_use_approval/operator_confirm/tests.rs": ("computer_capability/operator_confirm_tests.rs",),
-    "agent_grants/older_domains.rs": ("user_browser/tests/worker.rs",
-                                     "user_browser/tests/permission_cards.rs",
+    "agent_grants/older_domains.rs": ("user_browser_tests/worker.rs",
+                                     "user_browser_tests/permission_cards.rs",
                                      "management/retained_browser_ops_tests.rs"),
-    "agent_grants/browser_files.rs": ("browser_consent.rs", "user_browser/tests/website_reader.rs", "user_browser/tests/agent_enforcement.rs"),
-    "agent_grants/enforcement/classification.rs": ("user_browser/tests/website_reader.rs",),
+    "agent_grants/browser_files.rs": ("browser_consent.rs", "user_browser_tests/website_reader.rs", "user_browser_tests/agent_enforcement.rs"),
+    "agent_grants/enforcement/classification.rs": ("user_browser_tests/website_reader.rs",),
     "ability_access/managed.rs": ("email_rules/computer.rs",),
     "authorization/address_policy.rs": ("network/address_policy.rs", "browser/document_network.rs"),
     "authorization/declined_sites.rs": ("browser/login_press.rs",),
@@ -474,7 +485,7 @@ permission_source_origins = {
     "health_sentences.rs": ("deleted_fonso.rs", "control.rs"),
     "tests/grant_recovery.rs": ("agent_grants/tests/pending_write.rs",),
     "management.rs": ("browser_consent.rs",),
-    "isolated_grants_tests.rs": ("browser/agent_enforcement_tests.rs", "browser_consent/tests/website_reader.rs", "browser_consent/tests/website_writer.rs", "user_browser/tests/permission_cards.rs", "user_browser/tests/codemode.rs", "user_browser/tests/codemode/replay_release.rs", "website_access/acceptance_tests.rs"),
+    "isolated_grants_tests.rs": ("browser/agent_enforcement_tests.rs", "browser_consent/tests/website_reader.rs", "browser_consent/tests/website_writer.rs", "user_browser_tests/permission_cards.rs", "user_browser_tests/codemode.rs", "user_browser_tests/codemode/replay_release.rs", "website_access/acceptance_tests.rs"),
     "permission_cards.rs": ("user_browser.rs",),
     "permission_scope/dispatch.rs": ("permission_scope.rs",),
     "permission_scope/dispatch_tests.rs": ("permission_scope/prefrontal_alias_tests.rs",),
@@ -482,6 +493,7 @@ permission_source_origins = {
     "permission_scope/correlations.rs": ("scope_watch.rs", "wire.rs"),
     "permissions/revoke.rs": ("permissions.rs",),
     "planes.rs": ("agent_grants.rs", "fleet_permissions/tests.rs"),
+    "retained_browser_ops.rs": ("management/retained_browser_ops_tests.rs", "user_browser.rs"),
     "terminal_arbiter/permission_tests.rs": ("computer_grants/tests.rs", "ability_grants/tests/invocation.rs", "agent_grants/enforcement_tests.rs"),
     "ability_grants/tests/invocation.rs": ("grant_enforcement.rs",),
     "test_support/live_call.rs": ("ability/tests/helper_tests/offers.rs", "profile/managed/windows_rebind_pending.rs",

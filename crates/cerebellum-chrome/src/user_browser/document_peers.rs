@@ -1,13 +1,13 @@
 use super::{json, refusal, Context, Document, InvocationGrant, Value};
-use crate::agent_grants::{AgentGrant, GrantSubject};
-use crate::browser::document_network::{address_is_public, DocumentNetwork};
+use cerebellum_browser::browser::document_network::{address_is_public, DocumentNetwork};
+use cerebellum_permissions::agent_grants::{AgentGrant, GrantSubject};
 use std::sync::atomic::Ordering;
 
 /// Revision 14 reports `remote_ip_address` in `frame_mappings`.
 pub(super) const REQUIRE_USER_BROWSER_PUBLIC_PEERS: bool = true;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum PeerScope {
+pub enum PeerScope {
     Eligible,
     Unknown,
     NonPublic,
@@ -46,7 +46,7 @@ impl Context<'_> {
         match network.remote_ip_address {
             None => PeerScope::Unknown,
             Some(address)
-                if crate::browser_standing_grants::origin_is_public(origin)
+                if cerebellum_permissions::browser_standing_grants::origin_is_public(origin)
                     && address_is_public(address) =>
             {
                 PeerScope::Eligible

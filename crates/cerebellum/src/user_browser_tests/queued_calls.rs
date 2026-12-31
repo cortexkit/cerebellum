@@ -49,12 +49,10 @@ async fn a_waiting_call_is_read_once_and_still_notices_that_its_tab_became_busy(
         channel: 1,
         epoch: 1,
     };
-    let stuck = planes
+    planes
         .user_browser
         .target()
-        .execution(route, "click", &args, budget);
-    stuck.begin(true);
-    stuck.finish(true, false);
+        .seed_unconfirmed_input_for_test(route, "click", &args, budget);
     let entered = tokio::time::timeout(WAITING, waiting)
         .await
         .expect("the busy tab was noticed");

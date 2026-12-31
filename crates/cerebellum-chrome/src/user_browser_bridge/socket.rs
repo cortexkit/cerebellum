@@ -7,13 +7,13 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::{UnixListener, UnixStream};
 
-#[cfg(test)]
+#[cfg(any(test, all(unix, chrome_fixtures)))]
 use super::admission::{check_legacy_parent, CheckParent, PeerEvidence, VerifyPeer};
-#[cfg(test)]
+#[cfg(any(test, all(unix, chrome_fixtures)))]
 use super::withdrawal::Withdrawal;
-#[cfg(test)]
+#[cfg(any(test, all(unix, chrome_fixtures)))]
 use super::BridgeListener;
-#[cfg(test)]
+#[cfg(any(test, all(unix, chrome_fixtures)))]
 use std::path::Path;
 
 pub(super) struct SocketListener {
@@ -223,7 +223,7 @@ fn peer_identity(
                 .map_err(|_| Reason::UnsignedPeer)
         }
         // The listener must be able to close the socket while a test check is stalled.
-        #[cfg(test)]
+        #[cfg(any(test, all(unix, chrome_fixtures)))]
         Admission::Injected { .. } => {
             require_same_uid(stream)?;
             Ok(PeerIdentity::Test { connected_at })
@@ -231,7 +231,7 @@ fn peer_identity(
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", test, all(unix, chrome_fixtures)))]
 fn require_same_uid(stream: &UnixStream) -> Result<(), Reason> {
     if stream
         .peer_cred()
@@ -243,10 +243,10 @@ fn require_same_uid(stream: &UnixStream) -> Result<(), Reason> {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, all(unix, chrome_fixtures)))]
 pub(super) use super::session::{read_frame, write_frame};
 
-#[cfg(test)]
+#[cfg(any(test, all(unix, chrome_fixtures)))]
 impl BridgeListener {
     fn bind_at(
         bridge: UserBrowserBridge,
@@ -260,7 +260,7 @@ impl BridgeListener {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, all(unix, chrome_fixtures)))]
 pub(super) fn test_listener(
     bridge: UserBrowserBridge,
     path: &Path,
@@ -287,6 +287,9 @@ pub(super) fn test_listener(
 
 #[cfg(test)]
 mod admission_tests;
+
+#[cfg(any(test, chrome_fixtures))]
+pub(crate) mod test_fixture;
 
 #[cfg(test)]
 mod accept_tests {

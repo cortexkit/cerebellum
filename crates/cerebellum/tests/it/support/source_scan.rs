@@ -366,7 +366,11 @@ fn test_attribute_end(code: &[char], index: usize) -> Option<usize> {
 fn is_test_only(predicate: &str) -> bool {
     if matches!(
         predicate,
-        "test" | "permission_fixtures" | "desktop_fixtures" | "browser_fixtures"
+        "test"
+            | "permission_fixtures"
+            | "desktop_fixtures"
+            | "browser_fixtures"
+            | "chrome_fixtures"
     ) {
         return true;
     }

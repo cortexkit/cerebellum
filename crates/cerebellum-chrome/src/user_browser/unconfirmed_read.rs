@@ -5,7 +5,7 @@
 use super::*;
 
 /// How long the read may delay the reply, detaching from Chrome included.
-pub(super) const LIMIT: Duration = Duration::from_secs(2);
+pub const LIMIT: Duration = Duration::from_secs(2);
 /// The end of that time, kept for the extension to detach a stopped read.
 /// Until it has, the next call on this tab would be refused as busy.
 pub(super) const DETACH: Duration = Duration::from_millis(250);

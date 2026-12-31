@@ -47,7 +47,7 @@ impl Goodbyes {
 }
 
 /// The writer's end of one connection.
-pub(crate) struct Outgoing {
+pub struct Outgoing {
     bridge: UserBrowserBridge,
     epoch: u64,
     actions: mpsc::Receiver<Message>,
@@ -73,7 +73,7 @@ impl Outgoing {
     }
 
     /// The next message to write, or `None` once the connection is gone.
-    pub(crate) async fn recv(&mut self) -> Option<Message> {
+    pub async fn recv(&mut self) -> Option<Message> {
         loop {
             if let Some(message) = self.goodbye().or_else(|| self.next.take()) {
                 return Some(message);
@@ -87,8 +87,8 @@ impl Outgoing {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn try_recv(&mut self) -> Option<Message> {
+    #[cfg(any(test, chrome_fixtures))]
+    pub fn try_recv(&mut self) -> Option<Message> {
         self.goodbye()
             .or_else(|| self.next.take())
             .or_else(|| self.actions.try_recv().ok())

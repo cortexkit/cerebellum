@@ -2,7 +2,7 @@ use super::{json, refusal, Deserialize, Value};
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum Problem {
+pub enum Problem {
     BaselineChanged,
     DocumentChanged,
     FrameListUnavailable,
@@ -40,7 +40,7 @@ impl Problem {
     }
 }
 
-pub(super) fn unavailable(problem: Option<Problem>) -> Value {
+pub fn unavailable(problem: Option<Problem>) -> Value {
     let mut reply = refusal("observer_unavailable");
     let why = problem.unwrap_or(Problem::Unknown).explanation();
     reply["remedy"] = json!(format!("It couldn't be confirmed that the person left the page alone since your last read: {why}. Take a new snapshot before you act. If this keeps happening, ask the person to reload the page and to check in chrome://extensions that the Alfonso extension may use this site."));

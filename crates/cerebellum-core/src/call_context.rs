@@ -53,7 +53,9 @@ pub fn program_active() -> bool {
 }
 
 pub fn program_ends_on_card() -> bool {
-    PROGRAM_ENDS_ON_CARD.try_with(|ends| ends()).unwrap_or(false)
+    PROGRAM_ENDS_ON_CARD
+        .try_with(|ends| ends())
+        .unwrap_or(false)
 }
 
 pub fn resuming_browser_call() -> bool {

@@ -58,7 +58,11 @@ pub const MAX_CHUNK_BYTES: usize = 128 * 1024;
 /// this connection normally makes the extension release the tabs agents had
 /// claimed and hand them back to the person, so health is where that drop can
 /// be timed.
-pub(crate) static USER_BROWSER_CONNECTION_GAUGES: ConnectionGauges = ConnectionGauges::new();
+static USER_BROWSER_CONNECTION_GAUGES: ConnectionGauges = ConnectionGauges::new();
+
+pub fn insert_health_metrics(metrics: &mut serde_json::Map<String, Value>) {
+    USER_BROWSER_CONNECTION_GAUGES.insert_into(metrics);
+}
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -186,6 +190,13 @@ pub struct ActionOutcome {
     pub input_dispatched: Option<bool>,
     pub result: Option<Value>,
     pub remedy: Option<&'static str>,
+}
+
+#[cfg(chrome_fixtures)]
+impl ActionOutcome {
+    pub fn attachment_revision_mismatch_for_test(&self) -> Option<Option<u64>> {
+        self.attachment_revision_mismatch
+    }
 }
 
 use cerebellum_core::refusal_text::NOT_CONNECTED_REMEDY;
@@ -320,7 +331,7 @@ pub struct ConnectionGauges {
     claim_released_at_ms: AtomicU64,
     /// Index into [`CLAIM_RELEASE_REASONS`] plus one; 0 means none.
     last_claim_release: AtomicU8,
-    #[cfg(any(target_os = "linux", windows, test))]
+    #[cfg(any(target_os = "linux", windows, test, all(unix, chrome_fixtures)))]
     verification_timeouts: AtomicU64,
 }
 
@@ -335,7 +346,7 @@ impl ConnectionGauges {
             claim_releases: AtomicU64::new(0),
             claim_released_at_ms: AtomicU64::new(0),
             last_claim_release: AtomicU8::new(0),
-            #[cfg(any(target_os = "linux", windows, test))]
+            #[cfg(any(target_os = "linux", windows, test, all(unix, chrome_fixtures)))]
             verification_timeouts: AtomicU64::new(0),
         }
     }
@@ -362,7 +373,7 @@ impl ConnectionGauges {
         self.claim_releases.fetch_add(1, Ordering::Relaxed);
     }
 
-    #[cfg(any(target_os = "linux", windows, test))]
+    #[cfg(any(target_os = "linux", windows, test, all(unix, chrome_fixtures)))]
     fn record_verification_timeout(&self) {
         self.verification_timeouts.fetch_add(1, Ordering::Relaxed);
     }
@@ -431,7 +442,7 @@ impl ConnectionGauges {
     }
 }
 
-use crate::runtime::clock::nonzero::wall_clock_ms;
+use cerebellum_core::runtime::clock::nonzero::wall_clock_ms;
 
 /// An action that is waiting or running.
 struct Call {
@@ -471,7 +482,7 @@ struct Inner {
 pub struct UserBrowserBridge(Arc<Inner>);
 
 #[derive(Default)]
-pub(crate) struct DispatchFence(Mutex<DispatchHandoff>);
+pub struct DispatchFence(Mutex<DispatchHandoff>);
 
 #[derive(Default, PartialEq)]
 enum DispatchHandoff {
@@ -486,7 +497,7 @@ impl DispatchFence {
     /// The caller can be dropped while the bridge task is still alive. Close
     /// the handoff under the same lock used to enqueue Dispatch, so an attempt
     /// that never reached the writer cannot dispatch after its caller is gone.
-    pub(crate) fn abandon(&self) -> bool {
+    pub fn abandon(&self) -> bool {
         let mut handoff = self.0.lock().unwrap();
         if *handoff == DispatchHandoff::Enqueued {
             return true;
@@ -517,9 +528,9 @@ struct CallControl {
     terminal: Option<Arc<dyn crate::user_browser::call::ChromeCall>>,
     deadline: Option<tokio::time::Instant>,
     execution: Option<Arc<crate::user_browser::UserExecution>>,
-    _permits: Option<Arc<crate::blocking_permits::CallPermits>>,
-    activity: std::sync::Weak<crate::browser::activity::Call>,
-    grants: Option<Arc<crate::grant_enforcement::CallGrants>>,
+    _permits: Option<Arc<cerebellum_core::blocking_permits::CallPermits>>,
+    activity: std::sync::Weak<cerebellum_browser::browser::activity::Call>,
+    grants: Option<Arc<cerebellum_permissions::grant_enforcement::CallGrants>>,
     witness: cerebellum_core::dispatch_witness::DispatchWitness,
 }
 
@@ -528,18 +539,22 @@ impl CallControl {
         let terminal = crate::user_browser::call::CHROME_CALL
             .try_with(Arc::clone)
             .ok();
-        let witness = crate::browser::activity::current_witness()
+        let witness = cerebellum_browser::browser::activity::current_witness()
             .or_else(|| terminal.as_ref().map(|terminal| terminal.witness().clone()))
             .unwrap_or_else(cerebellum_core::dispatch_witness::DispatchWitness::outside_tool_calls);
         Self {
             terminal,
-            activity: crate::browser::activity::current(),
-            grants: crate::grant_enforcement::current_grants(),
+            activity: cerebellum_browser::browser::activity::current(),
+            grants: cerebellum_permissions::grant_enforcement::current_grants(),
             witness,
             deadline: crate::user_browser::EXECUTION
                 .try_with(|execution| execution.deadline())
                 .ok()
-                .or_else(|| crate::call_context::CALL_DEADLINE.try_with(|end| *end).ok()),
+                .or_else(|| {
+                    cerebellum_core::call_context::CALL_DEADLINE
+                        .try_with(|end| *end)
+                        .ok()
+                }),
             execution: crate::user_browser::EXECUTION.try_with(Arc::clone).ok(),
             _permits: crate::user_browser::EXECUTION_PERMITS
                 .try_with(Arc::clone)
@@ -553,7 +568,7 @@ impl CallControl {
             .is_some_and(|end| tokio::time::Instant::now() >= end)
         {
             if let Some(terminal) = &self.terminal {
-                terminal.stop(crate::TerminalCause::Deadline);
+                terminal.stop(cerebellum_core::call::TerminalCause::Deadline);
             }
             return false;
         }
@@ -577,12 +592,12 @@ impl Default for UserBrowserBridge {
 impl UserBrowserBridge {
     pub fn new() -> Self {
         Self::with_user_grants(Arc::new(
-            crate::browser_standing_grants::StandingBrowserGrants::in_memory(),
+            cerebellum_permissions::browser_standing_grants::StandingBrowserGrants::in_memory(),
         ))
     }
 
-    pub(crate) fn with_user_grants(
-        grants: Arc<crate::browser_standing_grants::StandingBrowserGrants>,
+    pub fn with_user_grants(
+        grants: Arc<cerebellum_permissions::browser_standing_grants::StandingBrowserGrants>,
     ) -> Self {
         Self::with_gauges(grants, &USER_BROWSER_CONNECTION_GAUGES)
     }
@@ -593,15 +608,19 @@ impl UserBrowserBridge {
     #[cfg(all(test, unix))]
     pub(crate) fn with_gauges_for_test(gauges: &'static ConnectionGauges) -> Self {
         Self::with_gauges(
-            Arc::new(crate::browser_standing_grants::StandingBrowserGrants::in_memory()),
+            Arc::new(
+                cerebellum_permissions::browser_standing_grants::StandingBrowserGrants::in_memory(),
+            ),
             gauges,
         )
     }
 
     fn with_gauges(
-        grants: Arc<crate::browser_standing_grants::StandingBrowserGrants>,
+        grants: Arc<cerebellum_permissions::browser_standing_grants::StandingBrowserGrants>,
         gauges: &'static ConnectionGauges,
     ) -> Self {
+        #[cfg(chrome_fixtures)]
+        std::hint::black_box(crate::FIXTURES_MARKER);
         // Keep epochs exactly representable by JavaScript. A daemon restart and
         // each Chrome extension service-worker reconnect need distinct epochs
         // so neither can consume the previous connection's replies.
@@ -637,7 +656,7 @@ impl UserBrowserBridge {
         }
     }
 
-    pub(crate) fn listener_health_message(&self) -> Option<&'static str> {
+    pub fn listener_health_message(&self) -> Option<&'static str> {
         match *self.0.listener_state.lock().unwrap() {
             ListenerState::Starting(since) if since.elapsed() >= Duration::from_secs(3 * 60) => Some(
                 "The connection for the Alfonso extension in Chrome hasn't started. Browser and Computer Use will keep trying.",
@@ -646,23 +665,23 @@ impl UserBrowserBridge {
         }
     }
 
-    pub(crate) fn target(&self) -> &crate::user_browser::UserBrowser {
+    pub fn target(&self) -> &crate::user_browser::UserBrowser {
         &self.0.target
     }
 
-    #[cfg(test)]
-    pub(crate) fn connect_for_policy_test(&self) -> (u64, outgoing::Outgoing) {
+    #[cfg(any(test, chrome_fixtures))]
+    pub fn connect_for_policy_test(&self) -> (u64, outgoing::Outgoing) {
         let (epoch, receiver, _) = self.connect().expect("isolated extension double connects");
         (epoch, receiver)
     }
 
-    #[cfg(test)]
-    pub(crate) fn receive_for_policy_test(&self, message: Message) {
+    #[cfg(any(test, chrome_fixtures))]
+    pub fn receive_for_policy_test(&self, message: Message) {
         self.receive(message);
     }
 
-    #[cfg(test)]
-    pub(crate) fn disconnect_for_policy_test(&self, epoch: u64) {
+    #[cfg(any(test, chrome_fixtures))]
+    pub fn disconnect_for_policy_test(&self, epoch: u64) {
         self.disconnect(epoch, DisconnectReason::PeerClosed);
     }
 
@@ -713,6 +732,28 @@ impl UserBrowserBridge {
             .await
     }
 
+    #[cfg(chrome_fixtures)]
+    pub fn connection_is_live_for_test(&self, epoch: u64) -> bool {
+        self.connection_is_live(epoch)
+    }
+
+    #[cfg(chrome_fixtures)]
+    pub async fn invoke_on_connection_for_test(
+        &self,
+        route: Route,
+        command: Value,
+        cancel: CancelHandle,
+        expected_connection: Option<u64>,
+    ) -> ActionOutcome {
+        self.invoke_on_connection(route, command, cancel, expected_connection)
+            .await
+    }
+
+    #[cfg(chrome_fixtures)]
+    pub fn should_send_for_test(&self, message: &Message) -> bool {
+        self.should_send(message)
+    }
+
     pub(crate) async fn invoke_with_handoff(
         &self,
         route: Route,
@@ -748,7 +789,7 @@ impl UserBrowserBridge {
                         // replied: its deadline is no longer this action's.
                         if !answer.given() {
                             if let Some(terminal) = &control.terminal {
-                                terminal.stop(crate::TerminalCause::Deadline);
+                                terminal.stop(cerebellum_core::call::TerminalCause::Deadline);
                             }
                             cancel.cancel();
                         }
@@ -1087,10 +1128,10 @@ impl UserBrowserBridge {
                 }
                 let admission = if mutating {
                     if let Some(terminal) = &control.terminal {
-                        terminal.set_step(crate::CallStep::Dispatch);
+                        terminal.set_step(cerebellum_core::call::CallStep::Dispatch);
                     }
                     Some(
-                        crate::browser::activity::admit(
+                        cerebellum_browser::browser::activity::admit(
                             control
                                 .terminal
                                 .as_deref()
@@ -1105,10 +1146,9 @@ impl UserBrowserBridge {
                     // Focus alone only prepares the page. A stopped call sends no
                     // preparation, but it can still report that no input was sent.
                     if held
-                        && !control
-                            .grants
-                            .as_deref()
-                            .is_none_or(crate::grant_enforcement::CallGrants::is_live)
+                        && !control.grants.as_deref().is_none_or(
+                            cerebellum_permissions::grant_enforcement::CallGrants::is_live,
+                        )
                     {
                         return Err(Reason::CancelRequested);
                     }
@@ -1434,9 +1474,9 @@ fn send_dispatch(
     permit: mpsc::Permit<'_, Message>,
     message: Message,
     _admission: cerebellum_computer::dispatch::MayAct,
-    activity: &std::sync::Weak<crate::browser::activity::Call>,
+    activity: &std::sync::Weak<cerebellum_browser::browser::activity::Call>,
 ) {
-    crate::browser::activity::begin(activity);
+    cerebellum_browser::browser::activity::begin(activity);
     permit.send(message);
 }
 
@@ -1459,32 +1499,64 @@ async fn next_reply(
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", windows, all(unix, test)))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "linux",
+    windows,
+    all(unix, any(test, chrome_fixtures))
+))]
 mod admission;
 #[cfg(target_os = "linux")]
 mod linux;
-#[cfg(any(target_os = "macos", target_os = "linux", windows, all(unix, test)))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "linux",
+    windows,
+    all(unix, any(test, chrome_fixtures))
+))]
 mod listener;
-#[cfg(any(target_os = "macos", target_os = "linux", windows, all(unix, test)))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "linux",
+    windows,
+    all(unix, any(test, chrome_fixtures))
+))]
 pub use listener::BridgeListener;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-pub(crate) use listener::ListenerTask;
+pub use listener::ListenerTask;
 mod late_proof;
 pub use late_proof::DETACH_PROOF_DEADLINE;
 mod outgoing;
-#[cfg(any(target_os = "macos", target_os = "linux", windows, all(unix, test)))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "linux",
+    windows,
+    all(unix, any(test, chrome_fixtures))
+))]
 mod session;
-#[cfg(any(target_os = "macos", target_os = "linux", all(unix, test)))]
-mod socket;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "linux",
+    all(unix, any(test, chrome_fixtures))
+))]
+pub(crate) mod socket;
 #[cfg(windows)]
 mod windows;
-#[cfg(any(target_os = "macos", target_os = "linux", windows, all(unix, test)))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "linux",
+    windows,
+    all(unix, any(test, chrome_fixtures))
+))]
 mod withdrawal;
 
 #[cfg(windows)]
-pub(super) fn windows_build_admits() -> bool {
+pub fn windows_build_admits() -> bool {
     windows::build_enabled()
 }
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(any(test, all(unix, chrome_fixtures)))]
+pub(crate) mod wire_fixture;

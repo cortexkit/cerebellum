@@ -14,7 +14,7 @@ pub(super) struct Withdrawal {
 
 impl Withdrawal {
     /// For peers without a listed key: macOS checks Apple's signature instead.
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(target_os = "macos", test, all(unix, chrome_fixtures)))]
     pub(super) fn never() -> Self {
         Self {
             signal: None,

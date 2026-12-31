@@ -695,20 +695,3 @@ async fn user_click_floor_names_the_required_tier() {
     );
     assert!(fixture.state.lock().unwrap().inputs.is_empty());
 }
-
-#[test]
-fn dom_full_filter_refusal_names_the_mode_constraint() {
-    let reply = validate(
-        "snapshot",
-        &json!({"tab":"t","mode":"dom_full","text_filter":"alfonso"}),
-    )
-    .unwrap_err();
-    assert_eq!(reply["detail"]["field"], "text_filter");
-    assert!(
-        reply["remedy"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("not accepted in dom_full"),
-        "{reply}"
-    );
-}

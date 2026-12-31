@@ -797,21 +797,6 @@ async fn a_missing_node_names_chromes_command_and_message_without_page_text() {
     }
 }
 
-#[test]
-fn a_command_the_extension_sent_itself_is_named_only_in_chromes_own_form() {
-    let error = |method: &str, message: &str| {
-        command_error(&json!({"method":method,"code":-32601,"message":message}))
-    };
-    assert_eq!(
-        error("Fetch.enable", "'Fetch.enable' wasn't found"),
-        Some(
-            json!({"method":"Fetch.enable","code":-32601,"message":"'Fetch.enable' wasn't found"})
-        )
-    );
-    assert_eq!(error("https://mail.example/private", "text"), None);
-    assert_eq!(command_error(&Value::Null), None);
-}
-
 #[tokio::test]
 async fn a_key_press_follows_the_row_too() {
     let page = Devices::open(|count| table(count, &devices(), None)).await;
@@ -891,19 +876,4 @@ async fn enter_in_a_field_sends_its_form_only_to_the_address_it_had() {
     assert_eq!(reply["outcome"], "refused", "{reply}");
     assert_eq!(reply["input_dispatched"], false, "{reply}");
     assert!(page.state().inputs.is_empty());
-}
-
-#[test]
-fn only_giving_the_page_focus_counts_as_nothing_sent() {
-    let plan = |commands: Value| json!({"action":"cdp","focus_hold":"begin","commands":commands});
-    let focus = input::focus_emulation();
-    assert!(!mutating_plan(&plan(json!([focus]))));
-    assert!(mutating_plan(&plan(json!([
-        focus,
-        command("DOM.focus", json!({}))
-    ]))));
-    let mut last = plan(json!([focus]));
-    last["focus_hold"] = json!("end");
-    assert!(mutating_plan(&last));
-    assert!(!mutating_plan(&json!({"action":"release_focus","tab":"t"})));
 }

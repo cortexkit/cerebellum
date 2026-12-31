@@ -103,12 +103,15 @@ fn contract_message(epoch: u64) -> Message {
 
 /// Read what the server sends straight after `HostAccepted`, for a test that
 /// then goes on as the extension.
-#[cfg(test)]
+#[cfg(any(test, all(unix, chrome_fixtures)))]
 pub(super) async fn read_contract(reader: &mut (impl AsyncRead + Unpin), epoch: u64) {
-    let frame = tokio::time::timeout(crate::test_support::HANG_GUARD, read_frame(reader))
-        .await
-        .expect("the server never named its contract")
-        .unwrap();
+    let frame = tokio::time::timeout(
+        cerebellum_permissions::test_support::HANG_GUARD,
+        read_frame(reader),
+    )
+    .await
+    .expect("the server never named its contract")
+    .unwrap();
     assert_eq!(frame, relay_frame(&contract_message(epoch)).unwrap());
 }
 

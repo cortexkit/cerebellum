@@ -1,29 +1,11 @@
 //! What an agent reads when the extension, or a check before it, refuses a
 //! call in the person's Chrome.
 use super::*;
-use crate::user_browser_bridge::Reason;
 
 /// The reply for a refusal the extension sent as `detail`.
 fn refused(mut detail: Value, input_dispatched: bool) -> Value {
     detail["extension_revision"] = json!(EXTENSION_REVISION);
-    let reply = decode_invocation(
-        "cdp",
-        MINIMUM_EXTENSION_REVISION,
-        EXTENSION_REVISION,
-        ActionOutcome {
-            id: 1,
-            epoch: 1,
-            phases: vec![],
-            terminal: Terminal::Refused,
-            reason: Some(Reason::ExtensionRefused),
-            extension_reason: Some(detail.to_string()),
-            attachment_revision_mismatch: None,
-            input_dispatched: Some(input_dispatched),
-            result: None,
-            remedy: None,
-        },
-    )
-    .unwrap_err();
+    let reply = decode_refusal_for_test(detail, input_dispatched).unwrap_err();
     let reply = dispatched_outcome(reply);
     assert!(
         crate::browser::validate_user_browser_result("click", &reply).is_ok(),

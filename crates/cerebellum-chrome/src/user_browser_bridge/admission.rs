@@ -9,14 +9,14 @@ use cerebellum_bridge_protocol::linux;
 use cerebellum_bridge_protocol::peer_trust::PeerTrust;
 #[cfg(windows)]
 use cerebellum_bridge_protocol::windows;
-#[cfg(any(target_os = "macos", all(unix, test)))]
+#[cfg(any(target_os = "macos", all(unix, any(test, chrome_fixtures))))]
 use cerebellum_bridge_protocol::ParentAttestation;
 use cerebellum_bridge_protocol::{
     Frame, HostParentAttestation, EXTENSION_ORIGIN, PROTOCOL_VERSION,
 };
-#[cfg(any(target_os = "macos", all(unix, test)))]
+#[cfg(any(target_os = "macos", all(unix, any(test, chrome_fixtures))))]
 use std::os::fd::OwnedFd;
-#[cfg(test)]
+#[cfg(any(test, all(unix, chrome_fixtures)))]
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncWrite};
 
@@ -27,8 +27,14 @@ pub(super) enum PeerIdentity {
     Linux(linux::PeerIdentity),
     #[cfg(windows)]
     Windows(windows::PeerIdentity),
-    #[cfg(all(unix, test))]
-    Test { connected_at: u64 },
+    #[cfg(all(unix, any(test, chrome_fixtures)))]
+    Test {
+        #[cfg_attr(
+            not(test),
+            allow(dead_code, reason = "only the socket timing test reads this field")
+        )]
+        connected_at: u64,
+    },
 }
 
 pub(super) enum PeerEvidence {
@@ -38,17 +44,17 @@ pub(super) enum PeerEvidence {
     Linux(linux::VerifiedHost),
     #[cfg(windows)]
     Windows(windows::VerifiedHost),
-    #[cfg(test)]
+    #[cfg(any(test, all(unix, chrome_fixtures)))]
     Test {
         #[cfg(unix)]
         _retained: Option<OwnedFd>,
     },
 }
 
-#[cfg(test)]
+#[cfg(any(test, all(unix, chrome_fixtures)))]
 pub(super) type VerifyPeer =
     Arc<dyn Fn(PeerIdentity) -> Result<(PeerEvidence, Withdrawal), Reason> + Send + Sync>;
-#[cfg(test)]
+#[cfg(any(test, all(unix, chrome_fixtures)))]
 pub(super) type CheckParent =
     Arc<dyn Fn(PeerEvidence, HostParentAttestation) -> Result<(), Reason> + Send + Sync>;
 
@@ -66,7 +72,7 @@ pub(super) enum Admission {
         trust: PeerTrust,
         workers: blocking::VerificationWorkers,
     },
-    #[cfg(test)]
+    #[cfg(any(test, all(unix, chrome_fixtures)))]
     Injected {
         verify_peer: VerifyPeer,
         check_parent: CheckParent,
@@ -162,7 +168,7 @@ impl Admission {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, all(unix, chrome_fixtures)))]
     pub(super) fn injected(verify_peer: VerifyPeer, check_parent: CheckParent) -> Self {
         static GAUGES: super::ConnectionGauges = super::ConnectionGauges::new();
         Self::Injected {
@@ -185,9 +191,9 @@ impl Admission {
                 .map_err(Into::into),
             #[cfg(target_os = "linux")]
             Self::Linux { trust, workers } => {
-                #[cfg(not(test))]
+                #[cfg(not(any(test, all(unix, chrome_fixtures))))]
                 let PeerIdentity::Linux(identity) = identity;
-                #[cfg(test)]
+                #[cfg(any(test, all(unix, chrome_fixtures)))]
                 let PeerIdentity::Linux(identity) = identity
                 else {
                     return Err(Reason::UnsignedPeer.into());
@@ -211,7 +217,7 @@ impl Admission {
                     })
                     .await
             }
-            #[cfg(test)]
+            #[cfg(any(test, all(unix, chrome_fixtures)))]
             Self::Injected {
                 verify_peer,
                 workers,
@@ -235,9 +241,9 @@ impl Admission {
             Self::MacOs => check_legacy_parent(evidence, parent).map_err(Into::into),
             #[cfg(target_os = "linux")]
             Self::Linux { trust, workers } => {
-                #[cfg(not(test))]
+                #[cfg(not(any(test, all(unix, chrome_fixtures))))]
                 let PeerEvidence::Linux(evidence) = evidence;
-                #[cfg(test)]
+                #[cfg(any(test, all(unix, chrome_fixtures)))]
                 let PeerEvidence::Linux(evidence) = evidence
                 else {
                     return Err(Reason::ParentAttestationInvalid.into());
@@ -265,7 +271,7 @@ impl Admission {
                     })
                     .await
             }
-            #[cfg(test)]
+            #[cfg(any(test, all(unix, chrome_fixtures)))]
             Self::Injected {
                 check_parent,
                 workers,
@@ -284,9 +290,9 @@ impl Admission {
 
 #[cfg(target_os = "macos")]
 fn verify_signed_host(identity: PeerIdentity) -> Result<PeerEvidence, Reason> {
-    #[cfg(not(test))]
+    #[cfg(not(any(test, all(unix, chrome_fixtures))))]
     let PeerIdentity::MacOs(socket) = identity;
-    #[cfg(test)]
+    #[cfg(any(test, all(unix, chrome_fixtures)))]
     let PeerIdentity::MacOs(socket) = identity
     else {
         return Err(Reason::UnsignedPeer);
@@ -300,7 +306,7 @@ fn verify_signed_host(identity: PeerIdentity) -> Result<PeerEvidence, Reason> {
     .map_err(|_| Reason::UnsignedPeer)
 }
 
-#[cfg(any(target_os = "macos", all(unix, test)))]
+#[cfg(any(target_os = "macos", all(unix, any(test, chrome_fixtures))))]
 pub(super) fn check_legacy_parent(
     _evidence: PeerEvidence,
     parent: HostParentAttestation,
@@ -312,7 +318,7 @@ pub(super) fn check_legacy_parent(
     }
 }
 
-#[cfg(any(target_os = "macos", all(unix, test)))]
+#[cfg(any(target_os = "macos", all(unix, any(test, chrome_fixtures))))]
 fn valid_parent(parent: &ParentAttestation) -> bool {
     if parent.pid == 0 || parent.start_time_micros == 0 {
         return false;
@@ -325,7 +331,7 @@ fn valid_parent(parent: &ParentAttestation) -> bool {
     }
 }
 
-#[cfg(any(target_os = "linux", windows, test))]
+#[cfg(any(target_os = "linux", windows, test, all(unix, chrome_fixtures)))]
 mod blocking;
 #[cfg(any(target_os = "linux", windows))]
 pub(super) use blocking::insert_pool_metrics;

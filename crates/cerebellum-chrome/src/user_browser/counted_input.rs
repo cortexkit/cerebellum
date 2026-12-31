@@ -4,8 +4,8 @@
 use serde_json::{json, Value};
 
 use super::read_again;
-use crate::tool_result::refusal_text;
 use cerebellum_core::activity::{Code, Detail};
+use cerebellum_core::refusal_text;
 
 /// The trusted page events the extension's observer (`extension/sentinel.js`)
 /// counts as a person's input. A cause code names one of these.
@@ -72,7 +72,7 @@ pub(super) fn ending_details(reply: &Value) -> impl Iterator<Item = Detail> {
         .filter(|reason| refusal_text::for_code(reason).is_some())
         .map(|code| {
             let code = if code == "cancelled"
-                && crate::cingulate_client::desk::program::person_stopped()
+                && cerebellum_permissions::cingulate_client::desk::program::person_stopped()
             {
                 "person_stopped"
             } else {

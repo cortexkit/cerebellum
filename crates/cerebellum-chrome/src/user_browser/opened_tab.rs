@@ -19,7 +19,7 @@ pub(super) enum Stage {
 
 /// Shared with the terminal arbiter, which words the reply of a stopped call.
 #[derive(Default)]
-pub(crate) struct OpenedTab(Mutex<Stage>);
+pub struct OpenedTab(Mutex<Stage>);
 
 impl OpenedTab {
     fn stage(&self) -> std::sync::MutexGuard<'_, Stage> {
@@ -29,7 +29,7 @@ impl OpenedTab {
     }
 
     /// Say in a failed call's reply which tab it has left open.
-    pub(crate) fn name_in(&self, reply: &mut Value) {
+    pub fn name_in(&self, reply: &mut Value) {
         if reply["outcome"] == "ok" {
             return;
         }

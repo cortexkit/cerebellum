@@ -3,15 +3,15 @@
 //! the same site in the agent's browser profile.
 
 use super::{refusal, Context, InvocationGrant, PeerScope};
-use crate::agent_grants::{
+use cerebellum_permissions::agent_grants::{
     BrowserTarget, ClassificationUpgrade, ClassificationUse, GrantDemand, GrantHolder, GrantUse,
 };
-use crate::authorization::{HazardClass, Severity};
-use crate::cingulate_client::{desk::RaisedCard, wire::Record};
+use cerebellum_permissions::authorization::{HazardClass, Severity};
+use cerebellum_permissions::cingulate_client::{desk::RaisedCard, wire::Record};
 use serde_json::Value;
 use std::{collections::BTreeSet, sync::Arc};
 
-pub(super) enum SiteUse<'a> {
+pub enum SiteUse<'a> {
     Ordinary,
     Classification,
     Upgrade(Option<&'a Arc<ClassificationUse>>),
@@ -20,9 +20,10 @@ pub(super) enum SiteUse<'a> {
 impl SiteUse<'_> {
     pub(super) fn track(&self, grant: &mut InvocationGrant, used: GrantUse) {
         if matches!(self, Self::Classification) {
-            grant.classification = crate::grant_enforcement::track_classification(&used);
+            grant.classification =
+                cerebellum_permissions::grant_enforcement::track_classification(&used);
         } else {
-            crate::grant_enforcement::track(&used);
+            cerebellum_permissions::grant_enforcement::track(&used);
         }
         grant.authorizing_row = Some(used);
     }
@@ -52,9 +53,9 @@ impl SiteUse<'_> {
 }
 
 pub(super) async fn revoke_access(
-    store: &crate::agent_grants::AgentGrants,
+    store: &cerebellum_permissions::agent_grants::AgentGrants,
     holder: Option<GrantHolder>,
-    target: &crate::browser_standing_grants::RevokeTarget,
+    target: &cerebellum_permissions::browser_standing_grants::RevokeTarget,
 ) -> Value {
     let Some(holder) = holder else {
         return serde_json::json!({"outcome":"nothing_to_revoke","revoked":0});
@@ -73,7 +74,7 @@ impl Context<'_> {
         let mut reply = refusal(reason);
         reply["remedy"] = serde_json::json!(remedy);
         if let Some(store) = self.planes.websites.unified_agent_grants() {
-            crate::permission_cards::finalize_known_grant_reply(&mut reply, store);
+            cerebellum_permissions::permission_cards::finalize_known_grant_reply(&mut reply, store);
         }
         reply
     }
@@ -97,7 +98,7 @@ impl Context<'_> {
         peer: PeerScope,
         usage: SiteUse<'_>,
     ) -> Result<InvocationGrant, Value> {
-        let holder = crate::permission_scope::minting_holder(self.facts)
+        let holder = cerebellum_permissions::permission_scope::minting_holder(self.facts)
             .ok_or_else(|| refusal("agent_not_attested"))?;
         let store = self.planes.agent_grants;
         if expected
@@ -116,11 +117,13 @@ impl Context<'_> {
                     // The answer stays for the next call.
                     return self.grant_answer_refusal(
                         "grant_not_recorded",
-                        crate::computer_grants::ANSWER_NOT_SAVED,
+                        cerebellum_permissions::computer_grants::ANSWER_NOT_SAVED,
                     );
                 }
                 let mut reply = refusal("grant_storage_unavailable");
-                crate::permission_cards::apply_pending_grant_recovery_remedy(&mut reply, store);
+                cerebellum_permissions::permission_cards::apply_pending_grant_recovery_remedy(
+                    &mut reply, store,
+                );
                 reply
             })?
         {
@@ -128,7 +131,7 @@ impl Context<'_> {
             let _ = desk.mark_applied(&expected.elicitation_id);
             return Err(refusal("grant_not_recorded"));
         }
-        let used = crate::grant_revokes::IN_CALL_ANSWER
+        let used = cerebellum_permissions::grant_revokes::IN_CALL_ANSWER
             .sync_scope(expected.elicitation_id.clone(), || {
                 store.authorize_filtered(
                     &holder,

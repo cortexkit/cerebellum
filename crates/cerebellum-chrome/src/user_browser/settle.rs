@@ -2,7 +2,7 @@ use super::*;
 pub(super) use state_text::action_report::add_to_reply;
 use state_text::action_report::{Readback, READBACK};
 
-pub(super) const METHOD: &str = "Extension.settle";
+pub const METHOD: &str = "Extension.settle";
 
 pub(super) async fn observe(
     context: &Context<'_>,
@@ -16,7 +16,7 @@ pub(super) async fn observe(
             Some(document.interaction),
             vec![command(
                 METHOD,
-                json!({"ms":ms,"quiet_ms":crate::browser::QUIET_MS}),
+                json!({"ms":ms,"quiet_ms":cerebellum_browser::browser::QUIET_MS}),
             )],
         )
         .await?;

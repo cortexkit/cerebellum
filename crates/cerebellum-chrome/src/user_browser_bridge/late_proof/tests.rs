@@ -48,7 +48,9 @@ impl Unproven {
     async fn new() -> Self {
         let gauges = Box::leak(Box::new(ConnectionGauges::new()));
         let bridge = UserBrowserBridge::with_gauges(
-            Arc::new(crate::browser_standing_grants::StandingBrowserGrants::in_memory()),
+            Arc::new(
+                cerebellum_permissions::browser_standing_grants::StandingBrowserGrants::in_memory(),
+            ),
             gauges,
         );
         let (epoch, mut outgoing, _) = bridge.connect().unwrap();

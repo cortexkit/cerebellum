@@ -3,11 +3,11 @@ use std::collections::BTreeMap;
 use serde_json::{json, Map, Value};
 use subc_protocol::manifest::{ExecutionMode, Tool};
 
-pub use cerebellum_core::reply_notes::COMPUTER_USE;
-pub use cerebellum_browser::browser_tool_schema::{browser_capability, BROWSER_USE};
 use cerebellum_browser::browser_tool_schema::{
     browser_action_schema, browser_required_fields, FILL_LOGIN_ACTION,
 };
+pub use cerebellum_browser::browser_tool_schema::{browser_capability, BROWSER_USE};
+pub use cerebellum_core::reply_notes::COMPUTER_USE;
 pub const ABILITY_USE: &str = "ability_use";
 pub const ABILITY_USE_CAPABILITY: &str = "ability.use/v1";
 

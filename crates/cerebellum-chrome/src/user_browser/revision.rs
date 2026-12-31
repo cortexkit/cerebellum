@@ -17,7 +17,7 @@ use super::{
 /// running an old copy that reports the same `version`, and replies
 /// from such a copy must refuse with a remedy instead of failing to
 /// decode.
-pub(crate) const EXTENSION_REVISION: u64 = 46;
+pub const EXTENSION_REVISION: u64 = 46;
 
 // An extension newer than this build stamps this build's revision, so that number
 // has to meet every minimum below. A revision never switches a check off. A lower
@@ -53,7 +53,7 @@ pub(super) const SETTLE_MIN_REVISION: u64 = 11;
 pub(super) const PAINT_INPUT_MIN_REVISION: u64 = 11;
 pub(super) const TYPE_CLEAR_MIN_REVISION: u64 = 37;
 pub(super) const VERIFIED_CLICK_MIN_REVISION: u64 = 13;
-pub(crate) const NAVIGATION_GUARD_MIN_REVISION: u64 = 38;
+pub const NAVIGATION_GUARD_MIN_REVISION: u64 = 38;
 pub(crate) const RELEASE_TAB_MIN_REVISION: u64 = 36;
 /// The oldest revision that can keep the debugger attached between the plans of
 /// one call. Older copies still click and type as before, one attachment per plan.
@@ -62,11 +62,11 @@ pub(crate) const FOCUS_HOLD_MIN_REVISION: u64 = 39;
 /// has a frame in. From older copies such a page is refused as before.
 pub(crate) const LEAVE_FRAME_MIN_REVISION: u64 = 43;
 pub(super) const FRAME_RECTS_MIN_REVISION: u64 = 18;
-pub(super) const PRESENT_MIN_REVISION: u64 = 14;
+pub const PRESENT_MIN_REVISION: u64 = 14;
 pub(super) const DOCUMENT_PEERS_MIN_REVISION: u64 = 14;
 
 /// The oldest revision whose replies existing actions still decode.
-pub(super) const MINIMUM_EXTENSION_REVISION: u64 = 4;
+pub const MINIMUM_EXTENSION_REVISION: u64 = 4;
 
 /// The oldest revision that handles native option selection in an isolated world.
 pub(super) const NATIVE_SELECT_MIN_REVISION: u64 = 8;
@@ -95,7 +95,7 @@ const EXTENSION_NEWER_REMEDY: &str = "The Alfonso extension in Chrome is newer t
 
 /// The oldest revision whose reply to `command` can be used, and the one to name
 /// in an outdated refusal.
-pub(super) fn needed(command: &Value) -> (u64, u64) {
+pub fn needed(command: &Value) -> (u64, u64) {
     let has_command = |method: &str| {
         command["commands"]
             .as_array()

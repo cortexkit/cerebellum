@@ -1,8 +1,8 @@
 use super::*;
 
-pub(super) const HAS_FOCUS_METHOD: &str = "Extension.hasFocus";
-pub(super) const TYPE_CLEAR_STATE_METHOD: &str = "Extension.typeClearState";
-pub(super) const PREPARE_TYPE_CLEAR_METHOD: &str = "Extension.prepareTypeClear";
+pub const HAS_FOCUS_METHOD: &str = "Extension.hasFocus";
+pub const TYPE_CLEAR_STATE_METHOD: &str = "Extension.typeClearState";
+pub const PREPARE_TYPE_CLEAR_METHOD: &str = "Extension.prepareTypeClear";
 
 pub(super) fn clear_plan(identity: &BackendNodeIdentity) -> Vec<Value> {
     let field = || {
@@ -91,8 +91,8 @@ pub(super) fn allows_focus_form_controls(
         || observed.associated_form_controls.iter().any(|control| {
             control.password
                 || control.autocomplete_tokens.iter().any(|token| {
-                    crate::classification::credential_token(token)
-                        || crate::classification::financial_token(token)
+                    cerebellum_permissions::classification::credential_token(token)
+                        || cerebellum_permissions::classification::financial_token(token)
                 })
         })
         || type_field_refusal(observed).is_some()
@@ -102,12 +102,13 @@ pub(super) fn allows_focus_form_controls(
     // Focus handlers may add clear buttons or hidden search fields. Recompute
     // the same type decision used before dispatch; a form-only change must not
     // hide a newly ineligible or sensitive target, or require a different tier.
-    let Ok(target) = crate::browser::navigation::type_target_from_capture(dom, identity, observed)
+    let Ok(target) =
+        cerebellum_browser::browser::navigation::type_target_from_capture(dom, identity, observed)
     else {
         return false;
     };
     let decision = target.classification();
-    crate::browser_type::browser_type_dispatch_eligible(&target)
+    cerebellum_browser::browser_type::browser_type_dispatch_eligible(&target)
         && !decision.credential
         && !decision.financial
         && decision.required_tier == expected.required_tier
@@ -210,9 +211,10 @@ pub(super) async fn after_focus(
     if let Some(reply) = type_field_refusal(&record) {
         return Err(reply);
     }
-    let target = crate::browser::navigation::type_target_from_capture(dom, identity, &record)
-        .map_err(|_| refusal("classification_unavailable"))?;
-    if !crate::browser_type::browser_type_dispatch_eligible(&target)
+    let target =
+        cerebellum_browser::browser::navigation::type_target_from_capture(dom, identity, &record)
+            .map_err(|_| refusal("classification_unavailable"))?;
+    if !cerebellum_browser::browser_type::browser_type_dispatch_eligible(&target)
         || target.classification().credential
         || target.classification().financial
     {

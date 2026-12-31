@@ -27,8 +27,8 @@ use cerebellum_computer::app_state::picture_text::PictureTextRows;
 use cerebellum_core::reply_notes::InputPosted;
 #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
 use cerebellum_core::reply_notes::RESULT_BIND;
-use cerebellum_core::reply_notes::{Posted, INPUT_POSTED};
 pub(crate) use cerebellum_core::reply_notes::SETTLEMENT_NOTE_OMITTED;
+use cerebellum_core::reply_notes::{Posted, INPUT_POSTED};
 #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
 use sha2::{Digest, Sha256};
 

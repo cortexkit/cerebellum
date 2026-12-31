@@ -3,23 +3,25 @@
 
 use super::{consent_unavailable, refusal, Context, InvocationGrant, PeerScope};
 use super::{CONSENT_DEADLINE, SITE_DENY};
-use crate::agent_grants::{BrowserTarget, GrantDemand, GrantHolder};
-use crate::authorization::{Severity, OBSERVE};
-use crate::cingulate_client::card::GrantCardRequest;
-use crate::cingulate_client::desk::{DeskSession, Ending, UserBrowserGrant};
-use crate::cingulate_client::subject;
-use crate::consent_card::words::WhichBrowser;
-use crate::consent_card::{
+use cerebellum_permissions::agent_grants::{BrowserTarget, GrantDemand, GrantHolder};
+use cerebellum_permissions::authorization::{Severity, OBSERVE};
+use cerebellum_permissions::cingulate_client::card::GrantCardRequest;
+use cerebellum_permissions::cingulate_client::desk::{DeskSession, Ending, UserBrowserGrant};
+use cerebellum_permissions::cingulate_client::subject;
+use cerebellum_permissions::computer_grants::ApprovalSettings;
+use cerebellum_permissions::consent_card::words::WhichBrowser;
+use cerebellum_permissions::consent_card::{
     ConsentCard, ConsentOption, Fact, LateExecution, Phrase, Said, Scope, Target, TargetKind,
     Urgency,
 };
-use crate::permission_cards::website_subject::{encode, WebsiteGrantTerms};
-use crate::settings::ApprovalSettings;
-use crate::website_access::{all_public_offer, WebsiteAccessDemand, WebsiteAccessOffer};
-use crate::website_grants::website_offer::{
+use cerebellum_permissions::permission_cards::website_subject::{encode, WebsiteGrantTerms};
+use cerebellum_permissions::website_access::{
+    all_public_offer, WebsiteAccessDemand, WebsiteAccessOffer,
+};
+use cerebellum_permissions::website_grants::website_offer::{
     website_access_copy, website_option, Counts, Scopes, Subdomains,
 };
-use crate::website_grants::BrowserGrantChoice;
+use cerebellum_permissions::website_grants::BrowserGrantChoice;
 use serde_json::{json, Value};
 
 pub(super) struct FrozenSiteOffer {
@@ -48,7 +50,7 @@ impl Context<'_> {
             severity: site.severity(),
             hazards: site.hazards().iter().copied().collect(),
         };
-        let mut choices = crate::permission_cards::user_browser_choices(
+        let mut choices = cerebellum_permissions::permission_cards::user_browser_choices(
             std::slice::from_ref(&grant.origin),
             &grant.hazards,
             grant.severity,
@@ -71,7 +73,7 @@ impl Context<'_> {
             Ok(GrantCardRequest::user_browser_site(
                 &body,
                 CONSENT_DEADLINE,
-                crate::call_context::current_call_key().as_deref(),
+                cerebellum_core::call_context::current_call_key().as_deref(),
                 None,
             )
             .map_err(|_| delivery_failed())?
@@ -139,20 +141,20 @@ impl Context<'_> {
 }
 
 /// The card for exactly what a call needs, for tests that don't choose the offer.
-#[cfg(test)]
-pub(crate) fn requested_site_question(
+#[cfg(chrome_fixtures)]
+pub fn requested_site_question(
     origin: &str,
     tier: u8,
-    hazards: &std::collections::BTreeSet<crate::authorization::HazardClass>,
+    hazards: &std::collections::BTreeSet<cerebellum_permissions::authorization::HazardClass>,
     choices: &[BrowserGrantChoice],
 ) -> Value {
     let demand = WebsiteAccessDemand::new(Severity::new(tier, false, false), hazards).unwrap();
-    let site = demand.offer(crate::website_access::WebsiteAccessMode::ByLevel);
-    let public = crate::website_grants::website_offer::public_of(site, choices);
+    let site = demand.offer(cerebellum_permissions::website_access::WebsiteAccessMode::ByLevel);
+    let public = cerebellum_permissions::website_grants::website_offer::public_of(site, choices);
     site_question(origin, site, public, choices, false)
 }
 
-pub(crate) fn site_question(
+pub fn site_question(
     origin: &str,
     site: WebsiteAccessOffer,
     public: Option<WebsiteAccessOffer>,

@@ -187,11 +187,14 @@ async fn wire_release_returns_exactly_one_tab_and_keeps_sibling_refs() {
         )
         .await;
     assert_eq!(reply["outcome"], "ok");
-    let state = fixture.planes.user_browser.target().state();
+    let state = fixture.planes.user_browser.target().state_for_test();
     let snapshot_id = snapshot["snapshot_id"].as_str().unwrap();
-    assert!(!state.snapshots.contains_key(snapshot_id));
-    assert!(!state.snapshot_order.iter().any(|id| id == snapshot_id));
-    assert!(!state.settlement_noted.contains(&tab));
+    assert!(!state.snapshots_for_test().contains_key(snapshot_id));
+    assert!(!state
+        .snapshot_order_for_test()
+        .iter()
+        .any(|id| id == snapshot_id));
+    assert!(!state.settlement_noted_for_test().contains(&tab));
     assert_eq!(release_dispatches(&fixture), 1);
 }
 
@@ -296,17 +299,15 @@ async fn release_without_custody_is_a_local_refusal_and_never_takes_over() {
         .planes
         .user_browser
         .target()
-        .state()
-        .claims
-        .insert(tab.clone(), Arc::new(owner));
+        .seed_claim_for_test(tab.clone(), owner);
     assert_no_local_claim(&fixture, &tab, 0).await;
     assert_eq!(
         fixture
             .planes
             .user_browser
             .target()
-            .state()
-            .claim_owner(&tab),
+            .state_for_test()
+            .claim_owner_for_test(&tab),
         Some(owner)
     );
     assert!(fixture.state.lock().unwrap().tabs[&tab].group);
@@ -334,8 +335,8 @@ async fn release_lost_custody_refusal_does_not_restore_claim() {
         .planes
         .user_browser
         .target()
-        .state()
-        .snapshots
+        .state_for_test()
+        .snapshots_for_test()
         .contains_key(snapshot["snapshot_id"].as_str().unwrap()));
 }
 
@@ -352,9 +353,9 @@ async fn release_refuses_a_tab_that_was_opened_not_handed() {
     assert!(reply.get("effect_status").is_none());
     assert_eq!(release_dispatches(&fixture), 1);
     assert!(fixture.state.lock().unwrap().tabs[tab].group);
-    let state = fixture.planes.user_browser.target().state();
-    assert!(state.claims.contains_key(tab));
-    assert!(state.unobserved_blank.contains(tab));
+    let state = fixture.planes.user_browser.target().state_for_test();
+    assert!(state.claims_for_test().contains_key(tab));
+    assert!(state.unobserved_blank_for_test().contains(tab));
 }
 
 #[tokio::test]
@@ -372,8 +373,16 @@ async fn release_connection_loss_is_unknown_and_reconnect_never_replays_it() {
     assert_eq!(reply["reason"], "connection_lost");
     assert_eq!(reply.get("input_dispatched"), Some(&Value::Null));
     assert_eq!(reply["effect_status"], "effect_indeterminate");
-    assert!(bridge.target().state().claims.is_empty());
-    assert!(bridge.target().state().snapshots.is_empty());
+    assert!(bridge
+        .target()
+        .state_for_test()
+        .claims_for_test()
+        .is_empty());
+    assert!(bridge
+        .target()
+        .state_for_test()
+        .snapshots_for_test()
+        .is_empty());
     let (disconnected, _) = fixture.call(1, args("sibling"), "deny").await;
     assert_eq!(disconnected["reason"], "not_connected");
     assert_eq!(disconnected["input_dispatched"], false);
@@ -562,8 +571,8 @@ async fn release_uncertainty_never_leaves_a_live_target_snapshot_or_retries() {
             .planes
             .user_browser
             .target()
-            .state()
-            .snapshots
+            .state_for_test()
+            .snapshots_for_test()
             .contains_key(snapshot["snapshot_id"].as_str().unwrap()));
         assert_no_local_claim(&fixture, &tab, 1).await;
         assert_sibling_actionable(&fixture, &sibling).await;
@@ -607,8 +616,8 @@ async fn release_cancellation_divides_at_dispatch_not_attach() {
                 .planes
                 .user_browser
                 .target()
-                .state()
-                .snapshots
+                .state_for_test()
+                .snapshots_for_test()
                 .contains_key(snapshot["snapshot_id"].as_str().unwrap()));
         } else {
             assert!(reply.get("effect_status").is_none());
@@ -750,9 +759,7 @@ async fn release_expiry_only_invalidates_the_original_enqueued_claim() {
         assert_eq!(release_dispatches(&fixture), usize::from(dispatched));
         if replaced {
             let target = fixture.planes.user_browser.target();
-            let mut state = target.state();
-            let replacement = Arc::new(state.claim_owner(&tab).unwrap());
-            state.claims.insert(tab.clone(), replacement);
+            target.replace_claim_for_test(&tab);
         }
         let reply = clocked_reply(
             Started {
@@ -767,9 +774,15 @@ async fn release_expiry_only_invalidates_the_original_enqueued_claim() {
         assert_eq!(reply["outcome"], "action_deadline_exceeded");
         assert_eq!(reply["detail"]["dispatched"], dispatched);
         assert!(reply.get("input_dispatched").is_none());
-        let state = fixture.planes.user_browser.target().state();
-        assert_eq!(state.claims.contains_key(&tab), !dispatched || replaced);
-        assert_eq!(state.snapshots.contains_key(id), !dispatched || replaced);
+        let state = fixture.planes.user_browser.target().state_for_test();
+        assert_eq!(
+            state.claims_for_test().contains_key(&tab),
+            !dispatched || replaced
+        );
+        assert_eq!(
+            state.snapshots_for_test().contains_key(id),
+            !dispatched || replaced
+        );
         assert_eq!(release_dispatches(&fixture), usize::from(dispatched));
     }
 }
@@ -827,8 +840,8 @@ async fn close_and_goodbye_release_without_closing_any_person_tab() {
         .planes
         .user_browser
         .target()
-        .state()
-        .claims
+        .state_for_test()
+        .claims_for_test()
         .is_empty());
     assert_eq!(fixture.state.lock().unwrap().tabs.len(), 2);
     assert!(fixture.state.lock().unwrap().tabs.contains_key("outside"));
@@ -852,8 +865,8 @@ async fn close_and_goodbye_release_without_closing_any_person_tab() {
         .planes
         .user_browser
         .target()
-        .state()
-        .claims
+        .state_for_test()
+        .claims_for_test()
         .is_empty());
     assert!(fixture
         .state

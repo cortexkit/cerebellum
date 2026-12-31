@@ -6,11 +6,11 @@ use std::io;
 use std::time::Duration;
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-pub(crate) struct ListenerTask(tokio::task::JoinHandle<()>);
+pub struct ListenerTask(tokio::task::JoinHandle<()>);
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 impl ListenerTask {
-    pub(crate) fn start(bridge: UserBrowserBridge) -> Option<Self> {
+    pub fn start(bridge: UserBrowserBridge) -> Option<Self> {
         // A build without native messaging has no listener to recover.
         build_enabled().then(|| Self::with_bind(bridge, BridgeListener::bind))
     }
@@ -64,11 +64,20 @@ impl Drop for ListenerTask {
 /// Owns the private endpoint and its accept loop. Dropping it stops the listener
 /// and connection; it never sends signals to Chrome or closes any browser tab.
 pub struct BridgeListener {
-    #[cfg(any(target_os = "macos", target_os = "linux", all(unix, test)))]
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "linux",
+        all(unix, any(test, chrome_fixtures))
+    ))]
     pub(super) _socket: super::socket::SocketListener,
     #[cfg(windows)]
     _pipe: super::windows::PipeListener,
-    #[cfg(not(any(target_os = "macos", target_os = "linux", windows, all(unix, test))))]
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "linux",
+        windows,
+        all(unix, any(test, chrome_fixtures))
+    )))]
     _unavailable: std::convert::Infallible,
 }
 

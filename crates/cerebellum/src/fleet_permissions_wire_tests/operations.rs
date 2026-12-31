@@ -715,9 +715,9 @@ const TROUBLES: [(&str, Trouble); 4] = [
 #[tokio::test]
 async fn a_removal_isnt_answered_while_nobody_can_tell_what_is_there() {
     use crate::browser_standing_grants::RevokeTarget;
-    use cerebellum_permissions::retained_browser_ops::revoke_rows;
     use crate::module_runtime::revokes::test_feed::{comes_again, confirmed};
     use crate::permissions::{LIST, RECORD, REVOKE};
+    use cerebellum_permissions::retained_browser_ops::revoke_rows;
     let email = Permission::new(
         2,
         vec![signed_mail::sending(CEDAR, "ada@work.example", "anyone")],

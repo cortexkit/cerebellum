@@ -3,7 +3,7 @@ use crate::user_browser_bridge::{ActionPhase, DispatchFence};
 
 const ACTION: &str = "release_tab";
 const UNCONFIRMED: &str = "tab_release_unconfirmed";
-pub(crate) const STATUS_REMEDY: &str =
+pub const STATUS_REMEDY: &str =
     "The tab return may have taken effect. Call status in Your Chrome to check which tabs are available.";
 
 #[derive(Deserialize)]

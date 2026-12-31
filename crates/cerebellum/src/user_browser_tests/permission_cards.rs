@@ -374,7 +374,12 @@ async fn probe_missing_store_refuses_before_raising_a_deny_only_card() {
         .websites
         .unified_agent_grants()
         .is_none());
-    assert!(!fixture.planes.user_browser.target().grants.can_record());
+    assert!(!fixture
+        .planes
+        .user_browser
+        .target()
+        .grants_for_test()
+        .can_record());
     let (reply, cards) = fixture
         .call(
             PROBE_CHANNEL,
@@ -2003,28 +2008,6 @@ async fn forged_user_browser_all_sites_answers_never_write_a_row() {
                 .any(|option| option["group"] == "danger"));
         }
     }
-}
-
-#[tokio::test]
-async fn user_revoke_matches_only_the_callers_holder_target_and_subject() {
-    use crate::agent_grants::{older_domains, GrantHolder, GrantSubject};
-    let store = older_domains::Case::UserRevokeDomain.isolated();
-    let caller = GrantHolder::Worker {
-        agent_id: "head".into(),
-        scope_ref: "one".into(),
-    };
-    let reply = crate::user_browser::agent_enforcement::revoke_access(
-        &store,
-        Some(caller.clone()),
-        &crate::browser_standing_grants::RevokeTarget::Domain("example.com".into()),
-    )
-    .await;
-    assert_eq!(reply["revoked"], 1);
-    let remaining = store.live_rows(None, store.now_ms()).unwrap();
-    assert_eq!(remaining.len(), 4);
-    assert!(!remaining.iter().any(|row| row.holder == caller
-        && row.browser_target == Some(BrowserTarget::UserBrowser)
-        && row.subject == GrantSubject::Domain("example.com".into())));
 }
 
 #[tokio::test]

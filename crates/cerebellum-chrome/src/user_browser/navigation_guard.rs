@@ -1,6 +1,6 @@
 use super::*;
-use crate::agent_grants::{BrowserTarget, GrantDemand, GrantSubject};
-use crate::browser_standing_grants::{StandingSubject, NON_PUBLIC_DNS_SUFFIXES};
+use cerebellum_permissions::agent_grants::{BrowserTarget, GrantDemand, GrantSubject};
+use cerebellum_permissions::browser_standing_grants::{StandingSubject, NON_PUBLIC_DNS_SUFFIXES};
 
 const PRIVATE_BLOCK_REMEDY: &str =
     "Chrome stopped a navigation. Take a snapshot to see what the tab shows. Don't repeat an action that was already sent.";
@@ -101,14 +101,14 @@ impl Context<'_> {
             fail_closed_on_cancel: true,
             guard_popups: true,
             public_sites: (load.public_sites || action_level.public_sites).then(|| PublicSites {
-                rules: crate::public_suffix::pinned_list(),
+                rules: cerebellum_permissions::public_suffix::pinned_list(),
                 excluded_suffixes: NON_PUBLIC_DNS_SUFFIXES,
             }),
             load,
             action: action_level,
             settle: Settle {
                 ms: self.planes.navigation_settle_limit.min(30_000),
-                quiet_ms: crate::browser::QUIET_MS,
+                quiet_ms: cerebellum_browser::browser::QUIET_MS,
             },
             demand: action,
         }
@@ -128,7 +128,9 @@ impl Context<'_> {
             public_sites: false,
         };
         if let Some(store) = self.planes.websites.unified_agent_grants() {
-            let Some(holder) = crate::permission_scope::authorizing_holder(self.facts) else {
+            let Some(holder) =
+                cerebellum_permissions::permission_scope::authorizing_holder(self.facts)
+            else {
                 return level;
             };
             for row in store
@@ -154,7 +156,7 @@ impl Context<'_> {
                 else {
                     continue;
                 };
-                crate::grant_enforcement::track(&used);
+                cerebellum_permissions::grant_enforcement::track(&used);
                 match &used.row().subject {
                     GrantSubject::Origin(origin) => {
                         level.origins.insert(origin.clone());
@@ -168,7 +170,7 @@ impl Context<'_> {
                     _ => {}
                 }
             }
-        } else if !crate::permission_scope::is_worker(self.facts) {
+        } else if !cerebellum_permissions::permission_scope::is_worker(self.facts) {
             for row in self.target().grants.live_rows(self.agent()) {
                 let sample = match &row.subject {
                     StandingSubject::Origin(origin) => origin.clone(),
@@ -183,7 +185,7 @@ impl Context<'_> {
                 {
                     continue;
                 }
-                crate::grant_enforcement::reply_release::untracked_permission();
+                cerebellum_permissions::grant_enforcement::reply_release::untracked_permission();
                 match row.subject {
                     StandingSubject::Origin(origin) => level.origins.insert(origin),
                     StandingSubject::Domain(domain) => level.domains.insert(domain),
@@ -212,7 +214,9 @@ impl Context<'_> {
         } else {
             PeerScope::Eligible.refusal()
         };
-        if crate::classification::canonical_grant_origin(site).as_deref() != Some(site) {
+        if cerebellum_permissions::classification::canonical_grant_origin(site).as_deref()
+            != Some(site)
+        {
             return reply;
         }
         reply["detail"] = load.detail(site);
@@ -264,7 +268,7 @@ pub(super) fn blocked_reply(reply: &mut Value, detail: &Value) -> Result<(), Val
     let origin = detail["origin"]
         .as_str()
         .filter(|site| site.len() <= 512)
-        .and_then(crate::classification::canonical_grant_origin)
+        .and_then(cerebellum_permissions::classification::canonical_grant_origin)
         .ok_or_else(|| protocol_field_error(reason, "origin"))?;
     let granted = reason == "granted_navigation_blocked";
     reply["detail"] = json!({"attempted_origin":origin});

@@ -241,21 +241,21 @@ async fn a_click_report_gives_a_folded_element_a_usable_ref() {
         .expect("the field is a change, not a new element");
 
     let retained = |reference: &str| {
-        let state = fixture.planes.user_browser.target().state();
+        let state = fixture.planes.user_browser.target().state_for_test();
         state
-            .snapshots
+            .snapshots_for_test()
             .values()
-            .any(|snapshot| snapshot.refs.contains_key(reference))
+            .any(|snapshot| snapshot.refs_for_test().contains_key(reference))
     };
     assert!(retained(field), "{text}");
     let hidden = fixture
         .planes
         .user_browser
         .target()
-        .state()
-        .snapshots
+        .state_for_test()
+        .snapshots_for_test()
         .values()
-        .flat_map(|snapshot| snapshot.outline_refs.iter())
+        .flat_map(|snapshot| snapshot.outline_refs_for_test().iter())
         .flat_map(|(_, elements)| elements)
         .find(|(backend, _)| *backend == 119)
         .map(|(_, number)| format!("e{number}"))

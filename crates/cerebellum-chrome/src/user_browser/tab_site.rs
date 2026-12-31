@@ -51,7 +51,7 @@ fn is_site(site: &str) -> bool {
     site.len() <= MAX_SITE_BYTES
         && ["http", "https"].iter().any(|scheme| {
             let origin = format!("{scheme}://{site}");
-            crate::network::url::CanonicalUrl::parse(&origin).is_ok()
+            cerebellum_browser::network::url::CanonicalUrl::parse(&origin).is_ok()
                 && super::canonical_grant_origin(&origin).as_ref() == Some(&origin)
         })
 }

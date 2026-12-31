@@ -31,8 +31,7 @@ async fn all_sites_fixture(strict: bool) -> (Fixture, Arc<AgentGrants>) {
         .planes
         .user_browser
         .target()
-        .strict_document_peers
-        .store(strict, std::sync::atomic::Ordering::Relaxed);
+        .require_document_peers_for_test(strict);
     (fixture, store)
 }
 
@@ -368,33 +367,35 @@ async fn user_browser_retains_the_authorizing_row_and_rechecks_it_before_plan_di
     let facts = fixture.planes.routes.get(1, 1).unwrap();
     let cancellation = |request| fixture.planes.cancellations.get(request);
     let services = fixture.planes.chrome_services(&cancellation);
-    let context = Context {
-        waited_for_revoke_drain: Default::default(),
-        planes: &services,
-        facts: &facts,
-        route: Route {
+    let context = PolicyContext::new(
+        &services,
+        &facts,
+        Route {
             channel: 1,
             epoch: 1,
         },
-        inbound: Route {
-            channel: 1,
-            epoch: 1,
-        },
-        cancel: CancelHandle::pending(),
-        connection: fixture.epoch,
-        action: "navigate",
-        key: None,
-    };
+        CancelHandle::pending(),
+        fixture.epoch,
+        "navigate",
+    );
     let severity = Severity::new(3, false, false);
     crate::grant_enforcement::scope(CancelHandle::pending(), async {
         let grant = context
             .authorize("https://example.com", severity, Default::default())
             .await
             .unwrap();
-        assert_eq!(grant.authorizing_row.as_ref().unwrap().row().id, selected);
-        assert!(grant.covers("https://example.com", severity, &Default::default()));
+        assert_eq!(grant.authorizing_row_for_test().unwrap().row().id, selected);
+        assert!(grant.checked_coverage_for_test(
+            "https://example.com",
+            severity,
+            &Default::default()
+        ));
         store.revoke(&selected, store.now_ms()).unwrap();
-        assert!(!grant.covers("https://example.com", severity, &Default::default()));
+        assert!(!grant.checked_coverage_for_test(
+            "https://example.com",
+            severity,
+            &Default::default()
+        ));
         assert!(
             !context.granted(
                 "https://example.com",
@@ -404,7 +405,7 @@ async fn user_browser_retains_the_authorizing_row_and_rechecks_it_before_plan_di
             ),
             "the all-sites row cannot substitute within a dispatch"
         );
-        let result = plan(
+        let result = empty_plan_for_test(
             &fixture.planes.user_browser,
             Route {
                 channel: 1,
@@ -412,11 +413,7 @@ async fn user_browser_retains_the_authorizing_row_and_rechecks_it_before_plan_di
             },
             "handed",
             fixture.epoch,
-            None,
             &CancelHandle::pending(),
-            vec![],
-            false,
-            None,
         )
         .await;
         assert_eq!(result.err().unwrap()["reason"], "grant_revoked");
@@ -430,7 +427,7 @@ async fn deleted_fonso_gives_back_its_tabs_and_another_fonso_keeps_its_own() {
     let tab = fixture.claim(1).await;
     let owner = || {
         let target = fixture.planes.user_browser.target();
-        let owner = target.state().claim_owner(&tab);
+        let owner = target.state_for_test().claim_owner_for_test(&tab);
         owner
     };
     let first = owner();

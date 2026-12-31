@@ -57,7 +57,7 @@ async fn worker_user_site_card_grants_thirty_minutes_but_never_offers_or_applies
             .planes
             .user_browser
             .target()
-            .grants
+            .grants_for_test()
             .live_rows("test-project")
             .is_empty());
         let (reply, cards) = fixture.snapshot(1, &tab, "deny").await;

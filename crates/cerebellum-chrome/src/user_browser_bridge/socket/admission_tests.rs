@@ -1,10 +1,10 @@
+use super::test_fixture::{connect, PrivateDirectory, ReleaseOnDrop};
 use super::*;
 use crate::user_browser_bridge::session::read_contract;
 use crate::user_browser_bridge::{Message, MessageBody, Route, Terminal, CANCEL_DEADLINE};
 use crate::CancelHandle;
 use cerebellum_bridge_protocol::{Frame, ParentAttestation, EXTENSION_ORIGIN, PROTOCOL_VERSION};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex};
 use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
@@ -12,36 +12,11 @@ use tokio::time::timeout;
 const HANG_GUARD: Duration = Duration::from_secs(3);
 const VERIFICATION_GUARD: Duration = Duration::from_millis(1500);
 
-struct PrivateDirectory(PathBuf);
-
-impl PrivateDirectory {
-    fn new() -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "ck-admission-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        cerebellum_core::private_fs::create_dir(&path).unwrap();
-        Self(path)
-    }
-
-    fn socket_path(&self) -> PathBuf {
-        self.0.join("bridge.sock")
-    }
-}
-
-impl Drop for PrivateDirectory {
-    fn drop(&mut self) {
-        std::fs::remove_dir_all(&self.0).unwrap();
-    }
-}
-
 #[tokio::test]
 async fn failed_data_ancestor_sync_prevents_bridge_socket_bind() {
     use cerebellum_core::private_fs::durable_directory_test::with_failed_sync;
 
-    let home = PrivateDirectory::new();
+    let home = PrivateDirectory::create();
     let cortexkit = home.0.join("cortexkit");
     let parent = cortexkit.join("run/cerebellum");
     let socket = parent.join("b.sock");
@@ -68,33 +43,6 @@ async fn failed_data_ancestor_sync_prevents_bridge_socket_bind() {
         .is_socket());
 }
 
-#[derive(Default)]
-struct Pause {
-    released: Mutex<bool>,
-    ready: Condvar,
-}
-
-impl Pause {
-    fn wait(&self) {
-        let guard = self.released.lock().unwrap();
-        drop(self.ready.wait_while(guard, |released| !*released).unwrap());
-    }
-
-    fn release(&self) {
-        *self.released.lock().unwrap() = true;
-        self.ready.notify_all();
-    }
-}
-
-#[derive(Default)]
-struct ReleaseOnDrop(Arc<Pause>);
-
-impl Drop for ReleaseOnDrop {
-    fn drop(&mut self) {
-        self.0.release();
-    }
-}
-
 fn hello() -> Frame {
     Frame::HostHello {
         protocol: PROTOCOL_VERSION,
@@ -107,13 +55,6 @@ fn hello() -> Frame {
         }
         .into(),
     }
-}
-
-async fn connect(path: &Path) -> UnixStream {
-    timeout(HANG_GUARD, UnixStream::connect(path))
-        .await
-        .unwrap()
-        .unwrap()
 }
 
 async fn accepted(path: &Path) -> (UnixStream, u64) {
@@ -212,7 +153,7 @@ async fn stalled_verifiers_are_bounded_and_do_not_delay_cancel_or_admit_late() {
 }
 
 async fn exercise_stalled_verifier_waves() {
-    let directory = PrivateDirectory::new();
+    let directory = PrivateDirectory::create();
     let path = directory.socket_path();
     let bridge = UserBrowserBridge::new();
     let release = ReleaseOnDrop::default();
@@ -296,7 +237,7 @@ async fn exercise_stalled_verifier_waves() {
 
 #[tokio::test]
 async fn stalled_parent_check_shares_verifier_capacity_and_cannot_admit_after_timeout() {
-    let directory = PrivateDirectory::new();
+    let directory = PrivateDirectory::create();
     let path = directory.socket_path();
     let bridge = UserBrowserBridge::new();
     let release = ReleaseOnDrop::default();
@@ -355,120 +296,6 @@ async fn stalled_parent_check_shares_verifier_capacity_and_cannot_admit_after_ti
     assert_eq!(bridge.connected_epoch(), Some(epoch));
 }
 
-#[test]
-fn subc_eof_finishes_teardown_and_runtime_drop_with_a_stalled_verifier() {
-    use crate::{
-        serve_until_disconnect, Flags, FrameType, HealthConfig, HealthState, JournalPersistence,
-        ModuleConfig, Planes, Priority, DEFAULT_MODULE_ID,
-    };
-    use std::sync::mpsc::TryRecvError;
-    use tokio::sync::oneshot;
-
-    let release = ReleaseOnDrop::default();
-    let pause = release.0.clone();
-    let (entered_tx, entered_rx) = oneshot::channel();
-    let entered_tx = Mutex::new(Some(entered_tx));
-    let (verified_tx, verified_rx) = std::sync::mpsc::channel();
-    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-    let (eof_tx, eof_rx) = oneshot::channel();
-    let (finished_tx, finished_rx) = std::sync::mpsc::channel();
-    let module = std::thread::spawn(move || {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap();
-        runtime.block_on(async move {
-            let config = ModuleConfig {
-                connection_file_path: PathBuf::new(),
-                module_id: DEFAULT_MODULE_ID.into(),
-                health: HealthConfig::default(),
-                agent_cursor: false,
-                browser: crate::browser_choice::BrowserSettings::default(),
-            };
-            let planes = Planes::with_browser_config_journaling(
-                Arc::new(HealthState::with_config(config.health)),
-                None,
-                JournalPersistence::Isolated,
-            );
-            let directory = PrivateDirectory::new();
-            let path = directory.socket_path();
-            let listener = BridgeListener::bind_at(
-                planes.user_browser.clone(),
-                path.clone(),
-                Arc::new(move |_| {
-                    entered_tx.lock().unwrap().take().unwrap().send(()).unwrap();
-                    pause.wait();
-                    let _ = verified_tx.send(());
-                    Ok((PeerEvidence::Test { _retained: None }, Withdrawal::never()))
-                }),
-                Arc::new(check_legacy_parent),
-            )
-            .unwrap();
-            let _client = connect(&path).await;
-
-            let (mut daemon, module) = tokio::io::duplex(64 * 1024);
-            let (mut read, write) = tokio::io::split(module);
-            let peer = async move {
-                let hello = subc_transport::read_frame(&mut daemon)
-                    .await
-                    .unwrap()
-                    .unwrap();
-                assert_eq!(hello.header.ty, FrameType::Hello);
-                let ack = crate::Frame::build_with_version(
-                    crate::PROTOCOL_VERSION,
-                    FrameType::HelloAck,
-                    Flags::new(false, Priority::Passive, false),
-                    0,
-                    0,
-                    hello.header.corr,
-                    serde_json::to_vec(&serde_json::json!({
-                        "negotiated_ver": crate::PROTOCOL_VERSION,
-                        "subc_ops": [],
-                        "subc_capabilities": [],
-                    }))
-                    .unwrap(),
-                )
-                .unwrap();
-                subc_transport::write_frame(&mut daemon, &ack)
-                    .await
-                    .unwrap();
-                entered_rx.await.unwrap();
-                ready_tx.send(()).unwrap();
-                eof_rx.await.unwrap();
-                drop(daemon);
-            };
-            // Drive the same framed EOF and shutdown teardown as the module,
-            // then drop the listener before dropping the runtime as main does.
-            let (result, ()) = tokio::join!(
-                serve_until_disconnect(&mut read, write, &config, planes, None, None),
-                peer,
-            );
-            result.unwrap();
-            drop(listener);
-            assert!(!path.exists(), "shutdown left the listener path behind");
-        });
-        drop(runtime);
-        let _ = finished_tx.send(());
-    });
-
-    ready_rx
-        .recv_timeout(HANG_GUARD)
-        .expect("the verifier did not start");
-    eof_tx.send(()).unwrap();
-    finished_rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("SUBC EOF and runtime drop must not wait for the stalled verifier");
-    assert_eq!(
-        verified_rx.try_recv(),
-        Err(TryRecvError::Empty),
-        "the verifier must still be stalled after runtime drop"
-    );
-    release.0.release();
-    verified_rx.recv_timeout(HANG_GUARD).unwrap();
-    module.join().unwrap();
-}
-
 /// One host has a session and another one is verified but hasn't sent its hello.
 /// Both are connected, so a withdrawn key ends both, and without a refusal.
 #[tokio::test]
@@ -477,7 +304,7 @@ async fn a_withdrawn_key_closes_the_session_and_a_host_that_is_still_joining() {
     use tokio::sync::watch;
 
     static GAUGES: ConnectionGauges = ConnectionGauges::new();
-    let directory = PrivateDirectory::new();
+    let directory = PrivateDirectory::create();
     let path = directory.socket_path();
     let bridge = UserBrowserBridge::with_gauges_for_test(&GAUGES);
     let (withdraw, signal) = watch::channel(false);

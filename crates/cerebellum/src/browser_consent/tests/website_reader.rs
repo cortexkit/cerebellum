@@ -809,7 +809,7 @@ async fn the_same_site_in_both_browsers_has_independent_answer_order() {
     let observed = desk
         .begin_website_raise(live.session(), &subject, &ids, &intent, store)
         .unwrap();
-    let body = crate::user_browser::website_offer::requested_site_question(
+    let body = cerebellum_chrome::for_tests::policy::requested_site_question(
         FIRST,
         3,
         &intent.hazards,

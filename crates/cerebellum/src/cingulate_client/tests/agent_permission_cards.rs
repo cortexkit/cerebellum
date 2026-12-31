@@ -62,7 +62,7 @@ fn exported() -> Vec<(String, FixtureCard)> {
             ));
         }
         for (tier, name) in [(1, "user-browser-ordinary"), (3, "user-browser-public")] {
-            let body = crate::user_browser::website_offer::requested_site_question(
+            let body = cerebellum_chrome::for_tests::policy::requested_site_question(
                 &origins[0],
                 tier,
                 &Default::default(),

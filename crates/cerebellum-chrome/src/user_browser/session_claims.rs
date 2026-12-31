@@ -10,10 +10,10 @@ struct SessionKey {
 }
 
 impl SessionKey {
-    fn projection(&self) -> crate::cingulate_client::live_call::SessionKey {
+    fn projection(&self) -> cerebellum_permissions::cingulate_client::live_call::SessionKey {
         // Head moves advance the epoch without changing tab custody. Reuse
         // the scope-owner projection with a fixed, non-identifying epoch.
-        crate::cingulate_client::live_call::SessionKey {
+        cerebellum_permissions::cingulate_client::live_call::SessionKey {
             owner: self.owner.clone(),
             scope_ref: self.scope_ref.clone(),
             scope_epoch: 0,
@@ -60,13 +60,13 @@ struct SessionClaim {
 #[derive(Default)]
 pub(super) struct SessionClaims {
     owners: BTreeMap<SessionKey, SessionClaim>,
-    #[cfg(test)]
+    #[cfg(chrome_fixtures)]
     clock: Option<std::time::Instant>,
 }
 
 impl SessionClaims {
     fn now(&self) -> std::time::Instant {
-        #[cfg(test)]
+        #[cfg(chrome_fixtures)]
         if let Some(now) = self.clock {
             return now;
         }
@@ -75,11 +75,7 @@ impl SessionClaims {
 }
 
 impl UserBrowser {
-    pub(crate) fn session_route(
-        &self,
-        scope: &subc_protocol::scope::ScopeStamp,
-        initial: Route,
-    ) -> Route {
+    pub fn session_route(&self, scope: &subc_protocol::scope::ScopeStamp, initial: Route) -> Route {
         let mut sessions = self.sessions.lock().unwrap();
         let now = sessions.now();
         let session = sessions
@@ -93,7 +89,7 @@ impl UserBrowser {
         session.alias
     }
 
-    pub(crate) fn retains_route(&self, route: Route) -> bool {
+    pub fn retains_route(&self, route: Route) -> bool {
         self.sessions
             .lock()
             .unwrap()
@@ -102,7 +98,10 @@ impl UserBrowser {
             .any(|session| session.alias == route)
     }
 
-    pub(crate) fn end_session(&self, key: &crate::scope_watch::ScopeKey) -> Option<Route> {
+    pub fn end_session(
+        &self,
+        key: &cerebellum_permissions::permission_scope::ScopeKey,
+    ) -> Option<Route> {
         self.sessions
             .lock()
             .unwrap()
@@ -114,7 +113,7 @@ impl UserBrowser {
             .map(|session| session.alias)
     }
 
-    pub(crate) fn has_session(&self, key: &crate::scope_watch::ScopeKey) -> bool {
+    pub fn has_session(&self, key: &cerebellum_permissions::permission_scope::ScopeKey) -> bool {
         let sessions = self.sessions.lock().unwrap();
         let Some(session) = sessions.owners.get(&SessionKey {
             owner: serde_json::to_string(&key.owner).expect("principal serializes"),
@@ -156,7 +155,11 @@ impl UserBrowser {
 
     /// A retained alias can remain live after its initial tools route closes.
     /// Check liveness without retiring the session or taking over its claims.
-    pub(super) fn claim_route_is_live(&self, owner: Route, routes: &dyn super::BoundRoutes) -> bool {
+    pub(super) fn claim_route_is_live(
+        &self,
+        owner: Route,
+        routes: &dyn super::BoundRoutes,
+    ) -> bool {
         if routes.is_bound(owner) {
             return true;
         }
@@ -169,7 +172,7 @@ impl UserBrowser {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(chrome_fixtures)]
     pub(super) fn set_claim_clock(&self, now: std::time::Instant) {
         self.sessions.lock().unwrap().clock = Some(now);
     }
@@ -186,7 +189,7 @@ mod rename_tests {
             ("prefrontal-core", "prefrontal"),
             ("prefrontal", "prefrontal-core"),
         ] {
-            let mut stamp = crate::computer_grants::tests::stamp("head");
+            let mut stamp = cerebellum_permissions::computer_grants::tests::stamp("head");
             stamp.owner = subc_protocol::Principal::Reserved {
                 module_id: before.into(),
             };

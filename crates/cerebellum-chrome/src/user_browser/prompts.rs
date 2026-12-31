@@ -23,7 +23,7 @@ struct Handoff {
 }
 
 const HANDOFF_DURATION: Duration =
-    Duration::from_millis(crate::browser_session::HANDOFF_DURATION_MS);
+    Duration::from_millis(cerebellum_browser::browser_session::HANDOFF_DURATION_MS);
 
 impl TabPrompts {
     fn active(&mut self) -> Option<&mut Handoff> {
@@ -74,7 +74,7 @@ pub(super) async fn control(context: &Context<'_>, tab: &str) -> Result<Value, V
         }
     }
     revision::require_revision(context, revision::PRESENT_MIN_REVISION).await?;
-    if !crate::grant_enforcement::commit_current() {
+    if !cerebellum_permissions::grant_enforcement::commit_current() {
         return Err(refusal("grant_revoked"));
     }
     // Reserve the handoff before sending the focus command. If the caller
@@ -131,7 +131,7 @@ pub(super) async fn control(context: &Context<'_>, tab: &str) -> Result<Value, V
         handoff.until = tokio::time::Instant::now() + HANDOFF_DURATION;
     }
     Ok(
-        json!({"browser":"user","tab":tab,"outcome":"presented","expires_in_ms":crate::browser_session::HANDOFF_DURATION_MS,"input_dispatched":true}),
+        json!({"browser":"user","tab":tab,"outcome":"presented","expires_in_ms":cerebellum_browser::browser_session::HANDOFF_DURATION_MS,"input_dispatched":true}),
     )
 }
 
@@ -252,7 +252,7 @@ pub(super) struct Page {
 
 impl Page {
     pub(super) fn from_capture(
-        capture: &crate::browser::navigation::BrowserSnapshotObservation,
+        capture: &cerebellum_browser::browser::navigation::BrowserSnapshotObservation,
         dom: &serde_json::Map<String, Value>,
         frame: &FrameDocument,
     ) -> Self {

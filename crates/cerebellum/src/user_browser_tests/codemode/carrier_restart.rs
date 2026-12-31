@@ -90,8 +90,9 @@ async fn program_reads(fixture: &Fixture, tabs: &[String]) {
 }
 
 fn claimed(fixture: &Fixture, tabs: &[String]) -> bool {
-    let state = fixture.planes.user_browser.target().state();
-    tabs.iter().all(|tab| state.claims.contains_key(tab))
+    let state = fixture.planes.user_browser.target().state_for_test();
+    tabs.iter()
+        .all(|tab| state.claims_for_test().contains_key(tab))
 }
 
 #[tokio::test]
@@ -154,8 +155,9 @@ async fn a_head_that_ends_while_its_carrier_restarts_releases_its_tabs() {
     close_all(&fixture, &writer, [RUN, 20]).await;
     answer_scope(&fixture, &writer, &mut replies, "ended", 1).await;
     until_frozen(|| {
-        let state = fixture.planes.user_browser.target().state();
-        tabs.iter().all(|tab| !state.claims.contains_key(tab))
+        let state = fixture.planes.user_browser.target().state_for_test();
+        tabs.iter()
+            .all(|tab| !state.claims_for_test().contains_key(tab))
     })
     .await;
 }
@@ -201,7 +203,7 @@ async fn many_carrier_routes_closing_at_once_keep_the_extension_connected() {
     assert!(fixture
         .planes
         .user_browser
-        .connection_is_live(fixture.epoch));
+        .connection_is_live_for_test(fixture.epoch));
     bind_run_under(&fixture, false, HEAD_REF, 1).await;
     program_reads(&fixture, &tabs).await;
 }
@@ -246,46 +248,5 @@ async fn an_unknown_handle_names_the_way_back_to_the_tab() {
     let remedy = reply["remedy"].as_str().unwrap();
     for step in ["may still be open", "Call status", "claim_tab", "open_tab"] {
         assert!(remedy.contains(step), "{step}: {remedy}");
-    }
-}
-
-/// Health says when and why a Goodbye last cost an agent its tabs, and stays
-/// silent about routes that held none.
-#[cfg(unix)]
-#[tokio::test]
-async fn health_counts_only_the_goodbyes_that_released_a_claim() {
-    use crate::user_browser_bridge::{ConnectionGauges, MessageBody};
-    for claims in [true, false] {
-        let gauges: &'static ConnectionGauges = Box::leak(Box::new(ConnectionGauges::new()));
-        let bridge = UserBrowserBridge::with_gauges_for_test(gauges);
-        let (epoch, mut outgoing) = bridge.connect_for_policy_test();
-        bridge.target().synchronize(epoch);
-        let calling = bridge.clone();
-        let call = tokio::spawn(async move {
-            let status = json!({"version":2,"action":"status"});
-            calling
-                .invoke(HEAD, status, crate::CancelHandle::pending())
-                .await
-        });
-        let attach = outgoing.recv().await.unwrap();
-        assert!(matches!(attach.body, MessageBody::Attach { .. }));
-        if claims {
-            let claim = Arc::new(HEAD);
-            bridge.target().state().claims.insert("tab".into(), claim);
-        }
-        bridge.goodbye(HEAD, ClaimRelease::SessionEnded);
-        let goodbye = outgoing.recv().await.unwrap();
-        assert_eq!(goodbye.body, MessageBody::Goodbye { route: HEAD });
-        call.abort();
-        let mut metrics = serde_json::Map::new();
-        gauges.insert_into(&mut metrics);
-        assert_eq!(metrics["userBrowserClaimReleases"], u64::from(claims));
-        let reason = if claims {
-            json!("session_ended")
-        } else {
-            Value::Null
-        };
-        assert_eq!(metrics["userBrowserLastClaimReleaseReason"], reason);
-        assert_eq!(metrics["userBrowserClaimReleasedAtMs"].is_u64(), claims);
     }
 }

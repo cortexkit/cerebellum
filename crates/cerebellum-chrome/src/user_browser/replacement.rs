@@ -16,9 +16,9 @@
 //! there is no second try, because no click is better than one on another entry.
 
 use super::*;
-use crate::browser::keys::Key;
-use crate::browser::navigation::new_tab_link_from_capture;
-use crate::browser::navigation::shown::{ENTRY_ROLES, ENTRY_TAGS};
+use cerebellum_browser::browser::keys::Key;
+use cerebellum_browser::browser::navigation::new_tab_link_from_capture;
+use cerebellum_browser::browser::navigation::shown::{ENTRY_ROLES, ENTRY_TAGS};
 use sha2::{Digest, Sha256};
 
 /// The part of a page that a control belongs to.
@@ -572,7 +572,7 @@ fn replacement(
         record.effective_input_type.as_deref(),
         Some("checkbox" | "radio")
     )
-    .then(|| crate::browser::navigation::checkable_label_from_capture(dom, backend))
+    .then(|| cerebellum_browser::browser::navigation::checkable_label_from_capture(dom, backend))
     .flatten();
     Ok(Some(Replacement {
         identity,

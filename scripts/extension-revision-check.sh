@@ -79,7 +79,7 @@ if recorded[revision] != digest:
     print(f"""FAIL: the files Chrome runs changed, but the extension's revision is still {revision}.
 Has revision {revision} been released, or installed in anyone's Chrome?
 - Yes: that copy would be accepted without this change. Raise EXTENSION_REVISION to {revision + 1} in
-  extension/revision.mjs and crates/cerebellum/src/user_browser/revision.rs, and raise the
+  extension/revision.mjs and crates/cerebellum-chrome/src/user_browser/revision.rs, and raise the
   minimum revision of the actions that need the change. Then run this check again. It prints the
   line to add to {record}. Keep the line for {revision}.
 - No, revision {revision} is still being built: replace its line in {record} with:

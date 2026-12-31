@@ -49,7 +49,7 @@ async fn stuck_click() -> (Fixture, String) {
 }
 
 fn free_permits(f: &Fixture) -> usize {
-    f.planes.user_browser.target().workers.available()
+    f.planes.user_browser.target().workers_available_for_test()
 }
 
 fn assert_busy(reply: &Value) {
@@ -172,65 +172,4 @@ async fn a_call_does_not_wait_behind_its_own_unproven_action() {
         "{:?}",
         since.elapsed()
     );
-}
-
-#[test]
-fn an_action_that_never_began_does_not_end_an_unproven_one() {
-    let target = UserBrowser::new(Arc::new(StandingBrowserGrants::in_memory()));
-    let route = Route {
-        channel: 1,
-        epoch: 1,
-    };
-    let budget = crate::budgets::user_browser_call("click", &json!({})).unwrap();
-    let execution = target.execution(route, "click", &json!({"tab":"t"}), budget);
-    let busy = || target.quarantine(route, Some("t")).is_some();
-    execution.begin(true);
-    execution.leave_unproven();
-    assert!(busy());
-    execution.finish(false, true);
-    assert!(busy(), "a call that only waited freed the tab");
-    execution.finish(true, true);
-    assert!(!busy());
-}
-
-#[test]
-fn only_a_claim_that_ended_with_its_connection_is_explained_by_it() {
-    let target = UserBrowser::new(Arc::new(StandingBrowserGrants::in_memory()));
-    let route = |channel| Route { channel, epoch: 1 };
-    let claim = |tab: &str, opened: bool| {
-        let mut state = target.state();
-        state.claims.insert(tab.into(), Arc::new(route(1)));
-        if opened {
-            state.opened.insert(tab.into());
-        }
-    };
-    let remedy = |channel, tab: &str| {
-        let reply = target.owned(route(channel), tab, 8).unwrap_err();
-        reply["remedy"].as_str().map(str::to_owned)
-    };
-    target.synchronize(7);
-    claim("handed", false);
-    claim("opened", true);
-    target.disconnect();
-    target.synchronize(8);
-
-    let handed = remedy(1, "handed").unwrap();
-    assert!(
-        handed.ends_with("Call claim_tab for this tab again."),
-        "{handed}"
-    );
-    let opened = remedy(1, "opened").unwrap();
-    // claim_tab refuses a tab that an agent opened.
-    assert!(opened.ends_with("so claims have ended."), "{opened}");
-    assert_eq!(
-        remedy(2, "handed"),
-        None,
-        "another agent never had this claim"
-    );
-    assert_eq!(remedy(1, "never claimed"), None);
-
-    // Claimed again and given back: the old connection explains nothing now.
-    claim("handed", false);
-    target.release(route(1));
-    assert_eq!(remedy(1, "handed"), None);
 }

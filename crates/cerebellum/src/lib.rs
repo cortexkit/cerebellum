@@ -218,8 +218,10 @@ mod turn_hints;
 #[cfg(test)]
 #[path = "../tests/support/turn_stop_vectors.rs"]
 mod turn_stop_vectors;
-mod user_browser;
-pub mod user_browser_bridge;
+use cerebellum_chrome as user_browser;
+pub use cerebellum_chrome::user_browser_bridge;
+#[cfg(test)]
+mod user_browser_tests;
 #[doc(hidden)]
 pub mod vault_transport;
 #[cfg(test)]

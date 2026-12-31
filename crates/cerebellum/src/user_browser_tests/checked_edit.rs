@@ -528,7 +528,7 @@ async fn an_edit_needs_its_revision_whatever_else_the_plan_has() {
     let outcome = fixture
         .planes
         .user_browser
-        .invoke_on_connection(
+        .invoke_on_connection_for_test(
             Route {
                 channel: 1,
                 epoch: 1,
@@ -538,6 +538,9 @@ async fn an_edit_needs_its_revision_whatever_else_the_plan_has() {
             Some(fixture.epoch),
         )
         .await;
-    assert_eq!(outcome.attachment_revision_mismatch, Some(Some(45)));
+    assert_eq!(
+        outcome.attachment_revision_mismatch_for_test(),
+        Some(Some(45))
+    );
     assert!(sent(&fixture).0.is_empty(), "it was never dispatched");
 }

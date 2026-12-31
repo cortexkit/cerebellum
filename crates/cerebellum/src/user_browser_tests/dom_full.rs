@@ -32,7 +32,7 @@ fn dom_args(tab: &str, max_bytes: usize) -> Value {
 #[tokio::test]
 async fn text_zoom_shows_the_key_value_line_and_outline_zoom_stays_on_text() {
     let fixture = Fixture::new();
-    let markup = include_str!("../../../tests/fixtures/browser-zoom-key-value.html").trim();
+    let markup = include_str!("../../tests/fixtures/browser-zoom-key-value.html").trim();
     {
         let mut state = fixture.state.lock().unwrap();
         state.top_level_only = true;
@@ -158,11 +158,13 @@ async fn over_limit_main_comes_first_and_cut_chrome_refs_are_retained() {
     assert_eq!(reply["truncated"], true);
     let navigation = comment_ref(text, "navigation");
     assert!(text.contains(&format!("; zoom {navigation} -->")), "{text}");
-    let state = fixture.planes.user_browser.target().state();
-    let snapshot = &state.snapshots[reply["snapshot_id"].as_str().unwrap()];
-    assert!(snapshot.refs.contains_key(&navigation));
-    assert!(snapshot.refs.contains_key(&comment_ref(text, "main")));
-    assert_eq!(snapshot.refs.len(), 2);
+    let state = fixture.planes.user_browser.target().state_for_test();
+    let snapshot = &state.snapshots_for_test()[reply["snapshot_id"].as_str().unwrap()];
+    assert!(snapshot.refs_for_test().contains_key(&navigation));
+    assert!(snapshot
+        .refs_for_test()
+        .contains_key(&comment_ref(text, "main")));
+    assert_eq!(snapshot.refs_for_test().len(), 2);
 }
 
 #[tokio::test]

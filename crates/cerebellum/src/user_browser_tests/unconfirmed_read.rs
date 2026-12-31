@@ -498,9 +498,12 @@ async fn check_stopped_read(hangs: bool) {
     let (tab, _, request) = ready(&fixture).await;
     let snapshots = || {
         let target = fixture.planes.user_browser.target();
-        let state = target.state();
-        assert_eq!(state.snapshots.len(), state.snapshot_order.len());
-        state.snapshot_order.clone()
+        let state = target.state_for_test();
+        assert_eq!(
+            state.snapshots_for_test().len(),
+            state.snapshot_order_for_test().len()
+        );
+        state.snapshot_order_for_test().to_vec()
     };
     let before = snapshots();
     let clicked_at = Arc::new(Mutex::new(None));
@@ -521,7 +524,7 @@ async fn check_stopped_read(hangs: bool) {
     let reply = clocked_reply(fixture.start_arbitrated(request), 8).await;
     let elapsed = clicked_at.lock().unwrap().unwrap().elapsed();
     assert!(
-        elapsed <= super::super::unconfirmed_read::LIMIT + Duration::from_millis(100),
+        elapsed <= UNCONFIRMED_READ_LIMIT + Duration::from_millis(100),
         "{elapsed:?}"
     );
     assert_eq!(reply, without_page());

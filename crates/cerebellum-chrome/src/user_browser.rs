@@ -7,8 +7,8 @@
 //! interaction epoch; the extension rechecks it and group membership atomically
 //! before dispatch. No path in this adapter closes a tab or terminates Chrome.
 
-pub(crate) mod budgets;
-pub(crate) mod call;
+pub mod budgets;
+pub mod call;
 
 use cerebellum_core::refusal_text::{self, CDP_ERROR_REMEDY, UNKNOWN_TAB_REMEDY};
 use std::cell::Cell;
@@ -21,63 +21,64 @@ use serde_json::{json, Value};
 use subc_protocol::Frame;
 use tokio::sync::mpsc;
 
-use crate::authorization::{self, Action, HazardClass, Severity};
-use crate::browser::dom_layout::{self, DomLandmark};
-use crate::browser::navigation::{
-    ax_index::AxRoleNames, classify_flattened_document, snapshot_from_capture,
-};
-use crate::browser::state_text::{self, Filters, RenderInput, Zoom};
-use crate::browser_standing_grants::{always_subject, RevokeTarget, StandingBrowserGrants};
-use crate::cingulate_client::card::CardKind;
-use crate::cingulate_client::desk::{Apply, ApplyFailed, Detach, Ending, InCall, RaisedCard};
-#[cfg(test)]
-use crate::cingulate_client::subject;
-use crate::cingulate_client::wire::Record;
-use crate::classification::{
-    canonical_grant_origin, canonical_origin_from_url, NonTypeClassificationRecord,
-};
-use crate::consent_drain::{AppliedSettlement, ConsentEffects};
-use crate::snapshot_store::{BackendNodeIdentity, CommittedDocument, FrameDocument};
-use cerebellum_browser::browser_tool_schema::{
-    browser_action_schema, browser_required_fields, BROWSER_USE,
-};
-use cerebellum_core::argument_check::matches_schema;
 use crate::user_browser_bridge::{
     ActionOutcome, ClaimRelease, DispatchFence, Route, Terminal, UserBrowserBridge,
 };
 use crate::{AcceptedBindFacts, CancelHandle};
 use call::{ChromeCall, CHROME_CALL};
+use cerebellum_browser::browser::dom_layout::{self, DomLandmark};
+use cerebellum_browser::browser::navigation::{
+    ax_index::AxRoleNames, classify_flattened_document, snapshot_from_capture,
+};
+use cerebellum_browser::browser::state_text::{self, Filters, RenderInput, Zoom};
+use cerebellum_browser::browser_tool_schema::{
+    browser_action_schema, browser_required_fields, BROWSER_USE,
+};
+use cerebellum_browser::snapshot_store::{BackendNodeIdentity, CommittedDocument, FrameDocument};
+use cerebellum_core::argument_check::matches_schema;
+use cerebellum_permissions::authorization::{self, Action, HazardClass, Severity};
+use cerebellum_permissions::browser_standing_grants::{
+    always_subject, RevokeTarget, StandingBrowserGrants,
+};
+use cerebellum_permissions::cingulate_client::card::CardKind;
+use cerebellum_permissions::cingulate_client::desk::{
+    Apply, ApplyFailed, Detach, Ending, InCall, RaisedCard,
+};
+use cerebellum_permissions::cingulate_client::wire::Record;
+use cerebellum_permissions::classification::{
+    canonical_grant_origin, canonical_origin_from_url, NonTypeClassificationRecord,
+};
+use cerebellum_permissions::consent_drain::{AppliedSettlement, ConsentEffects};
 
-pub(crate) trait BoundRoutes: Send + Sync {
+pub trait BoundRoutes: Send + Sync {
     fn is_bound(&self, route: Route) -> bool;
     fn has_user_browser_session(&self, owner: &str, scope_ref: &str) -> bool;
     fn live(
         self: Arc<Self>,
         facts: &AcceptedBindFacts,
         route: Route,
-    ) -> Result<crate::cingulate_client::live_call::LiveCall, Ending>;
+    ) -> Result<cerebellum_permissions::cingulate_client::live_call::LiveCall, Ending>;
 }
 
-pub(crate) type RequestCancel<'a> =
-    dyn Fn((u16, u32, u64)) -> Option<CancelHandle> + Sync + 'a;
+pub type RequestCancel<'a> = dyn Fn((u16, u32, u64)) -> Option<CancelHandle> + Sync + 'a;
 
-pub(crate) struct Services<'a> {
-    pub(crate) activity: &'a cerebellum_core::activity::ActivityLog,
-    pub(crate) agent_grants: &'a Arc<crate::agent_grants::AgentGrants>,
-    pub(crate) approvals: &'a std::sync::RwLock<crate::settings::ApprovalSettings>,
-    pub(crate) cancellation: &'a RequestCancel<'a>,
-    pub(crate) consent: &'a Arc<crate::cingulate_client::desk::ConsentDesk>,
-    pub(crate) consent_drain: &'a crate::consent_drain::ConsentDrain,
-    pub(crate) drain_signal: &'a tokio::sync::watch::Sender<bool>,
-    pub(crate) navigation_settle_limit: u64,
-    pub(crate) routes: Arc<dyn BoundRoutes>,
-    pub(crate) user_browser: &'a UserBrowserBridge,
-    pub(crate) user_browser_cards: &'a Arc<SiteCardHolders>,
-    pub(crate) websites: &'a crate::website_grants::Websites,
+pub struct Services<'a> {
+    pub activity: &'a cerebellum_core::activity::ActivityLog,
+    pub agent_grants: &'a Arc<cerebellum_permissions::agent_grants::AgentGrants>,
+    pub approvals: &'a std::sync::RwLock<cerebellum_permissions::computer_grants::ApprovalSettings>,
+    pub cancellation: &'a RequestCancel<'a>,
+    pub consent: &'a Arc<cerebellum_permissions::cingulate_client::desk::ConsentDesk>,
+    pub consent_drain: &'a cerebellum_permissions::consent_drain::ConsentDrain,
+    pub drain_signal: &'a tokio::sync::watch::Sender<bool>,
+    pub navigation_settle_limit: u64,
+    pub routes: Arc<dyn BoundRoutes>,
+    pub user_browser: &'a UserBrowserBridge,
+    pub user_browser_cards: &'a Arc<SiteCardHolders>,
+    pub websites: &'a cerebellum_permissions::website_grants::Websites,
 }
 
 impl Services<'_> {
-    fn approval_settings(&self) -> crate::settings::ApprovalSettings {
+    fn approval_settings(&self) -> cerebellum_permissions::computer_grants::ApprovalSettings {
         *self
             .approvals
             .read()
@@ -87,7 +88,7 @@ impl Services<'_> {
 
 /// Bound the in-call site-card wait. If the person has not answered, detach the
 /// card so a later admitted session call can apply the answer without holding work.
-pub(crate) const CONSENT_DEADLINE: Duration = Duration::from_secs(120);
+pub const CONSENT_DEADLINE: Duration = Duration::from_secs(120);
 const MAX_SNAPSHOTS: usize = 64;
 pub(crate) const NAVIGATION_READ_DEADLINE: Duration = Duration::from_secs(30);
 /// How long a snapshot or screenshot waits for the page's interaction
@@ -98,7 +99,7 @@ pub(crate) const NAVIGATION_READ_DEADLINE: Duration = Duration::from_secs(30);
 /// so two seconds is ample, and a program, which cannot sleep, needs the read
 /// itself to wait rather than refuse at once. The wait spends the action's own
 /// work allowance: the action deadline still ends the call on time.
-const OBSERVER_WAIT: Duration = Duration::from_secs(2);
+pub const OBSERVER_WAIT: Duration = Duration::from_secs(2);
 /// The pause between document reads while waiting for the observer. Each read
 /// is a whole extension plan (a debugger attach and detach), so poll at a
 /// modest rate rather than back to back.
@@ -118,7 +119,7 @@ static TERMINAL_READ_ONLY_METHODS: std::sync::LazyLock<Vec<String>> =
         .expect("checked-in read-only method set is valid JSON")
     });
 
-pub(super) fn mutating_plan(command: &Value) -> bool {
+pub fn mutating_plan(command: &Value) -> bool {
     match command["action"].as_str() {
         // Ending the emulated focus of a finished call sends nothing to the page.
         Some("status" | "release_focus") => false,
@@ -147,7 +148,7 @@ fn mutating_commands(commands: &[Value]) -> bool {
 tokio::task_local! {
     static POPUP_SEEN: Cell<bool>;
     pub(super) static EXECUTION: Arc<UserExecution>;
-    pub(super) static EXECUTION_PERMITS: Arc<crate::blocking_permits::CallPermits>;
+    pub(super) static EXECUTION_PERMITS: Arc<cerebellum_core::blocking_permits::CallPermits>;
 }
 
 // Bind plans to the document being read or acted on. Reference input keeps its
@@ -280,7 +281,7 @@ impl UserExecution {
     pub(super) fn release_receipt(
         self: &Arc<Self>,
         terminal: &dyn ChromeCall,
-        permits: &crate::blocking_permits::CallPermits,
+        permits: &cerebellum_core::blocking_permits::CallPermits,
     ) -> Option<Arc<tokio::sync::OwnedSemaphorePermit>> {
         let Some(permit) = permits.take_release().map(Arc::new) else {
             return self.state.lock().unwrap().release_permit.upgrade();
@@ -296,9 +297,9 @@ impl UserExecution {
                     let state = watch.state.lock().unwrap();
                     if !state.in_flight {
                         return if state.held {
-                            crate::HeldState::Unknown
+                            cerebellum_core::call::HeldState::Unknown
                         } else {
-                            crate::HeldState::Released
+                            cerebellum_core::call::HeldState::Released
                         };
                     }
                 }
@@ -452,8 +453,8 @@ impl FrameReadFailure {
 }
 
 #[derive(Clone)]
-struct ShownRef {
-    shown: Option<crate::browser::navigation::shown::Shown>,
+pub struct ShownRef {
+    shown: Option<cerebellum_browser::browser::navigation::shown::Shown>,
     identity: BackendNodeIdentity,
     frame: FrameDocument,
     classification: Option<NonTypeClassificationRecord>,
@@ -465,11 +466,11 @@ struct Image {
     width: u64,
     height: u64,
     viewport: Value,
-    frame: crate::coordinate::TransformInputs,
+    frame: cerebellum_browser::coordinate::TransformInputs,
 }
 
 #[derive(Clone)]
-struct Snapshot {
+pub struct Snapshot {
     route: Route,
     tab: String,
     connection: u64,
@@ -544,7 +545,7 @@ impl PriorRefs {
 }
 
 #[derive(Default)]
-struct State {
+pub struct State {
     connection: Option<u64>,
     /// Ended routes whose work was in flight when they ended (see `route_work`).
     ended_routes: BTreeSet<Route>,
@@ -573,13 +574,13 @@ impl State {
     }
 }
 
-pub(crate) struct UserBrowser {
+pub struct UserBrowser {
     strict_document_peers: std::sync::atomic::AtomicBool,
     state: Mutex<State>,
     sessions: Mutex<SessionClaims>,
     next_ref: std::sync::atomic::AtomicU64,
     grants: Arc<StandingBrowserGrants>,
-    workers: crate::blocking_permits::PermitPool,
+    workers: cerebellum_core::blocking_permits::PermitPool,
     /// Told when a tab may no longer be handed over.
     claims_ended: tokio::sync::Notify,
 }
@@ -592,7 +593,7 @@ impl UserBrowser {
             sessions: Mutex::new(SessionClaims::default()),
             next_ref: std::sync::atomic::AtomicU64::new(1),
             grants,
-            workers: crate::blocking_permits::PermitPool::new(
+            workers: cerebellum_core::blocking_permits::PermitPool::new(
                 cerebellum_browser::browser::budgets::MAX_BLOCKING_WORKERS_BROWSER,
             ),
             claims_ended: tokio::sync::Notify::new(),
@@ -605,7 +606,7 @@ impl UserBrowser {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    pub(crate) fn quarantine(
+    pub fn quarantine(
         &self,
         route: Route,
         tab: Option<&str>,
@@ -623,9 +624,8 @@ impl UserBrowser {
                 return None;
             }
             let watch = execution.state.lock().unwrap();
-            watch
-                .quarantined
-                .then(|| cerebellum_core::browser_queue_refusal::QueueRefusal::TargetBusy {
+            watch.quarantined.then(|| {
+                cerebellum_core::browser_queue_refusal::QueueRefusal::TargetBusy {
                     capability: BROWSER_USE,
                     remedy: Some(if tab.is_some() {
                         unproven::TAB_BUSY_REMEDY
@@ -635,9 +635,10 @@ impl UserBrowser {
                     step: "queue",
                     reason: watch
                         .held
-                        .then_some(crate::browser_session::HELD_INPUT_UNCONFIRMED),
+                        .then_some(cerebellum_browser::browser_session::HELD_INPUT_UNCONFIRMED),
                     call: execution.action.clone(),
-                })
+                }
+            })
         })
     }
 
@@ -666,13 +667,11 @@ impl UserBrowser {
             done: tokio::sync::Notify::new(),
             clock: Mutex::new(WorkClock {
                 work_end: tokio::time::Instant::now() + Duration::from_millis(work_ms),
-                call_end: crate::call_context::CALL_DEADLINE
+                call_end: cerebellum_core::call_context::CALL_DEADLINE
                     .try_with(|end| *end)
                     .unwrap_or_else(|_| {
                         tokio::time::Instant::now()
-                            + Duration::from_millis(
-                                work_ms + consents * budgets::USER_CONSENT_MS,
-                            )
+                            + Duration::from_millis(work_ms + consents * budgets::USER_CONSENT_MS)
                     }),
                 parked: Duration::ZERO,
                 park_left: Duration::from_millis(consents * budgets::USER_CONSENT_MS),
@@ -696,7 +695,7 @@ impl UserBrowser {
         execution
     }
 
-    pub(crate) fn synchronize(&self, connection: u64) {
+    pub fn synchronize(&self, connection: u64) {
         let mut state = self.state();
         if state.connection != Some(connection) {
             let ended_routes = std::mem::take(&mut state.ended_routes);
@@ -860,7 +859,7 @@ impl UserBrowser {
             .is_some_and(|row| {
                 !matches!(
                     row.subject,
-                    crate::browser_standing_grants::StandingSubject::AllSites
+                    cerebellum_permissions::browser_standing_grants::StandingSubject::AllSites
                 )
             })
     }
@@ -878,22 +877,23 @@ fn opaque(prefix: &str) -> String {
     )
 }
 
-fn refusal(reason: &str) -> Value {
+pub fn refusal(reason: &str) -> Value {
     let mut reply =
         json!({"browser":"user", "outcome":"refused", "reason":reason, "input_dispatched":false});
     if reason == "classification_changed" {
-        reply["remedy"] = json!(crate::classification::CLASSIFICATION_CHANGED_REMEDY);
+        reply["remedy"] =
+            json!(cerebellum_permissions::classification::CLASSIFICATION_CHANGED_REMEDY);
     }
     reply
 }
 
 fn type_field_refusal(record: &NonTypeClassificationRecord) -> Option<Value> {
-    let reason_code = crate::classification::type_field_reason(record)?;
+    let reason_code = cerebellum_permissions::classification::type_field_reason(record)?;
     let input_type = record.effective_input_type.as_deref().unwrap_or("none");
     Some(json!({
         "browser":"user", "outcome":"refused", "input_dispatched":false,
         "detail":{"field":"ref","reason_code":reason_code},
-        "remedy":crate::classification::type_field_remedy(reason_code, input_type, true)
+        "remedy":cerebellum_permissions::classification::type_field_remedy(reason_code, input_type, true)
     }))
 }
 
@@ -962,7 +962,7 @@ fn classify_frame_capture<'a>(
 }
 
 #[derive(Clone, Copy)]
-enum InputCheck {
+pub enum InputCheck {
     PreDispatch,
     PostFocus,
     PreInsertion,
@@ -978,7 +978,7 @@ impl InputCheck {
     }
 }
 
-fn classification_changed(
+pub fn classification_changed(
     expected: &NonTypeClassificationRecord,
     observed: &NonTypeClassificationRecord,
     check: InputCheck,
@@ -1095,7 +1095,7 @@ fn invalid(field: &str, reason: &str) -> Value {
 }
 
 /// An unanswered user-browser site card chooses `deny`.
-const SITE_DENY: &str = "deny";
+pub const SITE_DENY: &str = "deny";
 
 /// The refusal when the site card ended without an answer, or could not be
 /// raised. The reason stays `consent_unavailable` whatever the ending; when no
@@ -1121,7 +1121,7 @@ fn consent_unavailable(ending: &Ending) -> Value {
 /// A holder applies its own answer. After detachment, the session drain stores
 /// durable answers using the authority retained with the card.
 #[derive(Default)]
-pub(crate) struct SiteCardHolders(Mutex<BTreeMap<String, usize>>);
+pub struct SiteCardHolders(Mutex<BTreeMap<String, usize>>);
 
 impl SiteCardHolders {
     fn holds(&self, id: &str) -> bool {
@@ -1184,8 +1184,8 @@ impl Drop for SiteCardHold<'_> {
 /// site and severity, not the action requested by the call reading the answer feed.
 struct SiteCardEffects {
     holders: Arc<SiteCardHolders>,
-    agent_grants: std::sync::Weak<crate::agent_grants::AgentGrants>,
-    desk: std::sync::Weak<crate::cingulate_client::desk::ConsentDesk>,
+    agent_grants: std::sync::Weak<cerebellum_permissions::agent_grants::AgentGrants>,
+    desk: std::sync::Weak<cerebellum_permissions::cingulate_client::desk::ConsentDesk>,
 }
 
 impl ConsentEffects for SiteCardEffects {
@@ -1230,11 +1230,11 @@ impl ConsentEffects for SiteCardEffects {
 }
 
 /// Register the site card's drain adapter with the session drain.
-pub(crate) fn register(
-    consent_drain: &crate::consent_drain::ConsentDrain,
+pub fn register(
+    consent_drain: &cerebellum_permissions::consent_drain::ConsentDrain,
     holders: &Arc<SiteCardHolders>,
-    agent_grants: &Arc<crate::agent_grants::AgentGrants>,
-    desk: &Arc<crate::cingulate_client::desk::ConsentDesk>,
+    agent_grants: &Arc<cerebellum_permissions::agent_grants::AgentGrants>,
+    desk: &Arc<cerebellum_permissions::cingulate_client::desk::ConsentDesk>,
 ) {
     consent_drain.register(
         CardKind::UserBrowserSite,
@@ -1246,11 +1246,11 @@ pub(crate) fn register(
     );
 }
 
-fn origin(url: &str) -> Result<String, Value> {
+pub fn origin(url: &str) -> Result<String, Value> {
     canonical_origin_from_url(url).ok_or_else(|| refusal("ungrantable_origin"))
 }
 
-async fn invoke(
+pub async fn invoke(
     bridge: &UserBrowserBridge,
     route: Route,
     cancel: &CancelHandle,
@@ -1423,7 +1423,7 @@ async fn plan(
     scroll_is_input: bool,
     navigation_policy: Option<&navigation_guard::Policy>,
 ) -> Result<Plan, Value> {
-    if !crate::grant_enforcement::commit_current() {
+    if !cerebellum_permissions::grant_enforcement::commit_current() {
         return Err(refusal("grant_revoked"));
     }
     let count = commands.len();
@@ -1560,7 +1560,7 @@ async fn plan(
     })
 }
 
-fn command(method: &str, params: Value) -> Value {
+pub fn command(method: &str, params: Value) -> Value {
     json!({"method":method,"params":params})
 }
 
@@ -1589,7 +1589,7 @@ fn flattened_document() -> Vec<Value> {
     ]
 }
 
-struct Document {
+pub struct Document {
     committed: CommittedDocument,
     frames: Vec<FrameDocument>,
     frame_coverage_complete: bool,
@@ -1646,7 +1646,7 @@ async fn document(
     let tree = plan.results[1]
         .as_object()
         .ok_or_else(|| protocol_error("frame_tree", None))?;
-    let committed = crate::browser::navigation::committed_document_from(history, tree)
+    let committed = cerebellum_browser::browser::navigation::committed_document_from(history, tree)
         .ok_or_else(|| refusal("document_not_ready"))?;
     let mut frames = Vec::new();
     let mut frame_count = 0;
@@ -1745,11 +1745,11 @@ fn collect_frames(
         Some(_) => "null".into(),
     };
     frames.push(FrameDocument {
-        network: crate::browser::document_network::DocumentNetwork {
+        network: cerebellum_browser::browser::document_network::DocumentNetwork {
             remote_ip_address: mapping
                 .filter(|mapping| reason.is_none() && mapping.document_id.is_some())
                 .and_then(|mapping| mapping.remote_ip_address.as_deref())
-                .and_then(crate::browser::document_network::peer_address),
+                .and_then(cerebellum_browser::browser::document_network::peer_address),
             private_origin_seen: false,
         },
         navigation_revision: 0,
@@ -1772,7 +1772,7 @@ fn collect_frames(
 /// its consent liveness. `route` keys this call's claims, snapshots, refs,
 /// quarantine and extension bookkeeping; admitted head routes and their runs
 /// use the head's oldest tools route (see `codemode::user_browser_route`).
-pub(crate) async fn serve(
+pub async fn serve(
     planes: &Services<'_>,
     facts: &AcceptedBindFacts,
     writer: &mpsc::Sender<Frame>,
@@ -1787,7 +1787,7 @@ pub(crate) async fn serve(
     let what = format!("browser.{action}");
     let detail =
         request_key(action, args).map(|key| cerebellum_core::activity::Detail::Key(key.name()));
-    crate::browser::activity::record(
+    cerebellum_browser::browser::activity::record(
         planes.activity,
         &facts.identity,
         facts.flow_id.as_deref(),
@@ -1813,7 +1813,7 @@ async fn serve_with_budget(
 ) -> Value {
     if matches!(action, "navigate" | "open_tab") {
         if let Some(url) = args["url"].as_str() {
-            crate::browser::activity::at(url);
+            cerebellum_browser::browser::activity::at(url);
         }
     }
     let _work = planes.user_browser.target().begin_work(route);
@@ -1841,7 +1841,7 @@ async fn serve_with_budget(
     ).await;
     let mut reply = result.unwrap_or_else(|| {
         if let Ok(terminal) = CHROME_CALL.try_with(Arc::clone) {
-            terminal.stop(crate::TerminalCause::Deadline);
+            terminal.stop(cerebellum_core::call::TerminalCause::Deadline);
         }
         let dispatched = execution.release_handoff.as_ref().is_some_and(|handoff| handoff.abandon());
         static_refusal(json!({"outcome":"action_deadline_exceeded","detail":{"dispatched":dispatched,"step":"dispatch"}}))
@@ -1853,12 +1853,12 @@ async fn serve_with_budget(
 // Only mark a refusal at the point where it leaves the adapter. A refusal
 // caught by an intermediate check says nothing about the final page reply.
 fn static_refusal(reply: Value) -> Value {
-    crate::grant_enforcement::reply_release::static_refusal();
+    cerebellum_permissions::grant_enforcement::reply_release::static_refusal();
     reply
 }
 
 fn provider_metadata(reply: Value) -> Value {
-    crate::grant_enforcement::reply_release::provider_metadata();
+    cerebellum_permissions::grant_enforcement::reply_release::provider_metadata();
     reply
 }
 
@@ -1873,7 +1873,7 @@ async fn serve_scoped(
 ) -> Value {
     let mut reply = match validate(action, args) {
         Err(reply) => static_refusal(reply),
-        Ok(()) => crate::browser::filtered_wait::read(
+        Ok(()) => cerebellum_browser::browser::filtered_wait::read(
             args["wait_for_ms"].as_u64(),
             args["max_bytes"].as_u64().map(|n| n as usize),
             || serve_inner(planes, facts, writer, request, route, action, args),
@@ -1889,9 +1889,11 @@ async fn serve_scoped(
     embedded_blocks::report(&mut reply);
     reply = dispatched_outcome(reply);
     if let Some(store) = planes.websites.unified_agent_grants() {
-        crate::permission_cards::apply_pending_grant_recovery_remedy(&mut reply, store);
+        cerebellum_permissions::permission_cards::apply_pending_grant_recovery_remedy(
+            &mut reply, store,
+        );
     }
-    if crate::browser::validate_user_browser_result(action, &reply).is_err() {
+    if cerebellum_browser::browser::validate_user_browser_result(action, &reply).is_err() {
         let input = reply
             .get("input_dispatched")
             .cloned()
@@ -1902,17 +1904,17 @@ async fn serve_scoped(
     reply = dispatched_outcome(reply);
     note_settlement_once(planes.user_browser.target(), &reply);
     for detail in counted_input::ending_details(&reply) {
-        crate::browser::activity::detail(detail);
+        cerebellum_browser::browser::activity::detail(detail);
     }
     reply
 }
 
-fn request_key(action: &str, args: &Value) -> Option<crate::browser::keys::Key> {
+fn request_key(action: &str, args: &Value) -> Option<cerebellum_browser::browser::keys::Key> {
     (action == "press_key")
         .then(|| {
             args["key"]
                 .as_str()
-                .and_then(crate::browser::keys::Key::parse)
+                .and_then(cerebellum_browser::browser::keys::Key::parse)
         })
         .flatten()
 }
@@ -1937,8 +1939,8 @@ fn note_settlement_once(target: &UserBrowser, reply: &Value) {
     }
 }
 
-fn validate(action: &str, args: &Value) -> Result<(), Value> {
-    crate::browser::filtered_wait::validate(args, action)
+pub fn validate(action: &str, args: &Value) -> Result<(), Value> {
+    cerebellum_browser::browser::filtered_wait::validate(args, action)
         .map_err(|_| invalid("wait_for_ms", "unsupported_value"))?;
     let object = args
         .as_object()
@@ -2084,9 +2086,9 @@ fn validate(action: &str, args: &Value) -> Result<(), Value> {
     Ok(())
 }
 
-struct InvocationGrant {
-    authorizing_row: Option<crate::agent_grants::GrantUse>,
-    classification: Option<Arc<crate::agent_grants::ClassificationUse>>,
+pub struct InvocationGrant {
+    authorizing_row: Option<cerebellum_permissions::agent_grants::GrantUse>,
+    classification: Option<Arc<cerebellum_permissions::agent_grants::ClassificationUse>>,
     origin: String,
     severity: Severity,
     hazards: BTreeSet<HazardClass>,
@@ -2123,7 +2125,7 @@ impl InvocationGrant {
             && self.severity.covers(severity)
             && hazards.is_subset(&self.hazards);
         if covered && self.once {
-            crate::grant_enforcement::reply_release::untracked_permission();
+            cerebellum_permissions::grant_enforcement::reply_release::untracked_permission();
         }
         covered
     }
@@ -2140,7 +2142,7 @@ struct Context<'a> {
     cancel: CancelHandle,
     connection: u64,
     action: &'a str,
-    key: Option<crate::browser::keys::Key>,
+    key: Option<cerebellum_browser::browser::keys::Key>,
     waited_for_revoke_drain: std::sync::atomic::AtomicBool,
 }
 
@@ -2173,8 +2175,8 @@ impl Context<'_> {
         peer: PeerScope,
     ) -> bool {
         let hazards = site_demand_hazards(severity, hazards.clone());
-        let demand = || crate::agent_grants::GrantDemand::Browser {
-            target: crate::agent_grants::BrowserTarget::UserBrowser,
+        let demand = || cerebellum_permissions::agent_grants::GrantDemand::Browser {
+            target: cerebellum_permissions::agent_grants::BrowserTarget::UserBrowser,
             origin: origin.into(),
             severity,
             hazards: hazards.clone(),
@@ -2192,22 +2194,22 @@ impl Context<'_> {
             }
         }
         if let Some(store) = self.planes.websites.unified_agent_grants() {
-            return crate::permission_scope::authorizing_holder(self.facts)
+            return cerebellum_permissions::permission_scope::authorizing_holder(self.facts)
                 .and_then(|holder| {
                     store.authorize_filtered(&holder, demand(), |row| peer.permits(row))
                 })
                 .is_some_and(|used| {
-                    crate::grant_enforcement::track(&used);
+                    cerebellum_permissions::grant_enforcement::track(&used);
                     true
                 });
         }
         let covered = once.is_some_and(|grant| grant.covers(origin, severity, &hazards))
-            || (!crate::permission_scope::is_worker(self.facts)
+            || (!cerebellum_permissions::permission_scope::is_worker(self.facts)
                 && self
                     .target()
                     .covers(self.agent(), origin, severity, &hazards));
         if covered {
-            crate::grant_enforcement::reply_release::untracked_permission();
+            cerebellum_permissions::grant_enforcement::reply_release::untracked_permission();
         }
         covered
     }
@@ -2242,9 +2244,9 @@ impl Context<'_> {
             return Err(refusal("severity_ungrantable"));
         }
         if let Some(store) = self.planes.websites.unified_agent_grants() {
-            let holder = crate::permission_scope::authorizing_holder(self.facts);
-            let demand = crate::agent_grants::GrantDemand::Browser {
-                target: crate::agent_grants::BrowserTarget::UserBrowser,
+            let holder = cerebellum_permissions::permission_scope::authorizing_holder(self.facts);
+            let demand = cerebellum_permissions::agent_grants::GrantDemand::Browser {
+                target: cerebellum_permissions::agent_grants::BrowserTarget::UserBrowser,
                 origin: origin.into(),
                 severity,
                 hazards: grant.hazards.clone(),
@@ -2279,35 +2281,28 @@ impl Context<'_> {
                 return Err(peer.refusal());
             }
         }
-        if self
-            .planes
-            .websites
-            .unified_agent_grants()
-            .is_none()
-            && !crate::permission_scope::is_worker(self.facts)
+        if self.planes.websites.unified_agent_grants().is_none()
+            && !cerebellum_permissions::permission_scope::is_worker(self.facts)
             && self
                 .target()
                 .covers(self.agent(), origin, severity, &grant.hazards)
         {
-            crate::grant_enforcement::reply_release::untracked_permission();
+            cerebellum_permissions::grant_enforcement::reply_release::untracked_permission();
             return Ok(grant);
         }
         if self.facts.flow_id.is_some() || cerebellum_core::call_context::resuming_browser_call() {
             return Err(refusal("consent_unavailable"));
         }
-        let store = self
-            .planes
-            .websites
-            .unified_agent_grants()
-            .map(Arc::as_ref);
+        let store = self.planes.websites.unified_agent_grants().map(Arc::as_ref);
         let can_record = store.map_or_else(
             || self.target().grants.can_record(),
             |store| store.can_record(),
         );
-        let holder = crate::permission_scope::minting_holder(self.facts)
+        let holder = cerebellum_permissions::permission_scope::minting_holder(self.facts)
             .ok_or_else(|| refusal("no_grant_holder"))?;
         if !can_record {
-            let error = crate::permission_cards::GrantCardRefusal::GrantStoreUnavailable;
+            let error =
+                cerebellum_permissions::permission_cards::GrantCardRefusal::GrantStoreUnavailable;
             let mut reply = refusal(error.reason());
             if let Some(remedy) = error.pending_recovery_remedy(store) {
                 reply["remedy"] = json!(remedy);
@@ -2430,7 +2425,10 @@ impl Context<'_> {
                 .await
                 .map_err(|ending| consent_unavailable(&ending))?;
             cerebellum_core::reply_notes::record_chrome_origin(origin);
-            let mut pending = crate::website_grants::website_offer::website_pending_reply(ask_id);
+            let mut pending =
+                cerebellum_permissions::website_grants::website_offer::website_pending_reply(
+                    ask_id,
+                );
             pending["browser"] = json!("user");
             pending["input_dispatched"] = json!(false);
             return Err(pending);
@@ -2448,7 +2446,9 @@ impl Context<'_> {
                 _ = drain.wait_for(|draining| *draining) => {}
             }
         };
-        let guard = crate::call_context::ROUTE_GUARD.try_with(Arc::clone).ok();
+        let guard = cerebellum_core::call_context::ROUTE_GUARD
+            .try_with(Arc::clone)
+            .ok();
         let parked = guard.as_ref().map(|guard| guard.park_on_consent());
         // A bounded call cannot hold an unanswered card forever. Detachment
         // transfers responsibility for waking the agent to the consent service.
@@ -2467,14 +2467,15 @@ impl Context<'_> {
         // Run this only under the settlement lock. A joining call takes that
         // lock too, so it can't join between the check and the save.
         let leave_to_program = || {
-            let held = crate::cingulate_client::desk::program::program_holds(ask_id);
+            let held =
+                cerebellum_permissions::cingulate_client::desk::program::program_holds(ask_id);
             if held && holding.is_last() {
                 self.planes.consent.set_program_waits(ask_id, true);
             }
             held
         };
         if matches!(&ended, InCall::Cancelled | InCall::RouteClosed)
-            && !crate::cingulate_client::desk::program::person_stopped()
+            && !cerebellum_permissions::cingulate_client::desk::program::person_stopped()
         {
             let _settlement = serialization.lock().await;
             if !leave_to_program() {
@@ -2501,7 +2502,7 @@ impl Context<'_> {
             InCall::RouteClosed => return Err(refusal("route_closed")),
             InCall::Pending { ask_id } => {
                 let _settlement = serialization.lock().await;
-                if !crate::cingulate_client::desk::program::program_holds(&ask_id)
+                if !cerebellum_permissions::cingulate_client::desk::program::program_holds(&ask_id)
                     && (!session.is_held()
                         || self.cancel.is_cancelled()
                         || *self.planes.drain_signal.borrow())
@@ -2514,7 +2515,9 @@ impl Context<'_> {
                 }
                 drop(holding);
                 let mut pending =
-                    crate::website_grants::website_offer::website_pending_reply(&ask_id);
+                    cerebellum_permissions::website_grants::website_offer::website_pending_reply(
+                        &ask_id,
+                    );
                 pending["browser"] = json!("user");
                 pending["input_dispatched"] = json!(false);
                 return Err(pending);
@@ -2654,7 +2657,7 @@ impl Context<'_> {
             }
             if !matches!(self.action, "navigate" | "open_tab") {
                 if let Ok(document) = &observed {
-                    crate::browser::activity::at(&document.committed.url);
+                    cerebellum_browser::browser::activity::at(&document.committed.url);
                 }
             }
             return observed;
@@ -2679,7 +2682,7 @@ impl Context<'_> {
     }
 }
 
-async fn serve_inner(
+pub async fn serve_inner(
     planes: &Services<'_>,
     facts: &AcceptedBindFacts,
     _writer: &mpsc::Sender<Frame>,
@@ -2701,13 +2704,13 @@ async fn serve_inner(
                 canonical_grant_origin(value)
                     .ok_or_else(|| invalid("origin", "noncanonical_origin"))?,
             ) {
-                crate::browser_standing_grants::StandingSubject::Origin(origin) => {
-                    RevokeTarget::Origin(origin)
-                }
-                crate::browser_standing_grants::StandingSubject::Domain(domain) => {
-                    RevokeTarget::Domain(domain)
-                }
-                crate::browser_standing_grants::StandingSubject::AllSites => {
+                cerebellum_permissions::browser_standing_grants::StandingSubject::Origin(
+                    origin,
+                ) => RevokeTarget::Origin(origin),
+                cerebellum_permissions::browser_standing_grants::StandingSubject::Domain(
+                    domain,
+                ) => RevokeTarget::Domain(domain),
+                cerebellum_permissions::browser_standing_grants::StandingSubject::AllSites => {
                     unreachable!("one-site subject")
                 }
             },
@@ -2716,7 +2719,7 @@ async fn serve_inner(
         let mut reply = if let Some(store) = planes.websites.unified_agent_grants() {
             agent_enforcement::revoke_access(
                 store,
-                crate::permission_scope::authorizing_holder(facts),
+                cerebellum_permissions::permission_scope::authorizing_holder(facts),
                 &revoke,
             )
             .await
@@ -3372,7 +3375,7 @@ async fn capture(
 }
 
 fn mark_unreadable_frame(
-    records: &mut Vec<crate::snapshot_store::AxRecord>,
+    records: &mut Vec<cerebellum_browser::snapshot_store::AxRecord>,
     record_frames: &mut Vec<String>,
     snapshot: &mut Snapshot,
     facts: &mut HashMap<String, state_text::NodeFacts>,
@@ -3380,7 +3383,7 @@ fn mark_unreadable_frame(
     owner_index: Option<usize>,
     name: String,
 ) {
-    let marker = crate::snapshot_store::AxRecord {
+    let marker = cerebellum_browser::snapshot_store::AxRecord {
         depth: owner_index.map_or(1, |index| records[index].depth),
         role: "StaticText".into(),
         name,
@@ -3474,7 +3477,7 @@ async fn capture_attempt(
         let omit_for_peer = frame.parent_id.is_some()
             && context.restrict_frames(grants.primary)
             && frame_peer != PeerScope::Eligible;
-        if records.len() >= crate::snapshot_store::MAX_REFS {
+        if records.len() >= cerebellum_browser::snapshot_store::MAX_REFS {
             refs_truncated = true;
         }
         if !grants.covers_with_peer(context, &top_origin, top_peer) {
@@ -3534,11 +3537,11 @@ async fn capture_attempt(
                     })
                     .map(|(name, _)| name);
                 let index = owner_ref.and_then(|name| {
-                    records
-                        .iter()
-                        .position(|record: &crate::snapshot_store::AxRecord| {
+                    records.iter().position(
+                        |record: &cerebellum_browser::snapshot_store::AxRecord| {
                             record.reference.as_ref() == Some(name)
-                        })
+                        },
+                    )
                 });
                 index
             } else {
@@ -3576,7 +3579,8 @@ async fn capture_attempt(
                     .get(&frame.frame_id)
                     .copied()
                     .or_else(|| {
-                        (owner_index.is_none() || records.len() >= crate::snapshot_store::MAX_REFS)
+                        (owner_index.is_none()
+                            || records.len() >= cerebellum_browser::snapshot_store::MAX_REFS)
                             .then_some(FrameReadFailure::Stale)
                     })
                     .map(FrameReadFailure::marker)
@@ -3667,13 +3671,14 @@ async fn capture_attempt(
         }
         ax_truncated |= observation.ax_truncated;
         refs_truncated |= observation.refs_truncated;
-        let remaining = crate::snapshot_store::MAX_REFS.saturating_sub(records.len());
+        let remaining = cerebellum_browser::snapshot_store::MAX_REFS.saturating_sub(records.len());
         if let Some(index) = owner_index {
             if observation.records.is_empty()
                 || observation.ax_truncated
                 || observation.refs_truncated
                 || observation.records.len() > remaining
-                || snapshot.refs.len() + observation.refs.len() > crate::snapshot_store::MAX_REFS
+                || snapshot.refs.len() + observation.refs.len()
+                    > cerebellum_browser::snapshot_store::MAX_REFS
             {
                 // No child records, or records/refs cut by a capture limit,
                 // cannot establish a complete embedded document. Replace the
@@ -3704,7 +3709,7 @@ async fn capture_attempt(
         let mut renamed = BTreeMap::new();
         let names = AxRoleNames::new(nodes);
         for reference in observation.refs {
-            if snapshot.refs.len() >= crate::snapshot_store::MAX_REFS {
+            if snapshot.refs.len() >= cerebellum_browser::snapshot_store::MAX_REFS {
                 refs_truncated = true;
                 continue;
             }
@@ -3796,10 +3801,11 @@ async fn capture_attempt(
                 return Err(refusal("snapshot_not_ready"));
             };
             let root = if expected_zoom.is_some() {
-                let (root, kind) = crate::browser::zoom::enclosing_element(dom, root)
+                let (root, kind) = cerebellum_browser::browser::zoom::enclosing_element(dom, root)
                     .map_err(|_| protocol_field_error("DOM.getFlattenedDocument", "nodes"))?;
                 if let (Some(reference), Some(kind)) = (zoom_ref, kind) {
-                    zoom_notice = crate::browser::zoom::enclosing_notice(reference, kind);
+                    zoom_notice =
+                        cerebellum_browser::browser::zoom::enclosing_notice(reference, kind);
                 }
                 root
             } else {
@@ -4074,7 +4080,7 @@ async fn capture_attempt(
             5000
         })
         .min(262144) as usize;
-    let max_bytes = crate::browser::filtered_wait::text_budget(args, max_bytes);
+    let max_bytes = cerebellum_browser::browser::filtered_wait::text_budget(args, max_bytes);
     let mut filters = Filters {
         text: args["text_filter"].as_str().map(str::to_owned),
         roles: args["role_filter"]
@@ -4209,7 +4215,7 @@ async fn capture_attempt(
     context.target().retain(id.clone(), snapshot);
     let mut reply = json!({"browser":"user","outcome":"ok","tab":tab,"snapshot_id":id,"connection_epoch":context.connection,"interaction_epoch":document.interaction,"state_text":text,"input_dispatched":false,"truncated":truncated,"refs_truncated":refs_truncated});
     if filters.text.is_some() || !filters.roles.is_empty() {
-        reply[crate::browser::filtered_wait::MATCH_FIELD] = json!(filter_matched);
+        reply[cerebellum_browser::browser::filtered_wait::MATCH_FIELD] = json!(filter_matched);
     }
     // A committed document and an unchanged interaction epoch do not establish
     // that Chrome has finished loading its page or accessibility tree.
@@ -4288,7 +4294,7 @@ async fn verify_input(
     expected: (
         &mut NonTypeClassificationRecord,
         &input::Destinations,
-        Option<&crate::browser::navigation::shown::Shown>,
+        Option<&cerebellum_browser::browser::navigation::shown::Shown>,
     ),
     check: InputCheck,
 ) -> Result<Option<Box<str>>, Value> {
@@ -4323,7 +4329,7 @@ async fn verify_input(
         snapshot.interaction,
         "verify_input.classify_flattened_document",
     )?;
-    if context.key == Some(crate::browser::keys::Key::Enter)
+    if context.key == Some(cerebellum_browser::browser::keys::Key::Enter)
         && record.implicit_submit != expected.implicit_submit
     {
         return Err(prior_input(refusal("classification_changed"), dispatched));
@@ -4338,12 +4344,14 @@ async fn verify_input(
         ));
     }
     if context.action == "click" {
-        crate::browser::navigation::native_select::target_from_capture(dom, identity, &record)
-            .map_err(|problem| {
-                let mut reply = refusal("target_not_interactive");
-                reply["detail"] = json!({"step":"verify_input.native_option","problem":problem});
-                prior_input(reply, dispatched)
-            })?;
+        cerebellum_browser::browser::navigation::native_select::target_from_capture(
+            dom, identity, &record,
+        )
+        .map_err(|problem| {
+            let mut reply = refusal("target_not_interactive");
+            reply["detail"] = json!({"step":"verify_input.native_option","problem":problem});
+            prior_input(reply, dispatched)
+        })?;
     }
     if record != *expected
         && !(context.action == "type"
@@ -4372,8 +4380,10 @@ async fn verify_input(
         if let Some(reply) = type_field_refusal(&record) {
             return Err(prior_input(reply, dispatched));
         }
-        let target = crate::browser::navigation::type_target_from_capture(dom, identity, &record)
-            .map_err(|cause| {
+        let target = cerebellum_browser::browser::navigation::type_target_from_capture(
+            dom, identity, &record,
+        )
+        .map_err(|cause| {
             classification_failure(
                 "verify_input.type_target_from_capture",
                 &frame.url,
@@ -4381,7 +4391,7 @@ async fn verify_input(
                 &cause.to_string(),
             )
         })?;
-        if !crate::browser_type::browser_type_dispatch_eligible(&target)
+        if !cerebellum_browser::browser_type::browser_type_dispatch_eligible(&target)
             || target.classification().credential
             || target.classification().financial
         {
@@ -4411,7 +4421,7 @@ fn quad_center(result: &Value, viewport: &Value) -> Result<(f64, f64), Value> {
             .map(Value::as_f64)
             .collect::<Option<Vec<_>>>()
             .ok_or_else(|| refusal("no_geometry"))?;
-        let quad = crate::browser::geometry::Quad::new([
+        let quad = cerebellum_browser::browser::geometry::Quad::new([
             (numbers[0], numbers[1]),
             (numbers[2], numbers[3]),
             (numbers[4], numbers[5]),
@@ -4468,7 +4478,10 @@ fn quad_center(result: &Value, viewport: &Value) -> Result<(f64, f64), Value> {
             let center = polygon.iter().fold((0.0, 0.0), |sum, point| {
                 (sum.0 + point.0 / count, sum.1 + point.1 / count)
             });
-            if crate::browser::geometry::require_point_in_viewport(center.0, center.1, rect).is_ok()
+            if cerebellum_browser::browser::geometry::require_point_in_viewport(
+                center.0, center.1, rect,
+            )
+            .is_ok()
             {
                 return Ok(center);
             }
@@ -4501,8 +4514,6 @@ mod argument_text;
 mod chrome_errors;
 mod counted_input;
 use chrome_errors::{cdp_error_detail, command_error, CdpError};
-#[cfg(test)]
-use counted_input::OBSERVED_INPUT_EVENTS;
 use counted_input::{epoch_moved, recognized_cause};
 mod document_peers;
 mod edit_text;
@@ -4517,15 +4528,13 @@ pub(crate) use extension_frame::needed as leaves_extension_frame;
 pub(crate) use focus_hold::needed as needs_focus_hold;
 pub(crate) mod functions;
 use revision::extension_revision_mismatch;
-#[cfg(test)]
-use revision::MINIMUM_EXTENSION_REVISION;
 pub(crate) use revision::{
     needs_press_guard, EDIT_TEXT_MIN_REVISION, EXTENSION_REVISION, FOCUS_HOLD_MIN_REVISION,
     LEAVE_FRAME_MIN_REVISION, NAVIGATION_GUARD_MIN_REVISION, PRESS_GUARD_MIN_REVISION,
     RELEASE_TAB_MIN_REVISION,
 };
 mod release_tab;
-pub(crate) use release_tab::STATUS_REMEDY as RELEASE_TAB_STATUS_REMEDY;
+pub use release_tab::STATUS_REMEDY as RELEASE_TAB_STATUS_REMEDY;
 mod revision;
 mod route_work;
 mod session_claims;
@@ -4535,7 +4544,7 @@ mod input;
 mod landing;
 mod navigation_guard;
 mod observer;
-pub(crate) mod opened_tab;
+pub mod opened_tab;
 mod prompts;
 mod replacement;
 mod screenshot;
@@ -4551,13 +4560,18 @@ pub(crate) mod website_offer;
 #[cfg(test)]
 pub(crate) mod tests;
 
-fn viewport_transform(viewport: &Value) -> Result<crate::coordinate::TransformInputs, Value> {
+#[cfg(chrome_fixtures)]
+pub(crate) mod for_tests;
+
+fn viewport_transform(
+    viewport: &Value,
+) -> Result<cerebellum_browser::coordinate::TransformInputs, Value> {
     let number = |field: &str| {
         viewport[field]
             .as_f64()
             .ok_or_else(|| refusal("viewport_not_ready"))
     };
-    let transform = crate::coordinate::TransformInputs::from_values(
+    let transform = cerebellum_browser::coordinate::TransformInputs::from_values(
         number("offsetX")?,
         number("offsetY")?,
         number("clientWidth")?,
@@ -4615,7 +4629,7 @@ async fn verify_click_position(
     expected: (
         &NonTypeClassificationRecord,
         Option<&str>,
-        Option<&crate::browser::navigation::shown::Shown>,
+        Option<&cerebellum_browser::browser::navigation::shown::Shown>,
     ),
     position: (f64, f64),
 ) -> Result<Value, Value> {
@@ -4696,7 +4710,8 @@ async fn verify_click_position(
                 InputCheck::PreDispatch,
             ));
         }
-        if crate::browser::navigation::click_destination(capture, &record, &frame.url).as_deref()
+        if cerebellum_browser::browser::navigation::click_destination(capture, &record, &frame.url)
+            .as_deref()
             != destination
         {
             let mut reply = refusal("classification_changed");
@@ -4705,7 +4720,7 @@ async fn verify_click_position(
         }
         return Ok(json!({"backendNodeId":backend,"rowAncestors":[]}));
     }
-    let hit = crate::browser::navigation::ClickHit::from_capture(
+    let hit = cerebellum_browser::browser::navigation::ClickHit::from_capture(
         capture,
         backend,
         requested.backend_node_id,
@@ -4715,7 +4730,7 @@ async fn verify_click_position(
         .and_then(|hit| hit.row_ancestors(capture, &identity, expected, &record))
     {
         Ok(json!({"backendNodeId":backend,"rowAncestors":path}))
-    } else if crate::browser::navigation::ClickHit::within_single_control(
+    } else if cerebellum_browser::browser::navigation::ClickHit::within_single_control(
         capture, &identity, expected,
     ) {
         Ok(json!({"backendNodeId":backend,"rowAncestors":[]}))
@@ -4725,7 +4740,7 @@ async fn verify_click_position(
             let next = if hit.target_opens_with_enter {
                 format!(
                     "{} Or close what covers it",
-                    crate::browser::navigation::CLICK_ENTER_ALTERNATIVE
+                    cerebellum_browser::browser::navigation::CLICK_ENTER_ALTERNATIVE
                 )
             } else {
                 " Close it".into()
@@ -4744,9 +4759,9 @@ fn prior_input(mut reply: Value, dispatched: bool) -> Value {
     reply
 }
 
-pub(crate) use crate::browser::shared_reply::UNKNOWN_DISPATCH_REMEDY;
+pub(crate) use cerebellum_browser::browser::shared_reply::UNKNOWN_DISPATCH_REMEDY;
 
-fn dispatched_outcome(mut reply: Value) -> Value {
+pub fn dispatched_outcome(mut reply: Value) -> Value {
     let dispatched = reply.get("input_dispatched");
     // Null means the action was sent but its confirmation was lost.
     let unknown = dispatched == Some(&Value::Null);

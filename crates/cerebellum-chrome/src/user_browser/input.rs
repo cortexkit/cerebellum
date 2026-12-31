@@ -1,12 +1,15 @@
 use super::agent_enforcement::SiteUse;
 use super::*;
-use crate::action_result_line::Line;
-use crate::browser::keys::Key;
+use cerebellum_browser::browser::keys::Key;
+use cerebellum_core::action_result_line::Line;
 
-pub(super) const NATIVE_SELECT_METHOD: &str = "Extension.chooseNativeOption";
+pub const NATIVE_SELECT_METHOD: &str = "Extension.chooseNativeOption";
 const WORDS_AFTER_FOCUS: &str = "input.words_after_focus";
 
-fn words_refusal(change: crate::browser::navigation::shown::Changed, focused: bool) -> Value {
+fn words_refusal(
+    change: cerebellum_browser::browser::navigation::shown::Changed,
+    focused: bool,
+) -> Value {
     if focused {
         let mut reply = prior_input(refusal("classification_changed"), true);
         reply["detail"] = json!({"step": WORDS_AFTER_FOCUS});
@@ -23,15 +26,16 @@ fn words_refusal(change: crate::browser::navigation::shown::Changed, focused: bo
 pub(super) fn compare_words(
     capture: &serde_json::Map<String, Value>,
     identity: &BackendNodeIdentity,
-    expected: Option<&crate::browser::navigation::shown::Shown>,
+    expected: Option<&cerebellum_browser::browser::navigation::shown::Shown>,
     focused: bool,
 ) -> Result<Option<Box<str>>, Value> {
     let Some(expected) = expected else {
         return Ok(None);
     };
-    let Some(actual) =
-        crate::browser::navigation::shown::one_from_capture(capture, identity.backend_node_id)
-    else {
+    let Some(actual) = cerebellum_browser::browser::navigation::shown::one_from_capture(
+        capture,
+        identity.backend_node_id,
+    ) else {
         // The effect and hit checks already own the refusal for a missing node.
         return Ok(None);
     };
@@ -221,7 +225,7 @@ fn word_failure(action: &str, mut reply: Value, attempt: &Attempt) -> Unconfirme
         reply = dispatched_outcome(reply);
         reply["remedy"] = json!(remedy_with_page);
     } else if reply["reason"] == "type_clear_not_ready" && reply["input_dispatched"] == false {
-        reply["remedy"] = json!(crate::browser_type::CLEAR_NOT_SENT_REMEDY);
+        reply["remedy"] = json!(cerebellum_browser::browser_type::CLEAR_NOT_SENT_REMEDY);
     } else if reply["reason"] == "type_clear_not_ready"
         || clear_attempted && !text_attempted && !navigation_guard::is_blocked(&reply)
     {
@@ -364,9 +368,14 @@ async fn input_inner(
             )
             .await?;
         check_screenshot_viewport(&image.viewport, &metrics.results[0]["cssVisualViewport"])?;
-        let mapped =
-            crate::coordinate::map_pixel_center(image.frame, width as u32, height as u32, x, y)
-                .map_err(|_| refusal("invalid_coordinates"))?;
+        let mapped = cerebellum_browser::coordinate::map_pixel_center(
+            image.frame,
+            width as u32,
+            height as u32,
+            x,
+            y,
+        )
+        .map_err(|_| refusal("invalid_coordinates"))?;
         let (x, y) = mapped.tuple();
         let hit = context
             .cdp(
@@ -512,7 +521,7 @@ async fn input_inner(
     let destinations_before = destinations(context, dom_object, &classification, &frame.url);
     let click_destination = destinations_before[0].clone().filter(|_| !keyboard);
     let native_option = action == "click"
-        && crate::browser::navigation::native_select::target_from_capture(
+        && cerebellum_browser::browser::navigation::native_select::target_from_capture(
             dom_object,
             &identity,
             &classification,
@@ -556,7 +565,7 @@ async fn input_inner(
             }
             return Err(reply);
         }
-        let target = crate::browser::navigation::type_target_from_capture(
+        let target = cerebellum_browser::browser::navigation::type_target_from_capture(
             dom_object,
             &identity,
             &classification,
@@ -569,7 +578,7 @@ async fn input_inner(
                 &cause.to_string(),
             )
         })?;
-        if !crate::browser_type::browser_type_dispatch_eligible(&target)
+        if !cerebellum_browser::browser_type::browser_type_dispatch_eligible(&target)
             || target.classification().credential
             || target.classification().financial
         {
@@ -688,9 +697,9 @@ async fn input_inner(
     // Resolve explicit new-tab links as a background open instead of letting
     // Chrome activate the page's new target, even briefly.
     if !keyboard {
-        if let Some(url) =
-            crate::browser::navigation::new_tab_link_from_capture(dom_object, &identity, &frame.url)
-        {
+        if let Some(url) = cerebellum_browser::browser::navigation::new_tab_link_from_capture(
+            dom_object, &identity, &frame.url,
+        ) {
             let destination = origin(&url)?;
             if !context.granted(
                 &destination,
@@ -833,7 +842,7 @@ async fn input_inner(
         );
         label = checkable
             .then(|| {
-                crate::browser::navigation::checkable_label_from_capture(
+                cerebellum_browser::browser::navigation::checkable_label_from_capture(
                     dom_object,
                     identity.backend_node_id,
                 )
@@ -877,7 +886,7 @@ async fn input_inner(
                 for down in [true, false] {
                     steps.push(command(
                         "Input.dispatchKeyEvent",
-                        crate::browser::keys::event(key, down),
+                        cerebellum_browser::browser::keys::event(key, down),
                     ));
                 }
             } else if edit.is_some() {
@@ -1271,7 +1280,7 @@ async fn input_inner(
                     return Err(prior_input(reply, true));
                 }
                 if native_option {
-                    use crate::browser::navigation::native_select::{
+                    use cerebellum_browser::browser::navigation::native_select::{
                         selection_result, SelectionResult,
                     };
                     match result.results.last().and_then(selection_result) {
@@ -1291,7 +1300,9 @@ async fn input_inner(
                                 return Err(prior_input(refusal("runtime_exception"), true));
                             };
                             return Err(words_refusal(
-                                crate::browser::navigation::shown::Changed::option(label, &now),
+                                cerebellum_browser::browser::navigation::shown::Changed::option(
+                                    label, &now,
+                                ),
                                 false,
                             ));
                         }
@@ -1501,7 +1512,8 @@ pub(super) fn destinations(
     record: &NonTypeClassificationRecord,
     url: &str,
 ) -> Destinations {
-    let address = |record| crate::browser::navigation::click_destination(dom, record, url);
+    let address =
+        |record| cerebellum_browser::browser::navigation::click_destination(dom, record, url);
     match context.key {
         None if context.action == "type" => [None, None],
         None => [address(record), None],
@@ -1522,7 +1534,10 @@ pub(super) fn destinations(
 fn download_url_matches(declared: &str, observed: &str) -> bool {
     // Chrome reports the request URL without its fragment.
     let request_url = |url: &str| {
-        crate::network::url::CanonicalUrl::parse(url.split('#').next().unwrap_or_default()).ok()
+        cerebellum_browser::network::url::CanonicalUrl::parse(
+            url.split('#').next().unwrap_or_default(),
+        )
+        .ok()
     };
     request_url(declared).is_some_and(|declared| request_url(observed) == Some(declared))
 }

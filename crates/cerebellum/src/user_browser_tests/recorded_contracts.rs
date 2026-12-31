@@ -121,7 +121,7 @@ impl Service {
         let extension = tokio::spawn(async move {
             let mut after_dispatch = Vec::new();
             while let Some(message) = messages.recv().await {
-                if !bridge.should_send(&message) {
+                if !bridge.should_send_for_test(&message) {
                     continue;
                 }
                 let replies = match message.body {

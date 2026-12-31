@@ -60,19 +60,19 @@ impl State {
 
 impl UserBrowser {
     /// Whether a tab of the person's Chrome is handed over to a Fonso.
-    #[cfg(any(test, target_os = "macos"))]
-    pub(crate) fn any_claim(&self) -> bool {
+    #[cfg(any(test, chrome_fixtures, target_os = "macos"))]
+    pub fn any_claim(&self) -> bool {
         !self.state().claims.is_empty()
     }
 
-    #[cfg(any(test, target_os = "macos"))]
-    pub(crate) fn claims_ended(&self) -> &tokio::sync::Notify {
+    #[cfg(any(test, chrome_fixtures, target_os = "macos"))]
+    pub fn claims_ended(&self) -> &tokio::sync::Notify {
         &self.claims_ended
     }
 
     /// Hand a tab over without a browser.
-    #[cfg(test)]
-    pub(crate) fn claim_for_test(&self, tab: &str, route: Route) {
+    #[cfg(any(test, chrome_fixtures))]
+    pub fn claim_for_test(&self, tab: &str, route: Route) {
         self.state().claims.insert(tab.into(), Arc::new(route));
     }
 

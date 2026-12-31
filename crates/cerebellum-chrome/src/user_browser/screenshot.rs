@@ -1,8 +1,10 @@
 use super::*;
-use crate::browser::navigation::screenshot_clip_scale;
-use crate::browser::screenshot_attempts::CaptureAttempts;
-use crate::browser::screenshot_frame::{clip_params, fits_model, PixelRegion};
-use crate::coordinate::{encode_base64, validate_image_base64_dimensions, ImageFormat};
+use cerebellum_browser::browser::navigation::screenshot_clip_scale;
+use cerebellum_browser::browser::screenshot_attempts::CaptureAttempts;
+use cerebellum_browser::browser::screenshot_frame::{clip_params, fits_model, PixelRegion};
+use cerebellum_browser::coordinate::{
+    encode_base64, validate_image_base64_dimensions, ImageFormat,
+};
 
 pub(super) const FRAME_RECTS: &str = "Extension.frameRects";
 /// The most base64 for a picture when the call names no `max_bytes`.
@@ -201,7 +203,7 @@ pub(super) async fn capture(
     }
     check_frame_coverage(context, &confirmed, once)?;
     if required_cover {
-        crate::grant_enforcement::reply_release::covered_picture();
+        cerebellum_permissions::grant_enforcement::reply_release::covered_picture();
     }
     let id = opaque("ui");
     let mut snapshot = baseline(context, tab, document);
@@ -268,8 +270,8 @@ pub(super) fn screenshot_mask(before: &Value, after: &Value, count: usize) -> Re
 /// other picture is refused, because a lossy one may already show colours of a
 /// masked part outside the mask.
 fn paint_to_jpeg(
-    png: &crate::coordinate::ValidatedImage,
-    frame: crate::coordinate::TransformInputs,
+    png: &cerebellum_browser::coordinate::ValidatedImage,
+    frame: cerebellum_browser::coordinate::TransformInputs,
     mask: &Mask,
 ) -> Option<Vec<u8>> {
     if png.format() != ImageFormat::Png {

@@ -1,12 +1,10 @@
 use super::*;
+
 #[cfg(unix)]
-use crate::test_support::HANG_GUARD;
+use cerebellum_permissions::test_support::HANG_GUARD;
 use serde_json::json;
 
-const ROUTE: Route = Route {
-    channel: 7,
-    epoch: 9,
-};
+use super::wire_fixture::{launch, ROUTE};
 const ATTACHED: MessageBody = MessageBody::Attached {
     extension_revision: Some(EXTENSION_REVISION),
 };
@@ -20,17 +18,6 @@ fn legacy_attached_without_a_revision_still_decodes() {
             extension_revision: None
         }
     );
-}
-
-fn launch(
-    bridge: &UserBrowserBridge,
-    name: &str,
-    cancel: &CancelHandle,
-) -> tokio::task::JoinHandle<ActionOutcome> {
-    let bridge = bridge.clone();
-    let command = json!({"action": name});
-    let cancel = cancel.clone();
-    tokio::spawn(async move { bridge.invoke(ROUTE, command, cancel).await })
 }
 
 #[cfg(unix)]
@@ -196,102 +183,14 @@ async fn reply_deadline_is_bounded_independently_of_dispatch() {
 
 #[cfg(unix)]
 mod wire {
-    use super::super::socket::{read_frame, test_listener, write_frame};
+    use super::super::socket::{read_frame, write_frame};
     use super::*;
-    use cerebellum_bridge_protocol::{
-        Frame, HostParentAttestation, ParentAttestation, EXTENSION_ORIGIN, PROTOCOL_VERSION,
-    };
-    use std::path::PathBuf;
+    #[cfg(target_os = "macos")]
+    use cerebellum_bridge_protocol::EXTENSION_ORIGIN;
+    use cerebellum_bridge_protocol::{Frame, HostParentAttestation};
     use tokio::net::UnixStream;
 
-    struct Fixture {
-        bridge: UserBrowserBridge,
-        listener: Option<BridgeListener>,
-        directory: PathBuf,
-        path: PathBuf,
-    }
-
-    impl Fixture {
-        fn new(signed: bool) -> Self {
-            Self::on(UserBrowserBridge::new(), signed)
-        }
-
-        fn on(bridge: UserBrowserBridge, signed: bool) -> Self {
-            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-            let directory = std::env::temp_dir().join(format!(
-                "ck-bridge-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            ));
-            cerebellum_core::private_fs::create_dir(&directory).unwrap();
-            let path = directory.join("user-browser.sock");
-            let listener = Some(test_listener(bridge.clone(), &path, signed).unwrap());
-            Self {
-                bridge,
-                listener,
-                directory,
-                path,
-            }
-        }
-
-        async fn connect(&self) -> (UnixStream, u64) {
-            let mut stream = UnixStream::connect(&self.path).await.unwrap();
-            write_frame(&mut stream, &hello()).await.unwrap();
-            match bounded_read(&mut stream).await {
-                Frame::HostAccepted {
-                    protocol: PROTOCOL_VERSION,
-                    epoch,
-                } => {
-                    session::read_contract(&mut stream, epoch).await;
-                    (stream, epoch)
-                }
-                frame => panic!("unexpected admission {frame:?}"),
-            }
-        }
-    }
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            self.listener.take();
-            std::fs::remove_dir_all(&self.directory).unwrap();
-        }
-    }
-
-    fn hello() -> Frame {
-        Frame::HostHello {
-            protocol: PROTOCOL_VERSION,
-            extension_origin: EXTENSION_ORIGIN.into(),
-            parent: ParentAttestation {
-                team_id: Some("EQHXZ8M8AV".into()),
-                probe_cdhash: None,
-                pid: 1,
-                start_time_micros: 2,
-            }
-            .into(),
-        }
-    }
-    async fn bounded_read(stream: &mut UnixStream) -> Frame {
-        tokio::time::timeout(HANG_GUARD, read_frame(stream))
-            .await
-            .expect("extension double timed out")
-            .unwrap()
-    }
-    async fn next(stream: &mut UnixStream) -> Message {
-        match bounded_read(stream).await {
-            Frame::Relay { message } => serde_json::from_value(message).unwrap(),
-            frame => panic!("unexpected frame {frame:?}"),
-        }
-    }
-    async fn reply(stream: &mut UnixStream, message: &Message, body: MessageBody) {
-        let value = serde_json::to_value(Message {
-            id: message.id,
-            epoch: message.epoch,
-            body,
-        })
-        .unwrap();
-        write_frame(stream, &Frame::Relay { message: value })
-            .await
-            .unwrap();
-    }
+    use super::super::wire_fixture::{bounded_read, hello, next, reply, Fixture};
     async fn dispatch(stream: &mut UnixStream, attach: &Message, input: bool) {
         reply(stream, attach, ATTACHED).await;
         let dispatch = next(stream).await;
@@ -585,49 +484,6 @@ mod wire {
     }
 
     #[tokio::test]
-    async fn socket_goodbye_frame_cancels_the_route_and_reports_detachment_without_closing_tabs() {
-        let fixture = Fixture::new(true);
-        let (mut extension, _) = fixture.connect().await;
-        let mut planes =
-            crate::Planes::new(Arc::new(cerebellum_core::health::HealthState::default()));
-        planes.user_browser = fixture.bridge.clone();
-        let task = launch(&fixture.bridge, "click", &CancelHandle::pending());
-        let attach = next(&mut extension).await;
-        let (writer, _responses) = mpsc::channel(8);
-        let frame = subc_protocol::Frame::build(
-            subc_protocol::FrameType::Goodbye,
-            crate::wire::control_flags(),
-            ROUTE.channel,
-            ROUTE.epoch,
-            0,
-            Vec::new(),
-        )
-        .unwrap();
-        crate::handle_frame_for_test(frame, &writer, &planes)
-            .await
-            .unwrap();
-        let first = next(&mut extension).await;
-        let second = next(&mut extension).await;
-        assert!(matches!(
-            (&first.body, &second.body),
-            (MessageBody::Goodbye { route: ROUTE }, MessageBody::Cancel)
-                | (MessageBody::Cancel, MessageBody::Goodbye { route: ROUTE })
-        ));
-        reply(
-            &mut extension,
-            &attach,
-            MessageBody::Cancelled {
-                input_dispatched: false,
-                detached: true,
-            },
-        )
-        .await;
-        let result = task.await.unwrap();
-        assert_eq!(result.terminal, Terminal::Cancelled);
-        assert_eq!(result.input_dispatched, Some(false));
-    }
-
-    #[tokio::test]
     async fn socket_complete_chunked_result_is_returned_only_after_reply_end() {
         let fixture = Fixture::new(true);
         let (mut extension, _) = fixture.connect().await;
@@ -806,33 +662,6 @@ fn every_disconnect_reason_has_its_own_word() {
     ];
     let words: Vec<_> = reasons.iter().map(|reason| reason.word()).collect();
     assert_eq!(words, DISCONNECT_REASONS);
-}
-
-/// A production bridge records into the process gauges the health reply
-/// reads. Other bridges in this process share those gauges, so the test checks
-/// that the connection count grew and that a disconnect was recorded.
-#[tokio::test]
-async fn the_module_health_reply_carries_the_production_bridge_history() {
-    let read = || {
-        let crate::ModuleControlResponse::HealthCheck {
-            metrics: Some(metrics),
-            ..
-        } = crate::with_process_gauges(crate::HealthState::default().report())
-        else {
-            panic!("health reply without metrics")
-        };
-        metrics
-    };
-    let before = read()["userBrowserConnections"].as_u64().unwrap();
-    let bridge = UserBrowserBridge::new();
-    let (epoch, _outgoing, _) = bridge.connect().unwrap();
-    bridge.disconnect(epoch, DisconnectReason::PeerClosed);
-    let after = read();
-    assert!(after["userBrowserConnections"].as_u64().unwrap() > before);
-    assert!(after["userBrowserDisconnects"].as_u64().unwrap() >= 1);
-    assert!(after["userBrowserConnectedAtMs"].is_u64());
-    assert!(after["userBrowserDisconnectedAtMs"].is_u64());
-    assert!(after["userBrowserLastDisconnectReason"].is_string());
 }
 
 #[tokio::test]

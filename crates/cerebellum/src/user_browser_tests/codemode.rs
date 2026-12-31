@@ -374,8 +374,8 @@ async fn real_route_bind_direct_head_calls_share_claims_while_the_oldest_route_l
             .planes
             .user_browser
             .target()
-            .state()
-            .claim_owner(&tab),
+            .state_for_test()
+            .claim_owner_for_test(&tab),
         Some(Route {
             channel: 20,
             epoch: 1
@@ -396,8 +396,8 @@ async fn real_route_bind_direct_head_claim_survives_between_per_call_routes() {
         .planes
         .user_browser
         .target()
-        .state()
-        .claims
+        .state_for_test()
+        .claims_for_test()
         .contains_key(&tab));
     bind_direct_head(&fixture, 21).await;
     let (reply, _) = fixture.snapshot(21, &tab, "allow_30m").await;
@@ -448,8 +448,8 @@ async fn a_legacy_browser_claim_session_is_reused_by_current_routes() {
             .planes
             .user_browser
             .target()
-            .state()
-            .claim_owner(&tab),
+            .state_for_test()
+            .claim_owner_for_test(&tab),
         Some(alias)
     );
     let (reply, _) = fixture.snapshot(21, &tab, "allow_30m").await;
@@ -466,7 +466,11 @@ async fn a_legacy_browser_claim_session_is_reused_by_current_routes() {
 async fn real_route_bind_another_head_can_claim_only_after_lazy_staleness() {
     let fixture = Fixture::new();
     let start = std::time::Instant::now();
-    fixture.planes.user_browser.target().set_claim_clock(start);
+    fixture
+        .planes
+        .user_browser
+        .target()
+        .set_claim_clock_for_test(start);
     bind_direct_head(&fixture, 20).await;
     let tab = fixture.claim(20).await;
     bind_direct_head_scope(&fixture, 21, "other-head", 1).await;
@@ -475,7 +479,7 @@ async fn real_route_bind_another_head_can_claim_only_after_lazy_staleness() {
         .planes
         .user_browser
         .target()
-        .set_claim_clock(start + Duration::from_secs(1801));
+        .set_claim_clock_for_test(start + Duration::from_secs(1801));
     let (reply, _) = fixture.call(21, claim.clone(), "allow_30m").await;
     assert_eq!(
         reply["reason"], "tab_already_claimed",
@@ -487,7 +491,7 @@ async fn real_route_bind_another_head_can_claim_only_after_lazy_staleness() {
         .planes
         .user_browser
         .target()
-        .set_claim_clock(start + Duration::from_secs(1799));
+        .set_claim_clock_for_test(start + Duration::from_secs(1799));
     let (reply, _) = fixture.call(21, claim.clone(), "allow_30m").await;
     assert_eq!(
         reply["reason"], "tab_already_claimed",
@@ -497,7 +501,7 @@ async fn real_route_bind_another_head_can_claim_only_after_lazy_staleness() {
         .planes
         .user_browser
         .target()
-        .set_claim_clock(start + Duration::from_secs(1800));
+        .set_claim_clock_for_test(start + Duration::from_secs(1800));
     let (reply, _) = fixture.call(21, claim, "allow_30m").await;
     assert_eq!(reply["outcome"], "ok", "{reply}");
     let (reply, _) = fixture.snapshot(21, &tab, "allow_30m").await;
@@ -522,8 +526,8 @@ async fn answer_last_head_close(fixture: &Fixture, tab: &str, status: &str, scop
         .planes
         .user_browser
         .target()
-        .state()
-        .claims
+        .state_for_test()
+        .claims_for_test()
         .contains_key(tab));
     let response = Frame::build(FrameType::Response, crate::control_flags(), 0, 0, question.header.corr,
      serde_json::to_vec(&json!({"op":"scope.describe","status":status,"scope_epoch":scope_epoch,"daemon_incarnation":"test","owner_synced":true,"owner_configured":true})).unwrap()).unwrap();
@@ -543,8 +547,8 @@ async fn real_route_bind_session_end_releases_claims_after_the_last_route_closed
             .planes
             .user_browser
             .target()
-            .state()
-            .claims
+            .state_for_test()
+            .claims_for_test()
             .contains_key(&tab)
     })
     .await;
@@ -573,8 +577,8 @@ async fn real_route_bind_newer_live_scope_answer_preserves_claim_before_rebind()
         .planes
         .user_browser
         .target()
-        .state()
-        .claims
+        .state_for_test()
+        .claims_for_test()
         .contains_key(&tab));
     bind_direct_head_scope(&fixture, 21, "direct-head", 2).await;
     let (reply, _) = fixture.snapshot(21, &tab, "allow_30m").await;
@@ -634,8 +638,8 @@ async fn a_run_acts_on_a_tab_claimed_on_its_heads_newer_tools_route() {
             .planes
             .user_browser
             .target()
-            .state()
-            .claim_owner(&tab),
+            .state_for_test()
+            .claim_owner_for_test(&tab),
         Some(HEAD)
     );
     assert!(!fixture.state.lock().unwrap().inputs.is_empty());
@@ -721,8 +725,8 @@ async fn a_noncanonical_head_route_goodbye_keeps_claims_and_refs_for_the_run() {
             .planes
             .user_browser
             .target()
-            .state()
-            .claim_owner(&tab),
+            .state_for_test()
+            .claim_owner_for_test(&tab),
         Some(HEAD)
     );
     let reply = fixture
@@ -743,10 +747,10 @@ async fn closing_the_original_head_route_keeps_the_sessions_claim_and_refs() {
     bind_run(&fixture, false).await;
     goodbye(&fixture, HEAD.channel).await;
     {
-        let state = fixture.planes.user_browser.target().state();
-        assert!(state.claims.contains_key(&tab));
+        let state = fixture.planes.user_browser.target().state_for_test();
+        assert!(state.claims_for_test().contains_key(&tab));
         assert!(state
-            .snapshots
+            .snapshots_for_test()
             .contains_key(snapshot["snapshot_id"].as_str().unwrap()));
     }
     for reply in [
@@ -767,8 +771,8 @@ async fn closing_the_original_head_route_keeps_the_sessions_claim_and_refs() {
             .planes
             .user_browser
             .target()
-            .state()
-            .claim_owner(&tab),
+            .state_for_test()
+            .claim_owner_for_test(&tab),
         Some(Route {
             channel: 1,
             epoch: 1
@@ -859,21 +863,21 @@ async fn only_a_definitive_head_scope_end_releases_its_claims_and_refs() {
             .unwrap();
         until_frozen(|| fixture.planes.scopes.conversations(&key).is_empty()).await;
         {
-            let state = fixture.planes.user_browser.target().state();
+            let state = fixture.planes.user_browser.target().state_for_test();
             assert_eq!(
-                state.claims.contains_key(&tab),
+                state.claims_for_test().contains_key(&tab),
                 status != "ended",
                 "{status}"
             );
             assert_eq!(
                 state
-                    .snapshots
+                    .snapshots_for_test()
                     .contains_key(snapshot["snapshot_id"].as_str().unwrap()),
                 status != "ended",
                 "{status}"
             );
             assert_eq!(
-                state.claim_owner("other-tab"),
+                state.claim_owner_for_test("other-tab"),
                 Some(Route {
                     channel: 3,
                     epoch: 1
@@ -924,8 +928,8 @@ async fn a_tab_the_run_claims_is_still_the_heads_after_the_run_route_goodbye() {
             .planes
             .user_browser
             .target()
-            .state()
-            .claim_owner(&tab),
+            .state_for_test()
+            .claim_owner_for_test(&tab),
         Some(HEAD)
     );
     // The extension saw the run's GOODBYE before this read, and the read
@@ -951,10 +955,10 @@ async fn a_run_route_goodbye_leaves_the_heads_claims_and_snapshots_untouched() {
     assert_eq!(structured(&status)["outcome"], "ok", "{status}");
     goodbye(&fixture, RUN).await;
     {
-        let state = fixture.planes.user_browser.target().state();
-        assert_eq!(state.claim_owner(&tab), Some(HEAD));
-        assert!(state.snapshots.contains_key(&snapshot_id));
-        assert!(!state.ended_routes.contains(&HEAD));
+        let state = fixture.planes.user_browser.target().state_for_test();
+        assert_eq!(state.claim_owner_for_test(&tab), Some(HEAD));
+        assert!(state.snapshots_for_test().contains_key(&snapshot_id));
+        assert!(!state.ended_routes_for_test().contains(&HEAD));
     }
     // The head still acts on a ref from its earlier read, with no new card.
     let (clicked, cards) = fixture
@@ -1227,13 +1231,11 @@ async fn a_run_is_held_back_by_a_quarantine_on_its_heads_tab() {
     // quarantined under the head's route.
     let args = click(&tab, &json!({"snapshot_id":"s1"}), "e1");
     let budget = crate::budgets::user_browser_call("click", &args).unwrap();
-    let stuck = fixture
+    fixture
         .planes
         .user_browser
         .target()
-        .execution(HEAD, "click", &args, budget);
-    stuck.begin(true);
-    stuck.finish(true, false);
+        .seed_unconfirmed_input_for_test(HEAD, "click", &args, budget);
     // The head's own call on that tab is refused, and the run's call is
     // refused the same way.
     for (channel, corr) in [(HEAD.channel, 901), (RUN, 902), (2, 903)] {
@@ -1316,8 +1318,8 @@ async fn run_shares_the_heads_route(fixture: &Fixture, head_channel: u16) {
             .planes
             .user_browser
             .target()
-            .state()
-            .claim_owner(&run_tab),
+            .state_for_test()
+            .claim_owner_for_test(&run_tab),
         Some(head)
     );
     let (head_read, cards) = fixture.snapshot(head_channel, &run_tab, "allow_30m").await;
@@ -1394,8 +1396,8 @@ async fn a_run_route_goodbye_cancels_its_hanging_plan_and_keeps_the_heads_claims
             .planes
             .user_browser
             .target()
-            .state()
-            .claim_owner(&tab),
+            .state_for_test()
+            .claim_owner_for_test(&tab),
         Some(HEAD)
     );
     tokio::time::timeout(HANG_GUARD, &mut started.task)

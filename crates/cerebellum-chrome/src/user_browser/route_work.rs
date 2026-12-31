@@ -52,7 +52,7 @@ impl Drop for RouteWork<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::browser_standing_grants::StandingBrowserGrants;
+    use cerebellum_permissions::browser_standing_grants::StandingBrowserGrants;
     use std::sync::Arc;
 
     fn route(channel: u16) -> Route {
