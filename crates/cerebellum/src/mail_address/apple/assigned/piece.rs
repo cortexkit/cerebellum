@@ -88,14 +88,20 @@ impl<R: RawMail> Session<'_, R> {
             if until.saturating_duration_since(now) < estimate {
                 break;
             }
-            let answer =
-                bound.read_with(&listing.inbox, number, second as i64, &decide, |property| {
+            let answer = bound.read_with(
+                &listing.inbox,
+                number,
+                second as i64,
+                &decide,
+                |property| {
                     let limit = self
                         .asking
                         .time_for_a_mail()?
                         .min(until.saturating_duration_since(Instant::now()));
                     bound.fact_with_time(&listing.inbox, number, property, limit)
-                });
+                },
+                None,
+            );
             estimate = estimate.max(self.scan_now().saturating_duration_since(now));
             match answer {
                 Ok(checked) => learned.push((key, checked.map(|mail| mail.source_evidence()))),

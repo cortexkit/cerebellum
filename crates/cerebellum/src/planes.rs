@@ -72,6 +72,8 @@ pub struct Planes {
     #[cfg(any(target_os = "macos", test))]
     pub(super) permission_requests: Option<Arc<management_dispatch::permission_request::Tasks>>,
     pub(super) mail_address: Option<Arc<mail_address::MailWorker>>,
+    #[cfg(any(test, mail_source_reviewed))]
+    pub(crate) assigned_mail: Option<mail_address::source::tool::Config>,
     #[cfg(all(permission_notice_reviewed, any(target_os = "macos", test)))]
     pub(super) permission_notices: Arc<permission_notice::PermissionNotices>,
     #[cfg(test)]
@@ -771,6 +773,8 @@ impl Planes {
             ),
             #[cfg(windows)]
             computer_admitted: Arc::default(),
+            #[cfg(any(test, mail_source_reviewed))]
+            assigned_mail: None,
             #[cfg(test)]
             browser_detection_for_test: None,
             #[cfg(test)]
@@ -871,6 +875,8 @@ impl Clone for Planes {
             #[cfg(any(target_os = "macos", test))]
             permission_requests: self.permission_requests.clone(),
             mail_address: self.mail_address.clone(),
+            #[cfg(any(test, mail_source_reviewed))]
+            assigned_mail: self.assigned_mail.clone(),
             #[cfg(all(permission_notice_reviewed, any(target_os = "macos", test)))]
             permission_notices: Arc::clone(&self.permission_notices),
             image_handles: Arc::clone(&self.image_handles),

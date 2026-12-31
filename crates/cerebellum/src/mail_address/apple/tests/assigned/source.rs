@@ -1,3 +1,5 @@
+mod tool;
+
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{json, Value as Json};

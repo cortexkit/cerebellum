@@ -1172,6 +1172,27 @@ pub(crate) async fn write_delivery_marks(
     }
 }
 
+#[cfg(any(test, mail_source_reviewed))]
+pub(crate) async fn mark_assigned_mail(planes: &Planes, facts: &AcceptedBindFacts) -> bool {
+    if facts
+        .scope
+        .as_ref()
+        .and_then(SessionKey::from_stamp)
+        .is_none()
+    {
+        return false;
+    }
+    let store = &planes.private_content;
+    if store.path.is_none() && store.state.lock().unwrap().marker_missing {
+        return false;
+    }
+    let now = store.delivery_now();
+    match delivery::record(planes, facts, &[Source::DesktopApp], now) {
+        Some(failures) => store.write(failures, now).await,
+        None => true,
+    }
+}
+
 pub(crate) fn is_broca(principal: &Option<subc_protocol::Principal>) -> bool {
     matches!(principal, Some(subc_protocol::Principal::Reserved { module_id }) if module_id == "broca")
 }

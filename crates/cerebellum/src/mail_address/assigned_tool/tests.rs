@@ -332,3 +332,58 @@ fn shared_mail_examples_match_the_program_results() {
     }
     assert_eq!(cases, ["list", "last-page", "open", "empty"]);
 }
+
+#[test]
+fn complete_card_replies_match_the_recorded_bytes() {
+    let ada = Address {
+        name: Some("Ada".into()),
+        address: "ada@example.org".into(),
+    };
+    let first = || Header {
+        from: Some(&ada),
+        subject: "Invoice 7",
+        ..header()
+    };
+    let second = || Header {
+        message_ref: "item-b",
+        received_at_ms: 1798586499000,
+        ..header()
+    };
+    for line in include_str!("cards.jsonl").lines() {
+        let card: Value = serde_json::from_str(line).unwrap();
+        let request = parse(&card["request"]["arguments"]).unwrap();
+        let response = match (card["case"].as_str().unwrap(), request.action) {
+            (
+                "list",
+                Action::List {
+                    batch_ref: Some("batch-a"),
+                    cursor: None,
+                },
+            ) => list(&[first(), second()], Some("cursor-a")).unwrap(),
+            (
+                "open",
+                Action::Open {
+                    message_ref: "item-a",
+                },
+            ) => open(first(), "Your invoice is ready.\nTotal: €42.00", false).unwrap(),
+            (
+                "shortened",
+                Action::Open {
+                    message_ref: "item-b",
+                },
+            ) => open(second(), "This is the available part of the message.", true).unwrap(),
+            (
+                "refused",
+                Action::Open {
+                    message_ref: "item-a",
+                },
+            ) => Refusal::MessageUnavailable.reply(),
+            _ => panic!("the recorded request does not match the card case"),
+        };
+        let (_, expected) = line.rsplit_once(",\"response\":").unwrap();
+        assert_eq!(
+            serde_json::to_string(&wire(response)).unwrap(),
+            expected.strip_suffix('}').unwrap()
+        );
+    }
+}

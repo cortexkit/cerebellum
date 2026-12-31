@@ -37,11 +37,47 @@ impl<R: RawMail> Session<'_, R> {
         let mail = &open.reference.checked;
         let bound = self.bind(&open.binding, loopback)?;
         bound.listing()?.require_message(mail)?;
+        self.read_body(&bound, mail, open.decide.as_ref())
+    }
+
+    #[cfg(any(test, mail_source_reviewed))]
+    pub(super) fn open_again(
+        &self,
+        binding: &super::Binding,
+        proof: crate::mail_address::source::tool::Proof,
+        decide: &super::Decide,
+    ) -> Result<(super::Checked, Body)> {
+        use crate::mail_address::source::checks::identity;
+
+        if identity(binding.account_id(), (proof.number, proof.second as u64)) != proof.identity {
+            return Err(Failure::MessageChanged);
+        }
+        let bound = self.bind(binding, Loopback::Refuse)?;
+        let listing = bound.listing()?;
+        if listing.dates.get(&proof.number) != Some(&Some(proof.second)) {
+            return Err(Failure::MessageGone);
+        }
+        let mail = bound
+            .read(&listing, proof.number, decide)?
+            .ok_or(Failure::MessageChanged)?;
+        if mail.source_evidence() != proof.evidence {
+            return Err(Failure::MessageChanged);
+        }
+        let body = self.read_body(&bound, &mail, decide)?;
+        Ok((mail, body))
+    }
+
+    fn read_body(
+        &self,
+        bound: &super::Bound<'_, R>,
+        mail: &super::Checked,
+        decide: &super::Decide,
+    ) -> Result<Body> {
         let value = |fact| bound.fact(&mail.inbox, mail.number, fact);
         let Value::Number(size) = value(Fact::Size)? else {
             return Err(Failure::Fact);
         };
-        let check = || bound.full_check([mail], open.decide.as_ref()).map(|_| ());
+        let check = || bound.full_check([mail], decide).map(|_| ());
         let shown = |fact| match value(fact)? {
             Value::Text(text) => Ok(text),
             _ => Err(Failure::Fact),

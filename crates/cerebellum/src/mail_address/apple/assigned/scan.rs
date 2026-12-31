@@ -1,5 +1,7 @@
 use std::time::{Duration, Instant};
 
+#[cfg(any(test, mail_source_reviewed))]
+use super::tool::Selection;
 use super::{AppleMail, Failure, Loopback, RawMail, Result, Session, INBOX_LEAST};
 use crate::mail_address::{
     assigned::scan::{Continuation, Reference, ReleasedPage, Row, Scan, ScanPage},
@@ -22,7 +24,15 @@ impl<R: RawMail> AppleMail<R> {
         let answer = self.assigned_question_with_completion(
             deadline,
             |result| matches!(result, Ok(ScanPage::Complete(_) | ScanPage::More(..))),
-            |session| session.scan(&scan, loopback, &start),
+            |session| {
+                session.scan(
+                    &scan,
+                    loopback,
+                    &start,
+                    #[cfg(any(test, mail_source_reviewed))]
+                    None,
+                )
+            },
         );
         Ok(answer.unwrap_or_else(|reason| ScanPage::incomplete(reason, start, Vec::new())))
     }
@@ -46,7 +56,13 @@ impl<R: RawMail> Session<'_, R> {
         }
     }
 
-    fn scan(&self, scan: &Scan, loopback: Loopback, start: &Continuation) -> Result<ScanPage> {
+    pub(super) fn scan(
+        &self,
+        scan: &Scan,
+        loopback: Loopback,
+        start: &Continuation,
+        #[cfg(any(test, mail_source_reviewed))] mut selection: Option<&mut Selection>,
+    ) -> Result<ScanPage> {
         let started = self.scan_now();
         let bound = self.bind(&scan.binding, loopback)?;
         let inventory_time = self.scan_now().duration_since(started);
@@ -59,6 +75,12 @@ impl<R: RawMail> Session<'_, R> {
             .iter()
             .filter_map(|(&number, &second)| {
                 let position = Position::for_number(scan.binding.account_id(), number, second?);
+                #[cfg(any(test, mail_source_reviewed))]
+                if selection.as_ref().is_some_and(|selection| {
+                    !selection.includes(scan.binding.account_id(), number, position.received_second)
+                }) {
+                    return None;
+                }
                 query.includes(position).then_some((position, number))
             })
             .collect();
@@ -70,6 +92,8 @@ impl<R: RawMail> Session<'_, R> {
         let decide = scan.decide.as_ref();
         let mut reads_time = FIRST_FACTS_ESTIMATE;
         let mut examined = Vec::new();
+        #[cfg(any(test, mail_source_reviewed))]
+        let mut excluded = Vec::new();
         let mut pending = Vec::new();
         let mut resume = start.clone();
         let mut candidates = candidates.into_iter().enumerate();
@@ -92,6 +116,25 @@ impl<R: RawMail> Session<'_, R> {
             }
             examined.push((number, position.received_second));
             let started = self.scan_now();
+            #[cfg(any(test, mail_source_reviewed))]
+            let read = if selection.is_some() {
+                let mut permanent = false;
+                let read = bound.read_with(
+                    &listing.inbox,
+                    number,
+                    position.received_second,
+                    decide,
+                    |property| bound.fact(&listing.inbox, number, property),
+                    Some(&mut permanent),
+                );
+                if permanent {
+                    excluded.push((number, position.received_second));
+                }
+                read
+            } else {
+                bound.read(&listing, number, decide)
+            };
+            #[cfg(not(any(test, mail_source_reviewed)))]
             let read = bound.read(&listing, number, decide);
             reads_time = reads_time.max(self.scan_now().duration_since(started));
             match read {
@@ -124,6 +167,18 @@ impl<R: RawMail> Session<'_, R> {
                 .is_some_and(|date| *date != Some(*second))
         }) {
             return Err(Failure::MessageChanged);
+        }
+        #[cfg(any(test, mail_source_reviewed))]
+        if let Some(selection) = selection
+            .as_mut()
+            .filter(|_| released.inbox == listing.inbox)
+        {
+            selection.learn(
+                scan.binding.account_id(),
+                excluded
+                    .into_iter()
+                    .filter(|(number, second)| released.dates.get(number) == Some(&Some(*second))),
+            );
         }
         let rows = pending
             .into_iter()

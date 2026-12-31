@@ -4,14 +4,17 @@
 use cerebellum_ability::{caps, items::Address};
 use cortexkit_role_tool_provider::result::{self, ContentPart, ToolResult};
 use serde_json::{json, Map, Value};
+#[cfg(test)]
 use subc_protocol::manifest::{ExecutionMode, Tool};
 
 use super::assigned_fields::{is_token, revision, token, MAX_ASSIGNMENT};
 
 pub(crate) const NAME: &str = "mail_apple";
+#[cfg(test)]
 pub(crate) use super::ASSIGNED_READ as CAPABILITY;
 const MAX_REF: usize = 256;
 
+#[cfg(test)]
 pub(crate) fn definition() -> Tool {
     Tool {
         name: NAME.into(),
@@ -98,14 +101,23 @@ pub(super) enum Refusal {
 }
 
 impl Refusal {
-    pub(super) fn reply(self) -> ToolResult {
-        let (code, text) = match self {
+    fn wording(self) -> (&'static str, &'static str) {
+        match self {
             Self::InvalidRequest => ("invalid_request", "This call isn't valid. Check the tool's description and try again."),
             Self::MessageUnavailable => ("message_unavailable", "This message can't be opened. It may have been moved or deleted, or it no longer matches the user's rule."),
             Self::AssignmentNotCurrent => ("assignment_not_current", "This address is no longer assigned to you, or the user changed its rule. Use the latest notice for this address, if there is one."),
             Self::SourceUnavailable => ("source_unavailable", "Apple Mail can't be read right now. Try again in a few minutes."),
             Self::InvalidCursor => ("invalid_cursor", "This cursor belongs to another list. Start again without it."),
-        };
+        }
+    }
+
+    #[cfg(any(test, mail_source_reviewed))]
+    pub(super) fn code(self) -> &'static str {
+        self.wording().0
+    }
+
+    pub(super) fn reply(self) -> ToolResult {
+        let (code, text) = self.wording();
         ToolResult::new(vec![ContentPart::text(text)]).with_error(code)
     }
 }

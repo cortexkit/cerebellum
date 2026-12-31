@@ -179,6 +179,10 @@ impl Driver {
 
         let mut list_changed = false;
         if complete {
+            self.services
+                .mail
+                .assigned_reads
+                .prune(routes, || index.complete());
             self.slots.retain(|id, _| {
                 let keep = routes.contains_key(id);
                 list_changed |= !keep;

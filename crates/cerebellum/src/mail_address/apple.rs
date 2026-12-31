@@ -772,6 +772,15 @@ fn visible_or_silent<R: RawMail>(
 
 impl<R: RawMail> MailSource for AppleMail<R> {
     #[cfg(any(test, mail_source_reviewed))]
+    fn assigned_read(
+        &mut self,
+        query: super::source::tool::Question,
+        deadline: Instant,
+    ) -> super::assigned::Result<super::source::tool::Reading> {
+        self.read_assignment(query, deadline)
+    }
+
+    #[cfg(any(test, mail_source_reviewed))]
     fn source_piece(
         &mut self,
         query: super::source::checks::Question,
