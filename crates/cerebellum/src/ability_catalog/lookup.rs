@@ -1,6 +1,6 @@
 //! Resolve named abilities for module callers that do not alter saved grants.
 
-use crate::{ability::AbilityPlane, ability_access::managed::Abilities};
+use crate::ability::{managed::Abilities, AbilityPlane};
 use cerebellum_ability::package::Package;
 
 pub(crate) use super::reconcile::resolve::{ability_name_parts, ResolutionError, ResolvedPackage};

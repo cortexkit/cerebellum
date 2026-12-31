@@ -1,5 +1,6 @@
 use cortexkit_test_support::ScratchDir;
 use subc_protocol::claim::{Claim, ClaimPresentReply, ClaimPresentRequest};
+use subc_protocol::{BindIdentity, RouteTarget};
 use subc_transport::{authenticate_server, ConnectionInfo, Endpoint};
 use tokio::net::TcpListener;
 
@@ -108,10 +109,10 @@ async fn round_trip(
         pid: std::process::id(),
         daemon_ver: "test".into(),
     };
-    let catalog = DaemonCatalog {
-        connection_file: home.join("connection.json"),
-        module_id: MODULE.into(),
-    };
+    let catalog = crate::module_runtime::ability_catalog_route::for_connection_file(
+        home.join("connection.json"),
+        MODULE.into(),
+    );
     connection_file::write_atomic(&catalog.connection_file, &info).unwrap();
     let params = match method {
         RESTRICTIONS => json!({}),

@@ -44,7 +44,7 @@ use crate::{
 #[derive(Clone, Copy)]
 pub(crate) struct LookupServices<'a> {
     pub(crate) catalog: Option<&'a crate::ability_catalog::Consumer>,
-    pub(crate) abilities: &'a crate::ability_access::managed::Abilities,
+    pub(crate) abilities: &'a crate::ability::managed::Abilities,
 }
 
 type ConsentContext<'a> = dyn Fn() -> crate::computer_grants::ConsentContext + Send + Sync + 'a;

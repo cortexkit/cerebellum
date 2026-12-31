@@ -14,6 +14,7 @@ use crate::agent_grants::AppApproval;
 use crate::health_sentences::{Report, Sentence};
 use crate::settings::{LiveSettings, Session, StartupSettings};
 
+pub(crate) mod ability_catalog_route;
 #[cfg(any(test, mail_source_reviewed))]
 mod mail_source;
 pub(crate) mod revokes;
@@ -42,7 +43,7 @@ impl RegistryInputs {
         let bus = Arc::new(shared_bus::new(config));
         Self {
             bus: bus.clone(),
-            opener: Arc::new(ability_catalog::route::DaemonCatalog::from_config(config)),
+            opener: Arc::new(ability_catalog_route::from_config(config)),
             shared_bus: bus,
         }
     }

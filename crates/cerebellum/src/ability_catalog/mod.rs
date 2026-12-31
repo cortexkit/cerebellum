@@ -51,19 +51,13 @@ impl Consumer {
     }
 
     pub(crate) fn production(
-        config: &crate::ModuleConfig,
+        opener: Arc<dyn reader::CatalogOpener>,
         grants: Option<&Arc<crate::ability_grants::AbilityGrants>>,
-        events: &crate::journal::call_records::CallRecords,
+        publish: Arc<reconcile::PublishBatch>,
     ) -> Self {
-        let opener: Arc<dyn reader::CatalogOpener> =
-            Arc::new(route::DaemonCatalog::from_config(config));
-        let events = events.events.clone();
-        let (copies, installations) = match grants.map(|grants| {
-            grants.bind_production_catalog(
-                Arc::clone(&opener),
-                Arc::new(move |changes| events.ability_access_batch(changes)),
-            )
-        }) {
+        let (copies, installations) = match grants
+            .map(|grants| grants.bind_production_catalog(Arc::clone(&opener), publish))
+        {
             Some(Ok(catalog)) => (catalog.copies, catalog.installations),
             // Never reopen the catalog with another owner. The first refresh
             // reports missing installations through the reconciliation metrics.

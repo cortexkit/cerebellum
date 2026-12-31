@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, OnceLock};
 
-use crate::ability_grants::card_text::FleetIdentity;
+use cerebellum_permissions::ability_grants::card_text::FleetIdentity;
 
 pub struct Abilities {
     pub(crate) abilities: Arc<crate::ability::AbilityPlane>,

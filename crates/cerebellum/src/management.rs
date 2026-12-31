@@ -17,7 +17,7 @@ use std::time::Duration;
 use cerebellum_computer::app_state::session::AppStateSessions;
 use serde_json::{json, Value};
 
-use crate::ability_access::managed::Abilities;
+use crate::ability::managed::Abilities;
 use crate::cingulate_client::desk::Ending;
 use crate::classification::canonical_grant_origin;
 use crate::computer_capability::apps::{Apps, TargetResolver};

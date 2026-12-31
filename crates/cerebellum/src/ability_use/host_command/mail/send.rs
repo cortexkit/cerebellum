@@ -12,7 +12,7 @@ use std::{sync::Arc, time::Duration};
 use tokio::{sync::oneshot, task::spawn_blocking, time::Instant};
 
 use crate::{
-    ability_access::managed::MailComputer,
+    ability::managed::MailComputer,
     ability_grants::card_text::FleetIdentity,
     agent_grants::AgentGrants,
     cingulate_client::{desk::ConsentDesk, live_call::LiveCall},

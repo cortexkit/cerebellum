@@ -1,6 +1,5 @@
-//! `DaemonCatalog` opens the Entorhinal management route with the daemon's
-//! module identity claim or a legacy launch nonce. Each check drops its own
-//! route after the last read.
+//! Exchange catalog requests on the module's admitted Entorhinal route.
+//! Each check drops its own route after the last read.
 
 use std::{future::Future, num::NonZeroU64, path::PathBuf, pin::Pin, time::Duration};
 
@@ -8,7 +7,7 @@ use cerebellum_ability::package::parse_json_with_unique_members;
 use cortexkit_role_agent_data::waiting_for::METHOD;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use subc_protocol::{BindIdentity, ErrorBody, Flags, Frame, FrameType, Priority, RouteTarget};
+use subc_protocol::{ErrorBody, Flags, Frame, FrameType, Priority};
 use subc_transport::{authenticate_client, connection_file, read_frame, write_frame};
 use tokio::{
     net::TcpStream,
@@ -95,29 +94,33 @@ impl Drop for PreparedAck {
 pub(crate) struct DaemonCatalog {
     connection_file: PathBuf,
     module_id: String,
+    bind_consumer: BindConsumer,
+    build_open: fn(&str) -> Vec<u8>,
 }
 
+pub(crate) type BindConsumer =
+    for<'a> fn(
+        &'a mut TcpStream,
+        Duration,
+    ) -> Pin<Box<dyn Future<Output = Result<(), CallError>> + Send + 'a>>;
+
 impl DaemonCatalog {
-    pub(crate) fn from_config(config: &crate::ModuleConfig) -> Self {
+    pub(crate) fn new(
+        connection_file: PathBuf,
+        module_id: String,
+        bind_consumer: BindConsumer,
+        build_open: fn(&str) -> Vec<u8>,
+    ) -> Self {
         Self {
-            connection_file: config.connection_file_path.clone(),
-            module_id: config.module_id.clone(),
+            connection_file,
+            module_id,
+            bind_consumer,
+            build_open,
         }
     }
 
     fn open_body(&self) -> Vec<u8> {
-        if subc_os::registration_channel::supervised() {
-            return supervised_open_body();
-        }
-        let target = RouteTarget::ManagementSurface {
-            module_id: "entorhinal".into(),
-        };
-        let identity = BindIdentity::new("cerebellum", super::SERVICE);
-        let mut body = json!({"op": "route.open", "target": target, "identity": identity});
-        if let Some(nonce) = crate::launch_nonce::for_consumer_identity() {
-            body["consumer_identity"] = json!({"module_id": self.module_id, "launch_nonce": nonce});
-        }
-        serde_json::to_vec(&body).expect("the route open body serializes")
+        (self.build_open)(&self.module_id)
     }
 
     async fn authenticate(&self) -> Result<TcpStream, CallError> {
@@ -136,21 +139,9 @@ impl DaemonCatalog {
 
     async fn connect(&self) -> Result<DaemonRoute, CallError> {
         let mut stream = self.authenticate().await?;
-        crate::registration::bind_consumer(&mut stream, AUTH_DEADLINE)
-            .await
-            .map_err(|_| CallError::Transport)?;
+        (self.bind_consumer)(&mut stream, AUTH_DEADLINE).await?;
         DaemonRoute::open(stream, self.open_body()).await
     }
-}
-
-fn supervised_open_body() -> Vec<u8> {
-    crate::channel_route::open(
-        RouteTarget::ManagementSurface {
-            module_id: "entorhinal".into(),
-        },
-        &BindIdentity::new("cerebellum", super::SERVICE),
-        None,
-    )
 }
 
 impl CatalogOpener for DaemonCatalog {
@@ -181,7 +172,7 @@ impl DaemonRoute {
     async fn open(mut stream: TcpStream, body: Vec<u8>) -> Result<Self, CallError> {
         let open = Frame::build(
             FrameType::Request,
-            crate::control_flags(),
+            cerebellum_permissions::permission_scope::correlations::control_flags(),
             0,
             0,
             OPEN_CORRELATION,
@@ -287,7 +278,7 @@ pub(crate) fn decode_response(method: &str, body: &[u8]) -> Result<Value, CallEr
     if mail
         || matches!(
             method,
-            METHOD | crate::deleted_fonso::RESOLVE | "catalog.install_generation"
+            METHOD | cerebellum_permissions::deleted_fonso::RESOLVE | "catalog.install_generation"
         )
     {
         // Check before parsing into Value, which would let the last `waiting`,

@@ -111,7 +111,6 @@ pub mod for_tests;
 #[cfg(all(windows, not(windows_agent_browser_reviewed)))]
 use cortexkit_doctor as _;
 // Executable fixtures assert Unix modes and inode reuse.
-mod ability_access;
 mod broker_scopes;
 mod channel_route;
 #[cfg(all(test, unix))]
@@ -2230,13 +2229,14 @@ fn prepare_module(
     // an agent here. Like the move door above, this route goes to the daemon
     // this module runs under, so test daemons get it too.
     planes.agent_data.set_waiting_route(Arc::new(
-        ability_catalog::route::DaemonCatalog::from_config(config),
+        module_runtime::ability_catalog_route::from_config(config),
     ));
     if real_module {
+        let events = planes.calls.events.clone();
         planes.catalog = Some(Arc::new(ability_catalog::Consumer::production(
-            config,
+            Arc::new(module_runtime::ability_catalog_route::from_config(config)),
             planes.management.abilities.ability_grants.as_ref(),
-            &planes.calls,
+            Arc::new(move |changes| events.ability_access_batch(changes)),
         )));
         #[cfg(all(target_os = "macos", mail_source_reviewed))]
         {
