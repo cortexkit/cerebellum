@@ -285,7 +285,7 @@ fn the_standing_approval_paragraph_counts_toward_the_preview_limit() {
 
     let over = format!("x{base}");
     assert_eq!(
-        card(true, over.clone()).unwrap_err().code(),
+        card(true, over.clone()).err().unwrap().code(),
         "preview_too_large"
     );
     let once = card(false, over.clone()).unwrap().params;

@@ -50,7 +50,6 @@ pub async fn open(desk: &ConsentDesk, live: &LiveCall) -> Result<PreviewRoute, S
 
 /// A card to file. `params` is the whole request except for how long the card
 /// lasts and the negotiated `words`. Its `requester_ref` must be used for no other card.
-#[derive(Debug)]
 pub struct Filing {
     pub params: Value,
     pub words: Option<Value>,
