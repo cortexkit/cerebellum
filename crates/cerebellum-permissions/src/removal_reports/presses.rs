@@ -10,9 +10,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::{
-    new_id,
+    clear_words, new_id,
     store::{MAX_AGE_MS, MAX_FILE_BYTES, MAX_REPORTS},
-    By, Half, Row,
+    words, By, Half, ReportLabel, Row,
 };
 
 const FORMAT: u32 = 1;
@@ -34,8 +34,8 @@ pub enum SavePressed {
 
 #[derive(Default)]
 pub struct SaveRows {
-    pub given: Vec<(String, String)>,
-    pub removed: Vec<(String, String)>,
+    pub given: Vec<(String, ReportLabel)>,
+    pub removed: Vec<(String, ReportLabel)>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -60,10 +60,13 @@ impl SavePress {
         pressed_at_ms: u64,
         rows: SaveRows,
     ) -> Option<Self> {
-        let rows_for = |rows: Vec<(String, String)>| {
-            rows.into_iter()
+        let rows_for = |rows: Vec<(String, ReportLabel)>| {
+            let mut rows: Vec<_> = rows
+                .into_iter()
                 .map(|(ability, label)| Row::new(agent_id, &ability, label))
-                .collect()
+                .collect();
+            require_all_words(&mut rows);
+            rows
         };
         let press = Self {
             id: new_id()?,
@@ -119,6 +122,9 @@ impl SavePress {
         params[timestamp] = self.pressed_at_ms.into();
         if let Some(by) = &self.by {
             params["by"] = json!(by);
+        }
+        if self.rows(half).iter().any(|row| row.words_refused) {
+            words::strip_wire_words(&mut params);
         }
         Some(params)
     }
@@ -177,6 +183,17 @@ impl Presses {
             self.write(&bytes);
             return;
         }
+        // Keep the reports before keeping their translations. Try the most recent
+        // press first; it is the one that may have made the queue too large.
+        for press in document.presses.iter_mut().rev() {
+            if size <= MAX_FILE_BYTES {
+                break;
+            }
+            let before = encode(press).len();
+            if clear_words(&mut press.given) | clear_words(&mut press.removed) {
+                size -= (before - encode(press).len()) as u64;
+            }
+        }
         // A press is the unit of eviction, even if both halves still wait.
         while size > MAX_FILE_BYTES {
             let Some(oldest) = document.presses.pop_front() else {
@@ -208,6 +225,19 @@ impl Presses {
 
     pub(super) fn finish(&self, id: &str, half: Half) {
         self.clear(half, |press| press.id == id);
+    }
+
+    pub(super) fn stop_words(&self, id: &str, half: Half) {
+        let mut document = self.document.lock().unwrap();
+        if let Some(press) = document.presses.iter_mut().find(|p| p.id == id) {
+            let rows = match half {
+                Half::Given => &mut press.given,
+                Half::Removed => &mut press.removed,
+            };
+            for row in rows {
+                row.words_refused = true;
+            }
+        }
     }
 
     pub(super) fn discard(&self, half: Half) {
@@ -250,11 +280,21 @@ fn load(path: &Path) -> io::Result<Document> {
     if bytes.len() as u64 > MAX_FILE_BYTES {
         return Err(io::Error::other("save presses are too large"));
     }
-    let document: Document = serde_json::from_slice(&bytes)?;
+    let mut document: Document = serde_json::from_slice(&bytes)?;
     if document.format != FORMAT || !document.presses.iter().all(SavePress::valid) {
         return Err(io::Error::other("invalid save presses"));
     }
+    for press in &mut document.presses {
+        require_all_words(&mut press.given);
+        require_all_words(&mut press.removed);
+    }
     Ok(document)
+}
+
+fn require_all_words(rows: &mut [Row]) {
+    if rows.iter().any(|row| row.words.is_none()) {
+        clear_words(rows);
+    }
 }
 
 fn prune(presses: &mut VecDeque<SavePress>, now: u64) {

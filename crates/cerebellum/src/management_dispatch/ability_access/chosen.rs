@@ -125,11 +125,7 @@ fn count(chosen: &Chosen) -> String {
 }
 
 pub(super) fn number(noun: &str, count: usize) -> String {
-    match count {
-        1 => format!("1 {noun}"),
-        _ if noun.ends_with(['x', 's']) => format!("{count} {noun}es"),
-        _ => format!("{count} {noun}s"),
-    }
+    cerebellum_permissions::consent_card::words::counted_noun(noun, count as u64)
 }
 
 pub(super) fn listed(mut items: Vec<String>) -> String {

@@ -13,10 +13,12 @@ use crate::cingulate_client::{
 
 mod presses;
 mod store;
+mod words;
 use presses::Presses;
 use presses::SavePress;
 pub use presses::{SavePressed, SaveRows};
 use store::Store;
+pub use words::ReportLabel;
 
 const MESSAGES_ABILITY: &str = "@cortexkit/ability-messages";
 const MESSAGES_TITLE: &str = "Messages";
@@ -69,19 +71,37 @@ struct Row {
     id: String,
     scope_label: String,
     holder: Holder,
+    #[serde(
+        default,
+        deserialize_with = "words::read",
+        skip_serializing_if = "Option::is_none"
+    )]
+    words: Option<Value>,
+    #[serde(skip)]
+    words_refused: bool,
 }
 
 impl Row {
-    fn new(agent_id: &str, ability: &str, scope_label: String) -> Self {
+    fn new(agent_id: &str, ability: &str, label: ReportLabel) -> Self {
         Self {
             id: ability.into(),
-            scope_label,
+            scope_label: label.english,
             holder: Holder {
                 kind: HolderKind::Agent,
                 agent_id: agent_id.into(),
             },
+            words: label.words,
+            words_refused: false,
         }
     }
+}
+
+fn clear_words(rows: &mut [Row]) -> bool {
+    let mut had_words = false;
+    for row in rows {
+        had_words |= row.words.take().is_some();
+    }
+    had_words
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -108,7 +128,7 @@ fn new_id() -> Option<String> {
 impl Report {
     pub fn new(
         (agent_id, ability): (&str, &str),
-        scope_label: String,
+        scope_label: ReportLabel,
         pressed: Pressed,
         by: By,
         removed_at_ms: u64,
@@ -125,6 +145,9 @@ impl Report {
     fn params(&self) -> Value {
         let mut params = serde_json::to_value(self).expect("a report always serializes");
         params["scope"] = Value::from("this_computer");
+        if self.rows[0].words_refused {
+            words::strip_wire_words(&mut params);
+        }
         params
     }
 
@@ -144,6 +167,7 @@ impl Report {
             "Ability"
         };
         row.scope_label = label.into();
+        row.words = None;
         true
     }
 }
@@ -251,7 +275,11 @@ impl Reports {
                 let Some(params) = press.params(half) else {
                     continue;
                 };
-                match deliver(&mut *route, half, params).await {
+                match deliver(&mut *route, half, params, || {
+                    self.presses.stop_words(&press.id, half)
+                })
+                .await
+                {
                     Delivery::Done => self.presses.finish(&press.id, half),
                     Delivery::RouteLost => return,
                     Delivery::Retry => {}
@@ -262,7 +290,11 @@ impl Reports {
             if !removed || !self.store.contains(&report.id) {
                 continue;
             }
-            match deliver(&mut *route, Half::Removed, report.params()).await {
+            match deliver(&mut *route, Half::Removed, report.params(), || {
+                self.store.stop_words(&report.id)
+            })
+            .await
+            {
                 Delivery::Done => self.store.finish(&report.id),
                 Delivery::RouteLost => return,
                 Delivery::Retry => {}
@@ -305,12 +337,34 @@ enum Delivery {
     RouteLost,
 }
 
-async fn deliver(route: &mut dyn CingulateRoute, half: Half, params: Value) -> Delivery {
+async fn deliver(
+    route: &mut dyn CingulateRoute,
+    half: Half,
+    mut params: Value,
+    words_refused: impl FnOnce(),
+) -> Delivery {
     let method = match half {
         Half::Given => PERMISSIONS_REPORT_GIVEN,
         Half::Removed => PERMISSIONS_REPORT_REMOVED,
     };
-    match route.call(method, params).await {
+    let sent_words = params["rows"]
+        .as_array()
+        .is_some_and(|rows| rows.iter().any(|row| row.get("words").is_some()));
+    let result = if sent_words {
+        let result = route.call(method, params.clone()).await;
+        if matches!(&result, Err(CallError::Refused(refused)) if !matches!(refused.code, RefusalCode::RequesterRefused)
+            && (refused.words_incomplete() || invalid_params(&refused.code)))
+        {
+            words_refused();
+            words::strip_wire_words(&mut params);
+            route.call(method, params).await
+        } else {
+            result
+        }
+    } else {
+        route.call(method, params).await
+    };
+    match result {
         Ok(result) if result["recorded"] == true => Delivery::Done,
         Err(CallError::Refused(refused)) if terminal(&refused.code) => Delivery::Done,
         // A failed route can't answer the remaining reports either.
@@ -320,8 +374,11 @@ async fn deliver(route: &mut dyn CingulateRoute, half: Half, params: Value) -> D
 }
 
 fn terminal(code: &RefusalCode) -> bool {
-    matches!(code, RefusalCode::RequesterRefused)
-        || matches!(code, RefusalCode::Unknown(code) if code == "invalid_params")
+    matches!(code, RefusalCode::RequesterRefused) || invalid_params(code)
+}
+
+fn invalid_params(code: &RefusalCode) -> bool {
+    matches!(code, RefusalCode::Unknown(code) if code == "invalid_params")
 }
 
 #[cfg(test)]

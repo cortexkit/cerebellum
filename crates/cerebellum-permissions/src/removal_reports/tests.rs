@@ -6,6 +6,7 @@ use super::*;
 use crate::cingulate_client::{features::CingulateFeatures, Reply, ScriptedCingulate};
 
 mod saves;
+mod words;
 
 const NOW: u64 = 1798355500000;
 const AGE: u64 = 30 * 24 * 60 * 60 * 1000;

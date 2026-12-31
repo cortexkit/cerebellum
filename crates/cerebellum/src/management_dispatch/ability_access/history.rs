@@ -4,6 +4,10 @@ use cerebellum_ability::{
     Token,
 };
 use cerebellum_core::identity::PairedDevice;
+use cerebellum_permissions::consent_card::{
+    words::{Ability, HistoryNoun},
+    Phrase,
+};
 
 use crate::{
     ability_grants::{
@@ -11,7 +15,7 @@ use crate::{
         card_text::{SectionKind, ALL_CHATS},
         GrantRow, Picks, Reach,
     },
-    removal_reports::{By, Place, Pressed, Report, SavePressed, SaveRows},
+    removal_reports::{By, Place, Pressed, Report, ReportLabel, SavePressed, SaveRows},
     AcceptedBindFacts, Planes,
 };
 
@@ -61,18 +65,28 @@ pub(super) fn report_off(
     title: Option<&str>,
     pressed_at: u64,
 ) {
+    let english = off_title(title, pair.1);
+    let phrase = Phrase::TheAbility {
+        ability: Ability::titled(pair.1, &english),
+    };
     planes.consent_drain.history.append(Report::new(
         pair,
-        off_title(title, pair.1),
+        ReportLabel::with_phrase(english, Some(phrase)),
         Pressed::AbilityOff,
         by(facts, false),
         pressed_at,
     ));
 }
 
+#[derive(Clone, Copy)]
+enum Chats {
+    All,
+    Count(usize),
+}
+
 #[derive(Default)]
 struct Removed {
-    chats: Option<String>,
+    chats: Option<Chats>,
     names: Vec<String>,
     unnamed: Vec<(String, usize)>,
 }
@@ -88,21 +102,46 @@ impl Removed {
         }
     }
 
-    fn line(mut self, title: &str) -> Option<String> {
+    fn line(mut self, ability_id: &str, title: &str) -> Option<ReportLabel> {
+        let count_only = self.names.is_empty();
         let mut unnamed: usize = self.unnamed.iter().map(|(_, n)| *n).sum();
-        if self.names.is_empty() {
+        if count_only {
             self.names = self
                 .unnamed
-                .into_iter()
-                .map(|(noun, n)| super::chosen::number(&noun, n))
+                .iter()
+                .map(|(noun, n)| super::chosen::number(noun, *n))
                 .collect();
             unnamed = 0;
         }
         let keep_first = self.chats.is_some();
         if let Some(chats) = self.chats {
-            self.names.insert(0, chats);
+            let shown = match chats {
+                Chats::All => ALL_CHATS.to_owned(),
+                Chats::Count(n) => super::chosen::number("chat", n),
+            };
+            self.names.insert(0, shown);
         }
-        bounded(title, &self.names, unnamed, keep_first)
+        let english = bounded(title, &self.names, unnamed, keep_first)?;
+        let phrase = if count_only {
+            // Only reuse the label if it shows every count, not a shortened list of choices.
+            let suffix = format!(": {}", super::chosen::listed(self.names));
+            english.strip_suffix(&suffix).and_then(|title| {
+                let chat_count = self.chats.and_then(|chats| match chats {
+                    Chats::All => None,
+                    Chats::Count(n) => Some(("chat", n)),
+                });
+                count_phrase(
+                    Ability::titled(ability_id, title),
+                    chat_count
+                        .into_iter()
+                        .chain(self.unnamed.iter().map(|(noun, n)| (noun.as_str(), *n))),
+                    matches!(self.chats, Some(Chats::All)),
+                )
+            })
+        } else {
+            None
+        };
+        Some(ReportLabel::with_phrase(english, phrase))
     }
 }
 
@@ -154,6 +193,38 @@ struct Counts {
     all_chats: bool,
 }
 
+fn count_phrase<'a>(
+    ability: Ability,
+    groups: impl IntoIterator<Item = (&'a str, usize)>,
+    all_chats: bool,
+) -> Option<Phrase> {
+    let mut groups = groups.into_iter();
+    if all_chats {
+        return groups
+            .next()
+            .is_none()
+            .then_some(Phrase::AbilityAllChats { ability });
+    }
+    let (noun, count) = groups.next()?;
+    let noun = HistoryNoun::from_english(noun)?;
+    let count = count as u64;
+    match (groups.next(), groups.next()) {
+        (None, _) => Some(Phrase::AbilityWithCount {
+            ability,
+            count,
+            noun,
+        }),
+        (Some((second, n)), None) => Some(Phrase::AbilityWithTwoCounts {
+            ability,
+            count,
+            noun,
+            second_count: n as u64,
+            second_noun: HistoryNoun::from_english(second)?,
+        }),
+        _ => None,
+    }
+}
+
 impl Counts {
     fn is_empty(&self) -> bool {
         self.groups.is_empty() && !self.all_chats
@@ -167,7 +238,7 @@ impl Counts {
         }
     }
 
-    fn line(self, title: &str) -> Option<String> {
+    fn line(self, ability_id: &str, title: &str) -> Option<ReportLabel> {
         let mut pieces: Vec<_> = self
             .all_chats
             .then(|| ALL_CHATS.to_owned())
@@ -175,8 +246,8 @@ impl Counts {
             .collect();
         pieces.extend(
             self.groups
-                .into_iter()
-                .map(|(noun, n)| super::chosen::number(noun, n)),
+                .iter()
+                .map(|(noun, n)| super::chosen::number(noun, *n)),
         );
         if pieces.is_empty() {
             return None;
@@ -185,7 +256,15 @@ impl Counts {
         let counts = super::chosen::listed(pieces);
         let counts = truncate(&counts, SCOPE_LABEL_BYTES - 2 - "…".len());
         let title = truncate(&title, SCOPE_LABEL_BYTES - 2 - counts.len());
-        Some(format!("{title}: {counts}"))
+        let phrase = count_phrase(
+            Ability::titled(ability_id, &title),
+            self.groups,
+            self.all_chats,
+        );
+        Some(ReportLabel::with_phrase(
+            format!("{title}: {counts}"),
+            phrase,
+        ))
     }
 }
 
@@ -270,9 +349,9 @@ fn difference(
             }
             if let Some(removed) = &mut legacy {
                 removed.chats = if counts.all_chats {
-                    Some(ALL_CHATS.into())
+                    Some(Chats::All)
                 } else {
-                    (count > 0).then(|| super::chosen::number("chat", count))
+                    (count > 0).then_some(Chats::Count(count))
                 };
             }
             continue;
@@ -348,9 +427,9 @@ fn difference(
 
 pub(super) struct Change {
     new: bool,
-    given: Option<String>,
-    removed: Option<String>,
-    reduction: Option<String>,
+    given: Option<ReportLabel>,
+    removed: Option<ReportLabel>,
+    reduction: Option<ReportLabel>,
 }
 
 pub(super) fn change(
@@ -384,16 +463,17 @@ pub(super) fn change(
     let widened = !difference(after, before, &option, None).is_empty();
     // History describes the whole saved scope, not just the new picks.
     let given = widened
-        .then(|| difference(after, None, &option, None).line(title))
+        .then(|| difference(after, None, &option, None).line(&next.ability, title))
         .flatten();
     let mut legacy = Removed::default();
-    let removed = before
-        .and_then(|before| difference(before, Some(after), &option, Some(&mut legacy)).line(title));
+    let removed = before.and_then(|before| {
+        difference(before, Some(after), &option, Some(&mut legacy)).line(&next.ability, title)
+    });
     Change {
         new: saved.is_none(),
         given,
         removed,
-        reduction: legacy.line(title),
+        reduction: legacy.line(&next.ability, title),
     }
 }
 
@@ -450,7 +530,9 @@ fn reduction(
     picks: &Picks,
     offer: Option<&OfferedPicks>,
 ) -> Option<String> {
-    change(title, Some(saved), next, picks, offer).reduction
+    change(title, Some(saved), next, picks, offer)
+        .reduction
+        .map(|label| label.english().to_owned())
 }
 
 #[cfg(test)]
@@ -458,6 +540,65 @@ mod tests {
     use super::*;
     use crate::ability_grants::{card_picks, AppCommandReach};
     use cerebellum_ability::{page::ScopeChoice, Platform};
+
+    #[test]
+    fn history_words_cover_two_counts_but_not_names_or_extra_kinds() {
+        use serde_json::json;
+
+        let id = "@example/unified";
+        let row_words = |label| {
+            json!(Report::new(
+                ("agent", id),
+                label,
+                Pressed::AbilityReduced,
+                By {
+                    place: None,
+                    device: None,
+                    verified: false
+                },
+                0,
+            )
+            .unwrap())["rows"][0]["words"]
+                .clone()
+        };
+        let two = Counts {
+            groups: vec![("calendar", 1), ("chat", 2)],
+            all_chats: false,
+        };
+        let label = two.line(id, "Unified").unwrap();
+        assert_eq!(label.english(), "Unified: 1 calendar and 2 chats");
+        assert_eq!(
+            row_words(label),
+            json!({"scope_label":{"code":"ability_with_two_counts","values":{
+                "ability":{"id":id,"name":"Unified"}, "count":1, "noun":"noun_calendar",
+                "second_count":2, "second_noun":"noun_chat",
+            }}})
+        );
+
+        let three = Counts {
+            groups: vec![("calendar", 1), ("chat", 2), ("app", 1)],
+            all_chats: false,
+        };
+        let mixed_chats = Counts {
+            groups: vec![("calendar", 1)],
+            all_chats: true,
+        };
+        for counts in [three, mixed_chats] {
+            assert!(row_words(counts.line(id, "Unified").unwrap()).is_null());
+        }
+
+        let named = Removed {
+            chats: None,
+            names: vec!["1 calendar".into()],
+            unnamed: vec![],
+        };
+        let named = named.line(id, "Unified").unwrap();
+        assert_eq!(named.english(), "Unified: 1 calendar");
+        assert!(
+            row_words(named).is_null(),
+            "a name that looks like a count is still a name"
+        );
+    }
 
     #[test]
     fn history_labels_clean_controls_and_cut_at_utf8_or_name_boundaries() {
@@ -510,7 +651,10 @@ mod tests {
             acts: true,
         };
         let action = change("Notes", None, &next, &saved.picks, None);
-        assert_eq!(action.given.as_deref(), Some("Notes: 1 app and 1 action"));
+        assert_eq!(
+            action.given.as_ref().map(ReportLabel::english),
+            Some("Notes: 1 app and 1 action")
+        );
         saved.picks.apps.clear();
         let spec = AppCommand::MailSend.spec();
         next.reach.app_commands.push(AppCommandReach {
@@ -521,7 +665,10 @@ mod tests {
             outside: spec.outside,
         });
         let command = change("Mail", None, &next, &saved.picks, None);
-        assert_eq!(command.given.as_deref(), Some("Mail: 1 mail command"));
+        assert_eq!(
+            command.given.as_ref().map(ReportLabel::english),
+            Some("Mail: 1 mail command")
+        );
 
         next.reach.app_commands.clear();
         for command in [AppCommand::PhotoshopDocuments, AppCommand::PhotoshopExport] {
@@ -535,7 +682,10 @@ mod tests {
             });
         }
         let photoshop = change("Photoshop", None, &next, &saved.picks, None);
-        assert_eq!(photoshop.given.as_deref(), Some("Photoshop: 2 commands"));
+        assert_eq!(
+            photoshop.given.as_ref().map(ReportLabel::english),
+            Some("Photoshop: 2 commands")
+        );
     }
 
     #[tokio::test]
@@ -614,18 +764,21 @@ mod tests {
         picks.stores.insert(messages.into(), vec!["all".into()]);
         let swap = change("Unified Inbox", Some(&saved), &next, &picks, Some(&offer));
         assert_eq!(
-            swap.given.as_deref(),
+            swap.given.as_ref().map(ReportLabel::english),
             Some("Unified Inbox: All chats and 1 calendar")
         );
-        assert_eq!(swap.removed.as_deref(), Some("Unified Inbox: 1 calendar"));
+        assert_eq!(
+            swap.removed.as_ref().map(ReportLabel::english),
+            Some("Unified Inbox: 1 calendar")
+        );
         let add = change("Unified Inbox", None, &next, &saved.picks, Some(&offer));
         assert_eq!(
-            add.given.as_deref(),
+            add.given.as_ref().map(ReportLabel::english),
             Some("Unified Inbox: 1 calendar and 2 chats")
         );
         assert!(add.removed.is_none());
         let add = change(&"夏".repeat(200), None, &next, &saved.picks, Some(&offer));
-        let label = add.given.unwrap();
+        let label = add.given.as_ref().unwrap().english();
         assert!(label.ends_with(": 1 calendar and 2 chats"));
         assert!(label.len() <= SCOPE_LABEL_BYTES);
     }

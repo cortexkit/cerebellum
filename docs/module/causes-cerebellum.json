@@ -593,6 +593,99 @@
       "about": "Where a login is copied from: one of the browsers of the person, never another computer."
     },
     {
+      "code": "ability_all_chats",
+      "as": "label",
+      "about": "On a permission history row: this ability's permission covers all chats, rather than a count of individual conversations.",
+      "values": [
+        {
+          "name": "ability",
+          "type": "thing",
+          "of": "plugin"
+        }
+      ]
+    },
+    {
+      "code": "ability_with_count",
+      "as": "label",
+      "about": "On a permission history row: one kind of choice, with singular or plural for the noun according to its count, such as Calendar: 1 calendar or Calendar: 2 calendars.",
+      "values": [
+        {
+          "name": "ability",
+          "type": "thing",
+          "of": "plugin"
+        },
+        {
+          "name": "count",
+          "type": "count"
+        },
+        {
+          "name": "noun",
+          "type": "choice",
+          "options": [
+            "noun_app",
+            "noun_calendar",
+            "noun_chat",
+            "noun_command",
+            "noun_contact_group",
+            "noun_mail_command",
+            "noun_mailbox",
+            "noun_reminder_list",
+            "noun_site"
+          ]
+        }
+      ]
+    },
+    {
+      "code": "ability_with_two_counts",
+      "as": "label",
+      "about": "On a permission history row: two kinds of choice, with singular or plural for each noun according to its own count, such as Apple Mail: 1 mailbox and 2 mail commands.",
+      "values": [
+        {
+          "name": "ability",
+          "type": "thing",
+          "of": "plugin"
+        },
+        {
+          "name": "count",
+          "type": "count"
+        },
+        {
+          "name": "noun",
+          "type": "choice",
+          "options": [
+            "noun_app",
+            "noun_calendar",
+            "noun_chat",
+            "noun_command",
+            "noun_contact_group",
+            "noun_mail_command",
+            "noun_mailbox",
+            "noun_reminder_list",
+            "noun_site"
+          ]
+        },
+        {
+          "name": "second_count",
+          "type": "count"
+        },
+        {
+          "name": "second_noun",
+          "type": "choice",
+          "options": [
+            "noun_app",
+            "noun_calendar",
+            "noun_chat",
+            "noun_command",
+            "noun_contact_group",
+            "noun_mail_command",
+            "noun_mailbox",
+            "noun_reminder_list",
+            "noun_site"
+          ]
+        }
+      ]
+    },
+    {
       "code": "access_on_listed_sites",
       "as": "label",
       "about": "In front of what this kind of access allows on the sites that the card names.",

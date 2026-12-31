@@ -148,7 +148,7 @@ fn the_save_file_evicts_oldest_whole_presses_at_the_byte_bound() {
         .map(|i| {
             (
                 format!("ability-{i}"),
-                format!("{}: 1 calendar", "é".repeat(94)),
+                format!("{}: 1 calendar", "é".repeat(94)).into(),
             )
         })
         .collect::<Vec<_>>();

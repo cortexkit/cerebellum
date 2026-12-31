@@ -385,6 +385,16 @@ pub struct Ability {
     pub(crate) title: String,
 }
 
+impl Ability {
+    /// A package id and its already prepared display title.
+    pub fn titled(id: &str, title: &str) -> Self {
+        Self {
+            id: id.into(),
+            title: title.into(),
+        }
+    }
+}
+
 impl fmt::Display for Ability {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.title)
@@ -538,6 +548,61 @@ impl ChangePlace {
             Self::Contacts => "The contacts in",
             Self::Folder => "The folder",
         }
+    }
+}
+
+choice! {
+    /// Counted nouns already used to describe choices on ability cards.
+    HistoryNoun {
+        App = "noun_app",
+        Calendar = "noun_calendar",
+        Chat = "noun_chat",
+        Command = "noun_command",
+        ContactGroup = "noun_contact_group",
+        MailCommand = "noun_mail_command",
+        Mailbox = "noun_mailbox",
+        ReminderList = "noun_reminder_list",
+        Site = "noun_site",
+    }
+}
+
+impl HistoryNoun {
+    fn english(self) -> &'static str {
+        match self {
+            Self::App => "app",
+            Self::Calendar => "calendar",
+            Self::Chat => "chat",
+            Self::Command => "command",
+            Self::ContactGroup => "contact group",
+            Self::MailCommand => "mail command",
+            Self::Mailbox => "mailbox",
+            Self::ReminderList => "reminder list",
+            Self::Site => "site",
+        }
+    }
+
+    pub fn from_english(noun: &str) -> Option<Self> {
+        [
+            Self::App,
+            Self::Calendar,
+            Self::Chat,
+            Self::Command,
+            Self::ContactGroup,
+            Self::MailCommand,
+            Self::Mailbox,
+            Self::ReminderList,
+            Self::Site,
+        ]
+        .into_iter()
+        .find(|choice| choice.english() == noun)
+    }
+}
+
+pub fn counted_noun(noun: &str, count: u64) -> String {
+    match count {
+        1 => format!("1 {noun}"),
+        _ if noun.ends_with(['x', 's']) => format!("{count} {noun}es"),
+        _ => format!("{count} {noun}s"),
     }
 }
 
@@ -878,6 +943,15 @@ phrases! {
     ABrowserOnThisComputer = "a_browser_on_this_computer", SENTENCE,
         "Where a login is copied from: one of the browsers of the person, never another computer.":
         "A browser on this computer.",
+    AbilityAllChats { ability: Ability } = "ability_all_chats", LABEL,
+        "On a permission history row: this ability's permission covers all chats, rather than a count of individual conversations.":
+        format!("{ability}: {}", crate::ability_grants::card_text::ALL_CHATS),
+    AbilityWithCount { ability: Ability, count: u64, noun: HistoryNoun } = "ability_with_count", LABEL,
+        "On a permission history row: one kind of choice, with singular or plural for the noun according to its count, such as Calendar: 1 calendar or Calendar: 2 calendars.":
+        format!("{ability}: {}", counted_noun(noun.english(), *count)),
+    AbilityWithTwoCounts { ability: Ability, count: u64, noun: HistoryNoun, second_count: u64, second_noun: HistoryNoun } = "ability_with_two_counts", LABEL,
+        "On a permission history row: two kinds of choice, with singular or plural for each noun according to its own count, such as Apple Mail: 1 mailbox and 2 mail commands.":
+        format!("{ability}: {} and {}", counted_noun(noun.english(), *count), counted_noun(second_noun.english(), *second_count)),
     AccessOnListedSites { access: SiteAccess } = "access_on_listed_sites", LABEL,
         "In front of what this kind of access allows on the sites that the card names.":
         format!("{} on the sites named on this card", access.name()),

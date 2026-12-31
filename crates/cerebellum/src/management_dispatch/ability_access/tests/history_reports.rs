@@ -112,6 +112,33 @@ fn by_person(asked: bool) -> Value {
     }
 }
 
+fn expected_row(ability: &str, label: &str) -> Value {
+    let mut row =
+        json!({"id":ability,"scope_label":label,"holder":{"kind":"agent","agent_id":AGENT}});
+    let (title, noun, count) = match label {
+        "Calendar: 1 calendar" => ("Calendar", "noun_calendar", 1),
+        "Calendar: 2 calendars" => ("Calendar", "noun_calendar", 2),
+        "Reminders: 1 reminder list" => ("Reminders", "noun_reminder_list", 1),
+        "Reminders: 2 reminder lists" => ("Reminders", "noun_reminder_list", 2),
+        "Messages: 1 chat" => ("Messages", "noun_chat", 1),
+        "Messages: 3 chats" => ("Messages", "noun_chat", 3),
+        "Messages: All chats" | "Calendar" => {
+            let (code, title) = if label == "Calendar" {
+                ("the_ability", "Calendar")
+            } else {
+                ("ability_all_chats", "Messages")
+            };
+            row["words"] = json!({"scope_label":{"code":code,"values":{"ability":{"id":ability,"name":title}}}});
+            return row;
+        }
+        _ => return row,
+    };
+    row["words"] = json!({"scope_label":{"code":"ability_with_count","values":{
+        "ability":{"id":ability,"name":title},"count":count,"noun":noun,
+    }}});
+    row
+}
+
 /// A report on a save. The ones that only take something away asked nobody.
 fn expected(report: &Value, pressed: &str, timestamp: &str, rows: &[(&str, &str)]) -> Value {
     json!({
@@ -119,9 +146,7 @@ fn expected(report: &Value, pressed: &str, timestamp: &str, rows: &[(&str, &str)
         "id": report["id"].as_str().unwrap(),
         "pressed": pressed,
         timestamp: report[timestamp].as_u64().unwrap(),
-        "rows": rows.iter().map(|(ability, label)| json!({
-            "id":ability,"scope_label":label,"holder":{"kind":"agent","agent_id":AGENT}
-        })).collect::<Vec<_>>(),
+        "rows": rows.iter().map(|(ability, label)| expected_row(ability, label)).collect::<Vec<_>>(),
         "scope":"this_computer",
     })
 }
@@ -459,7 +484,7 @@ async fn sent_reduction(f: &Fixture, ability: &str, label: &str, asked: bool) ->
             "id":params["id"].as_str().unwrap(),
             "pressed":"ability_reduced",
             "removed_at_ms":params["removed_at_ms"].as_u64().unwrap(),
-            "rows":[{"id":ability,"scope_label":label,"holder":{"kind":"agent","agent_id":AGENT}}],
+            "rows":[expected_row(ability, label)],
             "scope":"this_computer",
         })
     );
@@ -491,10 +516,7 @@ async fn switching_off_reports_the_title_once_and_never_claims_an_earlier_check(
     assert_eq!(on["pressed"], "ability_on");
     assert_eq!(off["pressed"], "ability_off");
     assert_eq!(off["scope"], "this_computer");
-    assert_eq!(
-        off["rows"],
-        json!([{"id":ABILITY,"scope_label":"Calendar","holder":{"kind":"agent","agent_id":AGENT}}])
-    );
+    assert_eq!(off["rows"], json!([expected_row(ABILITY, "Calendar")]));
     assert_eq!(off["by"], json!({"place":"this_computer"}));
     assert_eq!(f.source_calls.load(Ordering::SeqCst), reads);
 }

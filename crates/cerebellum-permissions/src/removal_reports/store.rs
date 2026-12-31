@@ -8,7 +8,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use super::{new_id, Report};
+use super::{clear_words, new_id, Report};
 
 pub(super) const MAX_REPORTS: usize = 200;
 pub(super) const MAX_AGE_MS: u64 = 30 * 24 * 60 * 60 * 1000;
@@ -67,6 +67,7 @@ impl Store {
         let mut saved = self.reports.lock().unwrap();
         saved.extend(reports);
         prune(&mut saved, now);
+        fit(&mut saved);
         self.save(&saved);
         true
     }
@@ -85,6 +86,12 @@ impl Store {
         self.reports.lock().unwrap().iter().any(|r| r.id == id)
     }
 
+    pub(super) fn stop_words(&self, id: &str) {
+        if let Some(report) = self.reports.lock().unwrap().iter_mut().find(|r| r.id == id) {
+            report.rows[0].words_refused = true;
+        }
+    }
+
     pub(super) fn finish(&self, id: &str) {
         let mut saved = self.reports.lock().unwrap();
         if let Some(index) = saved.iter().position(|report| report.id == id) {
@@ -101,20 +108,42 @@ impl Store {
 
     fn save(&self, reports: &VecDeque<Report>) {
         if let Some(path) = &self.path {
-            #[derive(Serialize)]
-            struct Stored<'a> {
-                format: u32,
-                chat_counts_only: bool,
-                reports: &'a VecDeque<Report>,
-            }
-            let bytes = serde_json::to_vec(&Stored {
-                format: FORMAT,
-                chat_counts_only: true,
-                reports,
-            })
-            .expect("queued reports always serialize");
-            let _ = cerebellum_core::file_replace::write_atomically(path, &bytes);
+            let _ = cerebellum_core::file_replace::write_atomically(path, &encode(reports));
         }
+    }
+}
+
+fn encode(reports: &VecDeque<Report>) -> Vec<u8> {
+    #[derive(Serialize)]
+    struct Stored<'a> {
+        format: u32,
+        chat_counts_only: bool,
+        reports: &'a VecDeque<Report>,
+    }
+    serde_json::to_vec(&Stored {
+        format: FORMAT,
+        chat_counts_only: true,
+        reports,
+    })
+    .expect("queued reports always serialize")
+}
+
+fn fit(reports: &mut VecDeque<Report>) {
+    let mut size = encode(reports).len() as u64;
+    for report in reports.iter_mut().rev() {
+        if size <= MAX_FILE_BYTES {
+            return;
+        }
+        let before = serde_json::to_vec(report).unwrap().len();
+        if clear_words(&mut report.rows) {
+            size -= (before - serde_json::to_vec(report).unwrap().len()) as u64;
+        }
+    }
+    while size > MAX_FILE_BYTES {
+        let Some(oldest) = reports.pop_front() else {
+            break;
+        };
+        size -= serde_json::to_vec(&oldest).unwrap().len() as u64 + u64::from(!reports.is_empty());
     }
 }
 

@@ -265,7 +265,7 @@ causes! {
 const LIST: StaticCauseList = StaticCauseList::new("cerebellum", DEFINITIONS);
 
 /// Every cause, and every other text of ours that an app makes from facts.
-fn list() -> CauseList {
+pub(crate) fn list() -> CauseList {
     LIST.to_list().with_phrases(phrases())
 }
 

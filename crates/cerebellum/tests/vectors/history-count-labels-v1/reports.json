@@ -15,7 +15,20 @@
             "kind": "agent"
           },
           "id": "@cortexkit/ability-calendar",
-          "scope_label": "Calendar: 1 calendar"
+          "scope_label": "Calendar: 1 calendar",
+          "words": {
+            "scope_label": {
+              "code": "ability_with_count",
+              "values": {
+                "ability": {
+                  "id": "@cortexkit/ability-calendar",
+                  "name": "Calendar"
+                },
+                "count": 1,
+                "noun": "noun_calendar"
+              }
+            }
+          }
         }
       ],
       "scope": "this_computer"
@@ -37,7 +50,20 @@
             "kind": "agent"
           },
           "id": "@cortexkit/ability-calendar",
-          "scope_label": "Calendar: 2 calendars"
+          "scope_label": "Calendar: 2 calendars",
+          "words": {
+            "scope_label": {
+              "code": "ability_with_count",
+              "values": {
+                "ability": {
+                  "id": "@cortexkit/ability-calendar",
+                  "name": "Calendar"
+                },
+                "count": 2,
+                "noun": "noun_calendar"
+              }
+            }
+          }
         }
       ],
       "scope": "this_computer"
@@ -59,7 +85,20 @@
             "kind": "agent"
           },
           "id": "@cortexkit/ability-reminders",
-          "scope_label": "Reminders: 1 reminder list"
+          "scope_label": "Reminders: 1 reminder list",
+          "words": {
+            "scope_label": {
+              "code": "ability_with_count",
+              "values": {
+                "ability": {
+                  "id": "@cortexkit/ability-reminders",
+                  "name": "Reminders"
+                },
+                "count": 1,
+                "noun": "noun_reminder_list"
+              }
+            }
+          }
         }
       ],
       "scope": "this_computer"
@@ -81,7 +120,20 @@
             "kind": "agent"
           },
           "id": "@cortexkit/ability-reminders",
-          "scope_label": "Reminders: 2 reminder lists"
+          "scope_label": "Reminders: 2 reminder lists",
+          "words": {
+            "scope_label": {
+              "code": "ability_with_count",
+              "values": {
+                "ability": {
+                  "id": "@cortexkit/ability-reminders",
+                  "name": "Reminders"
+                },
+                "count": 2,
+                "noun": "noun_reminder_list"
+              }
+            }
+          }
         }
       ],
       "scope": "this_computer"
