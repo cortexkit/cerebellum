@@ -3912,7 +3912,9 @@ mod orphan_recovery_tests {
                     .profiles
                     .open_launch_recovery_clear(PROJECT, None, true)
                     .await;
-                let question = question.unwrap_or_else(|| panic!("no question: {reply}"));
+                let question = crate::management::Question::from(
+                    question.unwrap_or_else(|| panic!("no question: {reply}")),
+                );
                 self.plane
                     .record_prepared_consent(&question, &question.ask_id);
                 assert_eq!(reply["outcome"], "consent_pending", "{reply}");

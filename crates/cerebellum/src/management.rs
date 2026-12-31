@@ -104,10 +104,9 @@ pub fn call_limits(method: &str) -> Option<&'static crate::budgets::ManagementLi
         .find(|limits| limits.method == method)
 }
 
-pub(crate) use crate::consent_card::offer::{
-    encode_grant, ending_from_answer, note_reachability, previous_request_not_put_to_anyone,
-    PHONE_CONSENT_DEADLINE,
-};
+pub(crate) use crate::consent_card::offer::encode_grant;
+#[cfg(test)]
+pub(crate) use crate::consent_card::offer::PHONE_CONSENT_DEADLINE;
 
 /// The state a management route needs.
 pub struct ManagementPlane {
@@ -275,18 +274,10 @@ impl ManagementPlane {
                 self.websites.record_prepared(id, pending);
             }
             PreparedConsent::Rebind(pending) => {
-                self.profiles
-                    .pending_profile_root_rebinds
-                    .lock()
-                    .unwrap()
-                    .insert(id.into(), pending.clone());
+                self.profiles.record_rebind(id, pending);
             }
             PreparedConsent::Clear(pending) => {
-                self.profiles
-                    .pending_launch_recovery_clears
-                    .lock()
-                    .unwrap()
-                    .insert(id.into(), pending.clone());
+                self.profiles.record_recovery_clear(id, pending);
             }
         }
     }
@@ -412,7 +403,37 @@ impl From<BrowserQuestion> for Question {
     }
 }
 
+impl From<crate::profile::managed::RebindQuestion> for Question {
+    fn from(question: crate::profile::managed::RebindQuestion) -> Self {
+        Self {
+            prepared: PreparedConsent::Rebind(question.pending),
+            ask_id: question.card.ask_id,
+            body: question.card.body,
+            deadline: question.card.deadline,
+        }
+    }
+}
+
+impl From<crate::profile::managed::ClearQuestion> for Question {
+    fn from(question: crate::profile::managed::ClearQuestion) -> Self {
+        Self {
+            prepared: PreparedConsent::Clear(question.pending),
+            ask_id: question.card.ask_id,
+            body: question.card.body,
+            deadline: question.card.deadline,
+        }
+    }
+}
+
 impl Question {
+    #[cfg(windows)]
+    pub(crate) fn profile_rebind(&self) -> Option<&PendingProfileRootRebind> {
+        match &self.prepared {
+            PreparedConsent::Rebind(pending) => Some(pending),
+            _ => None,
+        }
+    }
+
     pub(crate) fn browser(&self) -> Option<&PendingBrowserGrant> {
         match &self.prepared {
             PreparedConsent::Browser(pending) => Some(pending),
