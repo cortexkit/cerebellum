@@ -36,6 +36,7 @@ fn item(number: u32) -> Item {
 
 fn complete(checked_at_ms: u64, eligible: &[Item]) -> Observation<'_> {
     Observation::Complete(Scan {
+        oldest_undecided: None,
         checked_at_ms,
         eligible,
     })

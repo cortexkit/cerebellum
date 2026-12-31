@@ -123,6 +123,7 @@ fn recovery_scan_expiry_boundary_preserves_the_original_gap() {
     let before = h.state.clone();
     let stale = || {
         Observation::Reconciled(Scan {
+            oldest_undecided: None,
             checked_at_ms: START,
             eligible: &items,
         })
@@ -149,6 +150,7 @@ fn recovery_scan_expiry_boundary_preserves_the_original_gap() {
         h.poll(
             request(1),
             Observation::Reconciled(Scan {
+                oldest_undecided: None,
                 checked_at_ms: START + 1,
                 eligible: &items,
             }),
@@ -184,6 +186,7 @@ fn reconciliation_extends_the_gap_and_renews_a_seen_warning() {
             h.poll(
                 request(1),
                 Observation::Reconciled(Scan {
+                    oldest_undecided: None,
                     checked_at_ms: restart,
                     eligible: &[],
                 }),
@@ -355,6 +358,7 @@ fn reversed_or_unknown_clock_and_missing_history_deny_even_a_null_retry() {
         h.poll(
             request(1),
             Observation::Reconciled(Scan {
+                oldest_undecided: None,
                 checked_at_ms: START,
                 eligible: &items,
             }),
@@ -367,6 +371,7 @@ fn reversed_or_unknown_clock_and_missing_history_deny_even_a_null_retry() {
         h.poll(
             request(1),
             Observation::Reconciled(Scan {
+                oldest_undecided: None,
                 checked_at_ms: START + 100,
                 eligible: &items,
             }),
@@ -481,6 +486,7 @@ fn full_seen_set_refuses_instead_of_evicting_and_recovery_requires_a_new_cutoff(
         h.poll(
             request(1),
             Observation::Reconciled(Scan {
+                oldest_undecided: None,
                 checked_at_ms: START + 3,
                 eligible: &all,
             }),

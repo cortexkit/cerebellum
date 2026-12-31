@@ -250,6 +250,13 @@ pub(in crate::mail_address) struct Bound<'a, R: RawMail> {
     loopback: Loopback,
 }
 
+enum Candidate {
+    Match(Checked),
+    Excluded,
+    Retry,
+    Junk,
+}
+
 pub(in crate::mail_address) struct Listing {
     inbox: Inbox,
     pub dates: HashMap<u64, Option<i64>>,
@@ -410,15 +417,36 @@ impl<R: RawMail> Bound<'_, R> {
         second: i64,
         decide: &Decide,
     ) -> Result<Option<Checked>> {
-        self.read_with(
-            inbox,
-            number,
-            second,
-            decide,
-            |property| self.fact(inbox, number, property),
-            #[cfg(any(test, mail_source_reviewed))]
-            None,
+        Ok(
+            match self.read_with(inbox, number, second, decide, |property| {
+                self.fact(inbox, number, property)
+            })? {
+                Candidate::Match(mail) => Some(mail),
+                _ => None,
+            },
         )
+    }
+
+    #[cfg(any(test, mail_source_reviewed))]
+    fn candidate(
+        &self,
+        inbox: &Inbox,
+        number: u64,
+        second: i64,
+        decide: &Decide,
+        until: Instant,
+    ) -> Result<Candidate> {
+        match self.read_with(inbox, number, second, decide, |property| {
+            let limit = self
+                .session
+                .asking
+                .time_for_a_mail()?
+                .min(until.saturating_duration_since(Instant::now()));
+            self.fact_with_time(inbox, number, property, limit)
+        }) {
+            Err(Failure::Fact | Failure::Deadline | Failure::MessageGone) => Ok(Candidate::Retry),
+            answer => answer,
+        }
     }
 
     fn read_with(
@@ -428,10 +456,9 @@ impl<R: RawMail> Bound<'_, R> {
         second: i64,
         decide: &Decide,
         read: impl Fn(Fact) -> Result<Value>,
-        #[cfg(any(test, mail_source_reviewed))] mut excluded: Option<&mut bool>,
-    ) -> Result<Option<Checked>> {
+    ) -> Result<Candidate> {
         match read(Fact::Junk)? {
-            Value::Flag(true) => return Ok(None),
+            Value::Flag(true) => return Ok(Candidate::Junk),
             Value::Flag(false) => {}
             _ => return Err(Failure::Fact),
         }
@@ -444,9 +471,12 @@ impl<R: RawMail> Bound<'_, R> {
             _ => Err(Failure::Fact),
         };
         let headers = text(Fact::Headers)?;
-        if headers.is_none() {
+        if headers
+            .as_deref()
+            .is_none_or(|headers| headers.trim().is_empty())
+        {
             // Without the header block neither recipient field can prove a match.
-            return Ok(None);
+            return Ok(Candidate::Retry);
         }
         let sender = text(Fact::Sender)?;
         let subject = text(Fact::Subject)?;
@@ -461,20 +491,23 @@ impl<R: RawMail> Bound<'_, R> {
             Some(self.binding.address()),
         );
         if facts.recipient != incoming::Fact::Value(()) {
-            #[cfg(any(test, mail_source_reviewed))]
-            if let Some(excluded) = excluded.as_mut() {
-                **excluded = facts.recipient == incoming::Fact::Absent;
-            }
-            return Ok(None);
+            return Ok(if to.iter().chain(&cc).any(Option::is_none) {
+                Candidate::Retry
+            } else {
+                Candidate::Excluded
+            });
         }
         match decide(&facts, second) {
             Decision::NoMatch => {
-                #[cfg(any(test, mail_source_reviewed))]
-                if let Some(excluded) = excluded {
-                    *excluded = facts.sender != incoming::Fact::Unavailable
-                        && facts.subject != incoming::Fact::Unavailable;
-                }
-                return Ok(None);
+                return Ok(
+                    if facts.sender == incoming::Fact::Unavailable
+                        || facts.subject == incoming::Fact::Unavailable
+                    {
+                        Candidate::Retry
+                    } else {
+                        Candidate::Excluded
+                    },
+                );
             }
             #[cfg(test)]
             Decision::Undecidable => return Err(Failure::Undecidable),
@@ -482,7 +515,7 @@ impl<R: RawMail> Bound<'_, R> {
         }
         let message_id = text(Fact::MessageId)?.filter(|id| !id.is_empty());
         let originals = evidence([&headers, &sender, &subject], [&to, &cc]);
-        Ok(Some(Checked {
+        Ok(Candidate::Match(Checked {
             inbox: inbox.clone(),
             number,
             second,

@@ -49,13 +49,15 @@ pub(in crate::mail_address) enum Query {
         resume: Option<Arc<Continuation>>,
         batch: Option<Arc<HashSet<[u8; 32]>>>,
         memory: Arc<Mutex<Slot>>,
+        seen: Arc<HashSet<[u8; 32]>>,
+        now: u64,
     },
     Open(Proof),
 }
 
 pub(crate) enum Reading {
-    Page(Vec<Row>, Option<Arc<Continuation>>, Vec<[u8; 32]>),
-    Progress(Vec<[u8; 32]>),
+    Page(Vec<Row>, Option<Arc<Continuation>>, memory::Learned),
+    Progress(memory::Learned),
     Open(Box<Opened>),
     AuthorityChanged,
 }
@@ -194,6 +196,7 @@ impl Call<'_> {
                 let (rows, more) = if batch.as_ref().is_some_and(|members| members.is_empty()) {
                     (Vec::new(), None)
                 } else {
+                    let mut seen = Arc::new(HashSet::new());
                     loop {
                         if self.gate.gate.stopped() || Instant::now() >= self.end {
                             return Err(Refusal::SourceUnavailable);
@@ -203,6 +206,8 @@ impl Call<'_> {
                             resume: saved.as_ref().map(|c| c.continuation.clone()),
                             batch: batch.clone(),
                             memory: Arc::clone(&slot),
+                            seen: Arc::clone(&seen),
+                            now,
                         };
                         // The scanner reserves two seconds for the last listing
                         // as well as time to read and recheck all 26 candidates.
@@ -219,7 +224,12 @@ impl Call<'_> {
                                 let after =
                                     unchanged(store, self.owner, assignment, self.end, &before)
                                         .await?;
-                                slot.lock().unwrap().learn(excluded);
+                                let seen = Arc::make_mut(&mut seen);
+                                seen.extend(excluded.iter().map(|(id, _)| *id));
+                                slot.lock().unwrap().learn(excluded, now);
+                                if seen.len() >= checks::MEMORY_LIMIT {
+                                    return Err(Refusal::SourceUnavailable);
+                                }
                                 authority = Arc::new(after);
                             }
                             Ok(Reading::AuthorityChanged) => {
@@ -237,7 +247,7 @@ impl Call<'_> {
         };
         let after = unchanged(store, self.owner, assignment, self.end, &before).await?;
         if let Some((slot, excluded)) = learned {
-            slot.lock().unwrap().learn(excluded);
+            slot.lock().unwrap().learn(excluded, now);
         }
         Ok(Answer {
             result,

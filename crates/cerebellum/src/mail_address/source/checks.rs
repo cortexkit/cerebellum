@@ -13,7 +13,44 @@ use super::super::{assigned_rules::Rules, batches, LAST_MAIL_MS};
 
 type Digest32 = [u8; 32];
 pub(in crate::mail_address) type Key = (u64, u64);
-pub(in crate::mail_address) type Known = HashMap<Key, Option<Digest32>>;
+pub(in crate::mail_address) type Known = HashMap<Key, Fact>;
+pub(in crate::mail_address) const MEMORY_LIMIT: usize = 50_000;
+const QUICK_RETRY_MS: u64 = 10 * 60_000;
+const SLOW_RETRY_MS: u64 = 60 * 60_000;
+
+#[derive(Clone, Copy)]
+pub(crate) enum Fact {
+    Match(Digest32),
+    Excluded,
+    Unreadable,
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::mail_address) struct Retry {
+    first_ms: u64,
+    tried_ms: u64,
+}
+
+impl Retry {
+    pub(in crate::mail_address) fn attempted(old: Option<Self>, now: u64) -> Self {
+        Self {
+            first_ms: old.map_or(now, |old| old.first_ms),
+            tried_ms: now,
+        }
+    }
+
+    fn quick(self, now: u64) -> bool {
+        now.saturating_sub(self.first_ms) < QUICK_RETRY_MS
+    }
+
+    pub(in crate::mail_address) fn due(self, now: u64) -> bool {
+        self.quick(now) || now.saturating_sub(self.tried_ms) >= SLOW_RETRY_MS
+    }
+
+    pub(in crate::mail_address) fn holds_edge(self, second: u64, now: u64) -> bool {
+        self.quick(now) || super::super::batches::within_window(second, now)
+    }
+}
 pub(in crate::mail_address) type Gate = Arc<dyn Fn() -> bool + Send + Sync>;
 pub(super) type Clock = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
 
@@ -26,6 +63,8 @@ pub(crate) struct Question {
     pub(super) activation: u64,
     pub(super) progress: Arc<batches::Progress>,
     pub(in crate::mail_address) known: Arc<Known>,
+    pub(super) retries: Arc<HashMap<Key, Retry>>,
+    pub(super) attempted: Arc<HashSet<Key>>,
     pub(super) wall: Clock,
     pub(super) not_before_ms: Option<u64>,
     pub(in crate::mail_address) open: Gate,
@@ -44,13 +83,14 @@ pub(crate) enum Piece {
     Learned {
         moment: u64,
         edge: u64,
-        facts: Vec<(Key, Option<Digest32>)>,
+        facts: Vec<(Key, Fact)>,
     },
     Complete {
         moment: u64,
         edge: u64,
         eligible: Vec<batches::Item>,
         lost_at_second: Option<u64>,
+        oldest_undecided: Option<u64>,
     },
     ClockWrong,
 }
@@ -109,6 +149,15 @@ impl Question {
             .max(self.progress.saved_cutoff_second().unwrap_or_default())
     }
 
+    pub(in crate::mail_address) fn should_read(&self, key: &Key, moment: u64) -> bool {
+        if self.known.contains_key(key) || self.attempted.contains(key) {
+            return false;
+        }
+        self.retries
+            .get(key)
+            .is_none_or(|retry| retry.holds_edge(key.1, moment) && retry.due(moment))
+    }
+
     pub(in crate::mail_address) fn complete(
         &self,
         account: &str,
@@ -120,16 +169,25 @@ impl Question {
         let mut present = HashSet::with_capacity(ordered.len());
         let mut seconds = HashSet::with_capacity(ordered.len());
         let mut eligible = Vec::new();
+        let mut oldest_undecided = None;
         for key @ (_, second) in ordered {
             let identity = identity(account, key);
             present.insert(identity);
             seconds.insert(second);
-            if let Some(evidence) = self.known.get(&key).copied().flatten() {
+            if let Some(Fact::Match(evidence)) = self.known.get(&key).copied() {
                 eligible.push(batches::Item {
                     identity,
                     evidence,
                     received_at_ms: second * 1_000,
                 });
+            }
+            if self
+                .retries
+                .get(&key)
+                .is_some_and(|retry| retry.holds_edge(second, moment))
+            {
+                oldest_undecided =
+                    Some(oldest_undecided.map_or(second, |old: u64| old.min(second)));
             }
         }
         // An undated number may still be one of the recorded admissions.
@@ -141,6 +199,7 @@ impl Question {
             edge,
             eligible,
             lost_at_second,
+            oldest_undecided,
         }
     }
 }

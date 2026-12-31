@@ -54,6 +54,7 @@ fn item(id: u8) -> Item {
 
 fn scan(items: &[Item], at: u64) -> Scan<'_> {
     Scan {
+        oldest_undecided: None,
         eligible: items,
         checked_at_ms: at,
     }

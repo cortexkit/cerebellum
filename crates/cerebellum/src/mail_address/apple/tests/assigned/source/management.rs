@@ -477,6 +477,68 @@ async fn concurrent_calls_and_a_lost_reply_keep_one_frozen_batch() {
 }
 
 #[tokio::test]
+async fn a_failed_fact_on_the_oldest_mail_does_not_stop_notices() {
+    for failure in [EventError::Unreadable, EventError::TimedOut] {
+        let registry = first().await;
+        let rig = served(&registry, vec![], 12_000);
+        assert_eq!(
+            rig.settled_batch(Json::Null).await["result"]["outcome"],
+            "nothing"
+        );
+        rig.trial.change(|mail| {
+            mail.letters = vec![sample("a", 1, 13), sample("a", 2, 14)];
+            mail.hook = Some(Box::new(move |event, _| {
+                (*event == Event::Fact(1, Fact::Headers)).then_some(failure)
+            }));
+        });
+        rig.now.store(15_000, Ordering::Release);
+        assert_eq!(
+            rig.batch(Json::Null).await["result"]["count"],
+            1,
+            "{failure:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn headers_that_arrive_on_the_third_check_are_announced_once() {
+    let registry = first().await;
+    let rig = served(&registry, vec![], 12_000);
+    assert_eq!(
+        rig.settled_batch(Json::Null).await["result"]["outcome"],
+        "nothing"
+    );
+    rig.trial.change(|mail| {
+        mail.letters.push(sample("a", 1, 13));
+        mail.fact_overrides
+            .insert((1, Fact::Headers), Value::Text(None));
+    });
+    for now in [15_000, 75_000] {
+        rig.now.store(now, Ordering::Release);
+        assert_eq!(
+            rig.settled_batch(Json::Null).await["result"]["outcome"],
+            "nothing"
+        );
+        assert!(rig.trial.events().contains(&Event::Fact(1, Fact::Headers)));
+    }
+    rig.trial.change(|mail| {
+        mail.fact_overrides.remove(&(1, Fact::Headers));
+    });
+    rig.now.store(135_000, Ordering::Release);
+    let reply = rig.settled_batch(Json::Null).await;
+    assert_eq!(reply["result"]["count"], 1);
+    let position = reply["result"]["position"].clone();
+    assert_eq!(
+        rig.settled_batch(position.clone()).await["result"]["outcome"],
+        "nothing"
+    );
+    assert_eq!(
+        rig.settled_batch(position).await["result"]["outcome"],
+        "nothing"
+    );
+}
+
+#[tokio::test]
 async fn expired_notice_allows_a_null_restart_and_later_notices() {
     let registry = first().await;
     let rig = served(&registry, vec![sample("a", 1, 10)], 12_000);

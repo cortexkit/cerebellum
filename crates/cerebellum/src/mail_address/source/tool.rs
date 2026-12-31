@@ -1,6 +1,7 @@
 //! Read only the assigned Inbox, then recheck authority as the reply is queued.
 
 mod memory;
+pub(in crate::mail_address) use memory::{Learned, NonMatch};
 mod read;
 mod send;
 

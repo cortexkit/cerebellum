@@ -646,6 +646,7 @@ async fn restart_reads_only_the_window_and_preserves_a_gap_while_the_fonso_is_aw
             scope,
             null_request(2),
             Observation::Reconciled(batches::Scan {
+                oldest_undecided: None,
                 checked_at_ms: again.checked_at_ms,
                 eligible: &again.eligible,
             }),

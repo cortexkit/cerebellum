@@ -323,6 +323,7 @@ fn expired_proof_has_a_gap_and_trusted_null_recovery_counts_only_subsequent_rece
         h.poll(
             request(9),
             Observation::Reconciled(Scan {
+                oldest_undecided: None,
                 checked_at_ms: baseline_time,
                 eligible: &[item(1)],
             }),

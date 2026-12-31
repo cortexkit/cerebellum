@@ -548,6 +548,34 @@ async fn exclusions_only_skip_checked_nonmatches_until_number_or_rule_changes() 
 }
 
 #[tokio::test]
+async fn unprovable_recipients_do_not_block_or_repeat_on_list() {
+    let registry = first().await;
+    let fixture = Fixture::new(
+        &registry,
+        std::iter::once(sample("a", 1, 10))
+            .chain((2..=61).map(|id| Letter {
+                headers: "From: ada@example.com\r\nTo: undisclosed-recipients:;\r\nSubject: Hello",
+                ..sample("a", id, 10 + id as i64)
+            }))
+            .collect(),
+    );
+    assert_eq!(list_refs(&fixture.call(list_args(2)).await).len(), 1);
+    assert_eq!(
+        fixture
+            .events()
+            .iter()
+            .filter(|e| matches!(e, Event::Fact(2..=61, Fact::Headers)))
+            .count(),
+        60
+    );
+    assert_eq!(list_refs(&fixture.call(list_args(2)).await).len(), 1);
+    assert!(!fixture
+        .events()
+        .iter()
+        .any(|e| matches!(e, Event::Fact(2..=61, _))));
+}
+
+#[tokio::test]
 async fn changing_junk_status_does_not_need_a_new_number_or_rule() {
     let registry = first().await;
     let fixture = Fixture::new(

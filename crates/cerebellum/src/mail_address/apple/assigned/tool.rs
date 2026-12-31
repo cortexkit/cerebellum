@@ -10,14 +10,16 @@ use crate::mail_address::{
     },
     source::{
         checks::identity,
-        tool::{Query, Question, Reading, Slot},
+        tool::{Learned, NonMatch, Query, Question, Reading, Slot},
     },
 };
 
 pub(super) struct Selection {
     batch: Option<Arc<HashSet<[u8; 32]>>>,
     memory: Arc<Mutex<Slot>>,
-    excluded: Vec<[u8; 32]>,
+    seen: Arc<HashSet<[u8; 32]>>,
+    now: u64,
+    excluded: Learned,
 }
 
 use std::{sync::Arc, time::Instant};
@@ -31,12 +33,18 @@ impl Selection {
         self.batch
             .as_ref()
             .is_none_or(|members| members.contains(&id))
-            && !self.memory.lock().unwrap().excludes(&id)
+            && !self.seen.contains(&id)
+            && !self.memory.lock().unwrap().excludes(&id, self.now)
     }
 
-    pub(super) fn learn(&mut self, account: &str, keys: impl Iterator<Item = (u64, i64)>) {
-        self.excluded
-            .extend(keys.map(|(number, second)| identity(account, (number, second as u64))));
+    pub(super) fn learn(
+        &mut self,
+        account: &str,
+        keys: impl Iterator<Item = (u64, i64, NonMatch)>,
+    ) {
+        self.excluded.extend(
+            keys.map(|(number, second, fact)| (identity(account, (number, second as u64)), fact)),
+        );
     }
 }
 
@@ -84,6 +92,8 @@ impl<R: RawMail> Session<'_, R> {
                 resume,
                 batch,
                 memory,
+                seen,
+                now,
             } => {
                 let scan = Scan {
                     binding,
@@ -96,6 +106,8 @@ impl<R: RawMail> Session<'_, R> {
                 let mut selection = Selection {
                     batch,
                     memory,
+                    seen,
+                    now,
                     excluded: Vec::new(),
                 };
                 let page = self.scan(&scan, Loopback::Refuse, &start, Some(&mut selection))?;

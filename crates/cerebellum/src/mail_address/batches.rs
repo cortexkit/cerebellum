@@ -24,6 +24,12 @@ const WINDOW_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
 const BATCH_AGE_MS: u64 = 30 * 24 * 60 * 60 * 1_000;
 const MS_PER_SECOND: u64 = 1_000;
 #[cfg(any(test, mail_source_reviewed))]
+pub(super) fn within_window(second: u64, now_ms: u64) -> bool {
+    now_ms
+        .checked_sub(WINDOW_MS)
+        .is_none_or(|edge| second > edge / MS_PER_SECOND)
+}
+#[cfg(any(test, mail_source_reviewed))]
 pub(super) fn clock_ahead(previous_ms: u64, now_ms: u64) -> bool {
     previous_ms.saturating_sub(now_ms) > 3_600_000
 }
@@ -51,6 +57,7 @@ pub(crate) struct Item {
 #[derive(Clone, Copy)]
 #[cfg(any(test, mail_source_reviewed))]
 pub(super) struct Scan<'a> {
+    pub(super) oldest_undecided: Option<u64>,
     pub(super) checked_at_ms: u64,
     pub(super) eligible: &'a [Item],
 }

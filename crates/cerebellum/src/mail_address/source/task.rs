@@ -73,6 +73,7 @@ pub(crate) struct Complete {
     pub(in crate::mail_address) checked_at_ms: u64,
     pub(in crate::mail_address) proof_lost: bool,
     pub(in crate::mail_address) eligible: Vec<batches::Item>,
+    oldest_undecided: Option<u64>,
 }
 
 impl Complete {
@@ -85,6 +86,7 @@ impl Complete {
             batches::Observation::Complete(batches::Scan {
                 checked_at_ms: self.checked_at_ms,
                 eligible: &self.eligible,
+                oldest_undecided: self.oldest_undecided,
             })
         }
     }

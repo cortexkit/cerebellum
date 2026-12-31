@@ -472,7 +472,7 @@ impl Image {
         // Admit against the previous receipt cutoff. Newly found mail prevents
         // that cutoff from passing it until Automations confirms its position.
         self.admit(scan);
-        self.advance_window(scan.checked_at_ms);
+        self.advance_window(scan);
         self.admissions.len() <= MAX_SEEN
     }
 
@@ -622,8 +622,16 @@ impl Image {
         self.receipt_cutoff_second.max(edge)
     }
 
-    fn advance_window(&mut self, checked_at_ms: u64) {
-        self.receipt_cutoff_second = self.window_cutoff_second(checked_at_ms);
+    fn advance_window(&mut self, scan: &Scan<'_>) {
+        let edge = self.window_cutoff_second(scan.checked_at_ms);
+        // Keep receipts in range while missing headers or unreadable messages are being retried.
+        let edge = match scan.oldest_undecided {
+            Some(second) => edge
+                .zip(second.checked_sub(1))
+                .map(|(edge, limit)| edge.min(limit)),
+            None => edge,
+        };
+        self.receipt_cutoff_second = self.receipt_cutoff_second.max(edge);
         if let Some(cutoff) = self.receipt_cutoff_second {
             self.admissions
                 .retain(|item| item.received_at_ms / MS_PER_SECOND > cutoff);

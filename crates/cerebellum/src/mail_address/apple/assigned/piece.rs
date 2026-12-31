@@ -4,7 +4,8 @@ use std::{
 };
 
 use super::{
-    AppleMail, Bound, Decision, Failure, Inventory, Loopback, RawMail, Result, Session, INBOX_LEAST,
+    AppleMail, Bound, Candidate, Decision, Failure, Inventory, Loopback, RawMail, Result, Session,
+    INBOX_LEAST,
 };
 use crate::mail_address::{
     apple::QuestionMode,
@@ -143,7 +144,7 @@ impl<R: RawMail> Session<'_, R> {
             }
         }
         ordered.sort_unstable_by_key(|&(number, second)| (second, number));
-        if ordered.iter().all(|key| query.known.contains_key(key)) {
+        if ordered.iter().all(|key| !query.should_read(key, moment)) {
             return Ok(query.complete(binding.account_id(), moment, edge, ordered, dated));
         }
 
@@ -156,8 +157,9 @@ impl<R: RawMail> Session<'_, R> {
             .checked_sub(reserve)
             .ok_or(Failure::Deadline)?;
         let address = binding.address().to_owned();
+        let rules = Arc::clone(&query.rules);
         let decide = move |facts: &_, second| {
-            if query.rules.admits(&address, facts, second) {
+            if rules.admits(&address, facts, second) {
                 Decision::Match
             } else {
                 Decision::NoMatch
@@ -167,32 +169,22 @@ impl<R: RawMail> Session<'_, R> {
         let mut learned = Vec::new();
         for key @ (number, second) in ordered
             .into_iter()
-            .filter(|key| !query.known.contains_key(key))
+            .filter(|key| query.should_read(key, moment))
         {
             let now = self.scan_now();
             if until.saturating_duration_since(now) < estimate {
                 break;
             }
-            let answer = bound.read_with(
-                &listing.inbox,
-                number,
-                second as i64,
-                &decide,
-                |property| {
-                    let limit = self
-                        .asking
-                        .time_for_a_mail()?
-                        .min(until.saturating_duration_since(Instant::now()));
-                    bound.fact_with_time(&listing.inbox, number, property, limit)
-                },
-                None,
-            );
-            estimate = estimate.max(self.scan_now().saturating_duration_since(now));
-            match answer {
-                Ok(checked) => learned.push((key, checked.map(|mail| mail.source_evidence()))),
-                Err(Failure::Deadline) if !learned.is_empty() => break,
-                Err(failure) => return Err(failure),
+            let answer = bound.candidate(&listing.inbox, number, second as i64, &decide, until)?;
+            let fact = match answer {
+                Candidate::Match(mail) => checks::Fact::Match(mail.source_evidence()),
+                Candidate::Excluded | Candidate::Junk => checks::Fact::Excluded,
+                Candidate::Retry => checks::Fact::Unreadable,
+            };
+            if !matches!(fact, checks::Fact::Unreadable) {
+                estimate = estimate.max(self.scan_now().saturating_duration_since(now));
             }
+            learned.push((key, fact));
         }
         if learned.is_empty() {
             return Err(Failure::Deadline);
@@ -200,11 +192,15 @@ impl<R: RawMail> Session<'_, R> {
         let after = bound.full_check([], &decide)?;
         if listing.inbox != after.inbox
             || learned.iter().any(|&((number, second), _)| {
-                after.dates.get(&number) != Some(&Some(second as i64))
+                after
+                    .dates
+                    .get(&number)
+                    .is_some_and(|date| *date != Some(second as i64))
             })
         {
             return Err(Failure::MessageChanged);
         }
+        learned.retain(|&((number, _), _)| after.dates.contains_key(&number));
         Ok(Piece::Learned {
             moment,
             edge,
