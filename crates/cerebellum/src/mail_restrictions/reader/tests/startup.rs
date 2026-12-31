@@ -45,10 +45,17 @@ struct Module {
     source: FakeMail,
 }
 
-async fn bounded<T>(future: impl std::future::Future<Output = T>) -> T {
-    timeout(HANG_GUARD, future)
-        .await
-        .expect("startup test timed out")
+/// The panic names the line that waited, which an `async fn` can't.
+#[track_caller]
+fn bounded<T>(
+    future: impl std::future::Future<Output = T>,
+) -> impl std::future::Future<Output = T> {
+    let waited = std::panic::Location::caller();
+    async move {
+        timeout(HANG_GUARD, future)
+            .await
+            .unwrap_or_else(|_| panic!("startup test timed out at {waited}"))
+    }
 }
 
 fn limits_file(home: &Path) -> PathBuf {
