@@ -14,9 +14,10 @@ use crate::ability_catalog::{
 use crate::ability_grants::{
     card_picks::{OfferedPicks, PickError, PickRequest},
     card_text,
+    mail_limit::{self, SettingsMailProof},
     turn_on::{map_picks, AbilityVersion, Settlement},
-    AbilityGrants, AccessState, CommittedChange, GrantCommit, GrantRow, Picks, Snapshot, Stamp,
-    StoreError,
+    AbilityGrants, AccessState, CommittedChange, GrantCommit, GrantRow, GuardRefusal, Picks,
+    Snapshot, Stamp, StoreError,
 };
 use crate::management_dispatch::operator_confirmation::{self, Check, Subject};
 use crate::organizer_wording;
@@ -26,6 +27,7 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use subc_protocol::Frame;
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 
 #[cfg(any(test, organizer_changes_reviewed))]
 use crate::ability_grants::settings_save::{CaptureError, CapturedChange, SettingsSave, Settling};
@@ -41,6 +43,7 @@ pub(super) struct Call<'a> {
     pub(super) planes: &'a Planes,
     pub(super) gate: Arc<TerminalArbiter>,
     pub(super) pressed_at: u64,
+    pub(super) started: Instant,
 }
 
 /// A request that passed the checks made before the operator is asked or, for a
@@ -136,6 +139,23 @@ impl CheckedItem<'_> {
 }
 
 impl Call<'_> {
+    async fn check_mail(
+        &self,
+        store: &Arc<AbilityGrants>,
+        agent_id: &str,
+        version: &AbilityVersion,
+    ) -> Result<Option<SettingsMailProof>, Value> {
+        if !mail_limit::broad(&version.reach) {
+            return Ok(None);
+        }
+        let deadline = crate::call_context::CALL_DEADLINE.try_with(|end| *end).ok();
+        store
+            .settings_mail_proof(agent_id, mail_limit::hold_cutoff(self.started, deadline))
+            .await
+            .map(Some)
+            .map_err(|reason| mail_refusal(reason, &version.ability))
+    }
+
     async fn choices(
         &self,
         version: &AbilityVersion,
@@ -437,17 +457,22 @@ impl Call<'_> {
     /// only reply.
     async fn commit(
         &self,
-        store: &AbilityGrants,
+        store: &Arc<AbilityGrants>,
         agent_id: &str,
         stamp: Stamp,
         identity: Option<&CatalogIdentity>,
-        checked: Checked,
+        (checked, mut mail): (Checked, Option<SettingsMailProof>),
         requested: &RequestedPicks<'_>,
     ) -> Result<Option<Value>, StoreError> {
         let (current, history) = match self.recheck(identity, &checked, requested).await {
             Ok(current) => current,
             Err(reply) => return Ok(reply),
         };
+        if let Some(mail) = &mut mail {
+            if let Err(reason) = store.refresh_settings_mail_proof(mail).await {
+                return Ok(Some(mail_refusal(reason, &current.ability)));
+            }
+        }
         #[cfg(test)]
         self.hold_before_commit().await;
         let row = grant_row(agent_id, current, checked.picks.clone());
@@ -460,7 +485,17 @@ impl Call<'_> {
             if let Some(captured) = captured {
                 // These abilities are built in, so there is no installation
                 // to verify.
-                let save = store.commit_settings_save(captured, || self.live(), |_| true, None)?;
+                let mut reason = None;
+                let save = store.commit_settings_save(
+                    captured,
+                    mail.as_ref(),
+                    || self.live(),
+                    |_, reasons| {
+                        reason = reasons.iter().copied().flatten().next();
+                        true
+                    },
+                    None,
+                )?;
                 return match save {
                     Some(SettingsSave::Saved(saved)) => {
                         let saved = Saved::from(saved);
@@ -482,13 +517,16 @@ impl Call<'_> {
                     }
                     _ if !self.live() => Ok(None),
                     Some(SettingsSave::Unconfirmed) => Ok(Some(organizer::unconfirmed_save())),
+                    None if reason.is_some() => {
+                        Ok(reason.map(|reason| mail_refusal(reason, &ability)))
+                    }
                     None => Ok(Some(why::changed())),
                 };
             }
         }
         let _commit = catalog.map(Reconciler::serving).transpose()?;
         let mut refused = None;
-        let committed = store.commit_settings_grant(row, stamp, || {
+        let committed = store.commit_settings_grant_checked(row, stamp, mail.as_ref(), || {
             if !self.live() {
                 return false;
             }
@@ -505,7 +543,7 @@ impl Call<'_> {
             other => other?,
         };
         match committed {
-            GrantCommit::Saved(change) => {
+            Ok(GrantCommit::Saved(change)) => {
                 history::report_save(
                     self.planes,
                     self.facts,
@@ -522,20 +560,26 @@ impl Call<'_> {
                 self.ask_for_mail(&checked.picks);
                 Ok(Some(json!({"result": {"state": state}})))
             }
-            GrantCommit::Stale => Ok(Some(why::changed())),
-            GrantCommit::Stopped => Ok(None),
+            Ok(GrantCommit::Stale) => Ok(Some(why::changed())),
+            Ok(GrantCommit::Stopped) => Ok(None),
+            Err(reason) => Ok(Some(mail_refusal(reason, &ability))),
         }
     }
 
     pub(super) async fn run(
         &self,
-        store: &AbilityGrants,
+        store: &Arc<AbilityGrants>,
         agent_id: &str,
         package: &Package,
         Snapshot { row, stamp }: Snapshot,
         request: GrantParams<'_>,
         identity: Option<&CatalogIdentity>,
     ) -> Result<Option<Value>, StoreError> {
+        let version = AbilityVersion::from_package(package);
+        let mail = match self.check_mail(store, agent_id, &version).await {
+            Ok(mail) => mail,
+            Err(reply) => return Ok(Some(reply)),
+        };
         let checked = match self.check(store, package, row, &request).await {
             Ok(checked) => checked,
             Err(reply) => return Ok(reply),
@@ -557,7 +601,14 @@ impl Call<'_> {
             }
         }
         let result = self
-            .commit(store, agent_id, stamp, identity, checked, &request.picks)
+            .commit(
+                store,
+                agent_id,
+                stamp,
+                identity,
+                (checked, mail),
+                &request.picks,
+            )
             .await;
         self.record_result(subject, result).await
     }
@@ -570,11 +621,12 @@ impl Call<'_> {
     /// confirmation names all items, pure withdrawals included.
     pub(super) async fn run_items(
         &self,
-        store: &AbilityGrants,
+        store: &Arc<AbilityGrants>,
         agent_id: &str,
         items: Vec<GrantItem<'_>>,
     ) -> Result<Option<Value>, StoreError> {
-        let mut checked = Vec::with_capacity(items.len());
+        let mut resolved_items = Vec::with_capacity(items.len());
+        let mut mail = None;
         for GrantItem { ability, grant } in items {
             let catalog = crate::ability_catalog::catalog(self.planes.catalog.as_deref(), ability)?;
             let (resolved, snapshot) =
@@ -582,6 +634,17 @@ impl Call<'_> {
                     Ok(found) => found,
                     Err(reply) => return Ok(Some(naming(reply, ability))),
                 };
+            if mail.is_none() {
+                let version = AbilityVersion::from_package(resolved.package());
+                mail = match self.check_mail(store, agent_id, &version).await {
+                    Ok(mail) => mail,
+                    Err(reply) => return Ok(Some(reply)),
+                };
+            }
+            resolved_items.push((ability, grant, resolved, snapshot));
+        }
+        let mut checked = Vec::with_capacity(resolved_items.len());
+        for (ability, grant, resolved, snapshot) in resolved_items {
             let item = match self
                 .check(store, resolved.package(), snapshot.row, &grant)
                 .await
@@ -620,7 +683,7 @@ impl Call<'_> {
                 return Ok(reply);
             }
         }
-        let result = self.commit_items(store, agent_id, checked).await;
+        let result = self.commit_items(store, agent_id, checked, mail).await;
         self.record_result(subject, result).await
     }
 
@@ -630,9 +693,10 @@ impl Call<'_> {
     /// means the request stopped; [`TerminalArbiter`] sends the only reply.
     async fn commit_items(
         &self,
-        store: &AbilityGrants,
+        store: &Arc<AbilityGrants>,
         agent_id: &str,
         items: Vec<CheckedItem<'_>>,
+        mut mail: Option<SettingsMailProof>,
     ) -> Result<Option<Value>, StoreError> {
         let mut refusals = Vec::with_capacity(items.len());
         let mut grants = Vec::with_capacity(items.len());
@@ -656,12 +720,23 @@ impl Call<'_> {
             let row = grant_row(agent_id, version, checked.picks.clone());
             grants.push((row, item.stamp));
         }
+        if let Some(mail) = &mut mail {
+            if let Err(reason) = store.refresh_settings_mail_proof(mail).await {
+                let ability = items
+                    .iter()
+                    .find(|item| mail_limit::broad(&item.checked.version.reach))
+                    .expect("Mail review belongs to a Mail item")
+                    .ability;
+                return Ok(Some(mail_refusal(reason, ability)));
+            }
+        }
         #[cfg(test)]
         self.hold_before_commit().await;
-        let saved = match self.save_items(store, agent_id, &items, grants, refusals)? {
-            Ok(saved) => saved,
-            Err(reply) => return Ok(reply),
-        };
+        let saved =
+            match self.save_items(store, agent_id, &items, grants, refusals, mail.as_ref())? {
+                Ok(saved) => saved,
+                Err(reply) => return Ok(reply),
+            };
         history::report_save(self.planes, self.facts, agent_id, history, self.pressed_at);
         for item in &items {
             self.ask_for_mail(&item.checked.picks);
@@ -684,6 +759,7 @@ impl Call<'_> {
         items: &[CheckedItem<'_>],
         grants: Vec<(GrantRow, Stamp)>,
         mut refusals: Vec<Option<Value>>,
+        mail: Option<&SettingsMailProof>,
     ) -> SaveResult {
         let catalogs = items
             .iter()
@@ -703,10 +779,14 @@ impl Call<'_> {
             }
         }
         let mut live = true;
-        let admit = |stale: &[bool]| {
+        let admit = |stale: &[bool], reasons: &[Option<GuardRefusal>]| {
             live = self.live();
-            for (refused, stale) in refusals.iter_mut().zip(stale) {
-                if *stale {
+            for (((refused, stale), reason), item) in
+                refusals.iter_mut().zip(stale).zip(reasons).zip(items)
+            {
+                if let Some(reason) = reason {
+                    *refused = Some(mail_refusal(*reason, item.ability));
+                } else if *stale {
                     refused.get_or_insert_with(why::changed);
                 }
             }
@@ -719,7 +799,13 @@ impl Call<'_> {
             }));
         #[cfg(any(test, organizer_changes_reviewed))]
         let committed = if let Some(captured) = captured {
-            match store.commit_settings_save(captured, || self.live(), admit, _commit.as_ref()) {
+            match store.commit_settings_save(
+                captured,
+                mail,
+                || self.live(),
+                admit,
+                _commit.as_ref(),
+            ) {
                 Ok(Some(SettingsSave::Saved(saved))) => Ok(Some(Saved::from(saved))),
                 Ok(Some(SettingsSave::Unconfirmed)) => {
                     return Ok(Err(Some(organizer::unconfirmed_save())))
@@ -730,12 +816,12 @@ impl Call<'_> {
             }
         } else {
             store
-                .commit_settings_grants(grants, admit)
+                .commit_settings_grants_checked(grants, mail, admit)
                 .map(|result| result.map(Saved::plain))
         };
         #[cfg(not(any(test, organizer_changes_reviewed)))]
         let committed = store
-            .commit_settings_grants(grants, admit)
+            .commit_settings_grants_checked(grants, mail, admit)
             .map(|result| result.map(Saved::plain));
         if !live {
             return Ok(Err(None));
@@ -772,6 +858,14 @@ impl Call<'_> {
 /// The refusal of picks that can't be used.
 fn invalid_picks(error: Settlement) -> Value {
     invalid("picks", error.reason().expect("pick refusal"))
+}
+
+fn mail_refusal(reason: GuardRefusal, ability: &str) -> Value {
+    let mut reply = json!({"outcome": reason.code(), "detail": {"ability": ability}});
+    if matches!(reason, GuardRefusal::MailLimitUnknown { retryable: true }) {
+        reply["retryable"] = json!(true);
+    }
+    reply
 }
 
 fn grant_row(agent_id: &str, version: AbilityVersion, picks: Picks) -> GrantRow {
@@ -818,15 +912,23 @@ fn naming(mut reply: Value, ability: &str) -> Value {
     reply
 }
 
-/// Refuse a whole request at its commit with the refusal of its first refused
-/// item, naming that item's ability. When several items were refused,
+/// Refuse a whole confirmed request, naming a Mail limit before ordinary
+/// refusals such as changed choices. When several items were refused,
 /// `detail.abilities` also lists all of their abilities in request order.
 fn refused_items(refused: Vec<(&str, Value)>) -> Value {
     let abilities: Vec<_> = refused.iter().map(|(ability, _)| *ability).collect();
     let several = (abilities.len() > 1).then(|| json!(abilities));
+    let first = refused
+        .iter()
+        .position(|(_, reply)| {
+            reply["outcome"]
+                .as_str()
+                .is_some_and(GuardRefusal::is_mail_code)
+        })
+        .unwrap_or(0);
     let (ability, reply) = refused
         .into_iter()
-        .next()
+        .nth(first)
         .expect("a declined save has a refused item");
     let mut reply = naming(reply, ability);
     if let Some(abilities) = several {

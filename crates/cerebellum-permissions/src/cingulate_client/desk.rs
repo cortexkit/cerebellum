@@ -336,6 +336,8 @@ pub enum InCall {
 /// cancels it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LetGo {
+    /// The Mail offer has ended; the module's own reader withdraws its card.
+    MailEnded,
     /// The conversation is still bound, so the agent may still want the
     /// answer: the card is detached and stays answerable, and its answer
     /// reaches the agent as a late answer.
@@ -844,11 +846,17 @@ pub struct ApplyFailed(pub String);
 /// Only an attended ability call supplies this adapter. Unlike other card
 /// effects, ability settlement may need to await a fresh source listing.
 pub trait AbilityAnswers: Sync {
+    /// `Ok(None)` leaves the answer for a later call without blocking the
+    /// other answers in this pass or acknowledging its cursor.
     fn allow<'a>(
         &'a self,
         session: &'a mut DeskSession<'_>,
         card: &'a RaisedCard,
-    ) -> BoxFuture<'a, Result<bool, ApplyFailed>>;
+    ) -> BoxFuture<'a, Result<Option<bool>, ApplyFailed>>;
+
+    fn provisional(&self, _card: &RaisedCard) -> bool {
+        false
+    }
 
     fn non_allow(&self, card: &RaisedCard) -> Result<(), ApplyFailed>;
 
@@ -1759,6 +1767,14 @@ pub struct DeskSession<'a> {
     route: Box<dyn CingulateRoute>,
 }
 
+pub(crate) struct MailCardAttempt<'a> {
+    pub(crate) in_english: bool,
+    pub(crate) retry_in_english: &'a mut bool,
+    pub(crate) expires: tokio::time::Instant,
+    pub(crate) reserve:
+        &'a mut (dyn FnMut() -> Result<crate::ability_grants::mail_limit::Flight, Ending> + Send),
+}
+
 enum RaiseRequest<'a> {
     Ordinary(CardRequest),
     Grant {
@@ -1883,7 +1899,17 @@ impl DeskSession<'_> {
 
     /// Raise a card that does not use the unified agent-grant store.
     pub async fn raise(&mut self, card: CardRequest, subject: &str) -> Result<String, Ending> {
-        self.raise_inner(RaiseRequest::Ordinary(card), subject)
+        self.raise_inner(RaiseRequest::Ordinary(card), subject, None)
+            .await
+    }
+
+    pub(crate) async fn raise_mail_turn_on(
+        &mut self,
+        card: CardRequest,
+        subject: &str,
+        attempt: MailCardAttempt<'_>,
+    ) -> Result<String, Ending> {
+        self.raise_inner(RaiseRequest::Ordinary(card), subject, Some(attempt))
             .await
     }
 
@@ -1904,6 +1930,7 @@ impl DeskSession<'_> {
                     frozen_grant_ids: None,
                 },
                 subject,
+                None,
             )
             .await?;
         if detached {
@@ -1929,6 +1956,7 @@ impl DeskSession<'_> {
                 frozen_grant_ids: Some(grant_ids),
             },
             subject,
+            None,
         )
         .await
     }
@@ -1939,6 +1967,7 @@ impl DeskSession<'_> {
         &mut self,
         request: RaiseRequest<'_>,
         subject: &str,
+        mail: Option<MailCardAttempt<'_>>,
     ) -> Result<String, Ending> {
         let (card, grant) = match request {
             RaiseRequest::Ordinary(card) => (card.into_details(), None),
@@ -1987,19 +2016,37 @@ impl DeskSession<'_> {
             }
         }
         let _filing = self.desk.begin_filing();
-        let mut filed = self
-            .route
-            .call(wire::CONSENT_REQUEST, card.params.clone())
-            .await;
-        // A card in English is better for the person than none.
-        if matches!(&filed, Err(CallError::Refused(refusal)) if refusal.words_incomplete())
-            && card.drop_words()
-        {
-            filed = self
+        let filed = if let Some(mail) = mail {
+            if mail.in_english {
+                card.drop_words();
+            }
+            let _reservation = (mail.reserve)()?;
+            let filed = tokio::time::timeout_at(
+                mail.expires,
+                self.route.call(wire::CONSENT_REQUEST, card.params.clone()),
+            )
+            .await
+            .map_err(|_| Ending::NoAnswer)?;
+            *mail.retry_in_english = !mail.in_english
+                && matches!(&filed, Err(CallError::Refused(refusal)) if refusal.words_incomplete())
+                && card.drop_words();
+            filed
+        } else {
+            let mut filed = self
                 .route
                 .call(wire::CONSENT_REQUEST, card.params.clone())
                 .await;
-        }
+            // A card in English is better for the person than none.
+            if matches!(&filed, Err(CallError::Refused(refusal)) if refusal.words_incomplete())
+                && card.drop_words()
+            {
+                filed = self
+                    .route
+                    .call(wire::CONSENT_REQUEST, card.params.clone())
+                    .await;
+            }
+            filed
+        };
         let result = filed.map_err(|error| match &error {
             CallError::Refused(refusal)
                 if secret_use && refusal.code == RefusalCode::InvalidRequest =>
@@ -2259,6 +2306,7 @@ impl DeskSession<'_> {
                 self.withdraw_unless_held(&card).await;
                 return (InCall::Cancelled, None);
             }
+            Woke::Cancelled(LetGo::MailEnded) => return (InCall::Cancelled, None),
             Woke::RouteClosed => {
                 self.withdraw_unless_held(&card).await;
                 return (InCall::RouteClosed, None);
@@ -2800,7 +2848,10 @@ impl DeskSession<'_> {
                 if turn_on
                     && !card.lifecycle.ended
                     && !card.lifecycle.taken_back
-                    && (ability.is_none()
+                    && !(self.own.is_some()
+                        && self.live.is_none()
+                        && self.desk.is_lost_to_a_call(&card))
+                    && (ability.is_none_or(|ability| ability.provisional(&card))
                         || !self.live.is_some_and(|live| may_apply_from(&card, live)))
                 {
                     // This call cannot settle ability cards, and must not
@@ -2899,7 +2950,16 @@ impl DeskSession<'_> {
                     told.map(|_| (Apply::NoRecord, None))
                 } else if let Some(ability) = ability.filter(|_| turn_on) {
                     if matches!(ending, Ending::Granted { .. }) {
-                        ability.allow(self, &card).await.map(|saved| {
+                        let saved = match ability.allow(self, &card).await {
+                            Ok(None) => {
+                                seen.pop();
+                                can_ack &= card.lifecycle.acked;
+                                continue;
+                            }
+                            Ok(Some(saved)) => Ok(saved),
+                            Err(error) => Err(error),
+                        };
+                        saved.map(|saved| {
                             (
                                 if saved {
                                     Apply::Applied

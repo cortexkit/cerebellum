@@ -28,8 +28,12 @@ const STORE: StaticValueSpec = StaticValueSpec::choice(
 /// The folder that the person has to put right. It isn't there if its path is too long to show.
 const FOLDER: StaticValueSpec = StaticValueSpec::new("folder", ValueType::Name).optional();
 
+pub(crate) const MAIL_LIMITS_DAMAGED: &str = "Browser and Computer Use can't read the limits on Apple Mail access. Fonsos can't use Apple Mail abilities. Ask for help.";
+pub(crate) const MAIL_LIMITS_NEWER: &str =
+    "A newer version saved the limits on Apple Mail access. Update Browser and Computer Use.";
+
 macro_rules! causes {
-    ($($name:ident = $code:literal, $group:ident $(, $values:tt)?: $about:literal,)+) => {
+    ($($name:ident = $code:literal, $group:ident $(, $values:tt)?: $about:expr,)+) => {
         /// The codes that can be sent.
         #[allow(dead_code, reason = "each operating system sends only some of them")]
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -142,6 +146,8 @@ causes! {
         "Windows only: a Chrome window that was started for a Fonso may still be open. It has none of the person's bookmarks and sign-ins. They can close it. Restarting Browser and Computer Use closes it, too.",
     FonsoChromeNotChecked = "fonso_chrome_not_checked", OTHER:
         "Windows only: it couldn't be told whether a Chrome window that was started for a Fonso is still in use. Nothing is known to be wrong. If it lasts, restarting Browser and Computer Use helps.",
+    MailLimitsDamaged = "mail_limits_damaged", DISK: MAIL_LIMITS_DAMAGED,
+    MailLimitsNewer = "mail_limits_newer", UPDATE: MAIL_LIMITS_NEWER,
     MailMayStillFinish = "mail_may_still_finish", WAIT:
         "What the person switched off or took back is off, but Apple Mail may still finish an email or a draft that it had already been given. It ends by itself.",
     MailMissing = "mail_missing", NOT_FOUND:

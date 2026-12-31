@@ -283,6 +283,7 @@ mod tests {
                 ("activity", Class::Excluded),
                 ("removal-reports", Class::DeviceLocal),
                 ("ability-changes", Class::DeviceLocal),
+                ("mail-restrictions", Class::Excluded),
             ]
         );
         // Every tree that keeps a format floor holds durable data the module
@@ -293,6 +294,15 @@ mod tests {
                 "{tree} is written by the module but not declared"
             );
         }
+        let limits = descriptor
+            .entries
+            .iter()
+            .find(|entry| entry.entry_id == "cerebellum/mail-restrictions")
+            .expect("the Mail limits must be excluded from backup");
+        assert_eq!(limits.path.as_deref(), Some("mail-restrictions"));
+        assert_eq!(limits.class, Class::Excluded);
+        assert_eq!(limits.mechanism, Mechanism::Filetree);
+        assert_eq!(limits.reason.as_deref(), Some("The limits on Apple Mail access that this computer applies. They must never come back from a backup, because an older copy could hide a newer limit. Without the file, this computer reads the limits again before any Fonso uses Apple Mail."));
         let marks = descriptor
             .entries
             .iter()

@@ -436,6 +436,7 @@ fn a_development_builds_mail_grant_is_inactive_and_kept_unchanged() {
         vec!["imap://work@example.test/INBOX".into()],
     )]
     .into();
+    store.enable_unrestricted_mail_fixture(AGENT);
     save(&store, fresh);
     let row = store.snapshot(AGENT, MAIL).unwrap().row.unwrap();
     assert!(row.covers(&reach, false));
@@ -455,6 +456,7 @@ fn a_macos_file_keeps_private_messages_names_beside_a_command_permission() {
 
     // The command permission alone leaves the earlier Messages row as it was.
     let store = open();
+    store.enable_unrestricted_mail_fixture(AGENT);
     save(&store, command.clone());
     let saved = fs::read(home.path()).unwrap();
     assert_eq!(format(&saved), json!(2));

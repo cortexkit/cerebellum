@@ -132,7 +132,14 @@ async fn a_withdrawal_while_the_call_waits_for_its_turn_in_mail_prevents_both() 
         let reply = receive(&mut outgoing).await.1;
         assert_eq!(reply, json!({"outcome": outcome(what)}), "{what}");
         let row = audited(&f).await;
-        assert_eq!(row["how"], outcome(what));
+        assert_eq!(
+            row["how"],
+            if what == "cancel" {
+                "stopped"
+            } else {
+                outcome(what)
+            }
+        );
         assert!(row.get("rule_id").is_none(), "{what}");
         assert_eq!(allows(&f).await, 0, "{what}");
         let made = |step: &Step| !matches!(step, Accounts | ReReadAccounts);
@@ -194,7 +201,7 @@ async fn a_turn_in_mail_that_comes_too_late_saves_and_sends_nothing() {
 /// The store's lock is held and the ability was just checked.
 #[tokio::test]
 async fn a_withdrawal_while_the_save_holds_the_rules_still_prevents_it() {
-    for what in ["ability", "drain", "cancel"] {
+    for what in ["ability", "drain", "cancel", "mail limit"] {
         let mut fake = Fake::sole_owner();
         let mut f = rig_with(&fake);
         let management = Arc::clone(&f.planes.management);
@@ -207,6 +214,9 @@ async fn a_withdrawal_while_the_save_holds_the_rules_still_prevents_it() {
         fake.checks.read_grant = Some(Arc::new(move || match what {
             "ability" => drop(grants.revoke(AGENT, MAIL_DRAFTS).unwrap()),
             "drain" => agents.revoke_drain.begin(),
+            "mail limit" => grants
+                .observe_mail_limit(AGENT, std::num::NonZeroU64::MIN)
+                .unwrap(),
             _ => {
                 let _ = stop
                     .get()
@@ -224,7 +234,12 @@ async fn a_withdrawal_while_the_save_holds_the_rules_still_prevents_it() {
         let record = always(&asked.card, "phone.json");
         let (_writer, mut outgoing) = asked.answer(record);
         let reply = receive(&mut outgoing).await.1;
-        assert_eq!(reply, json!({"outcome": outcome(what)}), "{what}");
+        let expected = if what == "mail limit" {
+            crate::ability_grants::GuardRefusal::MailLimited.code()
+        } else {
+            outcome(what)
+        };
+        assert_eq!(reply, json!({"outcome": expected}), "{what}");
         assert!(audited(&f).await.get("rule_id").is_none());
         assert!(rules(&f).await.is_empty(), "{what}");
         assert_eq!(fake.steps(), [Accounts, ReReadAccounts], "{what}");
@@ -288,15 +303,10 @@ async fn a_withdrawal_after_the_save_prevents_the_send_and_says_that_the_rule_wa
                 assert_eq!(reply["result"]["status"], "sent");
                 continue;
             }
-            let mut expected = json!({
-                "outcome": outcome(what), "rule_saved": true, "message": SAVED_NOT_SENT,
+            let expected = json!({
+                "outcome": outcome(what), "rule_saved": true, "residual_message": true,
+                "message": format!("{SAVED_NOT_SENT} {DRAFT_LEFT}"),
             });
-            // The arbiter answers a cancel without waiting for the worker,
-            // which only then knows about the draft.
-            if what != "cancel" {
-                expected["residual_message"] = json!(true);
-                expected["message"] = json!(format!("{SAVED_NOT_SENT} {DRAFT_LEFT}"));
-            }
             assert_eq!(reply, expected, "{what} at {step:?}");
             let row = audited(&f).await;
             assert_eq!(row["how"], outcome(what));
@@ -309,8 +319,11 @@ async fn a_withdrawal_after_the_save_prevents_the_send_and_says_that_the_rule_wa
 }
 
 #[tokio::test]
-async fn a_cancel_after_the_mark_says_that_the_rule_was_saved_and_the_email_is_uncertain() {
-    let (fake, entering, release) = pause_at_pass(FinalReadBack, 1);
+async fn a_cancel_after_issue_says_that_the_rule_was_saved_and_the_email_is_uncertain() {
+    let (fake, entering, release) = pause_with(Send, |fake, hook| {
+        *fake = Fake::sole_owner();
+        fake.after_issue = Some(hook);
+    });
     let f = rig_with(&fake);
     let asked = ask(&f, TO_ZOE).await;
     let record = always(&asked.card, "phone.json");
@@ -318,10 +331,183 @@ async fn a_cancel_after_the_mark_says_that_the_rule_was_saved_and_the_email_is_u
     paused(&entering).await;
     cancel(&f, &writer).await;
     let reply = receive(&mut outgoing).await.1;
-    assert_eq!(reply["outcome"], "dispatch_outcome_unknown");
+    assert_eq!(reply["result"]["status"], "uncertain");
+    assert_eq!(reply["effect_status"], "effect_indeterminate");
     assert_eq!(reply["rule_saved"], true);
     assert_eq!(reply["message"], SAVED_UNCERTAIN);
     release.send(()).unwrap();
     assert_eq!(audited(&f).await["how"], "sent");
     assert_eq!(allows(&f).await, 1);
+}
+
+#[tokio::test]
+#[cfg(mail_reviewed)]
+async fn mail_command_c11_a_stop_on_either_side_of_issue_keeps_the_saved_rule_and_effect() {
+    use super::super::super::disclosure::{declare_v1, projected};
+    use crate::{ability_grants::GuardRefusal, TerminalCause};
+
+    for (after_issue, deadline, v1) in [
+        (false, true, false),
+        (false, false, true),
+        (true, false, false),
+        (true, true, true),
+    ] {
+        let (fake, entering, release) = if after_issue {
+            pause_with(Send, |fake, hook| {
+                *fake = Fake::sole_owner();
+                fake.after_issue = Some(hook);
+            })
+        } else {
+            pause_at_pass(FinalReadBack, 1)
+        };
+        let f = rig_with(&fake);
+        if v1 {
+            declare_v1(&f);
+        }
+        let asked = ask(&f, TO_ZOE).await;
+        let record = always(&asked.card, "phone.json");
+        let (writer, mut outgoing) = asked.answer(record);
+        paused(&entering).await;
+        if deadline {
+            assert!(fake.terminal().stop(TerminalCause::Deadline));
+        } else {
+            cancel(&f, &writer).await;
+        }
+        let (_, wire) = receive(&mut outgoing).await;
+        let reply = projected(&wire, v1);
+        let expected = if after_issue {
+            "dispatch_outcome_unknown"
+        } else if deadline {
+            GuardRefusal::Deadline.code()
+        } else {
+            "cancelled"
+        };
+        assert_eq!(reply["outcome"], expected, "{wire}");
+        assert_eq!(reply["rule_saved"], true);
+        assert!(reply.get("remedy").is_none());
+        assert!(reply.get("retryable").is_none());
+        if v1 {
+            // A named program receives structured error detail, not a
+            // successful result, for an arbiter stop.
+            assert_eq!(wire["isError"], true);
+            assert_eq!(wire["errorCode"], expected);
+        }
+        if after_issue {
+            assert_eq!(reply["result"], json!({"status":"uncertain"}));
+            assert_eq!(reply["effect_status"], "effect_indeterminate");
+            assert_eq!(reply["message"], SAVED_UNCERTAIN);
+            assert!(!wire.to_string().contains("wasn't sent"));
+        } else {
+            assert_eq!(reply["residual_message"], true);
+            assert_eq!(reply["message"], format!("{SAVED_NOT_SENT} {DRAFT_LEFT}"));
+        }
+        release.send(()).unwrap();
+        assert_eq!(
+            audited(&f).await["how"],
+            if after_issue { "sent" } else { expected }
+        );
+        writes(&fake, usize::from(after_issue));
+        let replay = send(&f, TO_ZOE).await;
+        assert_eq!(projected(&replay, v1), reply);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg(mail_reviewed)]
+async fn mail_command_c4_the_reservation_orders_a_rule_save_against_a_limit() {
+    use super::super::super::disclosure::watched_store;
+    use crate::ability_grants::GuardRefusal;
+    use crate::mail_restrictions::wire::{Access, Residence};
+    use std::num::NonZeroU64;
+
+    for (after, change) in [
+        (false, "limit"),
+        (true, "limit"),
+        (false, "counter"),
+        (false, "other owner"),
+    ] {
+        let home = ScratchDir::new("rule-reservation-authority");
+        let (store, _, watch, _reads) = watched_store(home.path());
+        let mut fake = Fake::sole_owner();
+        let (entered, holding) = oneshot::channel();
+        let (proceed, waiting) = std::sync::mpsc::channel();
+        let first = Mutex::new(Some((entered, waiting)));
+        let hook = Arc::new(move || {
+            let (entered, waiting) = first.lock().unwrap().take().unwrap();
+            entered.send(()).unwrap();
+            waiting.recv_timeout(HANG_GUARD).unwrap();
+        });
+        if after {
+            fake.checks.after_rule_reservation = Some(hook);
+        } else {
+            fake.checks.before_rule_reservation = Some(hook);
+        }
+        let f = with_store(&fake, store, AGENT);
+        f.service.report_features(Some(CingulateFeatures {
+            transient_preview_once: true,
+            option_presence: true,
+            ..Default::default()
+        }));
+        f.store().mail_call_records_opened(true).unwrap();
+        let asked = ask(&f, TO_ZOE).await;
+        let record = always(&asked.card, "phone.json");
+        let (_, mut out) = asked.answer(record);
+        super::entered(holding).await;
+        let revision = NonZeroU64::MIN;
+        if change == "counter" {
+            f.store()
+                .publish_mail_access(
+                    AGENT,
+                    *watch.borrow(),
+                    Access {
+                        position: 0,
+                        residence: Residence::Here,
+                        residence_revision: 0,
+                        restriction_revision: 2,
+                        restricted: false,
+                    },
+                    100,
+                    101,
+                )
+                .unwrap();
+        } else {
+            let owner = if change == "limit" {
+                AGENT
+            } else {
+                "synthetic-other-owner"
+            };
+            f.store().observe_mail_limit(owner, revision).unwrap();
+            f.store().write_mail_registry_state().unwrap();
+        }
+        if change == "limit" {
+            assert!(!f.store().mail_limit_drained_for_test(AGENT, revision));
+        }
+        proceed.send(()).unwrap();
+        let reply = receive(&mut out).await.1;
+        if change == "other owner" {
+            assert_eq!(reply["result"]["status"], "sent", "{reply}");
+            assert_eq!(rules(&f).await.len(), 1);
+            writes(&fake, 1);
+        } else {
+            let refusal = if change == "limit" {
+                GuardRefusal::MailLimited
+            } else {
+                GuardRefusal::MailLimitUnknown { retryable: false }
+            };
+            assert_eq!(reply["outcome"], refusal.code(), "{reply}");
+            assert_eq!(reply.get("rule_saved"), after.then_some(&Value::Bool(true)));
+            assert!(reply.get("retryable").is_none());
+            assert_eq!(rules(&f).await.len(), usize::from(after));
+            writes(&fake, 0);
+            if change == "limit" {
+                tokio::time::timeout(HANG_GUARD, async {
+                    while !f.store().mail_limit_drained_for_test(AGENT, revision) {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+            }
+        }
+    }
 }

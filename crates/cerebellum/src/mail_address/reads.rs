@@ -8,9 +8,11 @@ use serde_json::{json, Value};
 use super::{
     cursor::GrantDigest,
     list::list,
-    visible::{self, read, ReadError, Visible},
+    visible::{self, read, Visible},
     Details, FullMail, MailWorker, Original, SourceError, State, PAGE_SIZE, SCAN_LIMIT,
 };
+
+pub(crate) use super::visible::ReadError;
 
 /// How long one question to Mail may take, waiting for the worker included.
 const QUESTION_LIMIT: Duration = Duration::from_secs(10);
@@ -19,7 +21,7 @@ const QUESTION_LIMIT: Duration = Duration::from_secs(10);
 const CHECK_QUESTION_LIMIT: Duration = Duration::from_secs(4);
 /// Kept free at the end of a call, so that a Mail that doesn't answer still
 /// ends in a reply and a journal entry instead of the call's own timeout.
-const REPLY_RESERVE: Duration = Duration::from_millis(500);
+pub(crate) use crate::ability_grants::mail_limit::REPLY_RESERVE;
 
 /// A call's input, already checked against the operation's schema.
 pub(crate) enum Request {
@@ -55,7 +57,7 @@ impl Request {
             Self::Get { id } => {
                 reader.check_state_or_ask().await?;
                 let deadline = reader.next_question();
-                let found = read(reader.worker, reader.address, &id, deadline).await?;
+                let found = read(reader.questions(), reader.address, &id, deadline).await?;
                 Ok(json!({"item": full_item(found)}))
             }
         }
@@ -94,6 +96,7 @@ impl Limits {
 /// The mail one call may read, and how long and how far it may look.
 pub(crate) struct Reader<'a> {
     pub worker: &'a MailWorker,
+    pub guard: Option<&'a std::sync::Arc<crate::ability_grants::InvocationGuard>>,
     pub address: &'a str,
     /// The permission that names `address`.
     pub grant: GrantDigest,
@@ -102,6 +105,10 @@ pub(crate) struct Reader<'a> {
 }
 
 impl Reader<'_> {
+    pub(super) fn questions(&self) -> super::worker::Questions<'_> {
+        self.worker.questions(self.guard)
+    }
+
     fn last_question_end(&self) -> Option<Instant> {
         self.call_end
             .map(|end| end.checked_sub(REPLY_RESERVE).unwrap_or(end))
@@ -123,21 +130,24 @@ impl Reader<'_> {
 
     /// The state question sends Mail nothing and never makes macOS ask the
     /// person whether this program may control Mail.
-    pub(super) async fn check_state(&self) -> Result<(), SourceError> {
-        Self::ready(self.worker.state(self.next_question()).await?)
+    pub(super) async fn check_state(&self) -> Result<(), ReadError> {
+        Ok(Self::ready(
+            self.questions().state(self.next_question()).await?,
+        )?)
     }
 
     /// The same for a read by the Fonso, which makes macOS ask if it never did.
     /// The read then waits for the person as long as its call lasts.
-    pub(super) async fn check_state_or_ask(&self) -> Result<(), SourceError> {
-        let mut state = self.worker.state(self.next_question()).await?;
+    pub(super) async fn check_state_or_ask(&self) -> Result<(), ReadError> {
+        let questions = self.questions();
+        let mut state = questions.state(self.next_question()).await?;
         if state == State::NotAskedYet {
             let end = self.last_question_end();
-            if self.worker.ask_permission_and_wait(end).await {
-                state = self.worker.state(self.next_question()).await?;
+            if questions.ask_permission_and_wait(end).await? {
+                state = questions.state(self.next_question()).await?;
             }
         }
-        Self::ready(state)
+        Ok(Self::ready(state)?)
     }
 
     /// The mail with this id, with what a reply needs of it and what `take` made of that
@@ -153,7 +163,7 @@ impl Reader<'_> {
     ) -> Result<(Original, T), ReadError> {
         self.check_state_or_ask().await?;
         let deadline = self.next_question();
-        visible::original(self.worker, self.address, id, deadline, take).await
+        visible::original(self.questions(), self.address, id, deadline, take).await
     }
 
     fn ready(state: State) -> Result<(), SourceError> {

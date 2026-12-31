@@ -24,6 +24,7 @@
   "launch-recovery-clear": 1,
   "mail-replies": 1,
   "mail-restart": 1,
+  "mail-restriction": 1,
   "mail-temporary-signature": 1,
   "open-app-launch-history": 1,
   "permission-removals": 1,

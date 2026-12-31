@@ -345,6 +345,11 @@ impl Fake {
         Arc::clone(&self.text_lock)
     }
 
+    #[cfg(all(test, app_commands_reviewed, mail_reviewed))]
+    pub(crate) fn share_text_lock_with(&mut self, other: &Self) {
+        self.text_lock = other.text_lock();
+    }
+
     pub(crate) fn driver(&self) -> TestAdapter {
         self.driver_with(|_| {})
     }

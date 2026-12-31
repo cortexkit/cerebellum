@@ -274,18 +274,23 @@ async fn serve_inner(helpers: &Helpers, lease: &SourceLease, request: ReadReques
             return result;
         }
         operation => {
-            let status = statuses(&helper, &[token], deadline, gate).await;
-            if gate.stopped() {
-                return Ok(None);
-            }
-            if let Some(reason) = status?
-                .into_iter()
-                .next()
-                .expect("one status")
-                .1
-                .unavailable_reason
-            {
-                return Err(Refusal::Unavailable(reason));
+            if request.stage != super::serving::ReadStage::Data {
+                let status = statuses(&helper, &[token], deadline, gate).await;
+                if gate.stopped() {
+                    return Ok(None);
+                }
+                if let Some(reason) = status?
+                    .into_iter()
+                    .next()
+                    .expect("one status")
+                    .1
+                    .unavailable_reason
+                {
+                    return Err(Refusal::Unavailable(reason));
+                }
+                if request.stage == super::serving::ReadStage::Preflight {
+                    return Ok(Some(ReadReply::OfferReady));
+                }
             }
             match operation {
                 #[cfg(test)]
@@ -323,7 +328,9 @@ async fn serve_inner(helpers: &Helpers, lease: &SourceLease, request: ReadReques
                 },
                 #[cfg(test)]
                 ReadOperation::Setup => unreachable!(),
-                ReadOperation::OfferChoices { .. } | ReadOperation::OfferReady(_) => unreachable!(),
+                ReadOperation::Preflight
+                | ReadOperation::OfferChoices { .. }
+                | ReadOperation::OfferReady(_) => unreachable!(),
             }
         }
     };

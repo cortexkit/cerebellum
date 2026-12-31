@@ -11,6 +11,8 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use tokio::time::Instant;
 
+#[cfg(mail_reviewed)]
+mod disclosure;
 // Without Mail's own review key, a build refuses every Mail command.
 #[cfg(app_commands_reviewed)]
 mod draft;
@@ -21,11 +23,17 @@ mod send;
 #[cfg(app_commands_reviewed)]
 mod settlement;
 
+#[cfg(mail_reviewed)]
+mod restriction_harness;
+#[cfg(mail_reviewed)]
+pub(crate) use restriction_harness::CommandHarness;
+
 const INPUT: &str = r#"{"to":["test@example.com"],"subject":"private-message-marker","body":"private-body-marker"}"#;
 const ALT: &str = r#"{"to":["other@example.com"],"subject":"Other","body":"Other"}"#;
 
 fn rig() -> Fixture {
     let f = Fixture::with_source(Platform::MacOs, FakeStore::default());
+    f.store().enable_unrestricted_mail_fixture(AGENT);
     f.head();
     f
 }
@@ -43,12 +51,21 @@ fn seed(f: &Fixture) {
 }
 
 fn seed_builtin(f: &Fixture, manifest: &[u8]) {
+    seed_owner_with(f.store(), AGENT, manifest);
+}
+
+#[cfg(mail_reviewed)]
+fn seed_owner(store: &AbilityGrants, owner: &str) {
+    seed_owner_with(store, owner, builtin_mail_drafts_manifest());
+}
+
+fn seed_owner_with(store: &AbilityGrants, owner: &str, manifest: &[u8]) {
     let version = AbilityVersion::from_package(&parse_builtin(manifest).unwrap());
-    let stamp = f.store().snapshot(AGENT, &version.ability).unwrap().stamp;
-    f.store()
+    let stamp = store.snapshot(owner, &version.ability).unwrap().stamp;
+    store
         .compare_and_write(
             GrantRow {
-                agent_id: AGENT.into(),
+                agent_id: owner.into(),
                 ability: version.ability,
                 reach: version.reach,
                 reach_digest: version.reach_digest,

@@ -150,8 +150,12 @@ struct Rig {
 
 impl Rig {
     fn new() -> Self {
+        Self::with_fixture(calendar_fixture())
+    }
+
+    fn with_fixture(fixture: Fixture) -> Self {
         let home = Home::new();
-        let (bytes, pin) = publish_fixture(calendar_fixture(), ROOT, "1.0.0", "inc", true);
+        let (bytes, pin) = publish_fixture(fixture, ROOT, "1.0.0", "inc", true);
         let (started, read_started) = mpsc::unbounded_channel();
         let script = Script {
             live: Arc::new(Mutex::new(Read::Reply(view(0, Value::Null, vec![], &[])))),
@@ -230,13 +234,25 @@ impl Rig {
     }
 
     async fn use_ability(&self, frame: Frame, terminal: Arc<TerminalArbiter>, flow: bool) -> Value {
+        self.use_named(frame, terminal, flow, ROOT, "sample.read")
+            .await
+    }
+
+    async fn use_named(
+        &self,
+        frame: Frame,
+        terminal: Arc<TerminalArbiter>,
+        flow: bool,
+        name: &str,
+        action: &str,
+    ) -> Value {
         let mut facts = tool_facts(flow);
         facts.scope.as_mut().unwrap().attributes.delegates = !flow;
         self.planes
             .routes
             .insert(frame.header.channel, frame.header.epoch, facts.clone());
         let (writer, mut outgoing) = mpsc::channel(8);
-        let args = json!({"ability":ROOT,"action":"sample.read","input":{}});
+        let args = json!({"ability":name,"action":action,"input":{}});
         let end = Instant::now() + Duration::from_secs(2);
         CALL_DEADLINE
             .scope(
@@ -1164,7 +1180,7 @@ async fn duplicate_after_apply_is_ignored_but_the_other_marker_key_still_reconci
 async fn initial_dial_failure_parks_until_an_inbound_trigger() {
     let rig = Rig::new();
     let (bus, mut driver) = FakeBus::new(false);
-    let dial = Notify::new();
+    let dial = Arc::new(Notify::new());
     let work = async {
         dial.notified().await;
         tokio::task::yield_now().await;
@@ -1180,9 +1196,93 @@ async fn initial_dial_failure_parks_until_an_inbound_trigger() {
         );
     };
     tokio::select! {
-        () = bus.run_after_failed_dial(&rig.consumer, &dial) => panic!("marker watch exited"),
+        () = bus.run_after_failed_dial(&rig.consumer, dial.clone()) => panic!("marker watch exited"),
         result = tokio::time::timeout(WAIT, work) => result.unwrap(),
     }
+}
+
+#[tokio::test]
+async fn k4_installed_broad_mail_wakes_the_bus_but_builtin_mail_does_not() {
+    use crate::{
+        ability_catalog::marker_watch::WatchDials, ability_grants::GuardRefusal,
+        module_runtime::shared_bus::SharedBus,
+    };
+    use cortexkit_bus_client::ConnectionState;
+    use std::{
+        pin::Pin,
+        task::{Context, Poll, Waker},
+    };
+    use tokio::sync::watch;
+
+    let mut fixture = calendar_fixture();
+    fixture.ability["reach"]["stores"] = json!(["cap/mail.read@1"]);
+    let mut rig = Rig::with_fixture(fixture);
+    rig.ready();
+    rig.list().await;
+    assert!(rig.install.installed(ROOT));
+    let (row, version) = row(&rig.install, AGENT);
+    assert_eq!(version.reach.stores, ["cap/mail.read@1"]);
+    rig.install.grants.enable_unrestricted_mail_fixture(AGENT);
+    seed(&rig.install, row);
+    // Reopen the saved row without the synthetic permissive view used to write it.
+    Arc::get_mut(&mut rig.planes.management)
+        .unwrap()
+        .abilities
+        .ability_grants = Some(rig._home.load().grants.clone());
+
+    let (dialed, mut dials) = mpsc::unbounded_channel();
+    let bus = SharedBus::for_test(move || {
+        let (changes, changed) = watch::channel(0);
+        let (state, state_rx) = watch::channel(ConnectionState::Connected);
+        dialed.send((changes, state)).unwrap();
+        std::future::ready(Ok((changed.clone(), changed, state_rx)))
+    });
+    let watcher = async {
+        let mut dials = WatchDials::new(&bus, Some(&rig.consumer.triggers), None);
+        loop {
+            let client = dials.next().await;
+            let mut changes = (*client).clone();
+            while changes.changed().await.is_ok() {}
+        }
+    };
+    tokio::pin!(watcher);
+    fn drive(watcher: Pin<&mut impl Future<Output = ()>>) {
+        assert_eq!(
+            watcher.poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Pending
+        );
+    }
+    drive(watcher.as_mut());
+    let first = dials.try_recv().unwrap();
+    tokio::task::yield_now().await;
+    drive(watcher.as_mut());
+    drop(first);
+    drive(watcher.as_mut());
+
+    let frame = use_frame();
+    rig.use_named(
+        frame.clone(),
+        Arc::new(TerminalArbiter::new(frame)),
+        true,
+        "@cortexkit/ability-mail",
+        "mailboxes.list",
+    )
+    .await;
+    drive(watcher.as_mut());
+    assert!(
+        dials.try_recv().is_err(),
+        "built-in Mail does not wake the Catalog"
+    );
+
+    let reply = rig.flow().await;
+    assert_eq!(
+        reply["outcome"],
+        GuardRefusal::MailLimitUnknown { retryable: true }.code()
+    );
+    drive(watcher.as_mut());
+    let _next = dials
+        .try_recv()
+        .expect("an installed broad Mail package wakes the Catalog");
 }
 
 #[tokio::test]

@@ -7,7 +7,7 @@ use super::{
     fake::{FakeMail, Message, Question},
     id::{MailId, MAX_ID_BYTES},
     page::{Direction, Entry, PageQuery},
-    visible::{details, is_visible, read, ReadError, Visible},
+    visible::{self, is_visible, ReadError, Visible},
     *,
 };
 use crate::test_support::HANG_GUARD;
@@ -65,6 +65,26 @@ fn subjects(found: &[Option<Visible<Details>>]) -> Vec<Option<&str>> {
 }
 
 /// The details of the mails that were found, in the order of the keys.
+async fn details(
+    worker: &MailWorker,
+    address: &str,
+    keys: &[MailKey],
+    deadline: Instant,
+) -> Result<Vec<super::Found<Visible<Details>>>, SourceError> {
+    visible::details(worker.questions(None), address, keys, deadline)
+        .await
+        .map_err(ReadError::unguarded_source_error)
+}
+
+async fn read(
+    worker: &MailWorker,
+    address: &str,
+    id: &str,
+    deadline: Instant,
+) -> Result<Visible<super::FullMail>, ReadError> {
+    visible::read(worker.questions(None), address, id, deadline).await
+}
+
 async fn found_details(worker: &MailWorker, keys: &[MailKey]) -> Vec<Option<Visible<Details>>> {
     let found = details(worker, ADDRESS, keys, deadline()).await.unwrap();
     found.into_iter().map(Found::mail).collect()

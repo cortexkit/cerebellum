@@ -764,6 +764,77 @@ async fn an_answer_after_the_call_sends_nothing_and_its_permission_still_counts(
 }
 
 #[tokio::test]
+async fn mail_command_c5_only_a_signed_late_choice_reconciles_while_limited() {
+    for existing_signature in [false, true] {
+        let fake = Fake::sole_owner();
+        let (f, phone) = paired(&fake).await;
+        let mut asked = ask(&f, TO_ZOE).await;
+        let late = if existing_signature {
+            signed(&asked.card, right(&phone, &asked.card))
+        } else {
+            always(&asked.card, "phone.json")
+        };
+        answered_before(&f);
+        cancel(&f, &asked.writer).await;
+        assert_eq!(receive(&mut asked.outgoing).await.1["outcome"], "cancelled");
+        f.store()
+            .observe_mail_limit(AGENT, std::num::NonZeroU64::MIN)
+            .unwrap();
+        assert!(asked.approval.send(late).is_ok());
+        if existing_signature {
+            wait_until_in_force(&f).await;
+        } else {
+            assert!(in_force(&f).await.is_empty());
+        }
+        let fresh = wire_call(&f, command("send", TO_ZOE, "", Some("after-late-choice")))
+            .await
+            .1;
+        assert_eq!(
+            fresh["outcome"],
+            crate::ability_grants::GuardRefusal::MailLimited.code()
+        );
+        assert!(rules(&f).await.is_empty());
+        assert_eq!(fake.steps(), [Accounts]);
+        writes(&fake, 0);
+    }
+}
+
+#[tokio::test]
+async fn mail_command_c4_the_signed_acceptance_callback_stops_but_reconciles_the_signed_choice() {
+    let mut fake = Fake::sole_owner();
+    let (mut f, phone) = paired(&fake).await;
+    let store = f
+        .planes
+        .management
+        .abilities
+        .ability_grants
+        .as_ref()
+        .unwrap()
+        .clone();
+    fake.checks.before_rule_reservation = Some(Arc::new(move || {
+        store
+            .observe_mail_limit(AGENT, std::num::NonZeroU64::MIN)
+            .unwrap();
+    }));
+    with_adapter(&mut f, fake.driver());
+    let asked = ask(&f, TO_ZOE).await;
+    let record = signed(&asked.card, right(&phone, &asked.card));
+    let (_, mut out) = asked.answer(record);
+    let reply = receive(&mut out).await.1;
+    assert_eq!(
+        reply["outcome"],
+        crate::ability_grants::GuardRefusal::MailLimited.code(),
+        "{reply}"
+    );
+    assert_eq!(reply["message"], STILL_COUNTS);
+    assert!(reply.get("retryable").is_none());
+    wait_until_in_force(&f).await;
+    assert!(rules(&f).await.is_empty());
+    assert_eq!(fake.steps(), [Accounts, ReReadAccounts]);
+    writes(&fake, 0);
+}
+
+#[tokio::test]
 async fn a_wrong_container_after_the_call_is_not_taken_in_either() {
     let fake = Fake::sole_owner();
     let (f, phone) = paired(&fake).await;

@@ -36,6 +36,32 @@ async fn an_old_text_is_deleted_before_the_reply_is_made() {
 }
 
 #[tokio::test]
+async fn mail_command_c2_a_limit_after_reply_preparation_prevents_make_reply() {
+    let store = Arc::new(std::sync::OnceLock::<Arc<AbilityGrants>>::new());
+    let grants = Arc::clone(&store);
+    let fake = hooked(move |step| {
+        if step == DraftsBefore {
+            grants
+                .get()
+                .unwrap()
+                .observe_mail_limit(AGENT, std::num::NonZeroU64::MIN)
+                .unwrap();
+        }
+        None
+    });
+    let rig = Replies::with(fake);
+    assert!(store.set(rig.grants()).is_ok());
+    let body = rig.approved().await;
+    assert_eq!(
+        body["outcome"],
+        crate::ability_grants::GuardRefusal::MailLimited.code(),
+        "{body}"
+    );
+    assert!(body.get("residual_message").is_none());
+    assert!(!rig.fake.steps().contains(&MakeReply));
+}
+
+#[tokio::test]
 async fn an_old_text_that_stays_or_an_unanswered_question_keeps_mail_from_replying() {
     let still = format!("{NOT_CLEANED_UP} {EARLIER}");
     for (stage, message, steps) in [

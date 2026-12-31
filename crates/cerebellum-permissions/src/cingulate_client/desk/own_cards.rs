@@ -139,7 +139,7 @@ impl ConsentDesk {
     }
 
     /// Mark a card before the withdrawal is sent.
-    pub(super) fn note_taken_back(&self, id: &str) {
+    pub(crate) fn note_taken_back(&self, id: &str) {
         let marked = lock(&self.registry)
             .get_mut(id)
             .is_some_and(|card| !std::mem::replace(&mut card.lifecycle.taken_back, true));

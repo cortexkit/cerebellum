@@ -13,7 +13,7 @@ use super::{
 
 /// Mail took 2 seconds for the source of a mail with 20 MB, all the time that
 /// one event about a mail may take.
-const MAX_SOURCE_BYTES: i64 = 4 * 1024 * 1024;
+pub(super) const MAX_SOURCE_BYTES: i64 = 4 * 1024 * 1024;
 
 pub(super) struct Text {
     pub body: Option<String>,
@@ -98,7 +98,7 @@ fn undecodable() -> Text {
 
 /// None for a source that isn't one character for each byte, or that the
 /// parser refuses or can't finish in time.
-fn parsed(source: &str, until: Instant) -> Option<Text> {
+pub(super) fn parsed(source: &str, until: Instant) -> Option<Text> {
     let bytes: Option<Vec<u8>> = source
         .chars()
         .map(|character| u8::try_from(character).ok())

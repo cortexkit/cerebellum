@@ -4,18 +4,116 @@ use crate::ModuleError;
 use subc_protocol::Frame;
 use tokio::sync::mpsc;
 
-pub(super) struct Relay {
-    marker: usize,
-    pub(super) reply: StoredReply,
+pub(super) use crate::egress::StoredRelay as Relay;
+
+pub(super) struct AdmittedCommand {
+    admission: std::sync::Arc<crate::ability_grants::mail_limit::AdmittedCall>,
+    sends: bool,
 }
 
-impl Relay {
-    pub(super) fn matches(&self, frame: &Frame) -> bool {
-        self.marker == frame.body.as_ptr() as usize
+impl AdmittedCommand {
+    pub(super) fn freeze_reply_watch(&self) {
+        self.admission.recorded().freeze_command_reply_watch();
+    }
+
+    pub(super) fn note_possible_draft(
+        &self,
+        _state: &super::TerminalState,
+        _reply: &mut serde_json::Value,
+    ) {
+        #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+        if _state.mail_draft_possible {
+            _reply["residual_message"] = serde_json::json!(true);
+            _reply["message"] = serde_json::json!(
+                crate::ability_use::host_command::mail::residual_warning(self.sends)
+            );
+        }
     }
 }
 
 impl TerminalArbiter {
+    pub(crate) fn track_mail_command(
+        &self,
+        call: std::sync::Arc<crate::ability_grants::mail_limit::AdmittedCall>,
+        sends: bool,
+    ) {
+        *self.admitted_mail_command.lock().unwrap() = Some(AdmittedCommand {
+            admission: call,
+            sends,
+        });
+    }
+
+    pub(super) fn stopped_mail_reply(
+        &self,
+        planes: &crate::Planes,
+        frame: &mut Frame,
+        command: AdmittedCommand,
+        deadline: tokio::time::Instant,
+        pending: Option<&crate::tool_dispatch::PendingSettlement>,
+    ) -> Option<crate::egress::Disclosure> {
+        use crate::ability_grants::mail_limit::SafeReply;
+        use crate::ability_use::release::mail;
+        let store = planes.management.abilities.ability_grants.as_ref()?;
+        let call = command.admission.recorded();
+        let full = serde_json::from_slice::<serde_json::Value>(&frame.body).ok()?;
+        let text = if self.witness.committed() {
+            mail::CommandText::uncertain(command.sends)
+        } else {
+            mail::CommandText {
+                #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+                residual_warning: (full["residual_message"] == true).then(|| {
+                    crate::ability_use::host_command::mail::residual_warning(command.sends)
+                }),
+                ..Default::default()
+            }
+        };
+        // The worker did not choose this reply. Take one snapshot of the rule
+        // so the safe copy and its flags describe the same state.
+        #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+        let rule = self.rule_save.disclosure();
+        #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+        let full = {
+            let mut full = full;
+            rule.disclose(&mut full);
+            full
+        };
+        let summary = mail::CommandSummary::from_typed_reply(&full, text, |_safe| {
+            #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+            rule.disclose(_safe);
+        });
+        let policy = mail::Policy::ability(Default::default(), Some(summary));
+        let safe =
+            policy.safe(crate::ability_grants::GuardRefusal::MailLimitUnknown { retryable: false });
+        debug_assert!(matches!(safe, SafeReply::Redacted(_)));
+        let safe = call.choose_reply(safe);
+        crate::egress::replace_body(
+            frame,
+            serde_json::to_vec(safe.body()).expect("typed Mail stop reply"),
+        );
+        let record = pending
+            .and_then(|pending| pending.ticket.as_ref())
+            .map(|ticket| {
+                let key = ticket.identity().clone();
+                (planes.calls.clone(), key)
+            });
+        if let Some((calls, key)) = &record {
+            calls.bind_mail_reply_policy(key, &call, policy.clone());
+        }
+        Some(crate::egress::Disclosure::Mail(Box::new(mail::Delivery {
+            store: store.clone(),
+            call,
+            cutoff: mail::cutoff(tokio::time::Instant::now(), Some(deadline), true),
+            policy,
+            grant: None,
+            grant_precheck: None,
+            record,
+            activity: None,
+            admission: Some(command.admission),
+            replay: None,
+            content_v1: false,
+        })))
+    }
+
     pub(crate) fn bind_stored_proxy(&self, writer: &mpsc::Sender<Frame>) {
         assert!(self.stored_proxy.set(writer.downgrade()).is_ok());
     }
@@ -37,26 +135,11 @@ impl TerminalArbiter {
             .await
             .map_err(|_| ModuleError::Message("egress channel closed".into()))?;
         assert_eq!(request_id(&self.request), request_id(&reply.frame));
-        let header = &reply.frame.header;
-        // Owning an allocation gives this token an identity even among
-        // identical replies on this route. It carries no retained data.
-        let marker = Frame::build_with_version(
-            header.ver,
-            header.ty,
-            header.flags,
-            header.channel,
-            header.epoch,
-            header.corr,
-            b"{}".to_vec(),
-        )
-        .expect("stored reply marker fits");
+        let (relay, marker) = Relay::new(reply);
         let mut state = self.state.lock().unwrap();
         if !state.decided() {
             assert!(state.stored.is_none());
-            state.stored = Some(Relay {
-                marker: marker.body.as_ptr() as usize,
-                reply,
-            });
+            state.stored = Some(relay);
             permit.send(marker);
         }
         Ok(())

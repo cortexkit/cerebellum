@@ -316,22 +316,35 @@ impl FixtureSave {
 
     pub fn passes(&self, grants: &AbilityGrants) -> bool {
         grants
-            .recheck_settings_save(
+            .with_checked_settings_save(
                 None,
-                Some(self.state),
-                vec![self.item.clone()],
+                super::super::settings_save::CapturedSave {
+                    state: Some(self.state),
+                    items: vec![self.item.clone()],
+                },
                 || true,
-                |_| true,
+                None,
+                |_, _| true,
+                |_| Ok(()),
             )
             .unwrap()
             .is_some()
     }
 
     pub fn commit(self, grants: &AbilityGrants) -> bool {
-        let checked = grants
-            .recheck_settings_save(None, Some(self.state), vec![self.item], || true, |_| true)
-            .unwrap()
-            .unwrap();
-        matches!(checked.commit(), Ok(SettingsSave::Saved(_)))
+        matches!(
+            grants.with_checked_settings_save(
+                None,
+                super::super::settings_save::CapturedSave {
+                    state: Some(self.state),
+                    items: vec![self.item]
+                },
+                || true,
+                None,
+                |_, _| true,
+                |checked| checked.commit(),
+            ),
+            Ok(Some(SettingsSave::Saved(_)))
+        )
     }
 }

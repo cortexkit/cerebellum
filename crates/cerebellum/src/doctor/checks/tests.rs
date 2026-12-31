@@ -415,6 +415,194 @@ fn a_newer_format_floor_is_present_and_absent() {
     }
 }
 
+#[tokio::test]
+async fn d13_mail_limits_reports_are_private_and_clear_after_a_clean_recheck() {
+    use crate::ability_grants::{AbilityGrants, GuardRefusal};
+    use serde_json::json;
+    use std::{sync::Arc, time::Duration};
+    use tokio::time::Instant;
+
+    const OWNER: &str = "synthetic-owner-not-for-reporting";
+    const DAMAGED: &str = "Browser and Computer Use can't read the limits on Apple Mail access. Fonsos can't use Apple Mail abilities. Ask for help.";
+    const NEWER: &str =
+        "A newer version saved the limits on Apple Mail access. Update Browser and Computer Use.";
+    const FLOOR: &str = "mail-restrictions/format-floor.json";
+    const LIMITS: &str = "mail-restrictions/limits.json";
+    const VALID_FLOOR: &str = r#"{"version":1,"floors":{"mail-restriction":1}}"#;
+    const VALID_LIMITS: &str = concat!(
+        r#"{"version":1,"decisions":[{"agent_id":"synthetic-owner-not-for-reporting","restriction_revision":"1","restricted":false}],"#,
+        r#""sha256":"4fb11377b99952b157b15863f727e801465cb7b3e3e61cacbbd72ec213a1554a"}"#,
+    );
+
+    for (relative, kind, contents, newer) in [
+        ("mail-restrictions", "tree", OWNER, false),
+        (FLOOR, "floor", "{}", false),
+        (
+            FLOOR,
+            "floor",
+            r#"{"version":1,"floors":{"mail-restriction":2}}"#,
+            true,
+        ),
+        (FLOOR, "floor", r#"{"version":2}"#, true),
+        (LIMITS, "limits", OWNER, false),
+        (LIMITS, "limits", r#"{"version":2}"#, true),
+    ] {
+        let fixture = Fixture::new();
+        let health = Arc::new(crate::HealthState::new());
+        let mut planes = crate::isolated_test_planes(&health);
+        let store = Arc::new(AbilityGrants::at_data_home(&fixture.doctor.data_home, None));
+        let management = Arc::get_mut(&mut planes.management).unwrap();
+        management.abilities.ability_grants = Some(Arc::clone(&store));
+        let report = || {
+            serde_json::to_value(
+                crate::control::collected_health(&health, &planes.routes, Some(&planes))
+                    .into_answer(),
+            )
+            .unwrap()
+        };
+        let answer = || store.fresh_mail_answer(OWNER, Instant::now() + Duration::from_secs(5));
+        store.enable_unrestricted_mail_fixture(OWNER);
+        store.check_mail_files().unwrap();
+        assert!(answer().await.is_ok());
+
+        if relative == LIMITS {
+            fixture.write(FLOOR, VALID_FLOOR);
+        }
+        fixture.write(relative, contents);
+        let (id, other_id, cause, group, sentence) = if newer {
+            (
+                "mail.limits_newer",
+                "mail.limits_damaged",
+                "mail_limits_newer",
+                "update",
+                NEWER,
+            )
+        } else {
+            (
+                "mail.limits_damaged",
+                "mail.limits_newer",
+                "mail_limits_damaged",
+                "disk",
+                DAMAGED,
+            )
+        };
+        let expected = json!([{"code": cause, "group": group}]);
+
+        assert_eq!(report()["status"], "ok", "health does not read the file");
+        let found = fixture.only(id, Mode::Quick);
+        assert_eq!(found.summary(), sentence);
+        assert_eq!(found.severity(), Severity::Error);
+        assert_eq!(found.fix().class(), FixClass::None);
+        assert_eq!(found.evidence().len(), 1);
+        assert_eq!(
+            evidence(&found, "file_kind"),
+            &EvidenceValue::Code(kind.into())
+        );
+        assert_eq!(serde_json::to_value(found.causes()).unwrap(), expected);
+        assert_eq!(
+            fixture.doctor.preflight(&found),
+            Err(PreflightError::Failed)
+        );
+        fixture.absent(other_id, Mode::Quick);
+        fixture.absent(FORMAT_NEWER, Mode::Quick);
+
+        store.check_mail_files().unwrap();
+        let report_of_fault = report();
+        assert_eq!(report_of_fault["status"], "degraded");
+        assert_eq!(report_of_fault["summary"], sentence);
+        assert_eq!(report_of_fault["causes"], expected);
+        assert!(!report_of_fault.to_string().contains(OWNER));
+        assert_eq!(
+            answer().await.err(),
+            Some(GuardRefusal::MailLimitUnknown { retryable: false })
+        );
+        assert_eq!(
+            fs::read_to_string(fixture.path(relative)).unwrap(),
+            contents
+        );
+
+        // Only the operator removes the unusable entry. Health still sees the old check.
+        fixture.remove(relative);
+        fixture.write(FLOOR, VALID_FLOOR);
+        fixture.write(LIMITS, VALID_LIMITS);
+        fixture.absent(id, Mode::Quick);
+        fixture.absent(other_id, Mode::Quick);
+        let cached = report();
+        for field in ["status", "summary", "detail", "causes"] {
+            assert_eq!(cached[field], report_of_fault[field]);
+        }
+        store.check_mail_files().unwrap();
+        let clean = report();
+        assert_eq!(clean["status"], "ok");
+        assert!(clean["summary"].is_null());
+        assert!(clean["causes"].is_null());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_finds_a_real_mail_floor_but_does_not_read_linked_mail_entries() {
+    use std::os::unix::fs::symlink;
+
+    let fixture = Fixture::new();
+    let relative = "mail-restrictions/format-floor.json";
+    let bytes = br#"{"version":1,"floors":{"mail-restriction":1,"agent-grants":99}}"#;
+    fixture.write(relative, bytes);
+    let found = fixture.only(FORMAT_NEWER, Mode::Quick);
+    assert_eq!(
+        evidence(&found, "format"),
+        &EvidenceValue::Code("agent-grants".into())
+    );
+
+    let alias = fixture.root.join("linked-data-home");
+    symlink(&fixture.doctor.data_home, &alias).unwrap();
+    let via_alias = Doctor::new(&fixture.root.join("config"), &alias);
+    let found = format_floor_finding(&via_alias).expect("data home links do not hide a real floor");
+    assert_eq!(
+        evidence(&found, "format"),
+        &EvidenceValue::Code("agent-grants".into())
+    );
+
+    let target = fixture.root.join("elsewhere");
+    let tree = fixture.path("mail-restrictions");
+    fs::rename(&tree, &target).unwrap();
+    for dest in [&target, &fixture.root.join("missing")] {
+        symlink(dest, &tree).unwrap();
+        fixture.absent(FORMAT_NEWER, Mode::Quick);
+        let found = fixture.only(MAIL_LIMITS_DAMAGED, Mode::Quick);
+        assert_eq!(
+            evidence(&found, "file_kind"),
+            &EvidenceValue::Code("tree".into())
+        );
+        fs::remove_file(&tree).unwrap();
+    }
+    fs::create_dir(&tree).unwrap();
+    for dest in [target.join("format-floor.json"), target.join("missing")] {
+        symlink(dest, fixture.path(relative)).unwrap();
+        fixture.absent(FORMAT_NEWER, Mode::Quick);
+        let found = fixture.only(MAIL_LIMITS_DAMAGED, Mode::Quick);
+        assert_eq!(
+            evidence(&found, "file_kind"),
+            &EvidenceValue::Code("floor".into())
+        );
+        fixture.remove(relative);
+    }
+    let target_limits = target.join("limits.json");
+    fs::write(&target_limits, br#"{"version":2}"#).unwrap();
+    for dest in [target_limits.clone(), target.join("missing")] {
+        symlink(dest, tree.join("limits.json")).unwrap();
+        let found = fixture.only(MAIL_LIMITS_DAMAGED, Mode::Quick);
+        assert_eq!(
+            evidence(&found, "file_kind"),
+            &EvidenceValue::Code("limits".into())
+        );
+        fixture.absent(MAIL_LIMITS_NEWER, Mode::Quick);
+        fixture.remove("mail-restrictions/limits.json");
+    }
+    assert_eq!(fs::read(target.join("format-floor.json")).unwrap(), bytes);
+    assert_eq!(fs::read(target_limits).unwrap(), br#"{"version":2}"#);
+}
+
 #[test]
 fn an_interrupted_grant_change_is_present_and_absent() {
     let fixture = Fixture::new();
@@ -896,6 +1084,8 @@ fn every_finding_names_its_cause() {
         .collect();
     let expected = [
         (FORMAT_NEWER, "data_newer"),
+        (MAIL_LIMITS_DAMAGED, "mail_limits_damaged"),
+        (MAIL_LIMITS_NEWER, "mail_limits_newer"),
         (GRANTS_PENDING, "permission_change_interrupted"),
         (PROFILE_UNIDENTIFIED, "fonso_browser_moved"),
         (STORE_UNREADABLE, "data_unreadable"),

@@ -16,8 +16,14 @@ use cerebellum_ability::{
 use tokio::sync::mpsc;
 
 mod automations_discovery;
+#[cfg(mail_address_reviewed)]
+mod incoming_mail;
+#[cfg(mail_address_reviewed)]
+pub(crate) use incoming_mail::IncomingMail;
 #[cfg(any_app_commands_reviewed)]
 mod commands;
+#[cfg(all(app_commands_reviewed, mail_reviewed))]
+pub(crate) use commands::CommandHarness;
 mod mail_address;
 mod native;
 mod organizer_changes;
@@ -62,7 +68,7 @@ impl StatusSource for FakeStore {
     }
 
     fn choices(&self, token: Token) -> Result<Vec<ScopeChoice>, Refusal> {
-        assert_eq!(token, Token::Calendar);
+        assert!(matches!(token, Token::Calendar | Token::Mail), "{token:?}");
         self.steps.lock().unwrap().push("choices");
         Ok(["first", "second"]
             .map(|id| ScopeChoice {
@@ -173,6 +179,9 @@ impl Fixture {
     }
 
     fn seed_picks(&self, agent: &str, token: Token, ids: &[&str]) {
+        if token == Token::Mail {
+            self.store().enable_unrestricted_mail_fixture(agent);
+        }
         let version =
             AbilityVersion::from_package(&parse_builtin(builtin_manifest(token)).unwrap());
         let snapshot = self.store().snapshot(agent, &version.ability).unwrap();
@@ -502,6 +511,8 @@ async fn mail_address_miss_on_an_attended_route_points_to_settings_without_a_car
         return;
     }
     let fixture = Fixture::with_source(Platform::MacOs, FakeStore::default());
+    // The registry knows of no limit, so what's missing is the permission.
+    fixture.store().enable_unrestricted_mail_fixture(AGENT);
     fixture.head();
     let (kind, reply) = fixture
         .call(

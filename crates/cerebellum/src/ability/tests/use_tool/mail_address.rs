@@ -31,9 +31,11 @@ mod guide;
 mod list_samples;
 mod notice;
 #[cfg(mail_address_reviewed)]
+pub(super) use notice::{incoming_notice, incoming_notice_with_key};
+#[cfg(mail_address_reviewed)]
 mod reply;
 
-const ADDRESS: &str = "invoices@example.com";
+pub(super) const ADDRESS: &str = "invoices@example.com";
 const NEW_ADDRESS: &str = "orders@example.com";
 const KEY: &str = "mail-read-key";
 
@@ -52,7 +54,8 @@ fn required() -> Value {
         "remedy": "Turn on this ability in this Fonso's settings."})
 }
 
-fn save_address(store: &AbilityGrants, address: &str) {
+pub(super) fn save_address(store: &AbilityGrants, address: &str) {
+    store.enable_unrestricted_mail_fixture(AGENT);
     let builtin = HOST_BUILTINS
         .iter()
         .find(|builtin| builtin.name == MAIL_ADDRESS)
@@ -379,29 +382,32 @@ async fn a_change_during_a_read_withholds_it_and_hides_the_old_address() {
 }
 
 #[tokio::test]
-async fn a_change_after_the_log_note_withholds_the_reply() {
+async fn a_change_at_the_last_queue_withholds_the_reply_and_its_count() {
     for action in ["messages.list", "messages.get"] {
         for address in [None, Some(NEW_ADDRESS)] {
-            let Some(mut rig) = Rig::new() else { return };
+            let Some(rig) = Rig::new() else { return };
             let input = match action {
                 "messages.get" => json!({"id": rig.only_id().await}),
                 _ => json!({}),
             };
             let before = rig.journaled().await.len();
             let grants = rig.grants();
-            Arc::get_mut(&mut rig.f.planes.management)
-                .unwrap()
-                .abilities
-                .ability_access_fixture
-                .audit_written = Some(Box::new(move || change(&grants, address)));
+            *rig.f
+                .planes
+                .egress_deadlines
+                .mail_before_queue
+                .lock()
+                .unwrap() = Some(Box::new(move |_| {
+                Box::pin(async move { change(&grants, address) })
+            }));
             let reply = rig.read(action, input, Some(KEY)).await;
             assert_eq!(reply, required(), "{action} {address:?}");
 
             let journal = rig.journaled().await;
             assert_eq!(journal.len(), before + 1, "one line for the call");
-            assert_eq!(journal[before]["how"], "ok");
+            assert_eq!(journal[before]["how"], "ability_grant_required");
             assert_eq!(journal[before]["what"], action);
-            assert_eq!(journal[before]["with"]["items"], 1);
+            assert!(journal[before]["with"].get("items").is_none());
             assert_eq!(
                 rig.record().outcome.as_deref(),
                 Some("ability_grant_required")

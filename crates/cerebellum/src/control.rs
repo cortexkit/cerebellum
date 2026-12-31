@@ -1,4 +1,5 @@
 use super::*;
+use crate::ability_grants::mail_limit::disk::Fault as MailDiskFault;
 use crate::health_sentences::{Report, Sentence};
 use subc_protocol::{call_mode::CallMode, RouteTarget};
 
@@ -400,6 +401,19 @@ pub(super) fn collected_health(
         }
         if let Some((message, sentence)) = planes.consent.registry_health_message() {
             degrade_health(&mut report, message, Some(sentence));
+        }
+        if let Some(fault) = planes
+            .management
+            .abilities
+            .ability_grants
+            .as_ref()
+            .and_then(|store| store.mail_disk_fault())
+        {
+            let (reason, sentence) = match fault {
+                MailDiskFault::Damaged(_) => ("mail_limits_damaged", Sentence::MailLimitsDamaged),
+                MailDiskFault::Newer(_) => ("mail_limits_newer", Sentence::MailLimitsNewer),
+            };
+            degrade_health(&mut report, reason, Some(sentence));
         }
         // A build without the Mail commands can't remove it. `ck doctor` says so.
         let left = planes

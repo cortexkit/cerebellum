@@ -121,6 +121,7 @@ fn legacy_grant_bytes_and_floor_stay_unchanged_until_a_command_grant() {
     let home = DataHome::new();
     let floor = home.path().with_file_name(FORMAT_FLOOR_FILE);
     let store = home.store(Some(MACHINE));
+    store.enable_unrestricted_mail_fixture(AGENT);
     save(&store, row());
     let legacy_bytes = fs::read(home.path()).unwrap();
     assert_eq!(
@@ -227,6 +228,7 @@ fn version_one_with_a_command_row_is_malformed_even_for_a_legacy_row_lookup() {
 fn command_grant_does_not_replace_the_store_if_the_floor_cannot_be_raised() {
     let home = DataHome::new();
     let store = home.store(Some(MACHINE));
+    store.enable_unrestricted_mail_fixture(AGENT);
     save(&store, row());
     let legacy_bytes = fs::read(home.path()).unwrap();
     fs::write(
@@ -291,6 +293,7 @@ impl Drop for UnsyncedSaves {
 fn a_batch_with_a_command_permission_and_one_without_is_one_format_2_save() {
     let home = DataHome::new();
     let store = home.store(Some(MACHINE));
+    store.enable_unrestricted_mail_fixture(AGENT);
     let command = command_row();
     // The floor comes first: if it can't be raised, neither row is saved.
     fs::create_dir_all(home.path().parent().unwrap()).unwrap();
@@ -331,6 +334,7 @@ fn a_command_batch_that_fails_before_the_rename_keeps_the_narrower_and_withdrawn
     for fault in [Fault::Write, Fault::Rename] {
         let home = DataHome::new();
         let mut store = home.store(Some(MACHINE));
+        store.enable_unrestricted_mail_fixture(AGENT);
         // The saved permission covers drafts only, and another was withdrawn.
         let mut drafts_only = command_row();
         drafts_only.reach.app_commands.truncate(1);
@@ -360,6 +364,7 @@ fn a_command_batch_that_fails_before_the_rename_keeps_the_narrower_and_withdrawn
 fn a_command_batch_that_fails_after_the_rename_is_never_reported_or_split() {
     let home = DataHome::new();
     let store = home.store(Some(MACHINE));
+    store.enable_unrestricted_mail_fixture(AGENT);
     let command = command_row();
     let withdrawn = GrantRow {
         ability: "@cortexkit/ability-notes".into(),
@@ -404,6 +409,7 @@ fn a_command_batch_that_fails_after_the_rename_is_never_reported_or_split() {
 fn a_withdrawal_during_a_batch_save_waits_for_it_and_then_wins() {
     let home = DataHome::new();
     let store = home.store(Some(MACHINE));
+    store.enable_unrestricted_mail_fixture(AGENT);
     let command = command_row();
     let (asked, start) = std::sync::mpsc::channel::<()>();
     std::thread::scope(|scope| {
@@ -435,6 +441,7 @@ fn a_withdrawal_during_a_batch_save_waits_for_it_and_then_wins() {
 fn a_withdrawal_before_a_batch_save_refuses_it_even_when_unconfirmed() {
     let home = DataHome::new();
     let store = home.store(Some(MACHINE));
+    store.enable_unrestricted_mail_fixture(AGENT);
     let command = command_row();
     save(&store, command.clone());
     for confirmed in [true, false] {
@@ -459,6 +466,7 @@ fn an_owed_off_notice_is_not_published_once_an_unconfirmed_batch_is_visible() {
     for visible in [true, false] {
         let home = DataHome::new();
         let mut store = home.store(Some(MACHINE));
+        store.enable_unrestricted_mail_fixture(AGENT);
         let command = command_row();
         save(&store, command.clone());
         let (owed, ()) = store
