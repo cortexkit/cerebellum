@@ -292,6 +292,23 @@ impl Kit {
                 Err(error) => format!("{error:?}"),
             },
         );
+        for round in 1..=3 {
+            let clock = Instant::now();
+            let selected = notes.selection(wait()).is_ok();
+            let selection_ms = clock.elapsed().as_millis();
+            let position = desk
+                .position(wait())
+                .is_ok_and(|position| position.is_some());
+            let position_ms = clock.elapsed().as_millis() - selection_ms;
+            let shown = desk.shown(wait()).is_ok_and(|shown| shown.is_some());
+            let shown_ms = clock.elapsed().as_millis() - selection_ms - position_ms;
+            let front = Instant::now();
+            let idle = desk.front_idle().is_ok();
+            println!(
+                "Field questions, round {round}: selection {selected} {selection_ms} ms, position {position} {position_ms} ms, text {shown} {shown_ms} ms, front app {idle} {} ms",
+                front.elapsed().as_millis()
+            );
+        }
         let searched = Instant::now();
         let field_one = read_field(&mut desk, &first);
         let found_ms = searched.elapsed().as_millis();

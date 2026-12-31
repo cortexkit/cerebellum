@@ -108,7 +108,13 @@ impl NotesProcess {
             if seen.len() + pending.len() >= MAX_TREE {
                 return Err(NotesError::Unavailable);
             }
-            if element_string(&element, "AXRole")?.as_deref() == Some("AXTextArea") {
+            let role = element_string(&element, "AXRole")?;
+            // The text is never in the lists of folders and notes, and those can have
+            // thousands of elements, each of which costs a question.
+            if matches!(role.as_deref(), Some("AXOutline" | "AXTable" | "AXToolbar")) {
+                continue;
+            }
+            if role.as_deref() == Some("AXTextArea") {
                 if let Some(identifier) = element_identifier(&element)? {
                     if identifier.starts_with("Note[id=") || identifier == UNNAMED_FIELD {
                         if found.is_some() {
