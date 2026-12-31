@@ -1,14 +1,27 @@
 //! Exercise reply builders through the same withholding boundary used by serving.
 
-use super::*;
+use cerebellum::for_tests::{encode_tool_result, model_view_problems};
+use cerebellum_computer::app_state::source::RunningApp;
+use cerebellum_computer::capability::ComputerCapability;
 use cerebellum_computer::capture::InMemoryCaptureBackend;
-use cerebellum_computer::dispatch::IdleGateRefusal;
+use cerebellum_computer::dispatch::{DispatchError, IdleGateRefusal};
+use cerebellum_computer::platform::vocabulary::validate_capability_result;
 use cerebellum_computer::platform::{
-    AccessibilityKeyForm, IdleUnreadable, ProcessEventRefusal, SemanticActionIntent,
-    SemanticActionPlatform, SessionProvenanceRefusal, TargetDisposition, TargetResolution,
-    UnreadableReason,
+    AccessibilityKeyForm, HeldStateDisposition, IdleUnreadable, ProcessEventRefusal,
+    SemanticActionIntent, SemanticActionPlatform, SessionProvenanceRefusal, TargetDisposition,
+    TargetResolution, UnreadableReason,
 };
+use cerebellum_core::reply_notes::STATE_TEXT_FIELD;
+use cerebellum_desktop::computer_capability::{apps::AppRefusal, *};
+use cerebellum_desktop::for_tests::fronting::FrontingReplyFixture;
+use cerebellum_desktop::for_tests::keystrokes::FocusRefusalFixture;
+use cerebellum_desktop::for_tests::{
+    element_actions, fronting, keystrokes, operator_apps, root::*,
+};
+use cerebellum_permissions::computer_grants::ConsentRefusal;
+use serde_json::{json, Value};
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 // These literals are independent of both the artifact and the reply builders.
 const COMMON_OUTCOMES: &[&str] = &[
@@ -347,7 +360,7 @@ fn dispatch_refusals() -> Vec<DispatchError> {
 }
 
 struct FixedResolution(TargetResolution);
-impl crate::computer_capability::apps::TargetResolver for FixedResolution {
+impl apps::TargetResolver for FixedResolution {
     fn resolve(&self, _: &str) -> TargetResolution {
         self.0.clone()
     }
@@ -384,7 +397,7 @@ fn replies(capability: ComputerCapability) -> Vec<Value> {
         TargetResolution::Unreadable(UnreadableReason::WindowListUnavailable),
     ] {
         let management =
-            crate::management::ManagementPlane::new(Arc::new(FixedResolution(resolution)));
+            cerebellum::management::ManagementPlane::new(Arc::new(FixedResolution(resolution)));
         replies.push(
             management
                 .apps
@@ -737,8 +750,8 @@ fn every_inventoried_reply_reads_as_plain_words() {
     let mut failures = Vec::new();
     for reply in shapes {
         let encoded: Value =
-            serde_json::from_slice(&crate::tool_result::encode(reply.clone()).unwrap()).unwrap();
-        let problems = crate::tool_result::model_view_problems(&encoded);
+            serde_json::from_slice(&encode_tool_result(reply.clone()).unwrap()).unwrap();
+        let problems = model_view_problems(&encoded);
         if !problems.is_empty() {
             failures.push(format!("{reply}: {problems:?}"));
         }

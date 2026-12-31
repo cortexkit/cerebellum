@@ -9,7 +9,6 @@
 
 use super::super::app_use::LiveAppUse;
 use super::support;
-use crate as cerebellum;
 
 use std::sync::Arc;
 use std::time::Duration;

@@ -326,6 +326,8 @@ pub struct ComputerPlane<B, D = UnsupportedPlatformDriver> {
     /// Where application state is read from: the platform's accessibility
     /// reader in a running module, a fixture in tests.
     app_state_source: Arc<dyn AppStateSource>,
+    #[cfg(all(target_os = "macos", any(test, desktop_fixtures)))]
+    substitute_desktop_for_test: bool,
     /// How the executable a resolved process runs is read, for refusing the
     /// applications no agent may use: the platform's reading in a running
     /// module, a fixture in tests.
@@ -459,6 +461,8 @@ where
             linux_session: None,
             capture_backend: std::marker::PhantomData,
             app_state_source: native_app_state_source(),
+            #[cfg(all(target_os = "macos", any(test, desktop_fixtures)))]
+            substitute_desktop_for_test: false,
             process_executable: Arc::new(operator_apps::native_executable),
             launch_history: Arc::new(crate::open_app_history::LaunchHistory::in_memory()),
             #[cfg(windows)]

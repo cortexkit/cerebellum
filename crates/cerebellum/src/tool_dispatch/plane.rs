@@ -466,21 +466,27 @@ impl<'a> PlaneCall<'a> {
                     .map(|since| since.as_millis() as u64)
                     .unwrap_or_default(),
             };
-            #[cfg(all(test, target_os = "macos"))]
+            #[cfg(all(any(test, module_fixtures), target_os = "macos"))]
             let result = if let Some(scripted) = &planes.computer_for_test {
                 scripted
                     .serve(servable, arguments, context, |_grant| {
+                        #[cfg(module_fixtures)]
+                        crate::for_tests::assert_not_native_desktop(planes.desktop_fixture);
                         computer_capability::native_capture_backend()
                     })
                     .await
             } else {
+                #[cfg(module_fixtures)]
+                crate::for_tests::assert_substitute_desktop(planes.desktop_fixture, plane);
                 plane
                     .serve(servable, arguments, context, |_grant| {
+                        #[cfg(module_fixtures)]
+                        crate::for_tests::assert_not_native_desktop(planes.desktop_fixture);
                         computer_capability::native_capture_backend()
                     })
                     .await
             };
-            #[cfg(not(all(test, target_os = "macos")))]
+            #[cfg(not(all(any(test, module_fixtures), target_os = "macos")))]
             let result = plane
                 .serve(servable, arguments, context, |_grant| {
                     computer_capability::native_capture_backend()

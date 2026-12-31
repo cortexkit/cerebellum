@@ -1,6 +1,27 @@
 use super::{app_use::LiveAppUse, fronting::FrontingLock, preview::PreviewPlane, *};
 use cerebellum_computer::platform::ProcessGrant;
 
+#[cfg(any(target_os = "macos", windows))]
+pub fn with_substitute_desktop(
+    plane: RunningComputerPlane,
+    source: Arc<dyn AppStateSource>,
+    locked: Option<bool>,
+) -> RunningComputerPlane {
+    #[cfg(target_os = "macos")]
+    let plane = ComputerPlane {
+        substitute_desktop_for_test: true,
+        ..plane
+    };
+    plane
+        .with_app_state_source(source)
+        .with_session_lock_for_test(locked)
+}
+
+#[cfg(target_os = "macos")]
+pub fn has_substitute_desktop(plane: &RunningComputerPlane) -> bool {
+    plane.substitute_desktop_for_test
+}
+
 /// Scripted readings for a plane used by a wire test.
 pub trait ComputerPlaneFixture: Sized {
     fn with_app_use(self, live: LiveAppUse) -> Self;

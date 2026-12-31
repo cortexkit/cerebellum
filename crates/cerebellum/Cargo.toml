@@ -24,7 +24,7 @@ bridge-test-identities = ["cerebellum-bridge-protocol/bridge-test-identities", "
 # Lets tests load ability fixtures from a folder. Execution still needs the host review key.
 test-support = ["cerebellum-desktop/module-test-support", "cerebellum-permissions/module-test-support"]
 # Requests the whole-module fixtures; build.rs decides whether to include them.
-module-fixtures = []
+module-fixtures = ["cerebellum-desktop/test-support"]
 
 [[bin]]
 name = "ck-cerebellum"

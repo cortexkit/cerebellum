@@ -2,7 +2,7 @@ pub(super) use cerebellum_desktop::for_tests::app_use::LiveAppUse;
 
 mod serve_tests {
     use super::*;
-    use crate::computer_capability::{
+    use cerebellum::computer_capability::{
         servable, AppUseSettings, ComputerPlane, ResultSchemaEnforcement, ServeContext,
     };
     use cerebellum_computer::capture::InMemoryCaptureBackend;
@@ -21,7 +21,7 @@ mod serve_tests {
 
     struct MissingTarget;
 
-    impl crate::computer_capability::apps::TargetResolver for MissingTarget {
+    impl cerebellum::computer_capability::apps::TargetResolver for MissingTarget {
         fn resolve(&self, _bundle_identity: &str) -> TargetResolution {
             TargetResolution::NotRunning
         }
@@ -64,7 +64,7 @@ mod serve_tests {
 
     async fn serve(
         plane: &Plane,
-        management: &Arc<crate::management::ManagementPlane>,
+        management: &Arc<cerebellum::management::ManagementPlane>,
         capability_id: &str,
         arguments: Value,
     ) -> Value {
@@ -94,8 +94,8 @@ mod serve_tests {
             .expect("detect-only serving returns every reply")
     }
 
-    fn management() -> Arc<crate::management::ManagementPlane> {
-        Arc::new(crate::management::ManagementPlane::new(Arc::new(
+    fn management() -> Arc<cerebellum::management::ManagementPlane> {
+        Arc::new(cerebellum::management::ManagementPlane::new(Arc::new(
             MissingTarget,
         )))
     }
@@ -117,10 +117,10 @@ mod serve_tests {
         });
         let plane = plane(live);
         let management = management();
-        let note = crate::computer_capability::picture_slot::APP_USE_NOTE
+        let note = cerebellum::computer_capability::picture_slot::APP_USE_NOTE
             .scope(std::cell::RefCell::new(None), async {
                 serve(&plane, &management, "computer.wait", wait_arguments()).await;
-                crate::computer_capability::picture_slot::APP_USE_NOTE
+                cerebellum::computer_capability::picture_slot::APP_USE_NOTE
                     .with(|note| note.borrow().clone())
                     .unwrap()
             })
@@ -159,7 +159,7 @@ mod serve_tests {
     async fn live_delivery_does_not_change_the_restart_only_cursor_setting() {
         use subc_protocol::config::{ConfigStatus, ConfigView};
 
-        let (cursor, mut lines) = crate::computer_capability::cursor::Coordinator::channel();
+        let (cursor, mut lines) = cerebellum::computer_capability::cursor::Coordinator::channel();
         let plane = plane(LiveAppUse::default()).with_cursor(cursor);
         let management = management();
         let view = ConfigView::new(
@@ -169,11 +169,7 @@ mod serve_tests {
             vec![],
             ConfigStatus::Active,
         );
-        app_use_on_plane(&plane).apply(
-            crate::settings::config_apply(&view)
-                .unwrap()
-                .app_use_settings(),
-        );
+        app_use_on_plane(&plane).apply(cerebellum::for_tests::app_use_settings(&view).unwrap());
         serve(&plane, &management, "computer.wait", wait_arguments()).await;
         assert_eq!(app_use_seen(&plane).as_slice(), [Some(AppUse::Foreground)]);
         // Turning the cursor off sends its transport a wake line; none came.

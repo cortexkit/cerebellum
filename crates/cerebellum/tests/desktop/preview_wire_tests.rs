@@ -6,11 +6,8 @@
 //! task waits on a timer (never while blocking work runs), so a claim about
 //! when an action reached the application is exact.
 
-use super::cursor::{
-    BadgeSession, Coordinator, SessionScope, TurnOutcome, ACTING_AGENT, ACTING_SESSION,
-};
-use super::preview::{CaptureJob, NoFrameReason, PreviewCapturer, PreviewJpeg, PreviewPlane};
-use super::*;
+use cerebellum::for_tests::{desktop_planes, handle_frame, script_cursor_route};
+use cerebellum::{CancelHandle, Planes};
 use cerebellum_computer::app_state::source::{ElementFacts, RawElement};
 use cerebellum_computer::capture::InMemoryCaptureBackend;
 use cerebellum_computer::cursor::{
@@ -18,12 +15,27 @@ use cerebellum_computer::cursor::{
 };
 use cerebellum_computer::platform::ProcessGrant;
 use cerebellum_core::config::AppUse;
+use cerebellum_desktop::computer_capability::cursor::{
+    self, BadgeSession, Coordinator, SessionScope, TurnOutcome, ACTING_AGENT, ACTING_SESSION,
+};
+use cerebellum_desktop::computer_capability::*;
+use cerebellum_desktop::for_tests::preview::{
+    CaptureJob, NoFrameReason, PreviewCapturer, PreviewJpeg, PreviewPlane,
+};
+use cerebellum_desktop::for_tests::{
+    app_use::LiveAppUseFixture, cursor::CursorFixture, preview, root::*,
+};
+use cerebellum_permissions::test_support::HANG_GUARD;
+use preview::{
+    PreviewGaugesFixture, PreviewPlaneFixture, PreviewWindowFixture, PreviewWorkerFixture,
+};
+use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 #[allow(dead_code)]
 mod support {
-    use crate as cerebellum;
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/tests/it/support/computer.rs"
@@ -129,7 +141,7 @@ impl PreviewCapturer for CountingCapture {
 struct Rig {
     plane: Plane,
     desk: support::Desk,
-    management: Arc<crate::management::ManagementPlane>,
+    management: Arc<cerebellum::management::ManagementPlane>,
     captures: Arc<CountingCapture>,
     lines: Lines,
 }
@@ -263,7 +275,7 @@ fn fixture_preview(captures: Arc<CountingCapture>, capture_admitted: bool) -> Pr
 }
 
 impl Rig {
-    fn with_visibility(mut self, read: super::preview::WindowVisibilityRead) -> Self {
+    fn with_visibility(mut self, read: preview::WindowVisibilityRead) -> Self {
         self.desk.state().cursor_visible = true;
         self.plane = self
             .plane
@@ -288,7 +300,7 @@ impl Rig {
                 servable(name).expect("served"),
                 &arguments,
                 ServeContext {
-                    cancel: crate::CancelHandle::pending(),
+                    cancel: CancelHandle::pending(),
                     grantee: support::GRANTEE,
                     identity: support::identity(),
                     apps: &self.management.apps,
@@ -334,7 +346,7 @@ impl Rig {
     /// reported from a task of this test's own single-thread runtime, which a
     /// blocking wait would never let run.
     async fn until_captured(&self, count: usize) {
-        let give_up = std::time::Instant::now() + crate::test_support::HANG_GUARD;
+        let give_up = std::time::Instant::now() + HANG_GUARD;
         while self.captures() < count {
             assert!(
                 std::time::Instant::now() < give_up,
@@ -733,7 +745,7 @@ async fn a_stalled_badge_write_replies_not_synchronized_at_the_cap() {
     release.send(()).unwrap();
     assert_eq!(reply["outcome"], "completed", "{reply}");
     assert_eq!(reply["preview"], "not_synchronized", "{reply}");
-    assert_eq!(rig.dispatched(), [start + super::cursor::ARRIVAL_CAP]);
+    assert_eq!(rig.dispatched(), [start + cursor::ARRIVAL_CAP]);
 }
 
 /// When frame capture is not admitted, the preview still appears with the
@@ -823,7 +835,7 @@ async fn an_unadmitted_background_build_keeps_the_screen_badge_without_a_preview
         dispatched[0] >= start + badge_arrival,
         "the press went ahead before the on-screen badge arrived"
     );
-    assert!(dispatched[0] <= start + super::cursor::ARRIVAL_CAP);
+    assert!(dispatched[0] <= start + cursor::ARRIVAL_CAP);
     assert!(preview_for(&rig.plane).running().is_none());
     assert_eq!(rig.captures(), 0);
 }
@@ -1026,8 +1038,8 @@ async fn the_preview_hides_on_turn_end_on_an_end_signal_and_on_a_switch_to_foreg
 async fn one_refresh_moves_each_preview_gauge_by_one_and_a_hidden_preview_neither() {
     // Gauges of this test's own: other tests capture in parallel into the
     // process's.
-    let gauges: &'static super::preview::PreviewGauges =
-        Box::leak(Box::new(super::preview::PreviewGauges::new()));
+    let gauges: &'static preview::PreviewGauges =
+        Box::leak(Box::new(preview::PreviewGauges::new()));
     // Frame lines as the helper's pipe takes them, counted apart from the
     // gauge so a gauge that never moves fails at once rather than hanging.
     let delivered = Arc::new(AtomicUsize::new(0));
@@ -1040,7 +1052,7 @@ async fn one_refresh_moves_each_preview_gauge_by_one_and_a_hidden_preview_neithe
     })
     .counting_frames_in(gauges);
     let captures = Arc::new(CountingCapture::default());
-    let worker = super::preview::PreviewWorker::spawn_counting(
+    let worker = preview::PreviewWorker::spawn_counting(
         Arc::new(cursor.clone()),
         captures.clone(),
         true,
@@ -1049,15 +1061,15 @@ async fn one_refresh_moves_each_preview_gauge_by_one_and_a_hidden_preview_neithe
     let shown = worker.show(preview::preview_request(
         "agent-a".into(),
         support::grant(),
-        super::preview::PreviewWindow::new(BEHIND.1, BEHIND.2).unwrap(),
+        preview::PreviewWindow::new(BEHIND.1, BEHIND.2).unwrap(),
         "Safari".into(),
         2.0,
     ));
     assert!(matches!(
         shown,
-        super::preview::ShowOutcome::Shown { icon: false, .. }
+        preview::ShowOutcome::Shown { icon: false, .. }
     ));
-    let give_up = std::time::Instant::now() + crate::test_support::HANG_GUARD;
+    let give_up = std::time::Instant::now() + HANG_GUARD;
     while delivered.load(Ordering::SeqCst) < 1 {
         assert!(std::time::Instant::now() < give_up, "no frame was written");
         std::thread::sleep(Duration::from_millis(1));
@@ -1189,30 +1201,33 @@ async fn keys_and_type_preview_the_focused_elements_window_or_the_focused_window
 fn planes_serving_a_read(
     rig: Rig,
     release: Arc<tokio::sync::Notify>,
-) -> (crate::Planes, tokio::sync::mpsc::Receiver<()>, Arc<Rig>) {
-    let mut planes = crate::Planes::with_browser_config_journaling(
+) -> (Planes, tokio::sync::mpsc::Receiver<()>, Arc<Rig>) {
+    let mut planes = desktop_planes(
         Arc::new(cerebellum_core::health::HealthState::default()),
         None,
-        crate::JournalPersistence::Isolated,
     );
-    planes.cursor_for_test = Some(rig.plane.cursor());
+    let cursor = rig.plane.cursor();
     let rig = Arc::new(rig);
     let (read, read_rx) = tokio::sync::mpsc::channel(4);
     let serving = rig.clone();
-    planes.route_test_handler = Some(Arc::new(move || {
-        let (rig, release, read) = (serving.clone(), release.clone(), read.clone());
-        Box::pin(async move {
-            let reply = rig.call("computer.read_state", read_arguments()).await;
-            assert_eq!(reply["outcome"], "completed", "{reply}");
-            let give_up = std::time::Instant::now() + crate::test_support::HANG_GUARD;
-            while !rig.shown(&agent()) {
-                assert!(std::time::Instant::now() < give_up, "no preview shown");
-                tokio::task::yield_now().await;
-            }
-            let _ = read.send(()).await;
-            release.notified().await;
-        })
-    }));
+    script_cursor_route(
+        &mut planes,
+        cursor,
+        Arc::new(move || {
+            let (rig, release, read) = (serving.clone(), release.clone(), read.clone());
+            Box::pin(async move {
+                let reply = rig.call("computer.read_state", read_arguments()).await;
+                assert_eq!(reply["outcome"], "completed", "{reply}");
+                let give_up = std::time::Instant::now() + HANG_GUARD;
+                while !rig.shown(&agent()) {
+                    assert!(std::time::Instant::now() < give_up, "no preview shown");
+                    tokio::task::yield_now().await;
+                }
+                let _ = read.send(()).await;
+                release.notified().await;
+            })
+        }),
+    );
     (planes, read_rx, rig)
 }
 
@@ -1224,7 +1239,7 @@ fn wire_frame(
 ) -> subc_protocol::Frame {
     subc_protocol::Frame::build(
         ty,
-        crate::wire::control_flags(),
+        cerebellum::control_flags(),
         channel,
         epoch,
         corr,
@@ -1241,20 +1256,20 @@ async fn a_cancel_frame_hides_the_preview_its_call_showed() {
     let (planes, mut read, rig) =
         planes_serving_a_read(rig(AppUse::Background, true, true).await, release.clone());
     let (tx, _rx) = tokio::sync::mpsc::channel(8);
-    crate::handle_frame(
+    handle_frame(
         wire_frame(subc_protocol::FrameType::Request, 7, 1, 42),
         &tx,
         &planes,
     )
     .await
     .unwrap();
-    tokio::time::timeout(crate::test_support::HANG_GUARD, read.recv())
+    tokio::time::timeout(HANG_GUARD, read.recv())
         .await
         .expect("the wire read did not show its preview")
         .unwrap();
     rig.until_captured(1).await;
     // A correlation nobody is running cancels nothing.
-    crate::handle_frame(
+    handle_frame(
         wire_frame(subc_protocol::FrameType::Cancel, 7, 1, 99),
         &tx,
         &planes,
@@ -1262,7 +1277,7 @@ async fn a_cancel_frame_hides_the_preview_its_call_showed() {
     .await
     .unwrap();
     assert!(rig.shown(&agent()));
-    crate::handle_frame(
+    handle_frame(
         wire_frame(subc_protocol::FrameType::Cancel, 7, 1, 42),
         &tx,
         &planes,
@@ -1289,19 +1304,19 @@ async fn a_goodbye_frame_hides_the_previews_its_route_showed() {
     let (planes, mut read, rig) =
         planes_serving_a_read(rig(AppUse::Background, true, true).await, release.clone());
     let (tx, _rx) = tokio::sync::mpsc::channel(8);
-    crate::handle_frame(
+    handle_frame(
         wire_frame(subc_protocol::FrameType::Request, 7, 1, 42),
         &tx,
         &planes,
     )
     .await
     .unwrap();
-    tokio::time::timeout(crate::test_support::HANG_GUARD, read.recv())
+    tokio::time::timeout(HANG_GUARD, read.recv())
         .await
         .expect("the wire read did not show its preview")
         .unwrap();
     rig.until_captured(1).await;
-    crate::handle_frame(
+    handle_frame(
         wire_frame(subc_protocol::FrameType::Goodbye, 7, 2, 0),
         &tx,
         &planes,
@@ -1312,7 +1327,7 @@ async fn a_goodbye_frame_hides_the_previews_its_route_showed() {
         rig.shown(&agent()),
         "another route's GOODBYE hid the preview"
     );
-    crate::handle_frame(
+    handle_frame(
         wire_frame(subc_protocol::FrameType::Goodbye, 7, 1, 0),
         &tx,
         &planes,

@@ -1,15 +1,20 @@
 use super::*;
+use cerebellum::CancelHandle;
+use cerebellum_computer::app_state::source::InstalledApp;
 use cerebellum_computer::{app_state::source::RunningAppInstance, platform::TargetResolution};
 use cerebellum_core::clock::FakeClock;
+use cerebellum_desktop::computer_capability::*;
 use cerebellum_desktop::for_tests::{
     quarantine::{CallWork, CallWorkFixture},
-    root::scripted_screen_watch,
+    root::{scripted_screen_watch, serve_open_app, ComputerPlaneFixture},
 };
+use cerebellum_permissions::test_support::HANG_GUARD;
+use serde_json::json;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 #[allow(dead_code)]
 mod support {
-    use crate as cerebellum;
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/tests/it/support/computer.rs"
@@ -48,7 +53,7 @@ async fn verify_reopen_refused_at_effect(lock: bool) {
         let management =
             support::management_with(Arc::new(support::Fixed(TargetResolution::NotRunning)));
         let carrier = support::ScriptedCarrier::answering(&["allow_30m"]);
-        let cancel = crate::CancelHandle::pending();
+        let cancel = CancelHandle::pending();
         let context = ServeContext {
             grantee: support::GRANTEE,
             cancel: cancel.clone(),
@@ -60,9 +65,9 @@ async fn verify_reopen_refused_at_effect(lock: bool) {
         };
         let locked = Arc::new(AtomicBool::new(false));
         let read_lock = locked.clone();
-        let work = CallWork::new(None, crate::test_support::HANG_GUARD, None, None).with_screen(
-            scripted_screen_watch(Arc::new(move || Some(read_lock.load(Ordering::SeqCst)))),
-        );
+        let work = CallWork::new(None, HANG_GUARD, None, None).with_screen(scripted_screen_watch(
+            Arc::new(move || Some(read_lock.load(Ordering::SeqCst))),
+        ));
         let boundary = Arc::new(AtomicBool::new(false));
         let at_boundary = boundary.clone();
         let args = json!({"target":support::TARGET_BUNDLE_ID});

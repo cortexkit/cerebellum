@@ -1,30 +1,46 @@
 //! Service-side computer permission tests driven by the real handlers.
 
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 mod accessibility_switch;
+#[cfg(test)]
 mod apps;
+#[cfg(test)]
 mod browser;
+#[cfg(test)]
 mod deleted_fonso;
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 mod health;
+#[cfg(test)]
 mod holders;
+#[cfg(test)]
 pub(crate) mod process;
+#[cfg(test)]
 mod recovery;
+#[cfg(test)]
 mod revoke_drain;
+#[cfg(test)]
 mod terminal_apps;
+#[cfg(test)]
 mod windows_package_signer;
+#[cfg(test)]
 mod worker;
 
 use crate::computer_grants::tests::{stamp, CardService};
+#[cfg(test)]
 use crate::computer_grants::{AppCode, SignedByFixtureTeam};
+#[cfg(test)]
 use crate::test_support::HANG_GUARD;
-use crate::{Frame, FrameType, Planes};
+use crate::Planes;
+#[cfg(test)]
+use crate::{Frame, FrameType};
+#[cfg(test)]
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
+#[cfg(test)]
 use subc_protocol::{Flags, Priority, PROTOCOL_VERSION};
 
-pub(crate) fn install_cards(planes: Planes, channel: u16, epoch: u32) -> Planes {
+pub fn install_cards(planes: Planes, channel: u16, epoch: u32) -> Planes {
     install_cards_in(planes, channel, epoch, std::env::temp_dir())
 }
 
@@ -55,6 +71,7 @@ pub(crate) fn install_cards_in(
 }
 
 /// Trigger the production next-call drain without taking a login approval.
+#[cfg(test)]
 pub(crate) async fn drain_call(planes: &Planes, channel: u16, epoch: u32) {
     let mut facts = planes.routes.get(channel, epoch).unwrap();
     facts.surface = cerebellum_core::identity::RouteSurface::Management;
@@ -84,7 +101,9 @@ pub(crate) async fn drain_call(planes: &Planes, channel: u16, epoch: u32) {
     planes.routes.remove(drain_channel, epoch);
 }
 
+#[cfg(test)]
 pub(crate) struct Running;
+#[cfg(test)]
 impl crate::computer_capability::apps::TargetResolver for Running {
     fn resolve(&self, bundle: &str) -> cerebellum_computer::platform::TargetResolution {
         cerebellum_computer::platform::TargetResolution::Resolved(
@@ -100,6 +119,7 @@ impl crate::computer_capability::apps::TargetResolver for Running {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn app_planes() -> Planes {
     let mut planes = crate::tests::management_bound_planes_with_admission_facts(
         1,
@@ -110,10 +130,12 @@ pub(crate) fn app_planes() -> Planes {
     install_cards(planes, 1, 1)
 }
 
+#[cfg(test)]
 pub(crate) fn app_request(corr: u64) -> Frame {
     Frame::build_with_version(PROTOCOL_VERSION, FrameType::Request, Flags::new(false, Priority::Interactive, false), 1, 1, corr, serde_json::to_vec(&json!({"method":"computer.open_target","params":{"bundle_identity":"com.example.Editor"}})).unwrap()).unwrap()
 }
 
+#[cfg(test)]
 pub(crate) async fn wire_reply(rx: &mut tokio::sync::mpsc::Receiver<Frame>) -> Value {
     let frame = tokio::time::timeout(HANG_GUARD, rx.recv())
         .await
@@ -132,6 +154,7 @@ pub(crate) async fn wire_reply(rx: &mut tokio::sync::mpsc::Receiver<Frame>) -> V
 /// Answer that control request separately from the computer call's reply.
 // Its callers are macOS-only computer tests, so other hosts never use it.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn scope_reply(question: &Frame) -> Option<Frame> {
     let body: Value = serde_json::from_slice(&question.body).ok()?;
     if question.header.ty != FrameType::Request

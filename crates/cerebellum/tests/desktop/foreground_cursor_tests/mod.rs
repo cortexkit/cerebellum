@@ -5,7 +5,10 @@ mod computer_element_actions;
 mod computer_synthetic;
 
 mod support {
-    pub(super) use super::super::fronting_tests::support as computer;
+    #[allow(dead_code)]
+    pub(super) mod computer {
+        include!("../../it/support/computer.rs");
+    }
 
     mod hang_guard {
         include!("../../../tests/it/support/hang_guard.rs");

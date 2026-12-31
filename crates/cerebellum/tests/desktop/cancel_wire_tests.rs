@@ -1,6 +1,13 @@
-use super::*;
+use cerebellum::for_tests::{send_route_error, send_tool_response};
+use cerebellum_computer::capability::ComputerCapability;
 use cerebellum_computer::capture::InMemoryCaptureBackend;
-use cerebellum_computer::dispatch::post_condition::ObservedElement;
+use cerebellum_computer::dispatch::post_condition::{ObservedElement, PostCondition};
+use cerebellum_computer::dispatch::{DispatchError, WaitEvidence, WaitOutcome, WaitResult};
+use cerebellum_computer::platform::vocabulary::validate_capability_result;
+use cerebellum_computer::platform::{AccessibilityElementName, HeldStateDisposition};
+use cerebellum_desktop::computer_capability::{ComputerPlane, ResultSchemaEnforcement};
+use cerebellum_desktop::for_tests::{permissions, root::*};
+use serde_json::{json, Value};
 
 fn wait_predicate() -> PostCondition {
     PostCondition::ElementEnabledIs {
@@ -159,10 +166,8 @@ async fn the_cancel_reply_carries_posts_returned_through_withholding() {
                 held_state: HeldStateDisposition::Released { posts_returned: 1 },
             }));
         match plane.finish_reply(capability, reply) {
-            Ok(reply) => crate::send_tool_response(&tx, 1, 7, 1, 42, reply)
-                .await
-                .unwrap(),
-            Err(error) => crate::send_route_error(
+            Ok(reply) => send_tool_response(&tx, 1, 7, 1, 42, reply).await.unwrap(),
+            Err(error) => send_route_error(
                 &tx,
                 1,
                 7,

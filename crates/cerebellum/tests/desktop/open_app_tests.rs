@@ -2,19 +2,25 @@
 
 #![cfg(any(target_os = "macos", target_os = "windows"))]
 
-use super::*;
+use cerebellum::for_tests::{
+    consent_service, desktop_planes, install_cards, install_substitute_desktop,
+};
 use cerebellum_computer::app_state::source::{InstalledApp, OpenAppError};
 use cerebellum_computer::platform::ProcessGrant;
 use cerebellum_core::activity::{ActivityLog, Code, Place, Who};
+use cerebellum_desktop::computer_capability::*;
 use cerebellum_desktop::for_tests::open_app::{
     flush_launch_history, launch_history_at, stalled_launch_history, usual_launch_ready_ms,
 };
+use cerebellum_desktop::for_tests::{permissions, root::*};
+use cerebellum_permissions::test_support::HANG_GUARD;
+use serde_json::{json, Value};
+use std::sync::Arc;
 use std::time::Duration;
 use subc_protocol::{Flags, Frame, FrameType, Priority, PROTOCOL_VERSION};
 
 #[allow(dead_code)]
 mod support {
-    use crate as cerebellum;
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/tests/it/support/computer.rs"
@@ -36,18 +42,21 @@ fn installed(name: &str, bundle: &str) -> InstalledApp {
     }
 }
 
-fn rig() -> (crate::Planes, support::Desk, ActivityLog) {
+fn rig() -> (cerebellum::Planes, support::Desk, ActivityLog) {
     rig_with_lock(false)
 }
 
-fn rig_with_lock(locked: bool) -> (crate::Planes, support::Desk, ActivityLog) {
-    rig_with_history(locked, crate::open_app_history::LaunchHistory::in_memory())
+fn rig_with_lock(locked: bool) -> (cerebellum::Planes, support::Desk, ActivityLog) {
+    rig_with_history(
+        locked,
+        cerebellum::open_app_history::LaunchHistory::in_memory(),
+    )
 }
 
 fn rig_with_history(
     locked: bool,
-    history: crate::open_app_history::LaunchHistory,
-) -> (crate::Planes, support::Desk, ActivityLog) {
+    history: cerebellum::open_app_history::LaunchHistory,
+) -> (cerebellum::Planes, support::Desk, ActivityLog) {
     let activity = ActivityLog::in_memory();
     let (planes, desk) = rig_configured(locked, history, activity.clone());
     (planes, desk, activity)
@@ -55,17 +64,16 @@ fn rig_with_history(
 
 fn rig_configured(
     locked: bool,
-    history: crate::open_app_history::LaunchHistory,
+    history: cerebellum::open_app_history::LaunchHistory,
     activity: ActivityLog,
-) -> (crate::Planes, support::Desk) {
-    let mut planes = crate::Planes::with_browser_config_journaling(
+) -> (cerebellum::Planes, support::Desk) {
+    let mut planes = desktop_planes(
         Arc::new(cerebellum_core::health::HealthState::default()),
         None,
-        crate::JournalPersistence::Isolated,
     );
     let desk = support::Desk::new(Vec::new());
     desk.state().installed.apps = vec![installed("Safari", "com.apple.Safari")];
-    planes.management = Arc::new(crate::management::ManagementPlane::new(Arc::new(
+    planes.management = Arc::new(cerebellum::management::ManagementPlane::new(Arc::new(
         support::Fixed(cerebellum_computer::platform::TargetResolution::NotRunning),
     )));
     let plane = ComputerPlane::with_synthetic_driver_and_result_schema_enforcement(
@@ -73,12 +81,10 @@ fn rig_configured(
         NativeComputerPlatformDriver::default,
     )
     .with_launch_history(history)
-    .with_activity(activity)
-    .with_session_lock_for_test(Some(locked))
-    .with_app_state_source(desk.source());
+    .with_activity(activity);
     #[cfg(target_os = "windows")]
     let plane = plane.with_wire_dispatch_for_test();
-    planes.computer = Ok(Arc::new(plane));
+    install_substitute_desktop(&mut planes, plane, desk.source(), Some(locked));
     // Permissions deliberately absent: inventory, LaunchServices and public
     // window metadata require none and must not ask the OS to grant anything.
     planes.computer_admitted = Arc::new(
@@ -88,21 +94,21 @@ fn rig_configured(
         ]
         .into(),
     );
-    planes.routes.insert(9,3,crate::AcceptedBindFacts::from_bind(&subc_protocol::BindIdentity::new("test", "test-session"),crate::session_caller_principal_for_test(),Some(&json!({"agentProjectId":"test-project","sessionKind":"primary","effectiveCapabilityScope":["*"]})),Some(&["elicitation".into()]),&subc_protocol::RouteTarget::ToolProvider { module_id:"cerebellum".into() }));
-    let planes = crate::computer_grants_wire_tests::install_cards(planes, 9, 3);
+    planes.routes.insert_for_test(9,3,cerebellum::AcceptedBindFacts::from_bind(&subc_protocol::BindIdentity::new("test", "test-session"),cerebellum::session_caller_principal_for_test(),Some(&json!({"agentProjectId":"test-project","sessionKind":"primary","effectiveCapabilityScope":["*"]})),Some(&["elicitation".into()]),&subc_protocol::RouteTarget::ToolProvider { module_id:"cerebellum".into() }));
+    let planes = install_cards(planes, 9, 3);
     (planes, desk)
 }
 
-async fn wire(planes: &crate::Planes, action: &str, arguments: Value) -> (Value, usize) {
+async fn wire(planes: &cerebellum::Planes, action: &str, arguments: Value) -> (Value, usize) {
     wire_with_decision(planes, action, arguments, "allow_30m").await
 }
 
-async fn flush_history(planes: &crate::Planes) {
+async fn flush_history(planes: &cerebellum::Planes) {
     flush_launch_history(launch_history_for(planes.computer.as_ref().unwrap())).await;
 }
 
 async fn wire_with_decision(
-    planes: &crate::Planes,
+    planes: &cerebellum::Planes,
     action: &str,
     arguments: Value,
     decision: &str,
@@ -136,18 +142,18 @@ async fn wire_with_decision(
         request
     };
     let (tx, mut rx) = tokio::sync::mpsc::channel(8);
-    crate::handle_frame_for_test(request, &tx, planes)
+    cerebellum::handle_frame_for_test(request, &tx, planes)
         .await
         .unwrap();
     let mut questions = 0;
     loop {
-        let service = planes.consent_test.as_ref().unwrap();
+        let service = consent_service(planes).unwrap();
         tokio::select! {
             question = service.card(9, 3) => {
                 questions += 1;
                 let value: Value = serde_json::from_slice(&question.body).unwrap();
                 assert!(value.to_string().contains("app"), "{value}");
-                assert!(service.answer(question.header.corr, crate::cingulate_client::ScriptedAnswer::Answered(json!({"decision":decision}))));
+                assert!(service.answer(question.header.corr, cerebellum::cingulate_client::ScriptedAnswer::Answered(json!({"decision":decision}))));
             }
             frame = rx.recv() => {
                 let frame = frame.unwrap();
@@ -283,7 +289,7 @@ async fn open_app_first_use_asks_and_granted_launch_does_not_activate() {
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn open_app_asks_for_a_terminal_despite_a_lasting_yes() {
-    use crate::agent_grants::{AgentGrant, GrantHolder, GrantSubject};
+    use cerebellum::agent_grants::{AgentGrant, GrantHolder, GrantSubject};
 
     const TERMINAL: &str = "com.mitchellh.ghostty";
     let (planes, desk, _) = rig();
@@ -631,13 +637,15 @@ async fn open_app_first_action_refuses_a_differently_signed_older_process() {
     assert_eq!(opened["outcome"], "launched", "{opened}");
     assert_eq!(questions, 1);
     let grants = planes.management.apps.computer_grants().clone();
-    planes.management = Arc::new(crate::management::ManagementPlane::with_computer_grants(
-        Arc::new(support::FixedWithCode(
-            cerebellum_computer::platform::TargetResolution::Resolved(support::grant()),
-            support::InjectedCode::new(Ok(support::team_identity("OLDERTEAM1"))),
-        )),
-        grants,
-    ));
+    planes.management = Arc::new(
+        cerebellum::management::ManagementPlane::with_computer_grants(
+            Arc::new(support::FixedWithCode(
+                cerebellum_computer::platform::TargetResolution::Resolved(support::grant()),
+                support::InjectedCode::new(Ok(support::team_identity("OLDERTEAM1"))),
+            )),
+            grants,
+        ),
+    );
     // Model a stale launch result reporting the older copy's process. Its
     // signer must be admitted independently on the first action, not inherited
     // from the approved on-disk bundle with the same app identity.
@@ -650,12 +658,10 @@ async fn open_app_first_action_refuses_a_differently_signed_older_process() {
         ResultSchemaEnforcement::Withhold,
         NativeComputerPlatformDriver::default,
     )
-    .with_permission_liveness(super::permissions::live_for_test())
-    .with_session_lock_for_test(Some(false))
-    .with_app_state_source(desk.source());
+    .with_permission_liveness(permissions::live_for_test());
     #[cfg(target_os = "windows")]
     let plane = plane.with_wire_dispatch_for_test();
-    planes.computer = Ok(Arc::new(plane));
+    install_substitute_desktop(&mut planes, plane, desk.source(), Some(false));
     planes.computer_admitted = Arc::new(["computer.read_state".to_string()].into());
     let (reply, questions) = wire_with_decision(
         &planes,
@@ -803,13 +809,13 @@ async fn open_app_replies_while_its_activity_writer_is_stalled() {
         Place::unknown(),
         Code::new("launched"),
     );
-    tokio::time::timeout(crate::test_support::HANG_GUARD, writing)
+    tokio::time::timeout(HANG_GUARD, writing)
         .await
         .unwrap()
         .unwrap();
     let (planes, desk) = rig_configured(
         false,
-        crate::open_app_history::LaunchHistory::in_memory(),
+        cerebellum::open_app_history::LaunchHistory::in_memory(),
         activity,
     );
     let response = tokio::time::timeout(
@@ -835,7 +841,7 @@ async fn open_app_locked_screen_refuses_before_consent_or_launch() {
 
 /// Give the rig's plane one screen-lock state per reading.
 #[cfg(not(windows))]
-fn lock_after_readings(planes: &mut crate::Planes, states: Vec<Option<bool>>) {
+fn lock_after_readings(planes: &mut cerebellum::Planes, states: Vec<Option<bool>>) {
     let plane = planes.computer.as_mut().ok().and_then(Arc::get_mut);
     let plane = plane.expect("the rig alone holds its plane");
     let next = std::sync::atomic::AtomicUsize::new(0);
@@ -928,7 +934,7 @@ async fn windows_open_app_refuses_unlisted_script_host_before_consent() {
 #[cfg(windows)]
 mod daemon_calls {
     use super::*;
-    use crate::cingulate_client::wire::Execution;
+    use cerebellum::cingulate_client::wire::Execution;
     use cerebellum_computer::platform::windows::launch::installed_launch_fixture;
     use cerebellum_desktop::for_tests::open_app::{
         script_daemon_launch, script_lost_program, script_refused_launch, script_unexpected_launch,
@@ -1099,7 +1105,7 @@ mod daemon_calls {
         app.name = "Registry Editor".into();
         desk.state().installed.apps = vec![app.clone()];
         let plane = planes.computer.as_ref().unwrap();
-        plane.install_launch_route(crate::computer_capability::LaunchRoute::Refused);
+        plane.install_launch_route(cerebellum::computer_capability::LaunchRoute::Refused);
         let launches = Arc::new(AtomicUsize::new(0));
         let arm = || {
             script_refused_launch(plane, launches.clone());
@@ -1147,7 +1153,7 @@ mod daemon_calls {
             if decision == "deny" {
                 script_unexpected_launch(plane);
             } else {
-                plane.install_launch_route(crate::computer_capability::LaunchRoute::Refused);
+                plane.install_launch_route(cerebellum::computer_capability::LaunchRoute::Refused);
             }
             let (reply, questions) = wire_with_decision(
                 &planes,
@@ -1213,8 +1219,8 @@ async fn windows_open_app_resolves_character_map_only_once_the_catalog_is_comple
 #[cfg(windows)]
 #[tokio::test]
 async fn windows_open_app_withholds_package_only_target_even_with_whole_computer() {
-    use crate::agent_grants::{AgentGrant, AgentGrants, GrantHolder, GrantSubject};
-    use crate::computer_grants::{GrantCaller, GrantNeed, NoIdentityReader};
+    use cerebellum::agent_grants::{AgentGrant, AgentGrants, GrantHolder, GrantSubject};
+    use cerebellum::computer_grants::{GrantCaller, GrantNeed, NoIdentityReader};
     use cerebellum_computer::platform::windows::identity::Principal;
 
     let (mut planes, desk, _) = rig();
@@ -1250,7 +1256,7 @@ async fn windows_open_app_withholds_package_only_target_even_with_whole_computer
         )
         .unwrap();
     planes.management = Arc::new(
-        crate::management::ManagementPlane::new(Arc::new(support::Fixed(
+        cerebellum::management::ManagementPlane::new(Arc::new(support::Fixed(
             cerebellum_computer::platform::TargetResolution::NotRunning,
         )))
         .with_agent_grants(grants),
@@ -1360,12 +1366,12 @@ async fn open_app_launch_failure_has_platform_remedy() {
 #[tokio::test]
 async fn open_app_replies_while_the_readiness_writer_is_stalled() {
     let (history, release) =
-        stalled_launch_history(crate::open_app_history::LaunchHistory::in_memory());
+        stalled_launch_history(cerebellum::open_app_history::LaunchHistory::in_memory());
     let (planes, desk, _) = rig_with_history(false, history);
     desk.state().opened.first_window_ms = Some(30_000);
 
     let reply = tokio::time::timeout(
-        crate::test_support::HANG_GUARD,
+        HANG_GUARD,
         wire(&planes, "open_app", json!({"target":"Safari"})),
     )
     .await;
@@ -1456,7 +1462,7 @@ async fn open_app_history_real_recording_path_excludes_planted_display_text_and_
     let root = std::env::temp_dir().join(format!(
         "ck-open-app-leak-{}-{}",
         std::process::id(),
-        crate::wall_clock_ms()
+        cerebellum_core::runtime::clock::wall_clock_ms()
     ));
     let path = root.join("launches.json");
     let (planes, desk, _) = rig_with_history(false, launch_history_at(path.clone()));
@@ -1505,7 +1511,7 @@ async fn open_app_history_read_and_write_failures_never_block_or_surface_on_wire
     let root = std::env::temp_dir().join(format!(
         "ck-open-app-store-failure-{}-{}",
         std::process::id(),
-        crate::wall_clock_ms()
+        cerebellum_core::runtime::clock::wall_clock_ms()
     ));
     std::fs::create_dir_all(&root).unwrap();
     let path = root.join("history.json");
@@ -1545,7 +1551,7 @@ async fn open_app_refusals_do_not_create_or_replace_launch_history() {
     let root = std::env::temp_dir().join(format!(
         "ck-open-app-refusals-{}-{}",
         std::process::id(),
-        crate::wall_clock_ms()
+        cerebellum_core::runtime::clock::wall_clock_ms()
     ));
     let path = root.join("history.json");
     let (planes, desk, _) = rig_with_history(false, launch_history_at(path.clone()));
@@ -1609,7 +1615,7 @@ async fn open_app_url_readmission_failure_is_not_a_launch_history_sample() {
     let root = std::env::temp_dir().join(format!(
         "ck-open-app-readmission-{}-{}",
         std::process::id(),
-        crate::wall_clock_ms()
+        cerebellum_core::runtime::clock::wall_clock_ms()
     ));
     let path = root.join("history.json");
     let (planes, desk, _) = rig_with_history(false, launch_history_at(path.clone()));

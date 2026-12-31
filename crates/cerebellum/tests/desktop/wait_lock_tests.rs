@@ -1,12 +1,16 @@
 //! A wait on the production plane whose screen locks between two readings.
 
-use super::*;
 use cerebellum_computer::capture::InMemoryCaptureBackend;
+use cerebellum_core::activity::ActivityLog;
 use cerebellum_core::clock::FakeClock;
+use cerebellum_desktop::computer_capability::{
+    servable, ComputerPlane, ResultSchemaEnforcement, ServeContext,
+};
+use cerebellum_desktop::for_tests::{permissions, root::ComputerPlaneFixture};
+use serde_json::{json, Value};
 
 #[allow(dead_code)]
 mod support {
-    use crate as cerebellum;
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/tests/it/support/computer.rs"
@@ -39,7 +43,7 @@ async fn wait_for(
                 "timeout_ms": timeout_ms,
             }),
             ServeContext {
-                cancel: crate::CancelHandle::for_uninterruptible_probe(),
+                cancel: cerebellum::CancelHandle::for_uninterruptible_probe(),
                 grantee: support::GRANTEE,
                 identity: support::identity(),
                 apps: &management.apps,

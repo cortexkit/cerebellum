@@ -106,7 +106,7 @@ async fn running_app_that_does_not_open_a_window_gives_the_model_a_remedy() {
     assert_eq!(reply["has_window"], false, "{reply}");
     assert_eq!(reply["remedy"], remedy, "{reply}");
     assert_eq!(desk.state().reopen.as_ref().unwrap().requests.len(), 1);
-    let encoded = crate::tool_result::encode(reply).unwrap();
+    let encoded = cerebellum::for_tests::encode_tool_result(reply).unwrap();
     let model: Value = serde_json::from_slice(&encoded).unwrap();
     assert!(
         model["content"].as_array().unwrap().iter().any(|block| {

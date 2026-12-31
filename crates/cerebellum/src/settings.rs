@@ -534,7 +534,7 @@ pub(crate) struct LiveSettings {
     pub(crate) permission_notices: bool,
 }
 
-#[cfg(any(test, target_os = "macos", windows))]
+#[cfg(any(test, module_fixtures, target_os = "macos", windows))]
 impl LiveSettings {
     pub(crate) fn app_use_settings(self) -> crate::computer_capability::AppUseSettings {
         crate::computer_capability::AppUseSettings {

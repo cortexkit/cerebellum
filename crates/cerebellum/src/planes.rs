@@ -47,8 +47,8 @@ fn module_assembly_requires_backup_exclusion_for_the_mark_only_on_macos() {
     crate::fleet_permissions::tests::check_assembled_mark(&fleet, &ATTEMPTS);
 }
 
-#[cfg(test)]
-pub(super) type RouteTestHandler =
+#[cfg(any(test, module_fixtures))]
+pub type RouteTestHandler =
     Arc<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync>;
 
 /// The long-lived state a running module serves requests from.
@@ -74,16 +74,18 @@ pub struct Planes {
     pub(super) mail_address: Option<Arc<mail_address::MailWorker>>,
     #[cfg(all(permission_notice_reviewed, any(target_os = "macos", test)))]
     pub(super) permission_notices: Arc<permission_notice::PermissionNotices>,
-    #[cfg(test)]
+    #[cfg(any(test, module_fixtures))]
     pub(super) route_test_handler: Option<RouteTestHandler>,
     /// A cursor coordinator for the frame loop's end signals, on every
     /// platform, without building a computer plane.
-    #[cfg(test)]
+    #[cfg(any(test, module_fixtures))]
     pub(super) cursor_for_test: Option<computer_capability::cursor::Coordinator>,
     /// Explicit frame-loop fixture injection. Ordinary tests retain the native
     /// plane and driver, rather than changing the platform for the whole suite.
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(all(any(test, module_fixtures), target_os = "macos"))]
     pub(super) computer_for_test: Option<Arc<computer_capability::ScriptedComputerPlane>>,
+    #[cfg(module_fixtures)]
+    pub(super) desktop_fixture: bool,
     pub health: Arc<HealthState>,
     /// What the Fonsos did, to find faults. No action waits for it or is refused
     /// because of it.
@@ -130,7 +132,7 @@ pub struct Planes {
     /// session drain must not withdraw these cards as abandoned.
     pub(crate) user_browser_cards: Arc<user_browser::SiteCardHolders>,
     pub(super) approvals: Arc<std::sync::RwLock<settings::ApprovalSettings>>,
-    #[cfg(test)]
+    #[cfg(any(test, module_fixtures))]
     pub(crate) consent_test: Option<Arc<computer_grants::tests::CardService>>,
     /// The computer plane or the single typed reason it was withheld.
     ///
@@ -246,8 +248,10 @@ impl Planes {
             },
             stores: self.management.clone(),
             computer: self.computer.as_ref().ok().cloned(),
-            #[cfg(all(test, target_os = "macos"))]
+            #[cfg(all(any(test, module_fixtures), target_os = "macos"))]
             scripted_computer: self.computer_for_test.clone(),
+            #[cfg(all(module_fixtures, target_os = "macos"))]
+            desktop_fixture: self.desktop_fixture,
         }
     }
 
@@ -258,7 +262,7 @@ impl Planes {
             computer: self.computer.as_deref().ok(),
             #[cfg(not(target_os = "linux"))]
             computer_admitted: &self.computer_admitted,
-            #[cfg(all(test, target_os = "macos"))]
+            #[cfg(all(any(test, module_fixtures), target_os = "macos"))]
             computer_for_test: self.computer_for_test.as_deref(),
         }
     }
@@ -313,6 +317,12 @@ impl Planes {
             .with_receipt_clock(self.lease_clock.clone());
         #[cfg(test)]
         let desk = desk.with_store_clock(self.management.agent_grants());
+        #[cfg(all(module_fixtures, not(test)))]
+        let desk = if self.desktop_fixture {
+            desk.with_store_clock(self.management.agent_grants())
+        } else {
+            desk
+        };
         self.consent = Arc::new(desk);
         self.management
             .apps
@@ -779,12 +789,14 @@ impl Planes {
             browser_detection_for_test: None,
             #[cfg(test)]
             synthetic_browser_dispatch: false,
-            #[cfg(test)]
+            #[cfg(any(test, module_fixtures))]
             route_test_handler: None,
-            #[cfg(test)]
+            #[cfg(any(test, module_fixtures))]
             cursor_for_test: None,
-            #[cfg(all(test, target_os = "macos"))]
+            #[cfg(all(any(test, module_fixtures), target_os = "macos"))]
             computer_for_test: None,
+            #[cfg(module_fixtures)]
+            desktop_fixture: false,
             draining: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             drain_signal: Arc::new(tokio::sync::watch::channel(false).0),
             drain_notice: Arc::new(std::sync::OnceLock::new()),
@@ -798,7 +810,7 @@ impl Planes {
             call_record_workers: Arc::new(CallRecordWorkers::default()),
             egress_deadlines,
             scopes: Arc::new(scope_watch::ScopeRevocation::default()),
-            #[cfg(test)]
+            #[cfg(any(test, module_fixtures))]
             consent_test: None,
             #[cfg(all(permission_notice_reviewed, any(target_os = "macos", test)))]
             permission_notices: Arc::default(),
@@ -859,12 +871,14 @@ impl Planes {
 impl Clone for Planes {
     fn clone(&self) -> Self {
         Self {
-            #[cfg(test)]
+            #[cfg(any(test, module_fixtures))]
             route_test_handler: self.route_test_handler.clone(),
-            #[cfg(test)]
+            #[cfg(any(test, module_fixtures))]
             cursor_for_test: self.cursor_for_test.clone(),
-            #[cfg(all(test, target_os = "macos"))]
+            #[cfg(all(any(test, module_fixtures), target_os = "macos"))]
             computer_for_test: self.computer_for_test.clone(),
+            #[cfg(module_fixtures)]
+            desktop_fixture: self.desktop_fixture,
             health: Arc::clone(&self.health),
             activity: self.activity.clone(),
             private_content: Arc::clone(&self.private_content),
@@ -906,7 +920,7 @@ impl Clone for Planes {
             consent_drain: Arc::clone(&self.consent_drain),
             user_browser_cards: Arc::clone(&self.user_browser_cards),
             approvals: Arc::clone(&self.approvals),
-            #[cfg(test)]
+            #[cfg(any(test, module_fixtures))]
             consent_test: self.consent_test.clone(),
             #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
             computer: self.computer.clone(),

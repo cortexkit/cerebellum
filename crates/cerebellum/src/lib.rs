@@ -102,11 +102,11 @@ pub mod connector_evidence;
 pub mod consent_drain;
 #[cfg(test)]
 mod desktop_tests;
+#[cfg(any(unix, all(windows, windows_agent_browser_reviewed)))]
+pub mod doctor;
 #[cfg(any(test, module_fixtures))]
 #[doc(hidden)]
 pub mod for_tests;
-#[cfg(any(unix, all(windows, windows_agent_browser_reviewed)))]
-pub mod doctor;
 // The doctor library is a plain Windows dependency so that the review key, an
 // environment variable read by build.rs, can switch the Windows doctor on
 // without a Cargo feature. Builds without the key compile no doctor code.
@@ -2462,11 +2462,11 @@ where
 }
 
 fn planes_cursor(planes: &Planes) -> Option<computer_capability::cursor::Coordinator> {
-    #[cfg(test)]
+    #[cfg(any(test, module_fixtures))]
     if let Some(cursor) = &planes.cursor_for_test {
         return Some(cursor.clone());
     }
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(all(any(test, module_fixtures), target_os = "macos"))]
     if let Some(plane) = &planes.computer_for_test {
         return Some(plane.cursor());
     }
@@ -3371,7 +3371,7 @@ async fn handle_frame(
             let resumed_browser = browser_held::context();
             let worker = async move {
                 let planes = worker_planes;
-                #[cfg(test)]
+                #[cfg(any(test, module_fixtures))]
                 if let Some(handler) = &planes.route_test_handler {
                     handler().await;
                 }
@@ -4590,7 +4590,7 @@ mod sigterm_listener_tests;
 #[cfg(all(test, target_os = "macos"))]
 mod computer_consent_wire_tests;
 
-#[cfg(test)]
+#[cfg(any(test, module_fixtures))]
 #[path = "computer_consent_wire_tests/grants/mod.rs"]
 mod computer_grants_wire_tests;
 

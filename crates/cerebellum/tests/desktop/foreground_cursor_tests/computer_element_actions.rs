@@ -2,7 +2,6 @@
 
 use super::super::app_use::LiveAppUse;
 use super::support::HANG_GUARD;
-use crate as cerebellum;
 use cerebellum_core::config::AppUse;
 use cerebellum_desktop::for_tests::{app_use::LiveAppUseFixture, root::ComputerPlaneFixture};
 

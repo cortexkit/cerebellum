@@ -12,25 +12,28 @@
 //! checks that no question was sent: an admitted call that asked one would
 //! wait for an answer that never comes.
 
-use super::operator_apps::{
-    driver_named_by, drives_development_builds, BOUND_DRIVER, RELEASE_TEAM_ID, REVIEW_COPY_DRIVER,
-};
-use super::*;
-use crate::agent_grants::GrantHolder;
-use crate::computer_capability::apps::{ListedNameUnreadable, TargetResolver};
-use crate::computer_grants::{
+use cerebellum::agent_grants::GrantHolder;
+use cerebellum::computer_capability::apps::{ListedNameUnreadable, TargetResolver};
+use cerebellum::computer_grants::{
     AlwaysOpenRoute, AppCode, AppIdentity, AppIdentityUnreadable, ConsentContext, GrantCaller,
     QuestionCarrier,
 };
-use crate::management::ManagementPlane;
-use cerebellum_computer::app_state::source::{ReadBounds, RunningApp};
+use cerebellum::for_tests::{consent_context, desktop_planes};
+use cerebellum::management::ManagementPlane;
+use cerebellum_computer::app_state::source::{AppStateSource, ReadBounds, RunningApp};
 use cerebellum_computer::capture::InMemoryCaptureBackend;
 use cerebellum_computer::platform::{ProcessGrant, TargetResolution, UnreadableReason};
+use cerebellum_desktop::computer_capability::*;
+use cerebellum_desktop::for_tests::operator_apps::{
+    driver_named_by, drives_development_builds, BOUND_DRIVER, RELEASE_TEAM_ID, REVIEW_COPY_DRIVER,
+};
+use cerebellum_desktop::for_tests::{element_actions, operator_apps, root::*};
+use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 #[allow(dead_code)]
 mod support {
-    use crate as cerebellum;
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/tests/it/support/computer.rs"
@@ -283,7 +286,7 @@ fn development_snapshot_reports_a_clean_ad_hoc_signature_and_release_mismatch() 
     let desktop = Desktop(apps());
     let grant = desktop.process_for_pid(DEV_PID).unwrap();
     let management = ManagementPlane::new(Arc::new(desktop));
-    let snapshot = super::operator_apps::development_build_snapshot(&management.apps, &grant);
+    let snapshot = operator_apps::development_build_snapshot(&management.apps, &grant);
     assert_eq!(snapshot["pid"], DEV_PID);
     assert_eq!(snapshot["bundle_identity"], DEV);
     assert_eq!(snapshot["app_need_is_app"], true);
@@ -313,7 +316,7 @@ fn development_snapshot_preserves_both_signature_errors_even_when_identity_fails
     });
     let grant = process(app);
     let management = ManagementPlane::new(Arc::new(Desktop(fixtures)));
-    let snapshot = super::operator_apps::development_build_snapshot(&management.apps, &grant);
+    let snapshot = operator_apps::development_build_snapshot(&management.apps, &grant);
     for field in ["identity", "satisfies_release_requirement"] {
         assert_eq!(snapshot[field]["detail"], detail);
         assert_eq!(
@@ -656,7 +659,7 @@ impl Rig {
                 servable(name).expect("the row is served"),
                 &arguments,
                 ServeContext {
-                    cancel: crate::CancelHandle::pending(),
+                    cancel: cerebellum::CancelHandle::pending(),
                     grantee: support::GRANTEE,
                     identity: support::identity(),
                     apps: &self.management.apps,
@@ -856,7 +859,7 @@ async fn a_worker_acting_for_ckdesk_is_refused_a_development_build() {
 /// computer call takes.
 #[cfg(not(windows))]
 fn caller_from_scope(attributes: subc_protocol::scope::ScopeAttributes) -> ConsentContext {
-    let core = crate::session_caller_principal_for_test().expect("the session caller");
+    let core = cerebellum::session_caller_principal_for_test().expect("the session caller");
     let stamp = subc_protocol::scope::ScopeStamp::new(
         core.clone(),
         "scope-1",
@@ -878,13 +881,9 @@ fn caller_from_scope(attributes: subc_protocol::scope::ScopeAttributes) -> Conse
         },
     )
     .with_scope(Some(stamp));
-    let planes = crate::Planes::with_browser_config_journaling(
-        Arc::new(crate::HealthState::default()),
-        None,
-        crate::JournalPersistence::Isolated,
-    );
+    let planes = desktop_planes(Arc::new(cerebellum::HealthState::default()), None);
     let (writer, _frames) = tokio::sync::mpsc::channel(1);
-    crate::consent_context(&planes, &facts, &writer, 7, 1)
+    consent_context(&planes, &facts, &writer, 7, 1)
 }
 
 #[cfg(not(windows))]

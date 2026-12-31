@@ -5,7 +5,7 @@ use cerebellum_core::call_queue::ConversationPosition;
 use cerebellum_core::journal::message_position_from_request_member;
 use serde_json::Value;
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(any(test, module_fixtures), target_os = "macos"))]
 use crate::computer_capability::ScriptedComputerPlane;
 use crate::computer_capability::{servable, valid_request, RunningComputerPlane, Servable};
 
@@ -14,7 +14,7 @@ pub(crate) struct ArrivalInputs<'a> {
     pub(crate) computer: Option<&'a RunningComputerPlane>,
     #[cfg(not(target_os = "linux"))]
     pub(crate) computer_admitted: &'a std::collections::BTreeSet<String>,
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(all(any(test, module_fixtures), target_os = "macos"))]
     pub(crate) computer_for_test: Option<&'a ScriptedComputerPlane>,
 }
 
@@ -89,7 +89,7 @@ pub(crate) fn arrive(
 ) -> Option<ConversationPosition> {
     let (capability, conversation, position) = arrival_candidate(frame, planes)?;
     let computer = planes.computer?;
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(all(any(test, module_fixtures), target_os = "macos"))]
     if let Some(script) = planes.computer_for_test {
         return Some(cerebellum_desktop::for_tests::reserve_arrival_on_script(
             script,

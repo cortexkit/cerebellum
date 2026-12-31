@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use subc_protocol::{Flags, Frame, FrameType, Priority};
 use tokio::sync::mpsc;
 
-pub(crate) async fn send_tool_response(
+pub async fn send_tool_response(
     writer: &mpsc::Sender<Frame>,
     ver: u8,
     channel: u16,
@@ -68,7 +68,7 @@ pub(crate) fn tool_response_frame(
     Ok(response)
 }
 
-pub(crate) async fn send_route_error(
+pub async fn send_route_error(
     writer: &mpsc::Sender<Frame>,
     ver: u8,
     channel: u16,

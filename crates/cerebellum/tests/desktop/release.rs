@@ -11,7 +11,7 @@ fn windows_app_identity_binding_only_removes_the_reader_gate() {
     // a missing production reader.
     let revision = option_env!("CEREBELLUM_WINDOWS_APP_IDENTITY_REVIEW_REVISION")
         .filter(|value| !value.is_empty());
-    let mut context = crate::ComputerCapabilityAdvertisementContext {
+    let mut context = cerebellum::ComputerCapabilityAdvertisementContext {
         inputs: release_inputs_from_build_bindings(BuildReleaseBindings {
             windows_app_identity_review_revision: revision,
             windows_actuation_review_revision: Some("fixture-actuation"),
@@ -25,8 +25,8 @@ fn windows_app_identity_binding_only_removes_the_reader_gate() {
         },
         permissions: Default::default(),
     };
-    let advertised = |context: &crate::ComputerCapabilityAdvertisementContext| {
-        crate::computer_release_evidence(context).advertised_capabilities
+    let advertised = |context: &cerebellum::ComputerCapabilityAdvertisementContext| {
+        cerebellum::computer_release_evidence(context).advertised_capabilities
     };
     if revision.is_some() {
         // Typing, shortcuts and the mouse need reviews that aren't bound here.
@@ -44,7 +44,7 @@ fn windows_app_identity_binding_only_removes_the_reader_gate() {
         rows.retain(|row| *row != "computer.wait");
         assert_eq!(advertised(&context), rows);
     } else {
-        let (rows, _) = crate::canonical_computer_declarations(&context);
+        let (rows, _) = cerebellum::for_tests::canonical_computer_declarations(&context);
         assert!(rows.iter().all(|row| row.suppression_reason.as_deref()
             == Some("no production app identity reader for computer grants")));
         assert!(advertised(&context).is_empty());

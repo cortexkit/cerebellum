@@ -1,3 +1,153 @@
 //! Access to the module internals exercised by whole-module test programs.
 
+use std::sync::Arc;
+
+pub use crate::computer_grants_wire_tests::install_cards;
+pub use crate::planes::RouteTestHandler;
+pub use crate::runtime::replies::{send_route_error, send_tool_response};
 pub use crate::tool_result::encode as encode_tool_result;
+pub use crate::tool_result::model_view_problems;
+
+/// Fixtures use in-memory state and must supply a scripted macOS desktop before serving a call.
+pub fn desktop_planes(
+    health: Arc<crate::HealthState>,
+    browser: Option<crate::BrowserConfig>,
+) -> crate::Planes {
+    let planes = crate::Planes::with_browser_config_journaling(
+        health,
+        browser,
+        crate::JournalPersistence::Isolated,
+    );
+    #[cfg(module_fixtures)]
+    let planes = crate::Planes {
+        desktop_fixture: true,
+        ..planes
+    };
+    planes
+}
+
+pub fn consent_service(
+    planes: &crate::Planes,
+) -> Option<&Arc<cerebellum_permissions::computer_grants::tests::CardService>> {
+    planes.consent_test.as_ref()
+}
+
+#[cfg(all(module_fixtures, target_os = "macos"))]
+pub(crate) fn assert_not_native_desktop(desktop_fixture: bool) {
+    assert!(
+        !desktop_fixture,
+        "a desktop fixture tried to use the native desktop"
+    );
+}
+
+#[cfg(any(target_os = "macos", windows))]
+pub fn install_substitute_desktop(
+    planes: &mut crate::Planes,
+    plane: crate::computer_capability::RunningComputerPlane,
+    source: Arc<dyn cerebellum_computer::app_state::source::AppStateSource>,
+    locked: Option<bool>,
+) {
+    planes.computer = Ok(Arc::new(
+        cerebellum_desktop::for_tests::root::with_substitute_desktop(plane, source, locked),
+    ));
+}
+
+#[cfg(all(module_fixtures, target_os = "macos"))]
+pub(crate) fn assert_substitute_desktop(
+    desktop_fixture: bool,
+    plane: &crate::computer_capability::RunningComputerPlane,
+) {
+    assert_not_native_desktop(
+        desktop_fixture && !cerebellum_desktop::for_tests::root::has_substitute_desktop(plane),
+    );
+}
+
+pub fn script_cursor_route(
+    planes: &mut crate::Planes,
+    cursor: crate::computer_capability::cursor::Coordinator,
+    handler: RouteTestHandler,
+) {
+    planes.cursor_for_test = Some(cursor);
+    planes.route_test_handler = Some(handler);
+}
+
+pub async fn handle_frame(
+    frame: subc_protocol::Frame,
+    writer: &tokio::sync::mpsc::Sender<subc_protocol::Frame>,
+    planes: &crate::Planes,
+) -> Result<bool, crate::ModuleError> {
+    crate::handle_frame(frame, writer, planes).await
+}
+
+pub fn consent_context(
+    planes: &crate::Planes,
+    facts: &crate::AcceptedBindFacts,
+    writer: &tokio::sync::mpsc::Sender<subc_protocol::Frame>,
+    channel: u16,
+    epoch: u32,
+) -> crate::computer_grants::ConsentContext {
+    crate::consent_context(planes, facts, writer, channel, epoch)
+}
+
+#[cfg(target_os = "macos")]
+pub fn script_desktop(
+    planes: &mut crate::Planes,
+    scripted: Arc<crate::computer_capability::ScriptedComputerPlane>,
+) {
+    planes.computer_for_test = Some(scripted);
+}
+
+pub fn app_use_settings(
+    view: &subc_protocol::config::ConfigView,
+) -> Result<crate::computer_capability::AppUseSettings, String> {
+    crate::settings::config_apply(view).map(crate::settings::LiveSettings::app_use_settings)
+}
+
+#[cfg(windows)]
+pub fn canonical_computer_declarations(
+    context: &crate::ComputerCapabilityAdvertisementContext,
+) -> (
+    Vec<crate::ComputerCapabilityDeclaration>,
+    std::collections::BTreeMap<&'static str, crate::ComputerGateOutcome>,
+) {
+    crate::canonical_computer_declarations(context)
+}
+
+#[cfg(all(test, module_fixtures, target_os = "macos"))]
+mod desktop_safety {
+    use super::*;
+    use crate::computer_capability::{NativeComputerPlatformDriver, RunningComputerPlane};
+
+    #[test]
+    #[should_panic(expected = "a desktop fixture tried to use the native desktop")]
+    fn a_fixture_without_substitute_readers_cannot_enter_the_native_plane() {
+        let planes = desktop_planes(Arc::default(), None);
+        let plane =
+            RunningComputerPlane::with_synthetic_driver(NativeComputerPlatformDriver::default);
+        assert_substitute_desktop(planes.desktop_fixture, &plane);
+    }
+
+    fn with_substitutes() -> crate::Planes {
+        let mut planes = desktop_planes(Arc::default(), None);
+        install_substitute_desktop(
+            &mut planes,
+            RunningComputerPlane::with_synthetic_driver(NativeComputerPlatformDriver::default),
+            Arc::new(cerebellum_computer::app_state::source::UnsupportedAppStateSource),
+            Some(false),
+        );
+        planes
+    }
+
+    #[test]
+    fn substitute_readers_allow_the_normal_serve_arm() {
+        let planes = with_substitutes();
+        assert_substitute_desktop(planes.desktop_fixture, planes.computer.as_ref().unwrap());
+    }
+
+    #[test]
+    #[should_panic(expected = "a desktop fixture tried to use the native desktop")]
+    fn substitute_readers_do_not_allow_native_capture() {
+        let planes = with_substitutes();
+        assert_not_native_desktop(planes.desktop_fixture);
+    }
+}
