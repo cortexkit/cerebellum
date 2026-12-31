@@ -621,16 +621,12 @@ fn reading_mail_never_makes_macos_ask_and_no_test_reaches_the_question() {
     assert!(read.contains("quiet.exchange("));
     assert_eq!(inbox.matches("exchange(").count(), 1);
     assert_eq!(inbox.matches(".send(").count(), 0);
-    // The question itself, the worker's way to it, and the save in settings.
+    // The question itself. Nothing outside the native part asks it yet.
     assert_eq!(
         users("ask_permission"),
         [
             "crates/cerebellum-macos/src/apple_mail/inbox.rs",
             "crates/cerebellum-macos/src/apple_mail/tests.rs",
-            "crates/cerebellum/src/mail_address/apple/native.rs",
-            "crates/cerebellum/src/mail_address/reads_tests.rs",
-            "crates/cerebellum/src/mail_address/worker.rs",
-            "crates/cerebellum/src/management_dispatch/ability_access/grant.rs",
         ]
     );
 }

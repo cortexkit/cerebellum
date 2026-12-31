@@ -381,7 +381,8 @@ jobs:
           function Test-Handoff([string]$expected) {
             $env:EXPECT_CHROME_TOOL_ADMISSION = $expected
             foreach ($case in $cases) {
-              $selector = if ($case.StartsWith('own::', [StringComparison]::Ordinal)) { @('--test', 'browsers') } else { @('--lib') }
+              # Typed, because an `if` turns a list of one into a string, and @ would pass its letters.
+              [string[]]$selector = if ($case.StartsWith('own::', [StringComparison]::Ordinal)) { @('--test', 'browsers') } else { @('--lib') }
               $lines = cargo test --locked -p cerebellum --no-default-features @selector $case -- --exact --color never
               $lines | Write-Host
               if ($LASTEXITCODE -ne 0 -or $lines -cnotcontains "test $case ... ok") {

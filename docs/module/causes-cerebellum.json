@@ -1089,11 +1089,6 @@
       "about": "The question on the card that shows a whole email before it is sent."
     },
     {
-      "code": "ask_to_send_this_reply",
-      "as": "sentence",
-      "about": "The question on the card that shows a whole reply before it is sent."
-    },
-    {
       "code": "ask_to_use_profiles_here",
       "as": "sentence",
       "about": "The question on the card for when the folder of the Fonso browser was moved or restored."
@@ -1329,11 +1324,6 @@
       "about": "The answer that turns down what the card asks."
     },
     {
-      "code": "dont_reply",
-      "as": "button",
-      "about": "On the card with a whole reply: the answer that doesn't send it."
-    },
-    {
       "code": "dont_send",
       "as": "button",
       "about": "On the card with a whole email: the answer that doesn't send it."
@@ -1342,26 +1332,6 @@
       "code": "email",
       "as": "label",
       "about": "In front of the whole email or reply that the person is asked to send."
-    },
-    {
-      "code": "email_already_answered",
-      "as": "sentence",
-      "about": "On the card for a reply: somebody already answered the email."
-    },
-    {
-      "code": "email_looks_automatic",
-      "as": "sentence",
-      "about": "On the card for a reply: the email seems to come from a program."
-    },
-    {
-      "code": "email_not_checked",
-      "as": "sentence",
-      "about": "On the card for a reply: nothing could be found out about the email that is answered."
-    },
-    {
-      "code": "email_sender_not_proven",
-      "as": "sentence",
-      "about": "On the card for a reply: the sender of the email could be somebody else than it says."
     },
     {
       "code": "ends_early_after_a_restart",
@@ -1473,11 +1443,6 @@
       "about": "In front of the path of the folder where the Fonso browser is now."
     },
     {
-      "code": "mail_adds_it_below",
-      "as": "sentence",
-      "about": "Beside Original email: Apple Mail puts the email that is answered below the reply."
-    },
-    {
       "code": "mail_it_may_read",
       "as": "label",
       "about": "Mac only: above the list of mail accounts and their mailboxes to pick from when an ability is switched on."
@@ -1574,11 +1539,6 @@
       "about": "The ability comes from another publisher, and CortexKit hasn't looked through it."
     },
     {
-      "code": "note",
-      "as": "label",
-      "about": "In front of what the person should know about an email before they let a Fonso answer it."
-    },
-    {
       "code": "noun_app",
       "as": "value",
       "about": "One app, as it stands in a sentence such as \"Choose at least one … first\"."
@@ -1655,11 +1615,6 @@
       "about": "On the permission card that turns on a personal store which also has change operations."
     },
     {
-      "code": "original_email",
-      "as": "label",
-      "about": "In front of what happens to the email that is answered."
-    },
-    {
       "code": "other_browsers",
       "as": "label",
       "about": "In front of what saving a login can do to the person's other browsers."
@@ -1733,16 +1688,6 @@
       "code": "reminder_lists_it_may_read",
       "as": "label",
       "about": "Above the list of reminder lists to pick from when an ability is switched on."
-    },
-    {
-      "code": "reply",
-      "as": "button",
-      "about": "On the card with a whole reply: the answer that sends it."
-    },
-    {
-      "code": "reply_to_this_email",
-      "as": "title",
-      "about": "The title of the card that shows a whole reply before it is sent."
     },
     {
       "code": "save_a_login",
