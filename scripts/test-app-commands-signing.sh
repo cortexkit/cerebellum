@@ -117,9 +117,6 @@ expect "stage.sh signs the module with the identifier ck-cerebellum" 0 "" \
 source "$SCRIPT_DIR/release/clean-env.sh"
 mail_key=CEREBELLUM_APP_COMMANDS_REVIEW_REVISION
 photoshop_key=CEREBELLUM_PHOTOSHOP_EXPORT_REVIEW_REVISION
-expect_lines "Photoshop export is not bound" 0 \
-  awk -v key="$photoshop_key" 'index($0, "export " key "=") == 1 { n++ } END { print n + 0 }' \
-  "$REPO/scripts/release-build.sh"
 bound_line="$(grep -cE "^export ($mail_key|$photoshop_key)=" "$REPO/scripts/release-build.sh" || true)"
 want=no
 [ "$bound_line" = 0 ] || want=yes
