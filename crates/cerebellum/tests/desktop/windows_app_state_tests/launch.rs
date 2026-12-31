@@ -68,7 +68,7 @@ fn only_the_test_route_admits_open_app_with_the_exact_keys() {
 
 struct FixtureResolver;
 
-impl crate::computer_capability::apps::TargetResolver for FixtureResolver {
+impl cerebellum::computer_capability::apps::TargetResolver for FixtureResolver {
     fn resolve(&self, target: &str) -> TargetResolution {
         self.resolve_with_policy(target)
             .unwrap_or(TargetResolution::Unreadable(
@@ -113,7 +113,7 @@ fn desktop() -> u32 {
     cerebellum_windows::foreground_window_number().expect("fixture runner foreground window")
 }
 
-fn fixture_rig() -> crate::Planes {
+fn fixture_rig() -> cerebellum::Planes {
     rig(&reviewed(), Arc::new(FixtureResolver), None)
 }
 
@@ -126,11 +126,11 @@ fn entry<'a>(reply: &'a Value, principal: &str) -> Option<&'a Value> {
         .find(|app| app["bundle_identity"] == principal)
 }
 
-async fn list(planes: &crate::Planes, target: &str) -> Value {
+async fn list(planes: &cerebellum::Planes, target: &str) -> Value {
     wire(planes, "list_apps", json!({"text_filter":target})).await
 }
 
-async fn cached(planes: &crate::Planes, target: &str) {
+async fn cached(planes: &cerebellum::Planes, target: &str) {
     let until = std::time::Instant::now() + Duration::from_secs(30);
     loop {
         let reply = list(planes, target).await;
@@ -147,7 +147,7 @@ async fn cached(planes: &crate::Planes, target: &str) {
     }
 }
 
-async fn open(planes: &crate::Planes, target: &str) -> Value {
+async fn open(planes: &cerebellum::Planes, target: &str) -> Value {
     let before = desktop();
     let reply = wire(planes, "open_app", json!({"target":target})).await;
     if cerebellum_windows::foreground_window_number() != Some(before) {
@@ -158,7 +158,7 @@ async fn open(planes: &crate::Planes, target: &str) -> Value {
     reply
 }
 
-async fn scoped_read(planes: &crate::Planes, principal: &str, asks: usize) {
+async fn scoped_read(planes: &cerebellum::Planes, principal: &str, asks: usize) {
     let (state, questions) =
         wire_with_questions(planes, "read_state", json!({"target":principal})).await;
     assert_eq!(state["outcome"], "completed", "{state}");

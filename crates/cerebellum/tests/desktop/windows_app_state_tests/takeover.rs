@@ -225,7 +225,7 @@ async fn served_windows_scroll_is_non_fronting_and_requires_cursor_bracket_and_t
 }
 
 /// The signed fixture's ordinary root must be foreground with the cursor on a
-/// non-sensitive, non-child-HWND area. The fixture provides the point within
+/// non-sensitive area outside any child window. The fixture provides the point within
 /// its captured image; no test moves the cursor through an unrelated window.
 #[tokio::test]
 #[ignore = "attended: requires the signed Windows takeover fixture and a reviewed live mouse probe"]

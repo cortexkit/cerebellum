@@ -226,6 +226,11 @@ standalone_sources = {
     # registration, so it has no single narrow source area. Its Linux run takes
     # about 7 s once built, small enough to protect every cerebellum src change.
     "conformance": ("*",),
+    "desktop": (
+        "lib.rs", "planes.rs", "for_tests.rs", "for_tests/*", "desktop_tests/*",
+        "computer*", "tool_dispatch/*", "tool_result*", "flat_tools.rs", "budgets.rs",
+        "terminal_arbiter*", "runtime/release*", "windows_desktop*", "permission_setup/*",
+    ),
     "doctor": doctor_entry_sources + ("doctor/linux*",),
     "doctor_windows": doctor_entry_sources + (
         "doctor/windows*", "browser_config.rs", "browser_launch.rs", "browser_launch_shared.rs",
@@ -376,6 +381,10 @@ module_sources = {
                    browser_root + "src/", chrome_root + "src/")
     if path.startswith(prefix)
 }
+module_sources.update({
+    path.replace("crates/cerebellum/tests/desktop/", "desktop_tests/", 1)
+    for path in files if path.startswith("crates/cerebellum/tests/desktop/")
+})
 module_sources.update({path.replace("desktop_tests/", "computer_capability/", 1)
                        for path in module_sources if path.startswith("desktop_tests/")})
 if "browser_tests/launch_nonce.rs" in module_sources:

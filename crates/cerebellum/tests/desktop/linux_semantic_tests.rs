@@ -57,7 +57,7 @@ fn rig(
     kind: SessionKind,
     accessibility: AccessibilityBus,
     native_proof: bool,
-) -> (crate::Planes, SessionControl) {
+) -> (cerebellum::Planes, SessionControl) {
     rig_with(
         kind,
         accessibility,
@@ -72,7 +72,7 @@ fn rig_with_write_timing(
     kind: SessionKind,
     accessibility: AccessibilityBus,
     timing: Arc<std::sync::Mutex<WriteTimingForTest>>,
-) -> crate::Planes {
+) -> cerebellum::Planes {
     rig_with(
         kind,
         accessibility,
@@ -91,7 +91,7 @@ fn rig_with(
     environment: Environment,
     fronting_reviewed: bool,
     configure: impl FnOnce(&mut LinuxSession),
-) -> (crate::Planes, SessionControl) {
+) -> (cerebellum::Planes, SessionControl) {
     let admitted = Arc::new(
         [
             "list_apps",
@@ -160,18 +160,11 @@ fn rig_with(
     } else {
         plane
     };
-    let mut planes = crate::Planes::with_browser_config_journaling(
-        Arc::default(),
-        None,
-        JournalPersistence::Isolated,
-    );
+    let mut planes = cerebellum::for_tests::desktop_planes(Arc::default(), None);
     planes.computer_admitted = admitted;
     planes.computer = Ok(Arc::new(with_scripted_linux_session(plane, session)));
     bind_fixture(&planes);
-    (
-        crate::computer_grants_wire_tests::install_cards(planes, 7, 1),
-        desktop,
-    )
+    (cerebellum::for_tests::install_cards(planes, 7, 1), desktop)
 }
 
 #[path = "linux_picture_tests.rs"]
@@ -236,7 +229,9 @@ async fn unproved_bus_cannot_claim_a_provable_app_pid() {
         .live_rows(None, grants.now_ms())
         .unwrap()
         .iter()
-        .any(|row| { row.subject == crate::agent_grants::GrantSubject::App(app.subject.clone()) }));
+        .any(|row| {
+            row.subject == cerebellum::agent_grants::GrantSubject::App(app.subject.clone())
+        }));
 
     desktop.lock().await.as_mut().unwrap().accessibility = Some(unproved.selected.clone());
     let listed = wire(&planes, "list_apps", json!({})).await;
@@ -370,7 +365,7 @@ async fn a_new_atspi_connection_to_the_same_daemon_gets_its_own_proof() {
 
 #[tokio::test]
 async fn pending_candidate_atspi_proof_makes_no_app_calls_and_cannot_publish_after_timeout() {
-    use crate::test_support::HANG_GUARD;
+    use cerebellum_permissions::test_support::HANG_GUARD;
 
     let bus = TestAtspiBus::start().await;
     let editor = bus.app("After proof fixture").await;
@@ -650,7 +645,7 @@ async fn atspi_epoch_replacement_during_cold_proof_is_not_admitted() {
                     if let Some((proof_started, finish_proof)) = blocked.lock().unwrap().take() {
                         proof_started.send(()).unwrap();
                         finish_proof
-                            .recv_timeout(crate::test_support::HANG_GUARD)
+                            .recv_timeout(cerebellum_permissions::test_support::HANG_GUARD)
                             .unwrap();
                     }
                     fixture_daemon_image(pid)
@@ -660,12 +655,12 @@ async fn atspi_epoch_replacement_during_cold_proof_is_not_admitted() {
     );
     let session = linux_session_for(planes.computer.as_ref().unwrap()).unwrap();
     let change = async {
-        tokio::time::timeout(crate::test_support::HANG_GUARD, started)
+        tokio::time::timeout(cerebellum_permissions::test_support::HANG_GUARD, started)
             .await
             .unwrap()
             .unwrap();
         // Arrival is independent of the blocked proof and must still read the
-        // changed desktop while the serving call is waiting for K1.
+        // changed desktop while the serving call still waits for the proof.
         desktop.lock().await.as_mut().unwrap().accessibility = Some(replacement.selected.clone());
         assert!(session
             .arrival_refusal(ComputerCapability::ListApps)
@@ -746,7 +741,7 @@ async fn a_tree_read_asks_one_elements_questions_together_and_once_each() {
     let read =
         tokio::task::spawn_blocking(move || source.read_tree(&grant, None, ReadBounds::default()));
     requested.await.unwrap();
-    tokio::time::timeout(crate::test_support::HANG_GUARD, async {
+    tokio::time::timeout(cerebellum_permissions::test_support::HANG_GUARD, async {
         while questions() < 6 {
             tokio::time::sleep(std::time::Duration::from_millis(2)).await;
         }
@@ -765,7 +760,7 @@ async fn a_tree_read_asks_one_elements_questions_together_and_once_each() {
     assert_eq!(questions(), 6, "each question is asked once");
 }
 
-async fn wire(planes: &crate::Planes, action: &str, args: Value) -> Value {
+async fn wire(planes: &cerebellum::Planes, action: &str, args: Value) -> Value {
     wire_observing_consent(planes, action, args, || {
         panic!("unexpected consent for {action}")
     })
@@ -773,7 +768,7 @@ async fn wire(planes: &crate::Planes, action: &str, args: Value) -> Value {
 }
 
 async fn wire_observing_consent(
-    planes: &crate::Planes,
+    planes: &cerebellum::Planes,
     action: &str,
     args: Value,
     before_consent: impl FnMut(),
@@ -782,7 +777,7 @@ async fn wire_observing_consent(
 }
 
 async fn wire_with_decision(
-    planes: &crate::Planes,
+    planes: &cerebellum::Planes,
     action: &str,
     args: Value,
     decision: &str,
@@ -791,20 +786,20 @@ async fn wire_with_decision(
     static NEXT: AtomicU64 = AtomicU64::new(100);
     let name = format!("computer.{action}");
     let (tx, mut rx) = tokio::sync::mpsc::channel(8);
-    crate::handle_frame_for_test(
+    cerebellum::handle_frame_for_test(
         request(NEXT.fetch_add(1, Ordering::Relaxed), &name, args),
         &tx,
         planes,
     )
     .await
     .unwrap();
-    tokio::time::timeout(crate::test_support::HANG_GUARD, async {
+    tokio::time::timeout(cerebellum_permissions::test_support::HANG_GUARD, async {
         loop {
-            let service = planes.consent_test.as_ref().unwrap();
+            let service = cerebellum::for_tests::consent_service(planes).unwrap();
             tokio::select! {
                 question = service.card(7, 1) => {
                     before_consent();
-                    assert!(service.answer(question.header.corr, crate::cingulate_client::ScriptedAnswer::Answered(json!({"decision":decision}))));
+                    assert!(service.answer(question.header.corr, cerebellum::cingulate_client::ScriptedAnswer::Answered(json!({"decision":decision}))));
                 }
                 frame = rx.recv() => {
                     let frame = frame.unwrap();
@@ -839,7 +834,7 @@ fn wait_args(app: &str, timeout_ms: u32) -> Value {
 }
 
 async fn poll_started(effects: &Effects, baseline: usize) {
-    tokio::time::timeout(crate::test_support::HANG_GUARD, async {
+    tokio::time::timeout(cerebellum_permissions::test_support::HANG_GUARD, async {
         while effects.polls.load(Ordering::SeqCst) <= baseline {
             effects.polled.notified().await;
         }
@@ -905,7 +900,7 @@ fn keep_fixture_clock_paused() -> std::sync::mpsc::Sender<()> {
     // D-Bus reply. Stop preventing it at the real hang guard even if the test
     // gets stuck, so the wire helper's timeout can report the failure.
     tokio::task::spawn_blocking(move || {
-        let _ = finished.recv_timeout(crate::test_support::HANG_GUARD);
+        let _ = finished.recv_timeout(cerebellum_permissions::test_support::HANG_GUARD);
     });
     done
 }
@@ -1209,7 +1204,7 @@ async fn await_label_state_request(
 }
 
 async fn write_with_slow_post_write_focus(
-    planes: &crate::Planes,
+    planes: &cerebellum::Planes,
     effects: &Arc<Effects>,
     entry: &str,
 ) {
@@ -1388,7 +1383,7 @@ async fn linux_semantic_write_is_indeterminate_when_readback_is_held() {
     // Keep the post-write read blocked until the call gives up confirming it.
     gate.close();
     tokio::time::timeout(
-        crate::test_support::HANG_GUARD,
+        cerebellum_permissions::test_support::HANG_GUARD,
         editor.effects.text_read_held.notified(),
     )
     .await
@@ -1567,10 +1562,13 @@ async fn assert_wait_after_atspi_loss(loss: AtspiLoss) {
             Ordering::SeqCst,
         );
         let replace = async {
-            tokio::time::timeout(crate::test_support::HANG_GUARD, reading_captured)
-                .await
-                .expect("the wait did not capture a session reading after polling the app")
-                .unwrap();
+            tokio::time::timeout(
+                cerebellum_permissions::test_support::HANG_GUARD,
+                reading_captured,
+            )
+            .await
+            .expect("the wait did not capture a session reading after polling the app")
+            .unwrap();
             let polls_at_loss = editor.effects.polls.load(Ordering::SeqCst);
             let mut reading = desktop.lock().await;
             let replacement = match loss {

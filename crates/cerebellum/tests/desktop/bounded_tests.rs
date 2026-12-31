@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use cerebellum_computer::app_state::person::OwnInputLedger;
+use cerebellum_computer::app_state::person::{ActsOn, OwnInputLedger};
 use cerebellum_computer::dispatch::DispatchError;
 use cerebellum_computer::platform::{
     BookedRelease, HeldStateDisposition, ProcessGrant, SyntheticAction, SyntheticKey,
@@ -21,23 +21,27 @@ use super::held_input::{
     book_key_for, press_process, press_route, HeldInputFixture, PressFixture, SendTicketFixture,
 };
 use super::quarantine::{self, CallWork, ExecutionQuarantine};
-use super::settle_held_input;
-use crate::blocking_permits::PermitPool;
-use crate::{HeldState, TerminalArbiter, TerminalCause};
+use cerebellum::for_tests::TerminalFixture;
+use cerebellum::{HeldState, TerminalArbiter, TerminalCause};
+use cerebellum_core::blocking_permits::PermitPool;
+use cerebellum_desktop::computer_capability::servable;
 use cerebellum_desktop::for_tests::{
-    self,
+    self, element_actions, keystrokes,
     quarantine::{CallWorkFixture, QuarantineFixture, WorkerFixture},
+    root::settle_held_input,
+    serialize,
 };
+use cerebellum_permissions::test_support::HANG_GUARD;
 
 const EDITOR: &str = "com.example.Editor";
 const VIEWER: &str = "com.example.Viewer";
 
 fn terminal() -> Arc<TerminalArbiter> {
-    Arc::new(TerminalArbiter::new(
+    cerebellum::for_tests::route_terminal(
         Frame::build_with_version(
-            crate::PROTOCOL_VERSION,
+            subc_protocol::PROTOCOL_VERSION,
             FrameType::Request,
-            crate::control_flags(),
+            cerebellum::wire::control_flags(),
             1,
             1,
             1,
@@ -45,7 +49,7 @@ fn terminal() -> Arc<TerminalArbiter> {
                 .unwrap(),
         )
         .unwrap(),
-    ))
+    )
 }
 
 fn grant(pid: u32, bundle_identity: &str) -> ProcessGrant {
@@ -181,8 +185,8 @@ async fn the_work_deadline_pauses_while_the_call_waits_on_a_person() {
         .scope(async {
             let before = CallWork::current().deadline();
             {
-                let _parked =
-                    crate::runtime::clock::park_clock().expect("a call has a work context");
+                let _parked = cerebellum_core::runtime::clock::park_clock()
+                    .expect("a call has a work context");
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
             assert!(
@@ -192,7 +196,7 @@ async fn the_work_deadline_pauses_while_the_call_waits_on_a_person() {
         })
         .await;
     assert!(
-        crate::runtime::clock::park_clock().is_none(),
+        cerebellum_core::runtime::clock::park_clock().is_none(),
         "outside a call nothing is counted"
     );
 }
@@ -430,14 +434,14 @@ fn an_action_without_a_press_is_not_tracked() {
 #[test]
 fn bounded_refusals_pass_every_rows_frozen_result_schema() {
     for id in cerebellum_computer::platform::COMPUTER_CAPABILITY_ROW_IDS {
-        let capability = super::servable(id).unwrap();
+        let capability = servable(id).unwrap();
         for reply in [
             quarantine::target_busy_reply("computer.read_state", "queue"),
             quarantine::capacity_exhausted_reply("queue", "target resolution"),
             quarantine::stopped_before_dispatch_reply(),
             held_input::held_input_unconfirmed_reply(id),
         ] {
-            let reply = super::serialize::refused_in_queue(capability, reply);
+            let reply = serialize::refused_in_queue(capability, reply);
             cerebellum_computer::platform::vocabulary::validate_capability_result(id, &reply)
                 .unwrap_or_else(|error| panic!("{id}: {error:?}: {reply}"));
             if matches!(id, "computer.type" | "computer.keys") {
@@ -512,8 +516,7 @@ fn an_element_press_after_the_stop_is_never_sent_or_begun() {
     let handle: cerebellum_computer::app_state::source::ElementHandle = Arc::new(
         cerebellum_computer::app_state::source::FixtureElementToken(1),
     );
-    let reply =
-        super::element_actions::press_under_call(call, &log, &source, &grant(42, EDITOR), &handle);
+    let reply = element_actions::press_under_call(call, &log, &source, &grant(42, EDITOR), &handle);
     assert_eq!(reply["outcome"], "action_deadline_exceeded", "{reply}");
     assert_eq!(
         source.0.load(Ordering::SeqCst),
@@ -658,11 +661,11 @@ fn quarantine_checks_do_not_wait_for_another_bind_to_finish_late_cleanup() {
     let registry = Arc::new(ExecutionQuarantine::default());
     let call = terminal();
     let domain = Arc::as_ptr(&registry) as usize;
-    call.fronting_domain.store(domain, Ordering::Release);
+    call.attach_fronting_domain(domain);
     let watch = for_tests::restore::hold_watch_for_test(domain, 42);
     let lease = registry.enter(Some(EDITOR.into()), "computer.keys", Some(call));
     let binding = std::thread::spawn(move || lease.bind(&grant(42, EDITOR)));
-    let end = std::time::Instant::now() + crate::test_support::HANG_GUARD;
+    let end = std::time::Instant::now() + HANG_GUARD;
     while !watch.stopped() && std::time::Instant::now() < end {
         std::thread::yield_now();
     }
@@ -690,14 +693,14 @@ async fn binding_awaits_late_cleanup_without_blocking_the_tokio_worker() {
     let registry = Arc::new(ExecutionQuarantine::default());
     let call = terminal();
     let domain = Arc::as_ptr(&registry) as usize;
-    call.fronting_domain.store(domain, Ordering::Release);
+    call.attach_fronting_domain(domain);
     let watch = for_tests::restore::hold_watch_for_test(domain, 42);
     let lease = registry.enter(Some(EDITOR.into()), "computer.keys", Some(call.clone()));
     let work = CallWork::new(Some(call), Duration::from_secs(30), Some(lease), None);
     let binding_registry = Arc::clone(&registry);
     let binding =
         tokio::spawn(async move { work.bind(&binding_registry, &grant(42, EDITOR)).await });
-    let end = std::time::Instant::now() + crate::test_support::HANG_GUARD;
+    let end = std::time::Instant::now() + HANG_GUARD;
     while !watch.stopped() && std::time::Instant::now() < end {
         tokio::task::yield_now().await;
     }
@@ -716,7 +719,7 @@ async fn late_fronting_bind_uses_admission_for_pending_watches() {
     let registry = Arc::new(ExecutionQuarantine::default());
     let call = terminal();
     let domain = Arc::as_ptr(&registry) as usize;
-    call.fronting_domain.store(domain, Ordering::Release);
+    call.attach_fronting_domain(domain);
     let older_stopped = for_tests::restore::hold_pending_watch_for_test(domain, 43, 42);
     let lease = registry.enter(Some(EDITOR.into()), "computer.keys", Some(call.clone()));
     let younger_stopped = for_tests::restore::hold_pending_watch_for_test(domain, 44, 42);
@@ -748,7 +751,7 @@ async fn assert_late_fronting_bind_deadline(
     let registry = Arc::new(ExecutionQuarantine::default());
     let call = terminal();
     let domain = Arc::as_ptr(&registry) as usize;
-    call.fronting_domain.store(domain, Ordering::Release);
+    call.attach_fronting_domain(domain);
     let watch = for_tests::restore::hold_watch_for_test(domain, 42);
     let lease = registry.enter(Some(EDITOR.into()), "computer.keys", Some(call.clone()));
     let binding = async {
@@ -757,7 +760,11 @@ async fn assert_late_fronting_bind_deadline(
         tokio::time::timeout(Duration::from_secs(2), work.bind(&registry, &target)).await
     };
     let result = match envelope {
-        Some(end) => crate::call_context::CALL_DEADLINE.scope(end, binding).await,
+        Some(end) => {
+            cerebellum_core::call_context::CALL_DEADLINE
+                .scope(end, binding)
+                .await
+        }
         None => binding.await,
     };
     assert!(watch.stopped(), "bind did not reach the live watch");
@@ -766,7 +773,7 @@ async fn assert_late_fronting_bind_deadline(
         result.expect("bind waited past its call budget"),
         Some(quarantine::stopped_before_dispatch_reply())
     );
-    assert!(call.gate.stopped());
+    assert!(call.dispatch_gate_is_stopped());
 }
 
 #[test]
@@ -781,17 +788,13 @@ fn late_fronting_bind_after_the_terminal_leaves_a_younger_watch_alone() {
     let (entered, blocker_entered) = std::sync::mpsc::channel();
     let blocker = runtime.spawn_blocking(move || {
         entered.send(()).unwrap();
-        blocked
-            .recv_timeout(crate::test_support::HANG_GUARD)
-            .unwrap();
+        blocked.recv_timeout(HANG_GUARD).unwrap();
     });
-    blocker_entered
-        .recv_timeout(crate::test_support::HANG_GUARD)
-        .unwrap();
+    blocker_entered.recv_timeout(HANG_GUARD).unwrap();
     let registry = Arc::new(ExecutionQuarantine::default());
     let call = terminal();
     let domain = Arc::as_ptr(&registry) as usize;
-    call.fronting_domain.store(domain, Ordering::Release);
+    call.attach_fronting_domain(domain);
     let lease = registry.enter(Some(EDITOR.into()), "computer.keys", Some(call.clone()));
     let work = CallWork::new(
         Some(call.clone()),
@@ -827,10 +830,10 @@ async fn late_fronting_bind_stops_waiting_on_call_cancel() {
     let registry = Arc::new(ExecutionQuarantine::default());
     let call = terminal();
     let domain = Arc::as_ptr(&registry) as usize;
-    call.fronting_domain.store(domain, Ordering::Release);
+    call.attach_fronting_domain(domain);
     let watch = for_tests::restore::hold_watch_for_test(domain, 42);
     let lease = registry.enter(Some(EDITOR.into()), "computer.keys", Some(call.clone()));
-    let cancel = crate::CancelHandle::pending();
+    let cancel = cerebellum::CancelHandle::pending();
     let work = CallWork::new(
         Some(call.clone()),
         Duration::from_secs(30),
@@ -841,7 +844,7 @@ async fn late_fronting_bind_stops_waiting_on_call_cancel() {
     let binding_registry = Arc::clone(&registry);
     let binding =
         tokio::spawn(async move { work.bind(&binding_registry, &grant(42, EDITOR)).await });
-    let end = std::time::Instant::now() + crate::test_support::HANG_GUARD;
+    let end = std::time::Instant::now() + HANG_GUARD;
     while !watch.stopped() && std::time::Instant::now() < end {
         tokio::task::yield_now().await;
     }
@@ -901,7 +904,7 @@ fn typed_text_readback_stops_once_the_call_is_answered() {
         reads: AtomicUsize::new(0),
         text_reads: AtomicUsize::new(0),
     };
-    let focus = super::keystrokes::TargetFocus {
+    let focus = keystrokes::TargetFocus {
         handle: Arc::new(cerebellum_computer::app_state::source::FixtureElementToken(
             1,
         )),
@@ -919,13 +922,8 @@ fn typed_text_readback_stops_once_the_call_is_answered() {
         })
     };
     let started = std::time::Instant::now();
-    let confirmed = super::keystrokes::await_typed_text(
-        &source,
-        &focus,
-        "hello",
-        Duration::from_secs(5),
-        &stopped,
-    );
+    let confirmed =
+        keystrokes::await_typed_text(&source, &focus, "hello", Duration::from_secs(5), &stopped);
     stopper.join().unwrap();
     assert!(!confirmed);
     assert!(
@@ -957,7 +955,7 @@ fn text_typed_into_a_field_without_a_value_is_confirmed_when_it_is_all_there() {
             Ok(Some(self.0.to_owned()))
         }
     }
-    let focus = |had_no_value| super::keystrokes::TargetFocus {
+    let focus = |had_no_value| keystrokes::TargetFocus {
         handle: Arc::new(cerebellum_computer::app_state::source::FixtureElementToken(
             1,
         )),
@@ -965,7 +963,7 @@ fn text_typed_into_a_field_without_a_value_is_confirmed_when_it_is_all_there() {
         had_no_value,
     };
     let arrived = |shown, had_no_value| {
-        super::keystrokes::typed_text_arrived(&Shows(shown), &focus(had_no_value), "hello")
+        keystrokes::typed_text_arrived(&Shows(shown), &focus(had_no_value), "hello")
     };
     assert!(arrived("hello", true));
     for (shown, had_no_value) in [("hello", false), ("hello again", true), ("", true)] {
@@ -977,8 +975,8 @@ fn text_typed_into_a_field_without_a_value_is_confirmed_when_it_is_all_there() {
 /// answered; with the call still open it reads as before.
 #[test]
 fn the_keystroke_settle_reads_nothing_once_the_call_is_answered() {
-    use super::element_actions::{settle_scripted_view, PersonWatch};
     use cerebellum_computer::app_state::session::AppStateSessions;
+    use element_actions::{settle_scripted_view, PersonWatch};
     let target = grant(42, EDITOR);
     for answered in [false, true] {
         let source = NeverShowsText {
@@ -1119,7 +1117,7 @@ impl cerebellum_computer::app_state::source::AppStateSource for FocusDesk {
 fn person_check_after(
     change: impl FnOnce(&FocusDesk),
 ) -> (
-    Result<super::element_actions::PersonCheck, ()>,
+    Result<element_actions::PersonCheck, ()>,
     cerebellum_computer::app_state::session::AppStateSessions,
     FocusDesk,
 ) {
@@ -1130,7 +1128,7 @@ fn person_check_after_read(
     after_agent_input: bool,
     change: impl FnOnce(&FocusDesk),
 ) -> (
-    Result<super::element_actions::PersonCheck, ()>,
+    Result<element_actions::PersonCheck, ()>,
     cerebellum_computer::app_state::session::AppStateSessions,
     FocusDesk,
 ) {
@@ -1152,19 +1150,19 @@ fn person_check_after_read(
     seen.after_agent_input = after_agent_input;
     sessions.remember_seen("conversation", &target, seen);
     change(&desk);
-    let checked = super::element_actions::person_check_before_action(
+    let checked = element_actions::person_check_before_action(
         &desk,
         &sessions,
         "conversation",
         &target,
-        super::ActsOn::NamedElement,
+        ActsOn::NamedElement,
     );
     (checked, sessions, desk)
 }
 
 #[test]
 fn an_autosave_retitle_after_agent_input_is_not_person_activity() {
-    use super::element_actions::PersonCheck;
+    use element_actions::PersonCheck;
     for background in [false, true] {
         let (checked, _, _) = person_check_after_read(true, |desk| {
             *desk.window_title.lock().unwrap() = "Untitled.rtf".into();
@@ -1178,7 +1176,7 @@ fn an_autosave_retitle_after_agent_input_is_not_person_activity() {
 
 #[test]
 fn an_agent_retitle_exception_never_absorbs_person_input_or_window_changes() {
-    use super::element_actions::PersonCheck;
+    use element_actions::PersonCheck;
     type Change = (&'static str, fn(&FocusDesk));
     let cases: [Change; 6] = [
         ("person input", |desk| {
@@ -1220,7 +1218,7 @@ fn an_agent_retitle_exception_never_absorbs_person_input_or_window_changes() {
 /// says where focus went, and the next check compares against the new focus.
 #[test]
 fn an_app_only_focus_move_proceeds_with_one_disclosed_line() {
-    use super::element_actions::PersonCheck;
+    use element_actions::PersonCheck;
     let (checked, sessions, desk) = person_check_after(|desk| {
         desk.focused.store(2, Ordering::SeqCst);
     });
@@ -1231,12 +1229,12 @@ fn an_app_only_focus_move_proceeds_with_one_disclosed_line() {
         ),
         other => panic!("an app-only focus move refused: {other:?}"),
     }
-    let again = super::element_actions::person_check_before_action(
+    let again = element_actions::person_check_before_action(
         &desk,
         &sessions,
         "conversation",
         &grant(42, EDITOR),
-        super::ActsOn::NamedElement,
+        ActsOn::NamedElement,
     );
     assert!(matches!(again, Ok(PersonCheck::Unchanged)), "{again:?}");
 }
@@ -1246,8 +1244,8 @@ fn an_app_only_focus_move_proceeds_with_one_disclosed_line() {
 /// an observer gap or outage, or a target in the background.
 #[test]
 fn a_focus_move_refuses_unless_the_app_is_in_front_and_provably_untouched() {
-    use super::element_actions::PersonCheck;
     use cerebellum_computer::app_state::person::PersonChange;
+    use element_actions::PersonCheck;
     type Weakening = (&'static str, fn(&FocusDesk));
     let cases: [Weakening; 5] = [
         ("a hardware key since the read", |desk| {

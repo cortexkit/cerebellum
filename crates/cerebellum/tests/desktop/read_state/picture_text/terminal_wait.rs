@@ -1,4 +1,4 @@
-use crate::TerminalArbiter;
+use cerebellum::for_tests::route_terminal;
 use cerebellum_desktop::computer_capability::call::DesktopCall;
 use cerebellum_desktop::computer_capability::picture_slot::{PictureTextSlot, PICTURE_TEXT};
 use cerebellum_desktop::for_tests::picture_text::{
@@ -18,18 +18,18 @@ async fn end_wait_while_text_is_held(end: EndWait) {
     let (passes, entry, release) = Passes::held();
     let fixture = Fixture::new(passes);
     let terminal = matches!(end, EndWait::TerminalChoice).then(|| {
-        Arc::new(TerminalArbiter::new(
-            crate::Frame::build_with_version(
-                crate::PROTOCOL_VERSION,
+        route_terminal(
+            subc_protocol::Frame::build_with_version(
+                subc_protocol::PROTOCOL_VERSION,
                 subc_protocol::FrameType::Request,
-                crate::wire::control_flags(),
+                cerebellum::wire::control_flags(),
                 1,
                 1,
                 1,
                 br#"{"name":"computer_use","arguments":{"action":"read_state"}}"#.to_vec(),
             )
             .unwrap(),
-        ))
+        )
     });
     PICTURE_TEXT
         .scope(PictureTextSlot::default(), async {
@@ -52,7 +52,7 @@ async fn end_wait_while_text_is_held(end: EndWait) {
                     assert!(terminal
                         .as_ref()
                         .unwrap()
-                        .stop(crate::TerminalCause::Draining));
+                        .stop(cerebellum::TerminalCause::Draining));
                     assert!(!fixture.cancel.is_cancelled());
                 }
                 EndWait::Expiry => {

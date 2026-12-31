@@ -18,6 +18,7 @@ use cerebellum::computer_grants::{
     AlwaysOpenRoute, AppCode, AppIdentity, AppIdentityUnreadable, ConsentContext, GrantCaller,
     QuestionCarrier,
 };
+#[cfg(not(windows))]
 use cerebellum::for_tests::{consent_context, desktop_planes};
 use cerebellum::management::ManagementPlane;
 use cerebellum_computer::app_state::source::{AppStateSource, ReadBounds, RunningApp};

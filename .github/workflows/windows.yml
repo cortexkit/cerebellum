@@ -212,6 +212,15 @@ jobs:
             if ($phase -eq 'lifecycle') {
               ./scripts/windows-cargo-test.ps1 -CargoArgs @('--locked', '-p', 'cerebellum', '--features', 'cerebellum-windows/spawn-test-fixtures', '--lib', 'tool_dispatch::browser_lifecycle_tests::') | Tee-Object $log
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            } elseif ($phase -eq 'launch-wire') {
+              # Terminal-state cases run in the library tests; open-app cases run in the desktop test binary.
+              $argsForTest = @('--locked', '--features', 'cerebellum-windows/spawn-test-fixtures', '-p', 'cerebellum')
+              $libCases = @($expected[$phase] | Where-Object { $_ -clike 'desktop_tests::*' })
+              $desktopCases = @($expected[$phase] | Where-Object { $_ -clike 'open_app_tests::*' })
+              ./scripts/windows-cargo-test.ps1 -CargoArgs ($argsForTest + @('--lib')) -TestArgs ($libCases + @('--exact')) | Tee-Object $log
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              ./scripts/windows-cargo-test.ps1 -CargoArgs ($argsForTest + @('--test', 'desktop')) -TestArgs ($desktopCases + @('--exact')) | Tee-Object -FilePath $log -Append
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             } elseif ($launchTargets.Contains($phase)) {
               # Run only the named cases, separately from the broad workspace
               # runs. A binary compiling to zero tests is not native evidence.
@@ -491,8 +500,8 @@ jobs:
         run: |
           $policy = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
           Write-Host "UAC: EnableLUA=$($policy.EnableLUA) ConsentPromptBehaviorAdmin=$($policy.ConsentPromptBehaviorAdmin)"
-          $case = 'desktop_tests::windows_app_state_tests::packaged::native_an_elevated_process_is_refused_and_never_verifies_settings'
-          $lines = cargo test --locked -p cerebellum --lib --features desk-probe $case -- --exact --ignored --nocapture --test-threads=1 --color never
+          $case = 'windows_app_state_tests::packaged::native_an_elevated_process_is_refused_and_never_verifies_settings'
+          $lines = cargo test --locked -p cerebellum --test desktop --features desk-probe $case -- --exact --ignored --nocapture --test-threads=1 --color never
           $lines | Write-Host
           if ($LASTEXITCODE -ne 0 -or -not ($lines -cmatch '^test result: ok\. 1 passed; 0 failed;')) {
             throw "Missing or failed elevated refusal check: $case"

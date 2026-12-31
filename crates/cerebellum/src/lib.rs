@@ -2833,7 +2833,7 @@ where
 
 /// [`run_dispatch_loop_taking_replies`] for a loop with no control requests of
 /// its own: every frame goes to `handler`, in arrival order.
-#[cfg(test)]
+#[cfg(any(test, all(module_fixtures, target_os = "macos")))]
 async fn run_dispatch_loop<R, C, W, H, Fut>(
     read_half: &mut R,
     health_state: &Arc<HealthState>,

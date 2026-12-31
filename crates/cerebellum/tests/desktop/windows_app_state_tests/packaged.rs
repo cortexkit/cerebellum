@@ -49,9 +49,9 @@ fn require_elevated() {
 #[ignore = "ci: hosted Windows runner, elevated: opens Settings, a System package under %SystemRoot%"]
 async fn native_an_elevated_process_is_refused_and_never_verifies_settings() {
     require_elevated();
-    let context = crate::windows_desktop::with_current_integrity(exact_inputs());
+    let context = cerebellum::for_tests::windows_desktop::with_current_integrity(exact_inputs());
     assert_eq!(
-        crate::windows_desktop::blocked(&context, "computer.read_state"),
+        cerebellum::for_tests::windows_desktop::blocked(&context, "computer.read_state"),
         Some("cerebellum is running elevated")
     );
 

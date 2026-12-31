@@ -3,6 +3,7 @@
 //! platform whose screen records every front and restore request.
 
 use super::fronting::*;
+#[cfg(not(windows))]
 use super::*;
 use cerebellum::for_tests::TerminalFixture;
 use cerebellum_computer::app_state::source::AppStateSource;
@@ -22,6 +23,7 @@ use cerebellum_desktop::for_tests;
 use cerebellum_permissions::test_support::HANG_GUARD;
 use for_tests::app_use::LiveAppUseFixture;
 use for_tests::held_input::*;
+#[cfg(not(windows))]
 use for_tests::keystrokes::FocusRefusalFixture;
 use for_tests::quarantine::CallWorkFixture;
 use for_tests::read_image_background::PicturePlanFixture;
@@ -2640,7 +2642,7 @@ async fn cancelled_focus_reports_possible_dispatch(terminal: Arc<cerebellum::Ter
 
 #[tokio::test]
 async fn cancelled_open_app_before_admission_sends_neither_request() {
-    use super::open_app::BEFORE_OPEN_APP_EFFECT;
+    use cerebellum_desktop::for_tests::open_app::BEFORE_OPEN_APP_EFFECT;
 
     for desk in [running_second_copy(), installed_desk(false)] {
         let management = apps_management();

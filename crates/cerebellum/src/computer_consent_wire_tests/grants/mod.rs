@@ -31,13 +31,13 @@ use crate::computer_grants::{AppCode, SignedByFixtureTeam};
 #[cfg(test)]
 use crate::test_support::HANG_GUARD;
 use crate::Planes;
-#[cfg(test)]
+#[cfg(any(test, all(module_fixtures, target_os = "macos")))]
 use crate::{Frame, FrameType};
-#[cfg(test)]
+#[cfg(any(test, all(module_fixtures, target_os = "macos")))]
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
-#[cfg(test)]
+#[cfg(any(test, all(module_fixtures, target_os = "macos")))]
 use subc_protocol::{Flags, Priority, PROTOCOL_VERSION};
 
 pub fn install_cards(planes: Planes, channel: u16, epoch: u32) -> Planes {
@@ -154,8 +154,8 @@ pub(crate) async fn wire_reply(rx: &mut tokio::sync::mpsc::Receiver<Frame>) -> V
 /// Answer that control request separately from the computer call's reply.
 // Its callers are macOS-only computer tests, so other hosts never use it.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-#[cfg(test)]
-pub(crate) fn scope_reply(question: &Frame) -> Option<Frame> {
+#[cfg(any(test, all(module_fixtures, target_os = "macos")))]
+pub fn scope_reply(question: &Frame) -> Option<Frame> {
     let body: Value = serde_json::from_slice(&question.body).ok()?;
     if question.header.ty != FrameType::Request
         || question.header.channel != 0

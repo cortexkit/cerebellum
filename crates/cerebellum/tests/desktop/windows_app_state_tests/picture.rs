@@ -27,7 +27,7 @@ fn number(name: &str) -> u32 {
         .unwrap()
 }
 
-fn picture_rig(pid: u32) -> (crate::Planes, String) {
+fn picture_rig(pid: u32) -> (cerebellum::Planes, String) {
     let target = windows_identity::grant_for_pid(pid).expect("verified capture fixture");
     assert!(target.bundle_identity.starts_with("win-signed:"));
     let principal = target.bundle_identity.clone();

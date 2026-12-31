@@ -13,7 +13,7 @@ fn environment(display: &str, authority: &str) -> Environment {
     ])
 }
 
-async fn picture(planes: &crate::Planes, image: bool, front: bool) -> Value {
+async fn picture(planes: &cerebellum::Planes, image: bool, front: bool) -> Value {
     let reply = wire_observing_consent(
         planes,
         "read_state",
@@ -50,7 +50,7 @@ fn no_front(reply: &Value, requested: bool) {
 }
 
 fn decoded_pixel_frame(
-    planes: &crate::Planes,
+    planes: &cerebellum::Planes,
     fixture: &fixture::Desktop,
     reply: &Value,
     color: u32,
@@ -62,7 +62,10 @@ fn decoded_pixel_frame(
     assert_eq!(image["mime"], "image/jpeg");
     assert_eq!(image["width_px"], CLIENT.width);
     assert_eq!(image["height_px"], CLIENT.height);
-    let conversation = planes.routes.get(7, 1).unwrap().identity.conversation_key;
+    let conversation = cerebellum::for_tests::route_facts(planes, 7, 1)
+        .unwrap()
+        .identity
+        .conversation_key;
     assert_eq!(
         planes
             .management
@@ -128,7 +131,7 @@ fn decoded_pixel_frame(
     );
 }
 
-async fn desktop(planes: &crate::Planes) -> Arc<picture::Desktop> {
+async fn desktop(planes: &cerebellum::Planes) -> Arc<picture::Desktop> {
     let session = linux_session_for(planes.computer.as_ref().unwrap()).unwrap();
     // Connecting has a short time limit of its own, too short for a busy test computer.
     let end = StdInstant::now() + Duration::from_secs(20);

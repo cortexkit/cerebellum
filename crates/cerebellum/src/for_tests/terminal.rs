@@ -11,9 +11,11 @@ pub trait TerminalFixture {
     fn start_late_fronting(&self, cell: Option<&Arc<RestoreCell>>);
     #[cfg(target_os = "macos")]
     fn set_late_fronting_namespace_for_test(&self, namespace: usize);
-    #[cfg(target_os = "macos")]
     fn stopped_typing_remedy(&self, held: crate::HeldState) -> Option<String>;
     fn dispatch_was_committed(&self) -> bool;
+    fn dispatch_gate_is_stopped(&self) -> bool;
+    fn answered_by_cancel(&self) -> bool;
+    fn attach_fronting_domain(&self, domain: usize);
 }
 
 impl TerminalFixture for crate::TerminalArbiter {
@@ -39,12 +41,24 @@ impl TerminalFixture for crate::TerminalArbiter {
         self.set_late_fronting_namespace_for_test(namespace);
     }
 
-    #[cfg(target_os = "macos")]
     fn stopped_typing_remedy(&self, held: crate::HeldState) -> Option<String> {
         self.stopped_typing_remedy(held)
     }
 
     fn dispatch_was_committed(&self) -> bool {
         self.witness.committed()
+    }
+
+    fn dispatch_gate_is_stopped(&self) -> bool {
+        self.gate.stopped()
+    }
+
+    fn answered_by_cancel(&self) -> bool {
+        self.answered_by_cancel()
+    }
+
+    fn attach_fronting_domain(&self, domain: usize) {
+        self.fronting_domain
+            .store(domain, std::sync::atomic::Ordering::Release);
     }
 }

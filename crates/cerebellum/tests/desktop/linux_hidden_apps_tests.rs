@@ -10,7 +10,7 @@ const REFUSED: &str = "The app isn't open, or it can't be seen because the deskt
 
 /// The words an agent reads for this reply.
 fn shown(reply: &Value) -> String {
-    let encoded = crate::tool_result::encode(reply.clone()).unwrap();
+    let encoded = cerebellum::for_tests::encode_tool_result(reply.clone()).unwrap();
     let encoded: Value = serde_json::from_slice(&encoded).unwrap();
     encoded["content"]
         .as_array()

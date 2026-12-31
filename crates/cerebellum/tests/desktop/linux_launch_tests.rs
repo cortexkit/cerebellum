@@ -198,7 +198,7 @@ async fn open_app_discovery_overrun_refuses_without_spawning_or_retrying() {
     let (dismiss, guard) = std::sync::mpsc::channel::<()>();
     let (expired, guard_expired) = tokio::sync::oneshot::channel();
     let watchdog = std::thread::spawn(move || {
-        if guard.recv_timeout(crate::test_support::HANG_GUARD)
+        if guard.recv_timeout(cerebellum_permissions::test_support::HANG_GUARD)
             == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
         {
             let _ = expired.send(());
@@ -222,7 +222,7 @@ async fn open_app_discovery_overrun_refuses_without_spawning_or_retrying() {
 
     release.send(()).unwrap();
     tokio::time::timeout(
-        crate::test_support::HANG_GUARD,
+        cerebellum_permissions::test_support::HANG_GUARD,
         wait_for(|| permits.available() == available_before),
     )
     .await
@@ -429,7 +429,7 @@ enum Consent {
 }
 
 struct Rig {
-    planes: crate::Planes,
+    planes: cerebellum::Planes,
     desktop: Arc<Mutex<Option<DesktopSession>>>,
     scope: Arc<AtomicUsize>,
     stopped_pid: Arc<AtomicU32>,
@@ -489,15 +489,11 @@ impl Rig {
             ResultSchemaEnforcement::Withhold,
             move || scripted_linux_driver(&driver),
         );
-        let mut planes = crate::Planes::with_browser_config_journaling(
-            Arc::default(),
-            None,
-            JournalPersistence::Isolated,
-        );
+        let mut planes = cerebellum::for_tests::desktop_planes(Arc::default(), None);
         planes.computer_admitted = linux_admissions(&session).clone();
         planes.computer = Ok(Arc::new(with_scripted_linux_session(plane, session)));
         super::tests::bind_fixture(&planes);
-        let planes = crate::computer_grants_wire_tests::install_cards(planes, 7, 1);
+        let planes = cerebellum::for_tests::install_cards(planes, 7, 1);
         Self {
             planes,
             desktop,
@@ -517,7 +513,7 @@ impl Rig {
             b"{}".to_vec(),
         )
         .unwrap();
-        crate::handle_frame_for_test(cancel, tx, &self.planes)
+        cerebellum::handle_frame_for_test(cancel, tx, &self.planes)
             .await
             .unwrap();
     }
@@ -526,7 +522,7 @@ impl Rig {
         self.stopped_pid.store(0, Ordering::Release);
         self.next += 1;
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
-        crate::handle_frame_for_test(
+        cerebellum::handle_frame_for_test(
             request(self.next, ACTION, json!({"target":target})),
             &tx,
             &self.planes,
@@ -534,15 +530,15 @@ impl Rig {
         .await
         .unwrap();
         let mut cancel_pending = self.scope.load(Ordering::Acquire) == CANCEL_IN_SCOPE;
-        tokio::time::timeout(crate::test_support::HANG_GUARD, async {
+        tokio::time::timeout(cerebellum_permissions::test_support::HANG_GUARD, async {
             loop {
-                let service = self.planes.consent_test.as_ref().unwrap();
+                let service = cerebellum::for_tests::consent_service(&self.planes).unwrap();
                 tokio::select! {
                     question = service.card(7, 1) => {
                         assert_eq!(self.stopped_pid.load(Ordering::Acquire), 0, "spawn before consent");
                         assert!(!Path::new(MARKER).exists());
                         match on_question() {
-                            Consent::Approve => assert!(service.answer(question.header.corr, crate::cingulate_client::ScriptedAnswer::Answered(json!({"decision":"allow_30m"})))),
+                            Consent::Approve => assert!(service.answer(question.header.corr, cerebellum::cingulate_client::ScriptedAnswer::Answered(json!({"decision":"allow_30m"})))),
                             Consent::Cancel => self.cancel(&tx).await,
                         }
                     }
@@ -616,9 +612,9 @@ async fn native_open_app_checks_package_grant_scope_lock_and_release() {
     let grants = rig.planes.management.apps.computer_grants().agent_grants();
     let rows = grants.live_rows(None, grants.now_ms()).unwrap();
     assert!(rows.iter().any(|row| row.subject
-        == crate::agent_grants::GrantSubject::App(format!("dpkg:{PROGRAM_PACKAGE}"))));
+        == cerebellum::agent_grants::GrantSubject::App(format!("dpkg:{PROGRAM_PACKAGE}"))));
     assert!(!rows.iter().any(|row| row.subject
-        == crate::agent_grants::GrantSubject::App(format!("dpkg:{WRAPPER_PACKAGE}"))));
+        == cerebellum::agent_grants::GrantSubject::App(format!("dpkg:{WRAPPER_PACKAGE}"))));
     set_exec(&command);
     let reply = rig.no_question(TARGET).await;
     assert_eq!(reply["outcome"], "launched_no_window", "{reply}");

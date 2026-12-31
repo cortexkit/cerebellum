@@ -2,14 +2,36 @@
 
 use std::sync::Arc;
 
+#[cfg(target_os = "linux")]
+pub mod linux;
 mod terminal;
 pub use terminal::TerminalFixture;
 pub(crate) mod routes;
 pub use crate::computer_grants_wire_tests::install_cards;
+#[cfg(target_os = "macos")]
+pub use crate::computer_grants_wire_tests::scope_reply;
 pub use crate::planes::RouteTestHandler;
 pub use crate::runtime::replies::{send_route_error, send_tool_response};
 pub use crate::tool_result::encode as encode_tool_result;
 pub use crate::tool_result::model_view_problems;
+
+#[cfg(windows)]
+pub mod windows_desktop {
+    pub use crate::windows_desktop::{
+        blocked, dispatchable, with_current_integrity, ELEMENT_ROWS, LAUNCH_ROW, STATE_ROWS,
+    };
+
+    pub fn bind_request(planes: &crate::Planes, frame: &subc_protocol::Frame) {
+        crate::install_test_bind(&planes.routes, frame);
+    }
+
+    pub fn planes_with_review_inputs(
+        context: &crate::ComputerCapabilityAdvertisementContext,
+    ) -> crate::Planes {
+        super::desktop_planes(std::sync::Arc::new(crate::HealthState::new()), None)
+            .with_windows_desktop(context)
+    }
+}
 #[cfg(target_os = "macos")]
 pub use routes::consent_planes;
 #[cfg(test)]
@@ -120,6 +142,25 @@ pub async fn handle_frame(
     planes: &crate::Planes,
 ) -> Result<bool, crate::ModuleError> {
     crate::handle_frame(frame, writer, planes).await
+}
+
+#[cfg(target_os = "macos")]
+pub async fn dispatch_desktop_frames<R: tokio::io::AsyncRead + Unpin>(
+    input: &mut R,
+    tx: tokio::sync::mpsc::Sender<subc_protocol::Frame>,
+    planes: crate::Planes,
+) -> Result<(), crate::ModuleError> {
+    let health = planes.health.clone();
+    let clock = health.clock().clone();
+    let mut idle = crate::PeriodicIdleWake {
+        period: std::time::Duration::from_secs(1),
+    };
+    crate::run_dispatch_loop(input, &health, &clock, &mut idle, move |frame| {
+        let planes = planes.clone();
+        let tx = tx.clone();
+        async move { crate::handle_frame(frame, &tx, &planes).await }
+    })
+    .await
 }
 
 pub fn consent_context(

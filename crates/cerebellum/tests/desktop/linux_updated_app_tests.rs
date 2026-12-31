@@ -69,7 +69,7 @@ async fn an_app_updated_while_open_is_named_in_every_reply() {
         for reply in replies {
             assert_eq!(reply["reason"], "image_replaced_since_launch", "{reply}");
             assert_eq!(reply["remedy"], REMEDY, "{reply}");
-            let shown = crate::tool_result::encode(reply).unwrap();
+            let shown = cerebellum::for_tests::encode_tool_result(reply).unwrap();
             let shown = String::from_utf8(shown).unwrap();
             assert!(shown.contains(REMEDY), "{shown}");
         }

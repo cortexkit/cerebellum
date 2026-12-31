@@ -1,13 +1,22 @@
 //! A background typing call stopped part-way, from the wire to the log: the
 //! scripted platform posts no real input.
 
-use super::{turn_stop_driver, *};
-use crate::test_support::HANG_GUARD;
+use super::turn_stop_driver;
+use cerebellum::for_tests::{consent_planes, consent_service, script_desktop};
 use cerebellum_computer::app_state::source::{
     AppStateReadError, AppStateSource, ElementActionError, ElementHandle, RawAppState, ReadBounds,
 };
 use cerebellum_computer::platform::ProcessGrant;
+use cerebellum_desktop::computer_capability::ComputerPlane;
+use cerebellum_desktop::for_tests::root::ComputerPlaneFixture;
+use cerebellum_permissions::test_support::HANG_GUARD;
+use serde_json::{json, Value};
+use std::sync::Arc;
 use subc_protocol::{Frame, FrameType};
+
+#[allow(dead_code)]
+#[path = "../support/turn_stop_vectors.rs"]
+mod turn_stop_vectors;
 
 const APP: &str = "com.example.Editor";
 const CALL_KEY: &str = "pf:stopped-typing";
@@ -39,7 +48,7 @@ impl AppStateSource for NoFocusedField {
 fn typing_request(corr: u64) -> Frame {
     Frame::build(
         FrameType::Request,
-        crate::wire::control_flags(),
+        cerebellum::wire::control_flags(),
         7,
         1,
         corr,
@@ -62,7 +71,7 @@ async fn next_reply(rx: &mut tokio::sync::mpsc::Receiver<Frame>) -> Frame {
 
 #[tokio::test]
 async fn a_stopped_typing_call_says_how_many_key_events_were_sent() {
-    let mut planes = crate::computer_consent_wire_tests::planes();
+    let mut planes = consent_planes();
     Arc::make_mut(&mut planes.computer_admitted).insert("computer.type".into());
     let sequence = Arc::new(turn_stop_driver::Sequence::default());
     let script = sequence.clone();
@@ -76,17 +85,17 @@ async fn a_stopped_typing_call_says_how_many_key_events_were_sent() {
         .with_app_state_source(Arc::new(NoFocusedField))
         .with_activity(activity.clone()),
     );
-    planes.computer_for_test = Some(plane.clone());
+    script_desktop(&mut planes, plane.clone());
     let (tx, mut rx) = tokio::sync::mpsc::channel(8);
     let request = typing_request(811);
-    crate::handle_frame_for_test(request.clone(), &tx, &planes)
+    cerebellum::handle_frame_for_test(request.clone(), &tx, &planes)
         .await
         .unwrap();
-    let service = planes.consent_test.as_ref().unwrap();
+    let service = consent_service(&planes).unwrap();
     let question = service.card(7, 1).await;
     assert!(service.answer(
         question.header.corr,
-        crate::cingulate_client::ScriptedAnswer::Answered(json!({"decision":"allow_30m"}))
+        cerebellum::cingulate_client::ScriptedAnswer::Answered(json!({"decision":"allow_30m"}))
     ));
     tokio::select! {
         _ = sequence.posted.notified() => {},
@@ -96,7 +105,7 @@ async fn a_stopped_typing_call_says_how_many_key_events_were_sent() {
         ),
         _ = tokio::time::sleep(HANG_GUARD) => panic!("the scripted typing never paused"),
     }
-    crate::handle_frame_for_test(crate::turn_stop_vectors::cancel(&request), &tx, &planes)
+    cerebellum::handle_frame_for_test(turn_stop_vectors::cancel(&request), &tx, &planes)
         .await
         .unwrap();
 
@@ -130,7 +139,7 @@ async fn a_stopped_typing_call_says_how_many_key_events_were_sent() {
     assert_eq!(lines[1]["how"], "cancelled", "{log}");
 
     // The same call sent again is answered from its record, not typed again.
-    crate::handle_frame_for_test(typing_request(812), &tx, &planes)
+    cerebellum::handle_frame_for_test(typing_request(812), &tx, &planes)
         .await
         .unwrap();
     let again = next_reply(&mut rx).await;

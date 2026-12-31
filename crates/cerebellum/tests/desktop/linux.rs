@@ -1,25 +1,33 @@
-use super::*;
-use crate::computer_capability::linux::{plane, LinuxDriver};
-use crate::runtime::release::ComputerReleaseInputs;
-use crate::JournalPersistence;
+use cerebellum::computer_capability::linux::{plane, LinuxDriver};
+use cerebellum_computer::capability::ComputerCapability;
 use cerebellum_computer::platform::linux::input::{keyboard, Seat};
 use cerebellum_computer::platform::linux::{self as semantic, picture, pointer, Source};
+use cerebellum_computer::platform::ImmutableReleaseInputs as ComputerReleaseInputs;
 use cerebellum_computer::platform::{
     DispatchResult, DriverError, FrontingRestoreHost, InputObserverLiveness,
     PermissionLivenessReport, PermissionProbeResult, PermissionService, ProcessGrant,
     SyntheticDispatchRequest,
 };
+use cerebellum_computer::platform::{PermissionLiveness, PlatformDriver, SyntheticAction};
+use cerebellum_desktop::computer_capability::*;
+use cerebellum_desktop::for_tests::fronting::FrontingLockFixture;
 pub(super) use cerebellum_desktop::for_tests::linux::*;
+use cerebellum_desktop::for_tests::quarantine::{QuarantineFixture, WorkerFixture};
 use cerebellum_desktop::for_tests::serialize::{entered_positions, queued_positions};
+use cerebellum_desktop::for_tests::{self, root::*};
 use cerebellum_linux::desktop_entry::{self, DesktopName, LaunchRefusal};
 use cerebellum_linux::identity::{
     IdentityReader, PidNamespace, Refusal as IdentityRefusal, VerifiedApp,
 };
 use cerebellum_linux::session::{self, AccessibilityBus, DesktopSession, Environment, SessionKind};
 use cerebellum_linux::{atspi, x11, DesktopExit};
+use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
+use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 
@@ -35,10 +43,10 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use subc_protocol::{Frame, FrameType};
 
-    pub(super) fn bind_fixture(planes: &crate::Planes) {
-        planes.routes.insert(7, 1, crate::AcceptedBindFacts::from_bind(
+    pub(super) fn bind_fixture(planes: &cerebellum::Planes) {
+        planes.routes.insert_for_test(7, 1, cerebellum::AcceptedBindFacts::from_bind(
             &subc_protocol::BindIdentity::new("test", "session".to_string()),
-            crate::session_caller_principal_for_test(),
+            cerebellum::session_caller_principal_for_test(),
             Some(&json!({"agentProjectId":"test-project", "sessionKind":"primary", "effectiveCapabilityScope":["*"]})),
             Some(&["elicitation".to_string()]),
             &subc_protocol::RouteTarget::ToolProvider { module_id: "cerebellum".into() },
@@ -57,7 +65,7 @@ mod tests {
         .unwrap()
     }
 
-    fn planes_with(session: LinuxSession) -> crate::Planes {
+    fn planes_with(session: LinuxSession) -> cerebellum::Planes {
         planes_with_driver(session, |_| {
             panic!("early refusal reached the dispatch driver")
         })
@@ -66,12 +74,8 @@ mod tests {
     fn planes_with_driver(
         session: LinuxSession,
         driver: impl Fn(&Arc<LinuxSession>) -> LinuxDriver + Send + Sync + 'static,
-    ) -> crate::Planes {
-        let mut planes = crate::Planes::with_browser_config_journaling(
-            Arc::default(),
-            None,
-            JournalPersistence::Isolated,
-        );
+    ) -> cerebellum::Planes {
+        let mut planes = cerebellum::for_tests::desktop_planes(Arc::default(), None);
         planes.computer_admitted = linux_admissions(&session).clone();
         let session = Arc::new(session);
         let refusing_plane = ComputerPlane::with_synthetic_driver_and_result_schema_enforcement(
@@ -177,10 +181,10 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
         let first = request(42, "computer.open_app", json!({"target":"fixture"}));
         let second = request(43, "computer.open_app", json!({"target":"fixture"}));
-        let _first_cancel = planes.cancellations.register((7, 1, 42));
-        let _second_cancel = planes.cancellations.register((7, 1, 43));
-        let a = crate::computer_order::arrive(&first, &planes.computer_arrival_inputs());
-        let b = crate::computer_order::arrive(&second, &planes.computer_arrival_inputs());
+        let _first_cancel = cerebellum::for_tests::linux::register_request(&planes, (7, 1, 42));
+        let _second_cancel = cerebellum::for_tests::linux::register_request(&planes, (7, 1, 43));
+        let a = cerebellum::for_tests::linux::arrive(&first, &planes);
+        let b = cerebellum::for_tests::linux::arrive(&second, &planes);
         assert!(
             a.is_some() && b.is_some(),
             "both eligible arrivals take a ticket"
@@ -192,11 +196,17 @@ mod tests {
         );
         let mut first = Box::pin(REQUEST.scope(
             42,
-            super::super::serialized_call(a, crate::handle_route_request(first, &tx, &planes)),
+            serialized_call(
+                a,
+                cerebellum::for_tests::linux::handle_route_request(first, &tx, &planes),
+            ),
         ));
         let mut second = Box::pin(REQUEST.scope(
             43,
-            super::super::serialized_call(b, crate::handle_route_request(second, &tx, &planes)),
+            serialized_call(
+                b,
+                cerebellum::for_tests::linux::handle_route_request(second, &tx, &planes),
+            ),
         ));
 
         let later = std::future::poll_fn(|cx| Poll::Ready(second.as_mut().poll(cx))).await;
@@ -220,11 +230,12 @@ mod tests {
         );
 
         release.send(true).unwrap();
-        let (first, second) = tokio::time::timeout(crate::test_support::HANG_GUARD, async {
-            tokio::join!(first, second)
-        })
-        .await
-        .unwrap();
+        let (first, second) =
+            tokio::time::timeout(cerebellum_permissions::test_support::HANG_GUARD, async {
+                tokio::join!(first, second)
+            })
+            .await
+            .unwrap();
         first.unwrap();
         second.unwrap();
         let mut replies = Vec::new();
@@ -344,13 +355,14 @@ mod tests {
             } else {
                 json!({"image_id":"previous-image","x":1,"y":1})
             };
-            crate::handle_frame(request(42, &name, arguments), &tx, &planes)
+            cerebellum::for_tests::handle_frame(request(42, &name, arguments), &tx, &planes)
                 .await
                 .unwrap();
-            let response = tokio::time::timeout(crate::test_support::HANG_GUARD, rx.recv())
-                .await
-                .unwrap()
-                .unwrap();
+            let response =
+                tokio::time::timeout(cerebellum_permissions::test_support::HANG_GUARD, rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
             let reply: Value = serde_json::from_slice(&response.body).unwrap();
             assert_eq!(response.header.ty, FrameType::Response, "{reply}");
             if reason == "permission_missing" {
@@ -386,14 +398,14 @@ mod tests {
         let planes = planes_with(session);
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
         let next_frame = async {
-            crate::handle_frame(
+            cerebellum::for_tests::handle_frame(
                 request(42, "computer.type", json!({"target":"fixture","text":"x"})),
                 &tx,
                 &planes,
             )
             .await
             .unwrap();
-            crate::handle_frame(
+            cerebellum::for_tests::handle_frame(
                 request(43, "browser_use", json!({"action":"status"})),
                 &tx,
                 &planes,
@@ -406,13 +418,14 @@ mod tests {
                 "browser route need not wait for serve's session timeout"
             );
         };
-        tokio::time::timeout(crate::test_support::HANG_GUARD, next_frame)
+        tokio::time::timeout(cerebellum_permissions::test_support::HANG_GUARD, next_frame)
             .await
             .unwrap();
-        let refusal = tokio::time::timeout(crate::test_support::HANG_GUARD, rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        let refusal =
+            tokio::time::timeout(cerebellum_permissions::test_support::HANG_GUARD, rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
         let reply: Value = serde_json::from_slice(&refusal.body).unwrap();
         assert_eq!(refusal.header.corr, 42);
         // A session read that never answers is a timed-out backend, not proof
@@ -485,23 +498,32 @@ mod tests {
 
     /// Hand one frame to the reader. The clock of these tests is paused, so any
     /// wait inside the reader shows as passed time.
-    async fn deliver(frame: Frame, tx: &tokio::sync::mpsc::Sender<Frame>, planes: &crate::Planes) {
+    async fn deliver(
+        frame: Frame,
+        tx: &tokio::sync::mpsc::Sender<Frame>,
+        planes: &cerebellum::Planes,
+    ) {
         let before = Instant::now();
-        crate::handle_frame(frame, tx, planes).await.unwrap();
+        cerebellum::for_tests::handle_frame(frame, tx, planes)
+            .await
+            .unwrap();
         assert_eq!(before.elapsed(), Duration::ZERO, "the frame reader waited");
     }
 
     async fn next_reply(rx: &mut tokio::sync::mpsc::Receiver<Frame>) -> (u64, Value) {
-        let frame = tokio::time::timeout(crate::test_support::HANG_GUARD, rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        let frame =
+            tokio::time::timeout(cerebellum_permissions::test_support::HANG_GUARD, rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
         let reply: Value = serde_json::from_slice(&frame.body).unwrap();
         assert_eq!(frame.header.ty, FrameType::Response, "{reply}");
         (frame.header.corr, reply)
     }
 
-    fn serializer(planes: &crate::Planes) -> &super::super::serialize::Serializer {
+    fn serializer(
+        planes: &cerebellum::Planes,
+    ) -> &cerebellum_desktop::for_tests::serialize::Serializer {
         serializer_for(planes.computer.as_ref().unwrap())
     }
 
@@ -521,17 +543,20 @@ mod tests {
         let running = Arc::new(tokio::sync::Notify::new());
         let park = Arc::clone(&running);
         let first = std::sync::atomic::AtomicBool::new(true);
-        planes.route_test_handler = Some(Arc::new(move || {
-            let park = first
-                .swap(false, Ordering::SeqCst)
-                .then(|| Arc::clone(&park));
-            Box::pin(async move {
-                if let Some(park) = park {
-                    park.notify_one();
-                    std::future::pending::<()>().await;
-                }
-            })
-        }));
+        cerebellum::for_tests::script_desktop_route(
+            &mut planes,
+            Arc::new(move || {
+                let park = first
+                    .swap(false, Ordering::SeqCst)
+                    .then(|| Arc::clone(&park));
+                Box::pin(async move {
+                    if let Some(park) = park {
+                        park.notify_one();
+                        std::future::pending::<()>().await;
+                    }
+                })
+            }),
+        );
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
 
         deliver(type_text(41), &tx, &planes).await;
@@ -546,7 +571,7 @@ mod tests {
             queued_positions(serializer(&planes), 4),
             "each call takes its position when it arrives"
         );
-        let stopped = planes.cancellations.get((7, 1, 41)).unwrap();
+        let stopped = cerebellum::for_tests::linux::cancellation(&planes, (7, 1, 41)).unwrap();
         assert!(!stopped.is_cancelled());
         deliver(cancel(41), &tx, &planes).await;
         assert!(stopped.is_cancelled(), "the stop waited for the desktop");
@@ -626,9 +651,7 @@ mod tests {
             Box::new(|| Box::pin(std::future::ready(Ok(wayland_session())))),
         );
         let planes = planes_with(session);
-        let earlier =
-            crate::computer_order::arrive(&type_text(41), &planes.computer_arrival_inputs())
-                .unwrap();
+        let earlier = cerebellum::for_tests::linux::arrive(&type_text(41), &planes).unwrap();
         let (lane, _) = earlier.acquire().await;
 
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
@@ -671,9 +694,7 @@ mod tests {
             }),
         );
         let planes = planes_with_driver(session, scripted_linux_driver);
-        let earlier =
-            crate::computer_order::arrive(&open_app(41), &planes.computer_arrival_inputs())
-                .unwrap();
+        let earlier = cerebellum::for_tests::linux::arrive(&open_app(41), &planes).unwrap();
         let (lane, _) = earlier.acquire().await;
 
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
@@ -761,7 +782,7 @@ mod tests {
                 // Both checks of a call are slow. The launch reads the session a
                 // third time. That read answers at once, so only the checks compete
                 // for the session.
-                let earlier = crate::TerminalArbiter::current().map_or(usize::MAX, |call| {
+                let earlier = cerebellum::TerminalArbiter::current().map_or(usize::MAX, |call| {
                     let mut reads = reads.lock().unwrap();
                     let count = reads.entry(Arc::as_ptr(&call) as usize).or_default();
                     *count += 1;
@@ -812,17 +833,13 @@ mod tests {
             takeover_dispatch_review_revision: Some("non-linux-review".into()),
             ..Default::default()
         };
-        let mut planes = crate::Planes::with_browser_config_journaling(
-            Arc::default(),
-            None,
-            JournalPersistence::Isolated,
-        );
+        let mut planes = cerebellum::for_tests::desktop_planes(Arc::default(), None);
         bind_fixture(&planes);
         planes.computer_admitted = Arc::default();
         planes.computer = plane(
             &inputs,
             Arc::clone(&planes.computer_admitted),
-            planes.activity.clone(),
+            cerebellum::for_tests::linux::activity(&planes).clone(),
         );
         assert!(matches!(
             planes.computer,
@@ -837,11 +854,14 @@ mod tests {
                     "target": "fixture", "element_id": "old1", "image_id": "old-image"
                 }),
             );
-            crate::handle_frame(frame, &tx, &planes).await.unwrap();
-            let refusal = tokio::time::timeout(crate::test_support::HANG_GUARD, rx.recv())
+            cerebellum::for_tests::handle_frame(frame, &tx, &planes)
                 .await
-                .unwrap()
                 .unwrap();
+            let refusal =
+                tokio::time::timeout(cerebellum_permissions::test_support::HANG_GUARD, rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
             assert_eq!(refusal.header.ty, FrameType::Error);
             let body = String::from_utf8_lossy(&refusal.body);
             assert!(
@@ -860,13 +880,13 @@ mod tests {
             planes.computer = plane(
                 &inputs,
                 Arc::clone(&planes.computer_admitted),
-                planes.activity.clone(),
+                cerebellum::for_tests::linux::activity(&planes).clone(),
             );
             assert!(
                 planes.computer.is_ok(),
                 "a bound review builds the plane, not a tool"
             );
-            crate::handle_frame(
+            cerebellum::for_tests::handle_frame(
                 request(
                     200 + index as u64,
                     "computer_use",
@@ -877,10 +897,11 @@ mod tests {
             )
             .await
             .unwrap();
-            let refusal = tokio::time::timeout(crate::test_support::HANG_GUARD, rx.recv())
-                .await
-                .unwrap()
-                .unwrap();
+            let refusal =
+                tokio::time::timeout(cerebellum_permissions::test_support::HANG_GUARD, rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
             assert_eq!(refusal.header.ty, FrameType::Error);
             let body = String::from_utf8_lossy(&refusal.body);
             assert!(body.contains("tool_disabled"), "{body}");

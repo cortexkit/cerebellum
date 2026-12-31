@@ -96,7 +96,7 @@ fn assert_unknown_release(reply: &Value, action: &str) {
         .unwrap_or_else(|error| panic!("{reply}: {error:?}"));
 }
 
-async fn current_seat(planes: &crate::Planes) -> Arc<Seat> {
+async fn current_seat(planes: &cerebellum::Planes) -> Arc<Seat> {
     let epoch = refresh_session(linux_session_for(planes.computer.as_ref().unwrap()).unwrap())
         .await
         .unwrap()

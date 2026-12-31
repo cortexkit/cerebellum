@@ -4,9 +4,11 @@ use cerebellum_computer::app_state::source::InstalledApp;
 use cerebellum_computer::{app_state::source::RunningAppInstance, platform::TargetResolution};
 use cerebellum_core::clock::FakeClock;
 use cerebellum_desktop::computer_capability::*;
+#[cfg(target_os = "macos")]
+use cerebellum_desktop::for_tests::root::ComputerPlaneFixture;
 use cerebellum_desktop::for_tests::{
     quarantine::{CallWork, CallWorkFixture},
-    root::{scripted_screen_watch, serve_open_app, ComputerPlaneFixture},
+    root::{scripted_screen_watch, serve_open_app},
 };
 use cerebellum_permissions::test_support::HANG_GUARD;
 use serde_json::json;

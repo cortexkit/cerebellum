@@ -1,6 +1,11 @@
-use super::*;
-use crate::test_support::HANG_GUARD;
-use crate::*;
+use cerebellum::for_tests::{
+    consent_service, desktop_planes, dispatch_desktop_frames, install_cards,
+    install_substitute_desktop, scope_reply, script_desktop_route,
+};
+use cerebellum::{
+    management, session_caller_principal_for_test, wire, AcceptedBindFacts, HealthState,
+    ModuleError, Planes,
+};
 use cerebellum_computer::app_state::source::{
     AppStateReadError, AppStateSource, BundleSignature, ElementActionError, ElementHandle,
     HitScope, InstalledApp, InstalledApps, OpenAppBounds, OpenedApp, RawAppState, RawElement,
@@ -9,13 +14,16 @@ use cerebellum_computer::app_state::source::{
 use cerebellum_computer::platform::{ProcessGrant, TargetResolution};
 use cerebellum_core::call_queue::GAP_LIMIT;
 use cerebellum_core::journal::{ComputerOrderRecord, ComputerOrdering};
+use cerebellum_desktop::computer_capability::*;
 use cerebellum_desktop::for_tests::quarantine::QuarantineFixture;
 use cerebellum_desktop::for_tests::root::{serializer_for, serializer_permits, worker_registry};
 use cerebellum_desktop::for_tests::serialize::*;
+use cerebellum_permissions::{computer_grants, test_support::HANG_GUARD};
+use serde_json::Value;
 use std::collections::HashSet;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 use subc_protocol::{Frame, FrameType};
 use tokio::io::DuplexStream;
@@ -29,7 +37,7 @@ const OTHER: &str = "com.example.Viewer";
 struct Running {
     desk: Arc<Desk>,
 }
-impl crate::computer_capability::apps::TargetResolver for Running {
+impl cerebellum_desktop::computer_capability::apps::TargetResolver for Running {
     fn resolve(&self, bundle_identity: &str) -> TargetResolution {
         if !self.desk.is_running(bundle_identity) {
             return TargetResolution::NotRunning;
@@ -419,7 +427,7 @@ fn installed_app(name: &str, bundle_identity: &str) -> InstalledApp {
     }
 }
 fn bind(planes: &Planes, channel: u16, session: &str) {
-    planes.routes.insert(channel, 1, AcceptedBindFacts::from_bind(
+    planes.routes.insert_for_test(channel, 1, AcceptedBindFacts::from_bind(
         &subc_protocol::BindIdentity::new("fixture", session.to_string()),
         session_caller_principal_for_test(),
         Some(&serde_json::json!({"agentProjectId": "fixture-project", "sessionKind": "primary", "effectiveCapabilityScope": ["*"]})),
@@ -455,22 +463,19 @@ fn rig(second_conversation: bool, slowed: Option<SlowDispatch>) -> Rig {
         presses: AtomicUsize::new(0),
         press_released: (Mutex::new(false), Condvar::new()),
     });
-    let mut planes = Planes::with_browser_config_journaling(
-        Arc::new(HealthState::default()),
-        None,
-        JournalPersistence::Isolated,
-    );
+    let mut planes = desktop_planes(Arc::new(HealthState::default()), None);
     planes.management = Arc::new(management::ManagementPlane::new(Arc::new(Running {
         desk: desk.clone(),
     })));
-    planes.computer = Ok(Arc::new(
+    install_substitute_desktop(
+        &mut planes,
         ComputerPlane::with_synthetic_driver(|| {
             NativeComputerPlatformDriver::default().without_expected_post_condition()
         })
-        .with_permission_liveness(cerebellum_desktop::for_tests::permissions::live_for_test())
-        .with_session_lock_for_test(Some(false))
-        .with_app_state_source(desk.clone()),
-    ));
+        .with_permission_liveness(cerebellum_desktop::for_tests::permissions::live_for_test()),
+        desk.clone(),
+        Some(false),
+    );
     planes.computer_admitted = Arc::new(
         [
             "computer.read_state",
@@ -487,41 +492,33 @@ fn rig(second_conversation: bool, slowed: Option<SlowDispatch>) -> Rig {
     );
     bind(&planes, 7, "one");
     bind(&planes, 8, if second_conversation { "two" } else { "one" });
-    planes = crate::computer_grants_wire_tests::install_cards(planes, 7, 1);
+    planes = install_cards(planes, 7, 1);
     if let Some(SlowDispatch {
         armed,
         entered,
         release,
     }) = slowed
     {
-        planes.route_test_handler = Some(Arc::new(move || {
-            let first = armed.swap(false, Ordering::SeqCst);
-            let entered = entered.clone();
-            let release = release.clone();
-            Box::pin(async move {
-                if first {
-                    entered.notify_one();
-                    release.notified().await;
-                }
-            })
-        }));
+        script_desktop_route(
+            &mut planes,
+            Arc::new(move || {
+                let first = armed.swap(false, Ordering::SeqCst);
+                let entered = entered.clone();
+                let release = release.clone();
+                Box::pin(async move {
+                    if first {
+                        entered.notify_one();
+                        release.notified().await;
+                    }
+                })
+            }),
+        );
     }
     let (wire, mut input) = tokio::io::duplex(8192);
     let (tx, replies) = mpsc::channel(32);
     let served = planes.clone();
-    let dispatch = tokio::spawn(async move {
-        let health = served.health.clone();
-        let clock = health.clock().clone();
-        let mut idle = PeriodicIdleWake {
-            period: Duration::from_secs(1),
-        };
-        run_dispatch_loop(&mut input, &health, &clock, &mut idle, move |frame| {
-            let planes = served.clone();
-            let tx = tx.clone();
-            async move { handle_frame(frame, &tx, &planes).await }
-        })
-        .await
-    });
+    let dispatch =
+        tokio::spawn(async move { dispatch_desktop_frames(&mut input, tx, served).await });
     Rig {
         planes,
         desk,
@@ -567,10 +564,7 @@ impl Rig {
 
     fn move_request(&self, channel: u16, corr: u64) -> Frame {
         use cerebellum_computer::app_state::{image::ImageMapping, session::RegisteredImage};
-        let conversation = self
-            .planes
-            .routes
-            .get(channel, 1)
+        let conversation = cerebellum::for_tests::route_facts(&self.planes, channel, 1)
             .unwrap()
             .identity
             .conversation_key;
@@ -634,7 +628,7 @@ impl Rig {
                 .await
                 .expect("wire reply arrived promptly")
                 .unwrap();
-            if let Some(response) = crate::computer_grants_wire_tests::scope_reply(&frame) {
+            if let Some(response) = scope_reply(&frame) {
                 self.send(response).await;
                 continue;
             }
@@ -648,19 +642,16 @@ impl Rig {
             .unwrap()
     }
     async fn allow(&mut self, question: &Frame) {
-        assert!(self.planes.consent_test.as_ref().unwrap().answer(
+        assert!(consent_service(&self.planes).unwrap().answer(
             question.header.corr,
-            crate::cingulate_client::ScriptedAnswer::Answered(
+            cerebellum::cingulate_client::ScriptedAnswer::Answered(
                 serde_json::json!({"decision":"allow_30m"})
             )
         ));
     }
     async fn start_held_launch(&mut self, channel: u16, corr: u64, app: &str) {
         self.send(open_request(channel, corr, app)).await;
-        let question = self
-            .planes
-            .consent_test
-            .as_ref()
+        let question = consent_service(&self.planes)
             .unwrap()
             .card(channel, 1)
             .await;
@@ -680,7 +671,7 @@ impl Rig {
         let mut launch_reply = None;
         let mut read_reply = None;
         while launch_reply.is_none() || read_reply.is_none() {
-            let service = self.planes.consent_test.as_ref().unwrap().clone();
+            let service = consent_service(&self.planes).unwrap().clone();
             let frame = tokio::select! {
                 question = service.card(8, 1) => { self.allow(&question).await; continue; },
                 frame = self.reply() => frame,
@@ -707,10 +698,7 @@ impl Rig {
         body["arguments"]["zoom"] = serde_json::json!("zz999999");
         let prime = frame(FrameType::Request, channel, 100 + u64::from(channel), body);
         self.send(prime).await;
-        let question = self
-            .planes
-            .consent_test
-            .as_ref()
+        let question = consent_service(&self.planes)
             .unwrap()
             .card(channel, 1)
             .await;
@@ -725,12 +713,12 @@ impl Rig {
         self.idle().await;
     }
     async fn reuse_grant(&mut self, channel: u16, app: &str) {
-        let consent = self.planes.consent_test.as_ref().unwrap().clone();
+        let consent = consent_service(&self.planes).unwrap().clone();
         let requests = || {
             consent
                 .calls()
                 .into_iter()
-                .filter(|(method, _)| method == crate::cingulate_client::wire::CONSENT_REQUEST)
+                .filter(|(method, _)| method == cerebellum::cingulate_client::wire::CONSENT_REQUEST)
                 .count()
         };
         let before = requests();
@@ -776,10 +764,7 @@ impl Rig {
         use cerebellum_computer::app_state::source::{
             ElementValue, FixtureElementToken, RawElement,
         };
-        let conversation = self
-            .planes
-            .routes
-            .get(channel, 1)
+        let conversation = cerebellum::for_tests::route_facts(&self.planes, channel, 1)
             .unwrap()
             .identity
             .conversation_key;
@@ -1283,7 +1268,7 @@ async fn parked(ending: FrameType) {
     let mut rig = rig(false, None);
     rig.desk.release();
     rig.send(request(7, 1, APP)).await;
-    let question = rig.planes.consent_test.as_ref().unwrap().card(7, 1).await;
+    let question = consent_service(&rig.planes).unwrap().card(7, 1).await;
     assert_eq!(question.header.ty, FrameType::Request);
     rig.send(request(8, 2, APP)).await;
     // One lock owner and one waiter, and no app read before consent.
@@ -1329,9 +1314,9 @@ async fn parked(ending: FrameType) {
             );
             rig.allow(&question).await;
         } else {
-            // Closing the original route withdraws its carrier; the next
-            // live route must put its own question rather than wait on it.
-            let next_question = rig.planes.consent_test.as_ref().unwrap().card(8, 1).await;
+            // Closing the original route withdraws its consent question.
+            // The next live route must ask its own question.
+            let next_question = consent_service(&rig.planes).unwrap().card(8, 1).await;
             assert_eq!(next_question.header.ty, FrameType::Request);
             rig.allow(&next_question).await;
         }
@@ -1513,7 +1498,7 @@ async fn scroll_waits_for_keys_on_its_resolved_target() {
         }),
     ))
     .await;
-    let keys_question = rig.planes.consent_test.as_ref().unwrap().card(7, 1).await;
+    let keys_question = consent_service(&rig.planes).unwrap().card(7, 1).await;
     assert_eq!(keys_question.header.ty, FrameType::Request);
     assert_eq!(
         serde_json::from_slice::<Value>(&keys_question.body).unwrap()["params"]["target"]["kind"],
@@ -1524,7 +1509,7 @@ async fn scroll_waits_for_keys_on_its_resolved_target() {
     }))).await;
     let early = tokio::time::timeout(
         Duration::from_millis(100),
-        rig.planes.consent_test.as_ref().unwrap().card(7, 1),
+        consent_service(&rig.planes).unwrap().card(7, 1),
     )
     .await;
     assert!(
@@ -1544,7 +1529,7 @@ async fn scroll_waits_for_keys_on_its_resolved_target() {
         "cancelled"
     );
     let keys_finished = response.header.ty == FrameType::Response && response.header.corr == 1;
-    let question = rig.planes.consent_test.as_ref().unwrap().card(7, 1).await;
+    let question = consent_service(&rig.planes).unwrap().card(7, 1).await;
     assert!(keys_finished);
     assert_eq!(
         serde_json::from_slice::<Value>(&question.body).unwrap()["params"]["target"]["kind"],
@@ -1644,8 +1629,8 @@ async fn no_free_permit_refuses_before_any_blocking_work_is_spawned() {
     let mut rig = rig(false, None);
     rig.grant(7, APP).await;
     let plane = rig.planes.computer.as_ref().unwrap().clone();
-    let mut held: Vec<_> = (0..crate::computer_capability::budgets::MAX_BLOCKING_WORKERS_COMPUTER
-        / 2)
+    let mut held: Vec<_> = (0
+        ..cerebellum_desktop::computer_capability::budgets::MAX_BLOCKING_WORKERS_COMPUTER / 2)
         .map(|_| {
             serializer_permits(serializer_for(&plane))
                 .try_call()

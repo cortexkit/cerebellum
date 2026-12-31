@@ -1,8 +1,9 @@
 //! Windows application-state rows are not yet advertised in release builds.
 //! Exercise the shared wire handler with fixture review keys and integrity evidence.
 
-use super::*;
-use cerebellum_computer::app_state::source::{AppStateReadError, RawAppState, ReadBounds};
+use cerebellum_computer::app_state::source::{
+    AppStateReadError, AppStateSource, RawAppState, ReadBounds, RunningApp,
+};
 use cerebellum_computer::platform::{
     validate_vocabulary_digests,
     windows::{app_state::WindowsAppStateSource, WindowsPlatformDriver},
@@ -11,10 +12,16 @@ use cerebellum_computer::platform::{
     StartupCapabilityProbe, TargetResolution, VocabularyDigestInputs, WindowsElevation,
     COMPUTER_ACTION_VOCABULARY_SHA256,
 };
-use cerebellum_desktop::for_tests::windows_identity;
+use cerebellum_desktop::computer_capability::*;
+use cerebellum_desktop::for_tests::app_use::LiveAppUseFixture;
+use cerebellum_desktop::for_tests::{self, operator_apps, root::*, windows_identity};
+use serde_json::{json, Value};
 use std::{
     collections::BTreeSet,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 use subc_protocol::{Flags, Frame, FrameType, Priority};
@@ -120,13 +127,13 @@ async fn production_windows_app_state_rows_are_withheld_without_review_keys() {
         (unreadable, "integrity unreadable"),
     ] {
         assert_eq!(
-            crate::windows_desktop::blocked(&context, "computer.read_state"),
+            cerebellum::for_tests::windows_desktop::blocked(&context, "computer.read_state"),
             Some(reason)
         );
-        let advertised = crate::computer_release_evidence(&context).advertised_capabilities;
-        assert!(!advertised
-            .iter()
-            .any(|name| crate::windows_desktop::STATE_ROWS.contains(&name.as_str())));
+        let advertised = cerebellum::computer_release_evidence(&context).advertised_capabilities;
+        assert!(!advertised.iter().any(
+            |name| cerebellum::for_tests::windows_desktop::STATE_ROWS.contains(&name.as_str())
+        ));
         assert_eq!(
             rows(&context).contains("computer.wait"),
             vocabulary_ready(&context)
@@ -143,7 +150,7 @@ async fn production_windows_app_state_rows_are_withheld_without_review_keys() {
         ("computer.list_apps", json!({})),
         ("computer.read_state", json!({"target":"fixture"})),
     ] {
-        assert!(!crate::windows_desktop::dispatchable(
+        assert!(!cerebellum::for_tests::windows_desktop::dispatchable(
             name,
             &planes.computer_admitted
         ));
@@ -165,20 +172,20 @@ async fn production_windows_app_state_rows_use_native_source_with_review_keys() 
     // the real source, which can still refuse a noninteractive desktop.
     context.permissions = permissions::live_for_test();
     let planes = production_planes(&context);
-    let advertised = crate::computer_release_evidence(&context).advertised_capabilities;
-    for name in crate::windows_desktop::STATE_ROWS
+    let advertised = cerebellum::computer_release_evidence(&context).advertised_capabilities;
+    for name in cerebellum::for_tests::windows_desktop::STATE_ROWS
         .into_iter()
-        .chain(crate::windows_desktop::ELEMENT_ROWS)
-        .chain([crate::windows_desktop::LAUNCH_ROW])
+        .chain(cerebellum::for_tests::windows_desktop::ELEMENT_ROWS)
+        .chain([cerebellum::for_tests::windows_desktop::LAUNCH_ROW])
     {
         assert!(advertised.iter().any(|row| row == name));
-        assert!(crate::windows_desktop::dispatchable(
+        assert!(cerebellum::for_tests::windows_desktop::dispatchable(
             name,
             &planes.computer_admitted
         ));
     }
     for name in ["computer.type", "computer.keys", "computer.takeover_move"] {
-        assert!(!crate::windows_desktop::dispatchable(
+        assert!(!cerebellum::for_tests::windows_desktop::dispatchable(
             name,
             &planes.computer_admitted
         ));
@@ -211,17 +218,12 @@ async fn production_windows_app_state_rows_use_native_source_with_review_keys() 
     ));
 }
 
-fn production_planes(context: &CapabilityAdvertisementContext) -> crate::Planes {
-    crate::Planes::with_browser_config_journaling(
-        Arc::new(crate::HealthState::new()),
-        None,
-        crate::JournalPersistence::Isolated,
-    )
-    .with_windows_desktop(context)
+fn production_planes(context: &CapabilityAdvertisementContext) -> cerebellum::Planes {
+    cerebellum::for_tests::windows_desktop::planes_with_review_inputs(context)
 }
 
 async fn production_wire(
-    planes: &crate::Planes,
+    planes: &cerebellum::Planes,
     name: &str,
     arguments: Value,
 ) -> (FrameType, Value) {
@@ -234,12 +236,12 @@ async fn production_wire(
         serde_json::to_vec(&json!({"name":name,"arguments":arguments})).unwrap(),
     )
     .unwrap();
-    crate::install_test_bind(&planes.routes, &frame);
+    cerebellum::for_tests::windows_desktop::bind_request(planes, &frame);
     let (tx, mut rx) = tokio::sync::mpsc::channel(8);
-    crate::handle_frame_for_test(frame, &tx, planes)
+    cerebellum::handle_frame_for_test(frame, &tx, planes)
         .await
         .unwrap();
-    let reply = tokio::time::timeout(crate::test_support::HANG_GUARD, rx.recv())
+    let reply = tokio::time::timeout(cerebellum_permissions::test_support::HANG_GUARD, rx.recv())
         .await
         .unwrap()
         .unwrap();
@@ -251,7 +253,7 @@ async fn production_wire(
 
 #[derive(Default)]
 struct CountLookups(AtomicUsize);
-impl crate::computer_capability::apps::TargetResolver for CountLookups {
+impl cerebellum::computer_capability::apps::TargetResolver for CountLookups {
     fn resolve(&self, _: &str) -> TargetResolution {
         self.0.fetch_add(1, Ordering::SeqCst);
         TargetResolution::NotRunning
@@ -260,15 +262,14 @@ impl crate::computer_capability::apps::TargetResolver for CountLookups {
 
 fn rig(
     context: &CapabilityAdvertisementContext,
-    resolver: Arc<dyn crate::computer_capability::apps::TargetResolver>,
+    resolver: Arc<dyn cerebellum::computer_capability::apps::TargetResolver>,
     override_source: Option<Arc<dyn AppStateSource>>,
-) -> crate::Planes {
-    let mut planes = crate::Planes::with_browser_config_journaling(
+) -> cerebellum::Planes {
+    let mut planes = cerebellum::for_tests::desktop_planes(
         Arc::new(cerebellum_core::health::HealthState::default()),
         None,
-        crate::JournalPersistence::Isolated,
     );
-    planes.management = Arc::new(crate::management::ManagementPlane::new(resolver));
+    planes.management = Arc::new(cerebellum::management::ManagementPlane::new(resolver));
     let (bracket, app_use_fronting, pointer, _) =
         cerebellum_computer::platform::windows::picture::fronting_flags(
             &context.inputs,
@@ -333,12 +334,12 @@ fn rig(
     }
     planes.computer = Ok(Arc::new(plane));
     planes.computer_admitted = Arc::new(rows(context));
-    planes.routes.insert(9, 3, crate::AcceptedBindFacts::from_bind(
-        &subc_protocol::BindIdentity::new("test", "test-session"), crate::session_caller_principal_for_test(),
+    planes.routes.insert_for_test(9, 3, cerebellum::AcceptedBindFacts::from_bind(
+        &subc_protocol::BindIdentity::new("test", "test-session"), cerebellum::session_caller_principal_for_test(),
         Some(&json!({"agentProjectId":"test-project","sessionKind":"primary","effectiveCapabilityScope":["*"]})),
         Some(&["elicitation".into()]), &subc_protocol::RouteTarget::ToolProvider { module_id: "cerebellum".into() },
     ));
-    crate::computer_grants_wire_tests::install_cards(planes, 9, 3)
+    cerebellum::for_tests::install_cards(planes, 9, 3)
 }
 
 fn all_fronting_inputs(context: &mut CapabilityAdvertisementContext) {
@@ -351,10 +352,10 @@ fn all_fronting_inputs(context: &mut CapabilityAdvertisementContext) {
     context.inputs.windows_takeover_review_revision = review();
 }
 
-fn foreground_without_driver(planes: &mut crate::Planes) {
+fn foreground_without_driver(planes: &mut cerebellum::Planes) {
     let plane = Arc::get_mut(planes.computer.as_mut().expect("fixture plane"))
         .expect("fixture owns its computer plane");
-    app_use_on_plane(plane).apply(crate::computer_capability::AppUseSettings {
+    app_use_on_plane(plane).apply(cerebellum::computer_capability::AppUseSettings {
         app_use: cerebellum_core::config::AppUse::Foreground,
         approved: true,
     });
@@ -364,12 +365,12 @@ fn foreground_without_driver(planes: &mut crate::Planes) {
     );
 }
 
-async fn wire(planes: &crate::Planes, action: &str, arguments: Value) -> Value {
+async fn wire(planes: &cerebellum::Planes, action: &str, arguments: Value) -> Value {
     wire_with_questions(planes, action, arguments).await.0
 }
 
 async fn wire_with_questions(
-    planes: &crate::Planes,
+    planes: &cerebellum::Planes,
     action: &str,
     arguments: Value,
 ) -> (Value, usize) {
@@ -377,7 +378,7 @@ async fn wire_with_questions(
 }
 
 async fn wire_with_consent_hook(
-    planes: &crate::Planes,
+    planes: &cerebellum::Planes,
     action: &str,
     arguments: Value,
     on_question: impl FnMut(),
@@ -386,7 +387,7 @@ async fn wire_with_consent_hook(
 }
 
 async fn wire_with_decision(
-    planes: &crate::Planes,
+    planes: &cerebellum::Planes,
     action: &str,
     arguments: Value,
     decision: &str,
@@ -404,7 +405,7 @@ async fn wire_with_decision(
 }
 
 async fn wire_frame_with_decision(
-    planes: &crate::Planes,
+    planes: &cerebellum::Planes,
     action: &str,
     mut arguments: Value,
     decision: &str,
@@ -421,18 +422,18 @@ async fn wire_frame_with_decision(
     )
     .unwrap();
     let (tx, mut rx) = tokio::sync::mpsc::channel(8);
-    crate::handle_frame_for_test(request, &tx, planes)
+    cerebellum::handle_frame_for_test(request, &tx, planes)
         .await
         .unwrap();
-    tokio::time::timeout(crate::test_support::HANG_GUARD, async {
+    tokio::time::timeout(cerebellum_permissions::test_support::HANG_GUARD, async {
         let mut questions = 0;
         loop {
-            let service = planes.consent_test.as_ref().unwrap();
+            let service = cerebellum::for_tests::consent_service(planes).unwrap();
             tokio::select! {
                 question = service.card(9, 3) => {
                     questions += 1;
                     on_question();
-                    assert!(service.answer(question.header.corr, crate::cingulate_client::ScriptedAnswer::Answered(json!({"decision":decision}))));
+                    assert!(service.answer(question.header.corr, cerebellum::cingulate_client::ScriptedAnswer::Answered(json!({"decision":decision}))));
                 }
                 frame = rx.recv() => {
                     return (frame.unwrap(), questions);
@@ -515,7 +516,7 @@ async fn failed_running_inventory_has_the_windows_remedy_on_the_wire() {
 }
 
 struct NativeFixture(ProcessGrant);
-impl crate::computer_capability::apps::TargetResolver for NativeFixture {
+impl cerebellum::computer_capability::apps::TargetResolver for NativeFixture {
     fn resolve(&self, target: &str) -> TargetResolution {
         if target == self.0.bundle_identity {
             TargetResolution::Resolved(self.0.clone())
@@ -529,7 +530,7 @@ impl crate::computer_capability::apps::TargetResolver for NativeFixture {
     fn process_for_pid(&self, pid: u32) -> Option<ProcessGrant> {
         (pid == self.0.pid).then(|| self.0.clone())
     }
-    fn app_code(&self, grant: &ProcessGrant) -> Arc<dyn crate::computer_grants::AppCode> {
+    fn app_code(&self, grant: &ProcessGrant) -> Arc<dyn cerebellum::computer_grants::AppCode> {
         windows_identity::running_code(grant)
     }
 }

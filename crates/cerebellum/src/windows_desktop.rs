@@ -6,13 +6,13 @@ use crate::{computer::platform::WindowsElevation, ComputerCapabilityAdvertisemen
 #[cfg(test)]
 mod tests;
 
-pub(crate) const STATE_ROWS: [&str; 2] = ["computer.read_state", "computer.list_apps"];
-pub(crate) const ELEMENT_ROWS: [&str; 3] = [
+pub const STATE_ROWS: [&str; 2] = ["computer.read_state", "computer.list_apps"];
+pub const ELEMENT_ROWS: [&str; 3] = [
     "computer.press_element",
     "computer.press_point",
     "computer.write_text",
 ];
-pub(crate) const LAUNCH_ROW: &str = "computer.open_app";
+pub const LAUNCH_ROW: &str = "computer.open_app";
 /// Reads the same contents of an app as `computer.read_state`. The Windows driver
 /// has a condition of its own for it, on top of the ones here, so it isn't one of
 /// the rows below, which only this file decides.
@@ -72,7 +72,7 @@ pub(crate) fn dispatchable_name(name: &str) -> Option<&str> {
 }
 
 #[cfg(windows)]
-pub(crate) fn with_current_integrity(
+pub fn with_current_integrity(
     mut context: ComputerCapabilityAdvertisementContext,
 ) -> ComputerCapabilityAdvertisementContext {
     context.startup.windows_elevation = WindowsElevation::read_current_process();
@@ -107,7 +107,7 @@ impl Build {
 /// Whether the keyboard and mouse hooks can be installed right now is not asked
 /// here: the tool list must not depend on the state of the machine. A call
 /// that finds them missing is refused then.
-pub(crate) fn blocked(
+pub fn blocked(
     context: &ComputerCapabilityAdvertisementContext,
     name: &str,
 ) -> Option<&'static str> {
@@ -212,6 +212,6 @@ pub(crate) fn declare(
 }
 
 /// Legacy names and the flat tool both consult the assembler's admitted set.
-pub(crate) fn dispatchable(name: &str, admitted: &std::collections::BTreeSet<String>) -> bool {
+pub fn dispatchable(name: &str, admitted: &std::collections::BTreeSet<String>) -> bool {
     (name == crate::flat_tools::COMPUTER_USE && !admitted.is_empty()) || admitted.contains(name)
 }

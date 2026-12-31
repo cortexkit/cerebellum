@@ -150,7 +150,7 @@ async fn native_x11_keyboard_matrix() {
             assert_eq!(keys["posts_returned"], 0);
             assert!(desk.key_events().is_empty());
 
-            // The same floor must see modifiers not named in the request.
+            // The same check must detect modifiers that the request does not name.
             let modifier = |keysym| {
                 map.codes()
                     .find(|&code| map.level(code, 0, 0).is_some_and(|l| l.keysym == keysym))
@@ -586,7 +586,7 @@ async fn native_x11_cleanup_never_releases_a_key_it_did_not_post() {
         // Pass the held-input deadline after the down was admitted but
         // before it was posted.
         let reserve = Duration::from_millis(
-            crate::computer_capability::budgets::RESTORE_PREPARATION_RESERVE_MS,
+            cerebellum::computer_capability::budgets::RESTORE_PREPARATION_RESERVE_MS,
         );
         wait_to(*reserve_start.get().unwrap() + reserve + Duration::from_millis(1));
         stall.store(true, AtomicOrdering::SeqCst);
@@ -624,7 +624,7 @@ async fn native_x11_cleanup_never_releases_a_down_it_never_wrote() {
         // Every check passed; pass the write's I/O deadline, the restore
         // request deadline, before the XTEST request is written.
         let reserve = Duration::from_millis(
-            crate::computer_capability::budgets::RESTORE_PREPARATION_RESERVE_MS,
+            cerebellum::computer_capability::budgets::RESTORE_PREPARATION_RESERVE_MS,
         );
         wait_to(*reserve_start.get().unwrap() + reserve + Duration::from_millis(1));
         stall.store(true, AtomicOrdering::SeqCst);
@@ -972,8 +972,9 @@ async fn native_x11_restack_rechecks_the_session_before_its_deadline() {
     });
     // The restore request deadline is the restore reserve after the input
     // cutoff that the first key ran under.
-    let reserve =
-        Duration::from_millis(crate::computer_capability::budgets::RESTORE_PREPARATION_RESERVE_MS);
+    let reserve = Duration::from_millis(
+        cerebellum::computer_capability::budgets::RESTORE_PREPARATION_RESERVE_MS,
+    );
     let request_end = Arc::new(std::sync::OnceLock::new());
     let (late_start, near) = (reserve_start.clone(), request_end.clone());
     restore_fixture::at(&seat, Checkpoint::RestoreStart, move |_| {
@@ -1108,13 +1109,13 @@ async fn native_x11_late_restored_checks_cancellation_after_the_session_recheck(
     let (_, seat) = rig.live_seat().await;
     let reply = rig.type_text("a").await;
     assert_eq!(reply["remedy"], HANDED_OFF, "{reply}");
-    let cancellations = rig.wire.cancellations.clone();
+    let cancel_route = cerebellum::for_tests::linux::cancel_route(&rig.wire, 7, 1);
     let cancelled = Arc::new(AtomicBool::new(false));
     let cancel = cancelled.clone();
     // The watch is cancelled while its session recheck runs, after its
     // final snapshot already proved the return.
     restore_fixture::at(&seat, Checkpoint::LateRestoreRevalidated, move |_| {
-        cancellations.cancel_route(7, 1);
+        cancel_route();
         cancel.store(true, AtomicOrdering::SeqCst);
     });
     desk.focus_core_only(desk.previous);
@@ -1482,17 +1483,15 @@ async fn native_x11_binding_during_revalidation_stops_the_return_write() {
     // Let the first call register its restore before admitting the binder.
     // The blocked window manager still keeps revalidation from starting.
     let (release, _) = blocked_activation(&rig).await;
-    let call = Arc::new(crate::TerminalArbiter::new(request(
-        90,
-        "computer.read_state",
-        json!({}),
-    )));
-    call.fronting_domain.store(domain, AtomicOrdering::Release);
+    let call = cerebellum::for_tests::linux::route_terminal_in_fronting_domain(
+        request(90, "computer.read_state", json!({})),
+        domain,
+    );
     let lease = worker_registry(plane).enter(None, "computer.read_state", Some(call));
     let (bind, binding) = std::sync::mpsc::channel();
     let binder = tokio::task::spawn_blocking(move || {
         binding
-            .recv_timeout(crate::test_support::HANG_GUARD)
+            .recv_timeout(cerebellum_permissions::test_support::HANG_GUARD)
             .unwrap();
         lease.bind(&grant);
     });
@@ -1524,9 +1523,9 @@ async fn native_x11_late_front_checks_cancellation_inside_the_grab() {
     let rig = KeyboardRig::start().await;
     let (_, seat) = rig.live_seat().await;
     let (release, _) = blocked_activation(&rig).await;
-    let cancellations = rig.wire.cancellations.clone();
+    let cancel_route = cerebellum::for_tests::linux::cancel_route(&rig.wire, 7, 1);
     cerebellum_linux::x11::fixture::button::after_next_server_grab(&seat.connection, move || {
-        cancellations.cancel_route(7, 1);
+        cancel_route();
     });
     release_without_restore(&rig, release).await;
     rig.late_cleanup("skipped_stale").await;
@@ -1566,12 +1565,12 @@ async fn native_x11_late_restore_observes_input_in_the_post_send_drain() {
     rig.desk.on_next_previous_front(move || {
         let _ = wait_to_acknowledge.recv_timeout(Duration::from_secs(2));
     });
-    let cancellations = rig.wire.cancellations.clone();
+    let cancel_route = cerebellum::for_tests::linux::cancel_route(&rig.wire, 7, 1);
     restore_fixture::at(&seat, Checkpoint::RestoreSent, move |wire| {
         device_key_on_wire(wire, physical, code, true);
         device_key_on_wire(wire, physical, code, false);
         // Prevent the acknowledgement loop from seeing the input instead.
-        cancellations.cancel_route(7, 1);
+        cancel_route();
     });
     release_target.send(()).unwrap();
     rig.late_cleanup("sent_with_input_observed").await;
@@ -1616,7 +1615,7 @@ async fn native_x11_last_holder_releases_window_selection_after_drain_deadline()
 
 struct KeyboardRig {
     desk: Arc<Desk>,
-    wire: crate::Planes,
+    wire: cerebellum::Planes,
     listener: x11::Connection,
     devices: x11::InputDevices,
     app: Arc<cerebellum_linux::atspi::fixture::TestAtspiApp>,
@@ -3842,7 +3841,7 @@ async fn native_x11_cutoff_after_down_still_releases_on_the_retained_wire() {
         .duration_since(*grabbed.get().unwrap());
     assert!(
         hold < Duration::from_millis(
-            crate::computer_capability::budgets::X11_TYPING_FRONTING_BRACKET_MS
+            cerebellum::computer_capability::budgets::X11_TYPING_FRONTING_BRACKET_MS
         ),
         "grab held for {hold:?}"
     );
@@ -3926,8 +3925,9 @@ fn wait_to(end: std::time::Instant) {
 /// reserve to release its keys and request the restore.
 fn wait_into_typing_restore_reserve() {
     let request_end = x11::current_deadline().expect("an admitted key has a cleanup deadline");
-    let reserve =
-        Duration::from_millis(crate::computer_capability::budgets::RESTORE_PREPARATION_RESERVE_MS);
+    let reserve = Duration::from_millis(
+        cerebellum::computer_capability::budgets::RESTORE_PREPARATION_RESERVE_MS,
+    );
     wait_to(request_end - reserve + Duration::from_millis(1));
     RESERVE_STALL_RAN.store(true, AtomicOrdering::SeqCst);
 }
@@ -4691,7 +4691,7 @@ async fn native_x11_foreign_focused_child_is_refused_before_any_post() {
     assert!(finish_peer().await.is_empty());
 }
 
-async fn second_conversation_call(planes: &crate::Planes, action: &str, args: Value) -> Value {
+async fn second_conversation_call(planes: &cerebellum::Planes, action: &str, args: Value) -> Value {
     static NEXT: AtomicU64 = AtomicU64::new(90_000);
     let name = format!("computer.{action}");
     let frame = subc_protocol::Frame::build(
@@ -4704,15 +4704,15 @@ async fn second_conversation_call(planes: &crate::Planes, action: &str, args: Va
     )
     .unwrap();
     let (tx, mut rx) = tokio::sync::mpsc::channel(8);
-    crate::handle_frame_for_test(frame, &tx, planes)
+    cerebellum::handle_frame_for_test(frame, &tx, planes)
         .await
         .unwrap();
-    tokio::time::timeout(crate::test_support::HANG_GUARD, async {
+    tokio::time::timeout(cerebellum_permissions::test_support::HANG_GUARD, async {
         loop {
             tokio::select! {
-                question = planes.consent_test.as_ref().unwrap().card(8, 1), if action == "read_state" => {
-                    assert!(planes.consent_test.as_ref().unwrap().answer(question.header.corr,
-                        crate::cingulate_client::ScriptedAnswer::Answered(json!({"decision":"allow_30m"}))));
+                question = cerebellum::for_tests::consent_service(planes).unwrap().card(8, 1), if action == "read_state" => {
+                    assert!(cerebellum::for_tests::consent_service(planes).unwrap().answer(question.header.corr,
+                        cerebellum::cingulate_client::ScriptedAnswer::Answered(json!({"decision":"allow_30m"}))));
                 }
                 frame = rx.recv() => {
                     let frame = frame.unwrap();
@@ -4751,16 +4751,22 @@ async fn native_x11_two_conversations_and_two_processes_serialize_the_seat() {
     let rig = KeyboardRig::start_with(Some(Arc::new(checkpoint))).await;
     let (peer, pid) = start_peer(&rig, None).await;
     second_pid.store(pid, AtomicOrdering::Relaxed);
-    rig.wire.routes.insert(8, 1, crate::AcceptedBindFacts::from_bind(
+    rig.wire.routes.insert_for_test(8, 1, cerebellum::AcceptedBindFacts::from_bind(
         &subc_protocol::BindIdentity::new("test", "keyboard-second-session".to_owned()),
-        crate::session_caller_principal_for_test(),
+        cerebellum::session_caller_principal_for_test(),
         Some(&json!({"agentProjectId":"test-project", "sessionKind":"primary", "effectiveCapabilityScope":["*"]})),
         Some(&["elicitation".to_owned()]),
         &subc_protocol::RouteTarget::ToolProvider { module_id: "cerebellum".into() },
-    ).with_scope(Some(crate::computer_grants::tests::stamp("test-project"))));
+    ).with_scope(Some(cerebellum_permissions::computer_grants::tests::stamp("test-project"))));
     assert_ne!(
-        rig.wire.routes.get(7, 1).unwrap().identity.conversation_key,
-        rig.wire.routes.get(8, 1).unwrap().identity.conversation_key
+        cerebellum::for_tests::route_facts(&rig.wire, 7, 1)
+            .unwrap()
+            .identity
+            .conversation_key,
+        cerebellum::for_tests::route_facts(&rig.wire, 8, 1)
+            .unwrap()
+            .identity
+            .conversation_key
     );
     let seen = second_conversation_call(&rig.wire, "read_state", json!({"target":PEER_NAME})).await;
     assert!(state_text(&seen).contains("button Apply"));
