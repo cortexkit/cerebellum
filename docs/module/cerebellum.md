@@ -8,8 +8,10 @@ Your Fonso, the AI partner you work with in Alfonso, can use a separate browser,
 - **Works in your own Chrome when you ask it to.** With the Alfonso extension installed in Chrome, you hand a tab to a Fonso and take it back. The Fonso sees only the tabs you hand over and the tabs it opens itself.
 - **Uses desktop apps.** It reads an app's window through the interface that the system offers to screen readers, and acts on it: pressing buttons and menu items, writing into fields, typing, sending key shortcuts, opening apps and waiting for something to appear. Most of this happens without bringing the app to the front.
 - **Takes over the mouse when you allow it.** For the few things that need the real pointer, a Fonso can move, click, drag and scroll where the platform supports it (see below). Once it sees you touch the mouse or keyboard, it sends nothing further.
-- **Reads your calendar, reminders and contacts on macOS and Linux, and your messages and mail on macOS**, when you turn that on for a Fonso and choose what it may read. It can't change anything there.
-- **Writes emails in Apple Mail on macOS**, when you turn that on for a Fonso: drafts, new emails, and replies to mail that came to one address you chose. You see each email on a card before it goes out, unless you always allow emails to that person.
+- **Reads your calendar, reminders and contacts on macOS and Linux, and your messages and mail on macOS**, when you turn that on for a Fonso and choose what it may read. In your calendar, reminders and contacts on macOS, it can also make changes if you allow that separately.
+- **Works with your notes in Apple Notes on macOS**, in the folders you choose: it reads them and, if you allow that separately, adds, changes and deletes notes.
+- **Looks after the mail to one of your addresses in Apple Mail on macOS**, when you assign that address to a Fonso. It's told about new mail and can read it, and sees nothing else of your mail.
+- **Writes emails in Apple Mail on macOS**, when you turn that on for a Fonso: drafts and new emails. You see each email on a card before it goes out, unless you always allow emails to that person.
 - **Exports pictures from Photoshop on macOS**, when you turn that on for a Fonso. It can see the names of the documents you have open there and save one of them as a PNG or JPEG in Pictures › Alfonso.
 - **Hands sign-ins to and from the Credential Vault.** You can sign in to a site in a fresh, empty browser window and have the signed-in session saved in the vault, and a Fonso can fill a sign-in form in its own browser from a login saved in the vault without ever seeing the password.
 - **Keeps a log** of what your Fonsos do in browsers and apps: which Fonso, which site or app, which action and how it ended. It never keeps typed text or anything from a page or window.
@@ -141,9 +143,42 @@ This works on macOS; on Linux for calendar, reminders and contacts. Each of the 
 
 You can also just ask your Fonso for something in your calendar. It then sends you an approval card for the ability.
 
-A Fonso sees only what you chose. If you listed single people in Messages, it sees a group chat only when you listed everyone in it. It can read, but not send, change or delete. What it reads goes to the AI model it works with, like everything else it reads.
+A Fonso sees only what you chose. If you listed single people in Messages, it sees a group chat only when you listed everyone in it. It can't send, change or delete anything, unless you allow changes as described below. What it reads goes to the AI model it works with, like everything else it reads.
 
 To stop it, untick the ability on the same page and save, or press **Revoke** beside it in the list **Permissions** on the page **Computers**.
+
+### Let a Fonso change your calendar, reminders or contacts
+
+This works on macOS.
+
+1. Turn on Calendar, Reminders or Contacts for the Fonso as above.
+2. Below what it may read, tick **May also make changes**. Press **Save** and confirm that it's you.
+
+A Fonso can create, edit and delete events, reminders and contacts, and mark reminders as done. It asks for every change on a card that shows the whole change. For some kinds of change, the card also offers to always allow them in that one calendar, list or group; this asks to verify that it's you, and you can revoke it on the page **Permissions**. Deleting asks every time, and so does every change that can reach other people, such as an event with invitees.
+
+Some things can't be changed this way: events and reminders that repeat, events that someone else organizes, and contacts that are also in a group you didn't choose.
+
+### Let a Fonso work with your notes
+
+This works on macOS, with the Notes app.
+
+1. Turn on **Notes** for one Fonso, in the same place as above, and choose the folders. A folder doesn't include the folders below it.
+2. The first time, macOS asks whether Browser and Computer Use may control Notes. Choose **Allow**. If you declined, turn it on in System Settings > Privacy & Security > Automation.
+3. To let the Fonso add, change or delete notes, too, tick **May also make changes**. This needs the permission that desktop apps need (see [Features](#features)).
+
+Each change comes as a card that shows it. For adding and changing, the card also offers to always allow it in that folder, unless the folder or note is shared or this can't be told. Deleting asks every time; Notes keeps a deleted note in Recently Deleted for up to 30 days.
+
+A Fonso never sees locked notes; it only learns how many there are in a folder. It can't tick an item in a checklist, and it can't read what's in an attachment. While you are using Notes yourself, it waits with changes to a note. If Notes is open behind your other windows, you may see it show the note for a moment.
+
+### Give a Fonso the mail to one address
+
+This works on macOS, with the accounts you set up in Apple Mail.
+
+1. In the details of the Fonso, open the page **Mail** and choose one of your addresses.
+2. If you like, add rules, such as who the mail has to come from. Press **Assign** and confirm that it's you.
+3. Keep Mail open. The first time, macOS asks whether Browser and Computer Use may control Mail. Choose **Allow**.
+
+The Fonso is told when new mail for that address arrives in the inbox. It can read each of those emails by itself, without attachments, and never the rest of your mailbox or of a conversation. It can't answer, move or delete them. As long as it looks after an address, the other ways to your mail, **Apple Mail** and **Writing in Apple Mail**, are off for it.
 
 ### Let a Fonso write emails in Apple Mail
 
@@ -238,15 +273,16 @@ Its data folder is `cortexkit/cerebellum` inside your data folder: `~/.local/sha
 - **To whom your Fonsos may send emails without asking**, with the addresses.
 - **For which macOS permissions it restarted itself**, so that it doesn't do that again and again when a restart doesn't help.
 - **Two short notes about Apple Mail**: that an email's text may still be among Mail's signatures, and that Alfonso is restarting Mail.
-- **Which emails your Fonsos answered** at the address you gave them, so that the card for a second answer can say so. Each entry is a time and a code that can't be turned back into the email: no address, subject or text. At most 5,000 entries are kept.
+- **What you allowed for changes** to calendars, reminders, contacts and notes, with the calendar, list, group or folder each permission is for.
+- **How far a Fonso was told about new mail** at an address you assigned to it, and which Fonsos may see only assigned mail. This holds codes and times, but no address, sender, subject or text.
 - **Approval cards you haven't answered yet**, with the site or app each one is about.
 - **Installed abilities**, and working records without any content: which calls were answered (48 hours), rows waiting to be shown in the conversation (at most a day; each names the action, and the site or app), and how long apps took to start and to return to the front.
 - **Fonsos that moved** to or from another computer: the steps of the move, and which Fonsos have left this computer.
 - **Browser profiles** for your Fonsos, including signed-in sessions.
 
-CortexKit backs up the record of browser starts, your approvals and which ones were revoked, unanswered cards, the notes about private content, the addresses you allowed for emails, the notes about Apple Mail, the list of answered emails, the records of moves, and how long apps took to start.
+CortexKit backs up the record of browser starts, your approvals and which ones were revoked, unanswered cards, the notes about private content, the addresses you allowed for emails, the notes about Apple Mail, the records of moves, and how long apps took to start.
 
-CortexKit leaves out the entire Fonso browser folder, including the profile index and the list of sites your Fonsos have signed in to. It also leaves out the log of actions, installed abilities, the rows waiting to be shown and how long apps took to return to the front. On a Mac, the backup omits the record of which new permissions prompted Browser and Computer Use to request a restart.
+CortexKit leaves out the entire Fonso browser folder, including the profile index and the list of sites your Fonsos have signed in to. It also leaves out the log of actions, installed abilities, what you allowed for changes to calendars, reminders, contacts and notes, how far a Fonso was told about new mail, the rows waiting to be shown and how long apps took to return to the front. On a Mac, the backup omits the record of which new permissions prompted Browser and Computer Use to request a restart.
 
 The record of recent actions stays on this computer and isn't part of CortexKit backups, so bringing back a backup can't make an action run twice. If `ck doctor` says that this record is missing or can't be read, delete the folder `calls` in the data folder and run `ck module restart cerebellum`. Do it only when no Fonso is in the middle of an order, an email or a form: after that, nothing remembers whether it already went out.
 
@@ -277,7 +313,8 @@ Its settings live in `cortexkit/cerebellum.jsonc` inside your configuration fold
   - A page with a public name that leads into your own network isn't always recognized inside another page.
 - **Each app**, for reading and acting inside it. A Fonso can search by part of a name, but it needs the full name or app ID to choose an app. On Windows, the exact program name of a running app also works, with or without `.exe`. A terminal is approved for 30 minutes at most: **Always allow the whole computer** doesn't cover it, **Use the whole computer for 30 minutes** does.
 - **Each ability**, for one Fonso and what you chose for it, such as two calendars.
-- **Each email** that a Fonso sends from Apple Mail, with its recipients, subject and text, unless you always allow emails to that address. Every reply is asked about.
+- **Each email** that a Fonso sends from Apple Mail, with its recipients, subject and text, unless you always allow emails to that address.
+- **Each change** to a calendar, reminder, contact or note, unless you always allow that kind of change in that calendar, list, group or folder. Deleting is always asked about, and so is a change that can reach other people.
 - **Mouse takeover**: moving, clicking, dragging and scrolling your real pointer. You approve 30 minutes in one app, or each action (see `/computer_use/takeover_approval`).
 - **Bringing apps to the front** for foreground app use.
 - **Signing in with a saved login** from the vault, which the vault asks you to approve.
