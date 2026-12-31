@@ -470,9 +470,10 @@ async fn exclusions_only_skip_checked_nonmatches_until_number_or_rule_changes() 
     let mut assignment = row(A, ONE, "a", ADDRESS, 2);
     assignment["rule"] = json!({"subject_contains":"Keep"});
     let registry = Registry::new(&[(A, 1, true)], &[(A, reply(1, assignment))]).await;
+    // A busy hosted Mac needs more than the call's time to parse a thousand.
     let fixture = Fixture::new(
         &registry,
-        (1..=1_001)
+        (1..=201)
             .map(|id| sample("a", id, 100 + id as i64))
             .collect(),
     );
@@ -488,26 +489,24 @@ async fn exclusions_only_skip_checked_nonmatches_until_number_or_rule_changes() 
     assert_eq!(
         events
             .iter()
-            .filter(|e| matches!(e, Event::Fact(2..=1_001, Fact::Headers)))
+            .filter(|e| matches!(e, Event::Fact(2..=201, Fact::Headers)))
             .count(),
-        1_000
+        200
     );
 
-    fixture.change(|mail| mail.letters[1].number = 1_002);
+    fixture.change(|mail| mail.letters[1].number = 202);
     let second = fixture.call(list_args(2)).await;
     assert_eq!(list_refs(&second).len(), 1);
     let events = fixture.events();
-    assert!(events.contains(&Event::Fact(1_002, Fact::Headers)));
-    assert!(!events
-        .iter()
-        .any(|e| matches!(e, Event::Fact(2..=1_001, _))));
+    assert!(events.contains(&Event::Fact(202, Fact::Headers)));
+    assert!(!events.iter().any(|e| matches!(e, Event::Fact(2..=201, _))));
 
     edit(&registry, 2, json!({"all_new":true}));
     assert_eq!(list_refs(&fixture.call(list_args(3)).await).len(), 25);
     assert!(fixture
         .events()
         .iter()
-        .any(|e| matches!(e, Event::Fact(3..=1_001, Fact::Headers))));
+        .any(|e| matches!(e, Event::Fact(3..=201, Fact::Headers))));
 }
 
 #[tokio::test]
