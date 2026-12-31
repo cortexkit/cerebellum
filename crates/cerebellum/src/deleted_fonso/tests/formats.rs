@@ -83,6 +83,10 @@ const FORMATS: &[(&str, Then)] = &[
         Kept("the limit must outlive the Fonso"),
     ),
     (
+        "mail-source",
+        Removed("ProgressFile::prune, once Agents and Projects no longer lists the assignment"),
+    ),
+    (
         "mail-temporary-signature",
         Kept("it names a signature that Apple Mail may still have, not a Fonso"),
     ),

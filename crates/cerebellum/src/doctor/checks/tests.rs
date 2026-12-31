@@ -172,7 +172,7 @@ fn evidence<'a>(finding: &'a Finding, name: &str) -> &'a EvidenceValue {
 
 #[test]
 fn wording_is_bounded_for_the_wire_and_mainstream_display() {
-    assert_eq!(WORDING.len(), 14);
+    assert_eq!(WORDING.len(), 16);
     for wording in WORDING {
         assert!(
             (1..=200).contains(&wording.summary.chars().count()),
@@ -1138,6 +1138,8 @@ fn every_finding_names_its_cause() {
         (FORMAT_NEWER, "data_newer"),
         (MAIL_LIMITS_DAMAGED, "mail_limits_damaged"),
         (MAIL_LIMITS_NEWER, "mail_limits_newer"),
+        (MAIL_PROGRESS_DAMAGED, "data_unreadable"),
+        (MAIL_PROGRESS_NEWER, "data_newer"),
         (GRANTS_PENDING, "permission_change_interrupted"),
         (PROFILE_UNIDENTIFIED, "fonso_browser_moved"),
         (STORE_UNREADABLE, "data_unreadable"),

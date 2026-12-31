@@ -15,22 +15,20 @@ use crate::{
     AcceptedBindFacts,
 };
 
-macro_rules! vector {
-    ($name:literal) => {
-        include_bytes!(concat!(
-            "../../../../tests/vectors/permission-mail-automation-v1/",
-            $name,
-            ".json"
-        ))
-    };
-}
-
-const REQUEST: &[u8] = vector!("request");
-const STATUS: &[u8] = vector!("status-request");
-const REQUESTED: &[u8] = vector!("requested-response");
-const GRANTED: &[u8] = vector!("granted-response");
-const DENIED: &[u8] = vector!("denied-response");
-const UNKNOWN: &[u8] = vector!("mail-not-running-response");
+const REQUEST: &[u8] =
+    include_bytes!("../../../../tests/vectors/permission-mail-automation-v1/request.json");
+const STATUS: &[u8] =
+    include_bytes!("../../../../tests/vectors/permission-mail-automation-v1/status-request.json");
+const REQUESTED: &[u8] = include_bytes!(
+    "../../../../tests/vectors/permission-mail-automation-v1/requested-response.json"
+);
+const GRANTED: &[u8] =
+    include_bytes!("../../../../tests/vectors/permission-mail-automation-v1/granted-response.json");
+const DENIED: &[u8] =
+    include_bytes!("../../../../tests/vectors/permission-mail-automation-v1/denied-response.json");
+const UNKNOWN: &[u8] = include_bytes!(
+    "../../../../tests/vectors/permission-mail-automation-v1/mail-not-running-response.json"
+);
 
 pub(super) struct Process;
 
@@ -149,7 +147,7 @@ async fn mail_automation_routes_return_the_observed_state_and_never_start_mail()
             .scope(fake.clone(), async {
                 assert_eq!(call(&planes, REQUEST).await, expected);
                 let status = if raw == 0 {
-                    vector!("status-by-name-response").as_slice()
+                    include_bytes!("../../../../tests/vectors/permission-mail-automation-v1/status-by-name-response.json").as_slice()
                 } else {
                     expected
                 };

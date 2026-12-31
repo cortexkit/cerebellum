@@ -227,6 +227,10 @@ const NOT_IN_A_BUILD: &[(&str, &str)] = &[
         "the made-up mail server for that",
     ),
     (
+        "scripts/desk/mail-speed/mail_pair.py",
+        "two made-up mailboxes for the check of assigned mail",
+    ),
+    (
         "scripts/desk/mail-speed/mail_signatures.py",
         "judges the signatures on a test computer",
     ),
