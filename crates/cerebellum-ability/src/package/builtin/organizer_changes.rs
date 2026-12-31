@@ -19,6 +19,10 @@ const ORGANIZERS: [Token; 3] = [Token::Calendar, Token::Reminders, Token::Contac
 /// A compiled-in organizer manifest with the reviewed change operations.
 /// The caller still selects the manifest for the active platform.
 pub fn builtin_organizer_changes_manifest(token: Token) -> Option<&'static [u8]> {
+    #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+    if token == Token::Notes {
+        return Some(super::notes_changes::manifest());
+    }
     let index = ORGANIZERS
         .iter()
         .position(|&organizer| organizer == token)?;
@@ -29,6 +33,10 @@ pub fn builtin_organizer_changes_manifest(token: Token) -> Option<&'static [u8]>
 /// The guide that goes with [`builtin_organizer_changes_manifest`]. It is the
 /// same for every Fonso, whether or not the person allows it to make changes.
 pub fn builtin_organizer_changes_guide(token: Token) -> Option<&'static str> {
+    #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+    if token == Token::Notes {
+        return Some(super::notes_changes::guide());
+    }
     let index = ORGANIZERS
         .iter()
         .position(|&organizer| organizer == token)?;
@@ -54,6 +62,10 @@ fn guide(token: Token) -> String {
 }
 
 pub(in crate::package) fn is_organizer_changes_manifest(bytes: &[u8]) -> bool {
+    #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+    if bytes == super::notes_changes::manifest() {
+        return true;
+    }
     ORGANIZERS
         .into_iter()
         .any(|token| builtin_organizer_changes_manifest(token) == Some(bytes))

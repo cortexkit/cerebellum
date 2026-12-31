@@ -95,8 +95,9 @@ fn every_refusal_says_that_nothing_was_changed_and_what_to_do() {
 
 #[test]
 fn the_refusals_shared_with_mail_look_as_they_do_there() {
-    let shared: Vec<_> = REFUSALS
-        .into_iter()
+    let shared: Vec<_> = REFUSALS[..23]
+        .iter()
+        .copied()
         .filter(|code| TEXTS.iter().all(|(worded, ..)| worded != code))
         .collect();
     assert_eq!(
@@ -157,11 +158,39 @@ fn every_reply_matches_the_schema_that_the_manifests_declare() {
             reply(operation, done(operation, false)),
             reply(operation, ApplyOutcome::Uncertain),
         ];
-        replies.extend(REFUSALS.map(|code| Refusal::new(code).reply()));
+        replies.extend(
+            REFUSALS[..23]
+                .iter()
+                .map(|&code| Refusal::new(code).reply()),
+        );
         for mut reply in replies {
             assert_eq!(schema.validate(&reply, None), Ok(()), "{reply}");
             reply["recorded"] = json!(false);
             assert!(schema.validate(&reply, None).is_err(), "{reply}");
+        }
+    }
+}
+
+#[test]
+fn notes_refusals_do_not_enter_calendar_contacts_or_reminders_replies() {
+    for &code in &REFUSALS[23..] {
+        let reply = Refusal::new(code).reply();
+        for operation in [
+            Operation::NotesCreate,
+            Operation::NotesAppend,
+            Operation::NotesEdit,
+            Operation::NotesDelete,
+        ] {
+            assert!(
+                reply_schema(operation).validate(&reply, None).is_ok(),
+                "{code}"
+            );
+        }
+        for operation in OPERATIONS {
+            assert!(
+                reply_schema(operation).validate(&reply, None).is_err(),
+                "{code}"
+            );
         }
     }
 }

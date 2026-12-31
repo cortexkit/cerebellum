@@ -153,8 +153,9 @@ impl NotesDesk for NativeChange {
         element: &FieldElement,
         plan: &EditPlan,
         end: Instant,
+        issued: impl FnOnce(),
     ) -> Result<(), DeskError> {
-        let result = self.desk().write_once(element, plan, end);
+        let result = self.desk().write_once(element, plan, end, issued);
         self.1 = result == Err(DeskError::Unanswered);
         result
     }
@@ -214,6 +215,7 @@ impl ChangeDesk for NativeChange {
         title: &str,
         body: &str,
         end: Instant,
+        issued: impl FnOnce(),
     ) -> Result<String, ChangeStop> {
         let text = if body.is_empty() {
             title.to_owned()
@@ -222,12 +224,15 @@ impl ChangeDesk for NativeChange {
         };
         self.0
             .process
-            .make_note(folder, &text, end)
+            .make_note_on_issue(folder, &text, end, issued)
             .map_err(map_error)
     }
 
-    fn delete(&mut self, id: &str, end: Instant) -> Result<(), ChangeStop> {
-        self.0.process.delete_note(id, end).map_err(map_error)
+    fn delete(&mut self, id: &str, end: Instant, issued: impl FnOnce()) -> Result<(), ChangeStop> {
+        self.0
+            .process
+            .delete_note_on_issue(id, end, issued)
+            .map_err(map_error)
     }
 
     fn deleted(&mut self, id: &str, end: Instant) -> Result<bool, ChangeStop> {

@@ -590,8 +590,7 @@ fn change_error(error: ChangeError) -> Refusal {
     })
 }
 
-/// The complete text of the card. A change that can't be shown in full is
-/// refused before anybody is asked.
+/// A change whose preview doesn't fit is refused before anybody is asked.
 fn preview(
     pending: &Pending,
     inspection: &Inspection,

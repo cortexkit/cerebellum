@@ -211,6 +211,54 @@ fn complete_and_reopen_and_note_append_and_edit_do_not_imply_each_other() {
 }
 
 #[test]
+fn notes_standing_approval_is_only_for_its_kind_and_private_folder() {
+    use crate::changes::target::{PlaceResolution, TargetStore, VerifiedSharing};
+    let append = Request(
+        NOTES,
+        "notes.append",
+        br#"{"folder":"L","id":"I","revision":"R","text":"A"}"#,
+    );
+    let approved = append.decode();
+    let rows = [row(&approved, &facts_for(&approved), &["L"])];
+    let lookup = RuleLookup::Readable(&rows);
+    let elsewhere = Request(
+        NOTES,
+        "notes.append",
+        br#"{"folder":"B","id":"I","revision":"R","text":"A"}"#,
+    )
+    .decode();
+    let facts = facts_for(&elsewhere);
+    let _card = prompted(decide(elsewhere, &facts, lookup, attempt()), true);
+
+    for sharing in [
+        Sharing::Unknown,
+        Sharing::VerifiedShared(VerifiedSharing {
+            identity: "sharing-L".into(),
+            revision: "share-rev-1".into(),
+        }),
+    ] {
+        let mut facts = facts_for(&approved);
+        let TargetStore::Readable(places) = &mut facts.store else {
+            unreachable!()
+        };
+        let PlaceResolution::Unique(place) = &mut places[0].resolution else {
+            unreachable!()
+        };
+        place.sharing = sharing;
+        let old_rule_for_same_sharing = [row(&approved, &facts, &["L"])];
+        let _card = prompted(
+            decide(
+                append.decode(),
+                &facts,
+                RuleLookup::Readable(&old_rule_for_same_sharing),
+                attempt(),
+            ),
+            false,
+        );
+    }
+}
+
+#[test]
 fn same_display_label_in_two_accounts_does_not_share_approval() {
     let lists = ["list-account-1", "list-account-2"].map(|id| Container {
         id: id.into(),

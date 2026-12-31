@@ -87,6 +87,7 @@ pub trait NotesDesk {
         element: &Self::Element,
         plan: &EditPlan,
         deadline: Instant,
+        issued: impl FnOnce(),
     ) -> Result<(), DeskError>;
 
     fn now(&self) -> Instant {
@@ -145,7 +146,7 @@ pub fn change_field<D: NotesDesk>(
         if !commit() {
             return Err(DeskError::NoCommit);
         }
-        if desk.write_once(&element, &plan, deadline).is_err() {
+        if desk.write_once(&element, &plan, deadline, || {}).is_err() {
             return Ok(ChangeResult::Uncertain);
         }
         let proof_end = desk.now() + READBACK_TIME;
@@ -210,9 +211,15 @@ impl<D: NotesDesk> HeldField<'_, D> {
         if desk.now() >= last_start || desk.now() >= end {
             return Err(DeskError::NoCommit);
         }
-        sent();
-        if desk.write_once(&selected.element, plan, end).is_err() {
-            return Ok(None);
+        let mut was_sent = false;
+        let result = desk.write_once(&selected.element, plan, end, || {
+            was_sent = true;
+            sent();
+        });
+        match (was_sent, result) {
+            (false, result) => return Err(result.err().unwrap_or(DeskError::Unavailable)),
+            (true, Err(_)) => return Ok(None),
+            (true, Ok(())) => {}
         }
         Ok(readback(desk, id, &before.field.identifier, plan, end).unwrap_or(None))
     }
@@ -220,8 +227,18 @@ impl<D: NotesDesk> HeldField<'_, D> {
 
 /// Observed field and app text after both agreed with the single planned write.
 pub struct FieldReadback {
-    pub field: Field,
-    pub plaintext: String,
+    field: Field,
+    plaintext: String,
+}
+
+impl FieldReadback {
+    pub fn field(&self) -> &Field {
+        &self.field
+    }
+
+    pub fn plaintext(&self) -> &str {
+        &self.plaintext
+    }
 }
 
 #[cfg(all(notes_reviewed, organizer_changes_reviewed))]

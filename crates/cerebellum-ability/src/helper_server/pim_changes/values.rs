@@ -97,7 +97,6 @@ pub enum NotePreview {
     Delete {
         changed_ms: Option<i64>,
         text: Text,
-        omitted: usize,
     },
 }
 

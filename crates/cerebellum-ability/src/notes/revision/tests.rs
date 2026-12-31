@@ -78,7 +78,7 @@ fn different_places_text_dates_and_run_structures_change_their_revision_part() {
         );
     }
     let base = field(false);
-    let revision = |field| for_note("note", "folder", Some(10), "Milk", Some(field));
+    let revision = |field: &Field| for_note("note", "folder", Some(10), "Milk", Some(field));
     let first = revision(&base);
     for edit in [
         |r: &mut Run| r.range.len += 1,

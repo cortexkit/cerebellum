@@ -7,16 +7,11 @@ fn title(facts: &NoteSummary, text: &str) -> Text {
 }
 
 pub(super) fn delete(facts: &NoteSummary, plain: &str) -> NoteValues {
-    let split = plain
-        .char_indices()
-        .nth(20_000)
-        .map_or(plain.len(), |(offset, _)| offset);
     NoteValues {
         title: title(facts, plain),
         change: NotePreview::Delete {
             changed_ms: facts.changed_ms,
-            text: Text::new(Some(&plain[..split])),
-            omitted: plain[split..].chars().count(),
+            text: Text::new(Some(plain)),
         },
     }
 }
@@ -50,8 +45,14 @@ pub(super) fn edit(
                 .find(|(at, _)| *at == plan.range.start)
                 .map(|(_, offset)| offset)
                 .ok_or_else(|| refused("item_unverifiable"))?;
-            let before = &field.text[..start];
-            let after = &field.text[start + old.len()..];
+            let before = field
+                .text
+                .get(..start)
+                .ok_or_else(|| refused("item_unverifiable"))?;
+            let after = field
+                .text
+                .get(start + old.len()..)
+                .ok_or_else(|| refused("item_unverifiable"))?;
             let left = before.rsplit('\n').next().unwrap_or_default();
             let right = after.split('\n').next().unwrap_or_default();
             let context = left.chars().count() + right.chars().count();

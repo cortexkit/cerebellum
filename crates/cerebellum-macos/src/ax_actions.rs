@@ -1038,6 +1038,15 @@ pub fn write_element_text(
     attribute: AxTextAttribute,
     text: &str,
 ) -> Result<(), AxElementActionError> {
+    write_element_text_on_issue(element, attribute, text, || {})
+}
+
+pub(crate) fn write_element_text_on_issue(
+    element: &AxRetainedElement,
+    attribute: AxTextAttribute,
+    text: &str,
+    issued: impl FnOnce(),
+) -> Result<(), AxElementActionError> {
     require_trust()?;
     let pointer = element.as_ptr();
     prepare_element(pointer);
@@ -1047,6 +1056,7 @@ pub fn write_element_text(
         AxTextAttribute::SelectedText => "AXSelectedText",
     });
     let value = CFString::from_str(text);
+    issued();
     // SAFETY: element, attribute name and value are retained for the call.
     let code = unsafe {
         AXUIElementSetAttributeValue(

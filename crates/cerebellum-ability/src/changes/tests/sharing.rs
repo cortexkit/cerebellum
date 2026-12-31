@@ -4,7 +4,7 @@ use crate::changes::{
         decide, CardSharing, Choice, Decision, Outcome, RuleLookup, RuleRow, SaveExpectation,
     },
     target::{Sharing, VerifiedSharing},
-    Refuse,
+    Ability, Refuse,
 };
 
 const CONTACT_EDIT: Request = Request(
@@ -33,7 +33,9 @@ fn unknown_sharing_allows_a_card_for_every_operation() {
             request.1
         );
         assert_eq!(decision.card_sharing(), Some(CardSharing::MayBeShared));
-        let pending = prompted(decision, !request.1.ends_with(".delete"));
+        // Only Notes requires verified private sharing for a standing rule.
+        let always = candidate.ability() != Ability::Notes && !request.1.ends_with(".delete");
+        let pending = prompted(decision, always);
         assert_once(pending.finalize_answer(
             &candidate,
             &facts,

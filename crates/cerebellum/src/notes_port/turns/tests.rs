@@ -26,16 +26,62 @@ use crate::{
 #[derive(Clone, Copy)]
 enum Write {
     Exact,
+    NotIssued,
     MissingCharacter,
     OtherRun,
     OtherNote,
     Unanswered,
 }
 
+pub(crate) fn fixture(unanswered: bool) -> (Arc<NotesTurns>, Control) {
+    let (turns, state) = arrange(if unanswered {
+        Write::Unanswered
+    } else {
+        Write::Exact
+    });
+    (turns, Control(state))
+}
+
+pub(crate) struct Control(FakeState);
+
+pub(crate) enum DuringCard {
+    Tick,
+    Text,
+    Move,
+    Lock,
+    Share,
+}
+
+impl Control {
+    pub(crate) fn writes(&self) -> usize {
+        self.0.lock().unwrap().writes
+    }
+
+    pub(crate) fn during_card(&self, edit: DuringCard) {
+        let mut desk = self.0.lock().unwrap();
+        match edit {
+            DuringCard::Tick => {
+                desk.field.runs[0].format.list = Some(cerebellum_ability::notes::ListItem {
+                    kind: cerebellum_ability::notes::ListKind::Checklist,
+                    level: Some(0),
+                    checked: Some(true),
+                })
+            }
+            DuringCard::Text => desk.field = field("Tea"),
+            DuringCard::Move => desk.folder = Some("outside".into()),
+            DuringCard::Lock => desk.locked = true,
+            DuringCard::Share => desk.shared = Some(true),
+        }
+    }
+}
+
 struct Fake {
     field: Field,
+    has_field: bool,
     selected: String,
     folder: Option<String>,
+    shared: Option<bool>,
+    locked: bool,
     now: i64,
     writes: usize,
     script: Write,
@@ -75,7 +121,7 @@ impl NotesDesk for Fake {
     }
 
     fn position(&mut self, _: Clock) -> Result<Option<Position<()>>, DeskError> {
-        Ok(Some(Position {
+        Ok(self.has_field.then(|| Position {
             element: (),
             identifier: self.field.identifier.clone(),
             unnamed_text: None,
@@ -99,7 +145,17 @@ impl NotesDesk for Fake {
         Ok(())
     }
 
-    fn write_once(&mut self, _: &(), plan: &EditPlan, _: Clock) -> Result<(), DeskError> {
+    fn write_once(
+        &mut self,
+        _: &(),
+        plan: &EditPlan,
+        _: Clock,
+        issued: impl FnOnce(),
+    ) -> Result<(), DeskError> {
+        if matches!(self.script, Write::NotIssued) {
+            return Err(DeskError::Unavailable);
+        }
+        issued();
         self.writes += 1;
         self.now += 1;
         if matches!(self.script, Write::Unanswered) {
@@ -113,7 +169,7 @@ impl NotesDesk for Fake {
             }
             Write::OtherRun => self.field.runs[0].format.style_name = Some("changed".into()),
             Write::OtherNote => self.selected = "another".into(),
-            Write::Exact | Write::Unanswered => {}
+            Write::Exact | Write::Unanswered | Write::NotIssued => {}
         }
         Ok(())
     }
@@ -139,14 +195,14 @@ impl ChangeDesk for Fake {
     }
 
     fn locked(&mut self, _: &str, _: Clock) -> Result<bool, ChangeStop> {
-        Ok(false)
+        Ok(self.locked)
     }
 
     fn facts(&mut self, id: &str, _: Clock) -> Result<NoteSummary, ChangeStop> {
         Ok(NoteSummary {
             id: id.into(),
             changed_ms: Some(self.now),
-            shared: Some(false),
+            shared: self.shared,
             title: self.field.text.lines().next().map(str::to_owned),
             ..NoteSummary::default()
         })
@@ -165,7 +221,12 @@ impl ChangeDesk for Fake {
         title: &str,
         body: &str,
         _: Clock,
+        issued: impl FnOnce(),
     ) -> Result<String, ChangeStop> {
+        if matches!(self.script, Write::NotIssued) {
+            return Err(ChangeStop::Expired);
+        }
+        issued();
         self.writes += 1;
         if matches!(self.script, Write::Unanswered) {
             self.unresponsive = true;
@@ -176,7 +237,11 @@ impl ChangeDesk for Fake {
         Ok("n".into())
     }
 
-    fn delete(&mut self, _: &str, _: Clock) -> Result<(), ChangeStop> {
+    fn delete(&mut self, _: &str, _: Clock, issued: impl FnOnce()) -> Result<(), ChangeStop> {
+        if matches!(self.script, Write::NotIssued) {
+            return Err(ChangeStop::Expired);
+        }
+        issued();
         self.writes += 1;
         if matches!(self.script, Write::Unanswered) {
             self.unresponsive = true;
@@ -204,8 +269,11 @@ fn arrange(script: Write) -> (Arc<NotesTurns>, FakeState) {
 fn arrange_with_reads(script: Write) -> (Arc<NotesTurns>, FakeState, Arc<Worker<FakeState>>) {
     let fake = Arc::new(StdMutex::new(Fake {
         field: field("Milk"),
+        has_field: true,
         selected: "n".into(),
         folder: Some("raw".into()),
+        shared: Some(false),
+        locked: false,
         now: 1,
         writes: 0,
         script,
@@ -318,6 +386,27 @@ async fn notes_person_using_the_field_after_commit_refuses_and_settles_once() {
 }
 
 #[tokio::test]
+async fn notes_handoff_is_refused_when_native_preflight_never_issues_the_write() {
+    for (op, refusal) in [
+        ("notes.create", ChangeStop::Expired),
+        ("notes.delete", ChangeStop::Expired),
+        ("notes.append", refused("note_not_shown")),
+    ] {
+        let (source, fake) = arrange(Write::NotIssued);
+        let (session, expected) = ready(&source, &request(op, true)).await;
+        let ends = Ends::default();
+        assert_eq!(
+            session
+                .apply(expected, async { Ok::<_, ()>(ends.clone()) })
+                .await,
+            Err(NotSent::Stopped(refusal))
+        );
+        assert_eq!(fake.lock().unwrap().writes, 0);
+        assert_eq!(&*ends.0.lock().unwrap(), &[HandoffEnd::Refused]);
+    }
+}
+
+#[tokio::test]
 async fn notes_unanswered_create_delete_and_append_end_uncertain_and_pause() {
     for op in ["notes.create", "notes.delete", "notes.append"] {
         let (source, fake) = arrange(Write::Unanswered);
@@ -371,6 +460,61 @@ async fn notes_first_inspect_never_writes_and_plain_revision_allows_only_delete(
         .await;
     assert!(matches!(out, Ok(InspectReply::Inspected { .. })));
     assert_eq!(fake.lock().unwrap().writes, 0);
+}
+
+#[tokio::test]
+async fn notes_plan_and_field_refusals_do_not_issue_a_write() {
+    use cerebellum_ability::notes::{ListItem, ListKind};
+
+    let mut list = field("Milk");
+    list.runs[0].format.list = Some(ListItem {
+        kind: ListKind::Checklist,
+        level: Some(0),
+        checked: Some(true),
+    });
+    let mut mixed = field("Milk");
+    mixed.runs[0].range.len = 2;
+    mixed.runs.push(Run {
+        range: TextRange { start: 2, len: 2 },
+        format: Format {
+            style_name: Some("Bold".into()),
+            ..Format::default()
+        },
+    });
+    for (field, old, code) in [
+        (field("Milk"), "not here", "text_not_found"),
+        (field("Milk Milk"), "Milk", "text_not_unique"),
+        (list, "[x] Milk", "text_has_marks"),
+        (mixed, "Milk", "mixed_formatting"),
+        (field("A\u{fffc}B"), "A\u{fffc}", "over_attachment"),
+        (field("Milk"), "Milk", "note_not_shown"),
+        (field("Milk"), "Milk", "notes_in_use"),
+        (field("Milk"), "absent", "notes_unresponsive"),
+    ] {
+        let (source, fake) = arrange(Write::Exact);
+        let mut request = request("notes.edit", true);
+        request.input["old_text"] = json!(old);
+        request.input["revision"] = json!(revision::for_note(
+            "n",
+            "picked",
+            Some(1),
+            &field.text,
+            Some(&field)
+        ));
+        {
+            let mut desk = fake.lock().unwrap();
+            desk.field = field;
+            desk.has_field = code != "note_not_shown";
+            desk.using.store(code == "notes_in_use", Ordering::Release);
+            desk.unresponsive = code == "notes_unresponsive";
+        }
+        let outcome = source.inspect(request, deadline(), gate()).await;
+        assert!(
+            matches!(outcome, Err(ChangeStop::SourceRefused(found)) if found == code),
+            "{code}"
+        );
+        assert_eq!(fake.lock().unwrap().writes, 0);
+    }
 }
 
 #[tokio::test]

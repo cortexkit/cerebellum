@@ -46,6 +46,7 @@ pub const REFUSALS: [&str; 35] = [
     "accessibility_permission_unavailable",
     "permission_missing",
 ];
+pub(crate) const ORGANIZER_REFUSAL_COUNT: usize = 23;
 
 /// Checks a reply to `operation`, without the names of the ability, its version
 /// and the action that the host adds to a finished call.
@@ -59,7 +60,7 @@ pub(crate) fn output(operation: Operation) -> Value {
     let refusals = if operation.ability() == super::Ability::Notes {
         &REFUSALS[..]
     } else {
-        &REFUSALS[..23]
+        &REFUSALS[..ORGANIZER_REFUSAL_COUNT]
     };
 
     let deletion = matches!(

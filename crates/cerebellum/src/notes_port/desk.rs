@@ -189,14 +189,16 @@ impl NotesDesk for NativeDesk<'_> {
         element: &FieldElement,
         plan: &EditPlan,
         deadline: Instant,
+        issued: impl FnOnce(),
     ) -> Result<(), DeskError> {
         if !self.can_write {
             return Err(DeskError::NoCommit);
         }
         if self.checks_permission {
             self.process
-                .write_checked_selected_text(element, &plan.replacement, deadline)
+                .write_checked_selected_text(element, &plan.replacement, deadline, issued)
         } else {
+            issued();
             self.process
                 .write_selected_text(element, &plan.replacement, deadline)
         }

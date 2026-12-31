@@ -258,6 +258,11 @@ impl<H: Handoff> Registered<H> {
         self.sent = true;
     }
 
+    #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+    pub(crate) fn was_sent(&self) -> bool {
+        self.sent
+    }
+
     pub(crate) fn end(mut self, end: HandoffEnd) {
         if let Some(handoff) = self.handoff.take() {
             handoff.ended(end);

@@ -379,6 +379,11 @@ pub fn validate(change: &Change, facts: &TargetFacts) -> Result<ValidatedTarget,
         check_existing(change, request.kind, facts, generation)?
     };
     let (affected_places, sharing) = bind_places(change, picks, places, request, contact)?;
+    let standing_eligible = standing_eligible
+        && (change.ability() != Ability::Notes
+            || sharing
+                .values()
+                .all(|sharing| matches!(sharing, Sharing::VerifiedPrivate(_))));
 
     let mut subject = facts.subject.clone();
     subject.canonicalize_memberships();

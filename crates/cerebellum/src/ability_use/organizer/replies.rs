@@ -65,17 +65,20 @@ impl Refusal {
 fn refusal_text(code: &str, approval_lost: bool) -> Option<String> {
     let text = message(code).map(str::to_owned);
     #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
-    let text = text.or_else(|| match code {
-        "screen_locked" => crate::computer_capability::screen_locked_reply()["remedy"]
-            .as_str()
-            .map(str::to_owned),
-        "accessibility_permission_unavailable" => {
-            Some(crate::computer_capability::permissions::running_accessibility_regrant_remedy())
-        }
-        "permission_missing" => {
-            Some(cerebellum_permissions::ability_grants::card_text::NOTES_PERMISSION_REMEDY.into())
-        }
-        _ => None,
+    let text = text.or_else(|| {
+        let remedy = match code {
+            "screen_locked" => crate::computer_capability::screen_locked_reply()["remedy"]
+                .as_str()
+                .map(str::to_owned),
+            "accessibility_permission_unavailable" => Some(
+                crate::computer_capability::permissions::running_accessibility_regrant_remedy(),
+            ),
+            "permission_missing" => Some(
+                cerebellum_permissions::ability_grants::card_text::NOTES_PERMISSION_REMEDY.into(),
+            ),
+            _ => None,
+        }?;
+        Some(format!("Nothing was changed. {remedy}"))
     });
     if !approval_lost {
         return text;
@@ -389,8 +392,7 @@ pub(super) fn refused_by_policy(reason: Refuse, moment: &Moment) -> Refusal {
         Refuse::NotLive => "cancelled",
         Refuse::Declined => "declined",
         Refuse::AlwaysNotOfferable => "consent_unavailable",
-        // The first two are mistakes of the host. The third is only about
-        // Notes, which this path doesn't serve.
+        // Notes inspection refuses a locked note before passing any facts to policy.
         Refuse::ModeMismatch | Refuse::ContextMismatch | Refuse::Locked => "internal_error",
     })
 }

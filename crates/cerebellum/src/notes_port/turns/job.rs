@@ -30,8 +30,15 @@ pub(in crate::notes_port) trait ChangeDesk: NotesDesk {
     fn facts(&mut self, id: &str, end: Instant) -> Result<NoteSummary>;
     fn text(&mut self, id: &str, end: Instant) -> Result<String>;
     fn field_turn(&mut self, end: Instant) -> Result<Self::FieldTurn>;
-    fn make(&mut self, folder: &str, title: &str, body: &str, end: Instant) -> Result<String>;
-    fn delete(&mut self, id: &str, end: Instant) -> Result<()>;
+    fn make(
+        &mut self,
+        folder: &str,
+        title: &str,
+        body: &str,
+        end: Instant,
+        issued: impl FnOnce(),
+    ) -> Result<String>;
+    fn delete(&mut self, id: &str, end: Instant, issued: impl FnOnce()) -> Result<()>;
     fn deleted(&mut self, id: &str, end: Instant) -> Result<bool>;
     fn unanswered(&self) -> bool;
 }
@@ -197,9 +204,11 @@ impl Job {
                 }
                 let call_end = self.deadline.call_end().into_std();
                 let body = fields.body.as_deref().unwrap_or_default();
-                permit.mark_sent();
-                let outcome = desk
-                    .make(&folder.raw_id, title, body, call_end)
+                let made = desk.make(&folder.raw_id, title, body, call_end, || permit.mark_sent());
+                if !permit.was_sent() {
+                    return Err(made.err().unwrap_or_else(unavailable));
+                }
+                let outcome = made
                     .and_then(|id| prove_create(desk, &folder, id, title, body, call_end))
                     .unwrap_or(ApplyOutcome::Uncertain);
                 Ok(Some(settled(permit, outcome)))
@@ -275,11 +284,11 @@ impl Job {
                 return Err(ChangeStop::Expired);
             }
             let call_end = self.deadline.call_end().into_std();
-            permit.mark_sent();
-            let outcome = match desk
-                .delete(id, call_end)
-                .and_then(|()| desk.deleted(id, call_end))
-            {
+            let deleted = desk.delete(id, call_end, || permit.mark_sent());
+            if !permit.was_sent() {
+                return Err(deleted.err().unwrap_or_else(unavailable));
+            }
+            let outcome = match deleted.and_then(|()| desk.deleted(id, call_end)) {
                 Ok(true) => done(id.to_owned(), None),
                 _ => ApplyOutcome::Uncertain,
             };
@@ -362,8 +371,8 @@ impl Job {
                         id,
                         &folder.id,
                         facts.changed_ms,
-                        &proof.plaintext,
-                        Some(&proof.field),
+                        proof.plaintext(),
+                        Some(proof.field()),
                     );
                     Some(match (change.operation(), added_as) {
                         (
