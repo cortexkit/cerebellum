@@ -11,8 +11,8 @@ Each file is an array of samples. `case` says what the sample shows; it is not
 sent. In the settings and Permissions files, `request` and `reply` are the frame
 bodies. A `confirmation` is the text
 the person was asked to confirm before the reply. A save without it asked
-nobody: it was refused before the question, or it only takes something away. All
-text for people is provisional.
+nobody: it was refused before the question, or it only takes something away. The
+product owner approved the text for people on 31 December 2026.
 
 ## `settings-list.json`
 

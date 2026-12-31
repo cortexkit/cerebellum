@@ -3,8 +3,8 @@
 //! that asks about one change ([`card`], with its complete text in
 //! [`preview`]). What a Fonso reads is in `ability_use::organizer::replies`.
 //!
-//! All of this wording is provisional: the product owner has to approve it
-//! before a release.
+//! The product owner approved this wording. A change to it needs a new
+//! approval, and the translations have to follow.
 
 #[cfg(any(test, organizer_changes_reviewed))]
 use cerebellum_ability::label::clean_label;
