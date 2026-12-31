@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-pub mod action_result_line;
+pub use cerebellum_core::action_result_line;
 pub mod computer_capability;
 pub mod open_app_history;
 pub mod runtime;

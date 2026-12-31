@@ -26,6 +26,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod action_result_line;
 pub mod activity;
 pub mod artifact_bytes;
 pub mod backup_exclusion;

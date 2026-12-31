@@ -1,5 +1,6 @@
-use cerebellum_computer::app_state::render::MAX_DIFF_BYTES;
 use serde_json::Value;
+
+pub const MAX_DIFF_BYTES: usize = 4 * 1024;
 
 #[derive(Clone, Copy)]
 pub enum Line {

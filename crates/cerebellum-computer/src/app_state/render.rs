@@ -53,7 +53,7 @@ pub const MAX_OUTLINE_BYTES: usize = 6 * 1024;
 /// One tab switch once added 1,492 elements; listing them all would bury the
 /// few lines that say what the action did, while a read's outline shows the
 /// new state in a fraction of the size.
-pub const MAX_DIFF_BYTES: usize = 4 * 1024;
+pub use cerebellum_core::action_result_line::MAX_DIFF_BYTES;
 
 /// Siblings that repeat the same role and label shape are listed one by one
 /// up to this many; a longer run is one line, `<count> <role>s, like "…"`.
