@@ -114,7 +114,10 @@ impl RecordedMail {
         }
     }
 
-    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    #[cfg(any(
+        mail_command_worker,
+        all(any(test, permission_fixtures), mail_reviewed)
+    ))]
     pub fn command_native_returned(&self, reservation: CommandReservation) {
         self.0.command.lock().unwrap().native_returned(reservation);
     }

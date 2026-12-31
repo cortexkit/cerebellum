@@ -360,7 +360,10 @@ impl AdmittedCall {
         limits.hold(self.owner(), &self.current.lock().unwrap())
     }
 
-    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    #[cfg(any(
+        mail_command_worker,
+        all(any(test, permission_fixtures), mail_reviewed)
+    ))]
     pub(in crate::ability_grants) fn reserve_command(
         &self,
         limits: &Limits,

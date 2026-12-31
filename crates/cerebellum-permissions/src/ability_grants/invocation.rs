@@ -310,7 +310,10 @@ impl InvocationGuard {
         self.check_mail_locked(&state)
     }
 
-    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    #[cfg(any(
+        mail_command_worker,
+        all(any(test, permission_fixtures), mail_reviewed)
+    ))]
     pub fn check_ordinary_grant(&self) -> Result<(), GuardRefusal> {
         let mut state = self
             .store
@@ -371,7 +374,10 @@ impl InvocationGuard {
         self.read_step(true, question_end, false, false).await
     }
 
-    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    #[cfg(any(
+        mail_command_worker,
+        all(any(test, permission_fixtures), mail_reviewed)
+    ))]
     pub async fn prepare_mail_command(
         self: &Arc<Self>,
         cutoff: Instant,
@@ -384,7 +390,10 @@ impl InvocationGuard {
             .map(drop)
     }
 
-    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    #[cfg(any(
+        mail_command_worker,
+        all(any(test, permission_fixtures), mail_reviewed)
+    ))]
     pub fn mail_command_timeout(&self) -> GuardRefusal {
         if self.store.grants.process_unreadable() {
             return GuardRefusal::StoreUnavailable;
@@ -396,7 +405,10 @@ impl InvocationGuard {
         }
     }
 
-    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    #[cfg(any(
+        mail_command_worker,
+        all(any(test, permission_fixtures), mail_reviewed)
+    ))]
     pub fn command_native_returned(&self, reservation: mail_limit::CommandReservation) {
         if let Some(mail) = self.mail_call() {
             mail.recorded().command_native_returned(reservation);
@@ -406,7 +418,10 @@ impl InvocationGuard {
     /// A restart can proceed for another owner. End this wait if authority
     /// cannot recover for the call, but check for a changed watch marker at
     /// the last question before Quit.
-    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    #[cfg(any(
+        mail_command_worker,
+        all(any(test, permission_fixtures), mail_reviewed)
+    ))]
     pub async fn wait_for_mail_end(self: &Arc<Self>, cutoff: Instant) -> GuardRefusal {
         let mail = match self.active_mail() {
             Ok(Some(mail)) => mail,
@@ -514,7 +529,8 @@ impl InvocationGuard {
 
     #[cfg(any(
         mail_command_worker,
-        all(any(test, permission_fixtures), any_app_commands_reviewed)
+        test,
+        all(permission_fixtures, any_app_commands_reviewed)
     ))]
     pub fn with_checked_grant<T>(
         &self,
@@ -524,7 +540,10 @@ impl InvocationGuard {
         self.with_checked_state(wait, |_| issue(&self.pair.agent_id))
     }
 
-    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    #[cfg(any(
+        mail_command_worker,
+        all(any(test, permission_fixtures), mail_reviewed)
+    ))]
     pub fn with_checked_issue<T>(
         &self,
         wait: std::time::Duration,
@@ -552,7 +571,8 @@ impl InvocationGuard {
     /// Mail handoffs.
     #[cfg(any(
         mail_command_worker,
-        all(any(test, permission_fixtures), any_app_commands_reviewed)
+        test,
+        all(permission_fixtures, any_app_commands_reviewed)
     ))]
     fn with_checked_state<T>(
         &self,
@@ -583,7 +603,10 @@ impl InvocationGuard {
     }
 }
 
-#[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+#[cfg(any(
+    mail_command_worker,
+    all(any(test, permission_fixtures), mail_reviewed)
+))]
 pub struct GrantIssue<'a> {
     mail: Option<Arc<AdmittedCall>>,
     state: &'a ProcessState,
@@ -611,7 +634,10 @@ impl Drop for CommandMailLifetime {
     }
 }
 
-#[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+#[cfg(any(
+    mail_command_worker,
+    all(any(test, permission_fixtures), mail_reviewed)
+))]
 impl GrantIssue<'_> {
     pub fn reserve(
         self,

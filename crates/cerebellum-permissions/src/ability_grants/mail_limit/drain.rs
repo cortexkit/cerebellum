@@ -80,7 +80,10 @@ impl CommandSettlement {
         self.written
     }
 
-    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    #[cfg(any(
+        mail_command_worker,
+        all(any(test, permission_fixtures), mail_reviewed)
+    ))]
     pub(super) fn native_returned(&mut self, reservation: CommandReservation) {
         if let Some(written) = self.written {
             reservation.finish(written);
