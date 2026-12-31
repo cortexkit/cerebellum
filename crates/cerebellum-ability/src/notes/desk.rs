@@ -316,6 +316,15 @@ fn in_field<D: NotesDesk, T>(
     result
 }
 
+/// While Notes puts another note into its window, a part that was just found can be
+/// gone at the next question. That is no field yet, and the search goes on.
+fn redrawing<T>(answer: Result<Option<T>, DeskError>) -> Result<Option<T>, DeskError> {
+    match answer {
+        Err(DeskError::Unavailable) => Ok(None),
+        answer => answer,
+    }
+}
+
 fn poll_field<D: NotesDesk>(
     desk: &mut D,
     id: &str,
@@ -327,7 +336,7 @@ fn poll_field<D: NotesDesk>(
     while desk.now() < deadline {
         allow_use(desk, already_selected)?;
         if only_id(&desk.selection(deadline)?, id) {
-            let Some(position) = desk.position(deadline)? else {
+            let Some(position) = redrawing(desk.position(deadline))? else {
                 desk.pause(POLL.min(deadline.saturating_duration_since(desk.now())));
                 continue;
             };
@@ -349,7 +358,7 @@ fn poll_field<D: NotesDesk>(
             };
             if corresponds {
                 allow_use(desk, already_selected)?;
-                if let Some(shown) = desk.shown(deadline)? {
+                if let Some(shown) = redrawing(desk.shown(deadline))? {
                     if shown.field.identifier == *candidate
                         && same_text(&shown.field.text, plaintext)
                         && only_id(&desk.selection(deadline)?, id)

@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::time::Instant;
 
 use objc2_core_foundation::{
@@ -98,14 +98,24 @@ impl NotesProcess {
                 }
             };
         let mut pending = vec![window];
-        let mut seen = HashSet::new();
+        // Different elements often have the same hash, so only equality tells that an
+        // element was already here.
+        let mut seen: HashMap<u64, Vec<AxRetainedElement>> = HashMap::new();
+        let mut count = 0;
         let mut found = None;
         while let Some(element) = pending.pop() {
             remaining(deadline)?;
-            if !seen.insert(element.identity_hash()) {
+            let same_hash = seen.entry(element.identity_hash()).or_default();
+            if same_hash.iter().any(|known| known.same_element(&element)) {
                 continue;
             }
-            if seen.len() + pending.len() >= MAX_TREE {
+            #[cfg(feature = "desk-probe")]
+            if !same_hash.is_empty() {
+                println!("Two elements of the window have one hash");
+            }
+            same_hash.push(AxRetainedElement(element.0.clone()));
+            count += 1;
+            if count + pending.len() >= MAX_TREE {
                 return Err(NotesError::Unavailable);
             }
             let role = element_string(&element, "AXRole")?;
@@ -129,7 +139,7 @@ impl NotesProcess {
                 }
                 continue;
             }
-            let limit = MAX_TREE - seen.len() - pending.len();
+            let limit = MAX_TREE - count - pending.len();
             pending.extend(element_list(&element, "AXChildren", limit)?);
         }
         Ok(found)
