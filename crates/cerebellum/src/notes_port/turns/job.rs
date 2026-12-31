@@ -366,7 +366,7 @@ impl Job {
         Ok(written.map(|(permit, proof, added_as)| {
             let outcome = proof
                 .and_then(|proof| {
-                    let facts = current(desk, id, folder, field_end).ok()?;
+                    let facts = saved(desk, id, folder, &facts, field_end)?;
                     let revision = revision::for_note(
                         id,
                         &folder.id,
@@ -413,6 +413,27 @@ fn current(
         return Err(refused("item_unverifiable"));
     }
     Ok(facts)
+}
+
+/// The facts after a proved change to the text. Notes moves the time of the last
+/// change a moment after the text, and the revision holds that time: taken too
+/// early, it would refuse the next change to this note. Within the same second
+/// the time doesn't move at all, so the wait is short.
+fn saved(
+    desk: &mut impl ChangeDesk,
+    id: &str,
+    folder: &Folder,
+    before: &NoteSummary,
+    end: Instant,
+) -> Option<NoteSummary> {
+    let until = end.min(desk.now() + Duration::from_millis(1_500));
+    loop {
+        let facts = current(desk, id, folder, end).ok()?;
+        if facts.changed_ms != before.changed_ms || desk.now() >= until {
+            return Some(facts);
+        }
+        desk.pause(Duration::from_millis(100));
+    }
 }
 
 fn check_revision(change: &Change, fresh: &str) -> Result<()> {

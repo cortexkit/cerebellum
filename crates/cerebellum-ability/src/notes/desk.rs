@@ -301,7 +301,9 @@ fn in_field<D: NotesDesk, T>(
     let result = poll_field(desk, id, text, prior, already_selected, deadline)
         // An answer that was still open when the time ended says nothing else.
         .map_err(|error| match error {
-            DeskError::Unavailable if desk.now() >= deadline => DeskError::FieldNotFound,
+            DeskError::Unavailable | DeskError::Unanswered if desk.now() >= deadline => {
+                DeskError::FieldNotFound
+            }
             error => error,
         })
         .and_then(|shown| work(desk, shown, already_selected));
@@ -408,14 +410,14 @@ fn readback<D: NotesDesk>(
         if !only_id(&desk.selection(deadline)?, id) {
             return Ok(None);
         }
-        if let Some(shown) = desk.shown(deadline)? {
+        if let Some(shown) = redrawing(desk.shown(deadline))? {
             if shown.field.identifier != identifier {
                 return Ok(None);
             }
             if plan.matches(&shown.field) {
                 let plaintext = desk.plaintext(id, deadline)?;
                 if same_text(&plaintext, &plan.expected_text) {
-                    let observed = desk.shown(deadline)?.filter(|again| {
+                    let observed = redrawing(desk.shown(deadline))?.filter(|again| {
                         again.field.identifier == identifier && plan.matches(&again.field)
                     });
                     if let Some(again) = observed {
@@ -426,7 +428,8 @@ fn readback<D: NotesDesk>(
                             }));
                         }
                     }
-                    return Ok(None);
+                    // One look in between can fall into a redraw. Only two looks that
+                    // agree are a proof, so look again while there is time.
                 }
             }
         }

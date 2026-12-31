@@ -211,6 +211,8 @@ struct Fake {
     corrupt_runs: bool,
     positioned: bool,
     writes: usize,
+    /// How the next looks at the field fail while Notes redraws it after a write.
+    redraws: Vec<Result<(), DeskError>>,
 }
 
 impl Fake {
@@ -227,6 +229,7 @@ impl Fake {
             corrupt_runs: false,
             positioned: false,
             writes: 0,
+            redraws: Vec::new(),
         }
     }
 
@@ -284,6 +287,11 @@ impl NotesDesk for Fake {
         }))
     }
     fn shown(&mut self, _: Instant) -> Result<Option<Shown<()>>, DeskError> {
+        if self.writes > 0 {
+            if let Some(look) = self.redraws.pop() {
+                return look.map(|()| None);
+            }
+        }
         Ok(Some(Shown {
             element: (),
             field: self.note.clone(),
@@ -391,6 +399,22 @@ fn a_field_changed_during_the_write_is_uncertain_even_with_matching_text() {
     };
     assert_eq!(fake.replace("one"), Ok(ChangeResult::Uncertain));
     assert_eq!(fake.writes, 1);
+}
+
+#[test]
+fn a_redraw_during_the_readback_does_not_leave_the_result_open() {
+    for look in [Ok(()), Err(DeskError::Unavailable)] {
+        let mut fake = Fake {
+            redraws: vec![look; 3],
+            ..Fake::new()
+        };
+        assert_eq!(
+            fake.replace("one"),
+            Ok(ChangeResult::Done(AddedAs::Text)),
+            "{look:?}"
+        );
+        assert_eq!(fake.writes, 1);
+    }
 }
 
 #[test]
