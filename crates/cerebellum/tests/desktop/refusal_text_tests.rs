@@ -4,15 +4,22 @@
 //! partly sent key sequence, a visibility check that failed) and checks that
 //! the outcome and reason codes programs read are unchanged.
 
-use super::*;
+use cerebellum::for_tests::encode_tool_result;
+use cerebellum_computer::app_state::image::ImageUnavailable;
 use cerebellum_computer::app_state::person::PersonChange;
-use cerebellum_computer::dispatch::{BracketReport, BracketStop, RestoreStatus};
+use cerebellum_computer::dispatch::{BracketReport, BracketStop, DispatchError, RestoreStatus};
 use cerebellum_computer::platform::{HeldStateDisposition, ProcessEventRefusal};
+use cerebellum_desktop::computer_capability::image_withholding;
+use cerebellum_desktop::for_tests::keystrokes::FocusRefusalFixture;
+#[cfg(target_os = "linux")]
+use cerebellum_desktop::for_tests::linux;
+use cerebellum_desktop::for_tests::{element_actions, keystrokes, root::*};
+use serde_json::{json, Value};
 
 /// The reply as the model receives it: its text parts joined by newlines,
 /// and the structured copy programs read.
 fn rendered(reply: Value) -> (String, Value) {
-    let bytes = crate::tool_result::encode(reply).expect("the reply renders");
+    let bytes = encode_tool_result(reply).expect("the reply renders");
     let result: Value = serde_json::from_slice(&bytes).expect("the rendered reply is JSON");
     let text = result["content"]
         .as_array()

@@ -28,6 +28,7 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
+#[cfg(target_os = "linux")]
 use cerebellum_computer::app_state::image::ImageUnavailable;
 use cerebellum_computer::app_state::person::ActsOn;
 #[cfg(not(windows))]
@@ -78,7 +79,6 @@ mod operator_confirm_tests;
 mod outcome_tests;
 mod permission_tests;
 mod preview_wire_tests;
-mod refusal_text_tests;
 #[cfg(windows)]
 mod release;
 #[cfg(target_os = "macos")]
