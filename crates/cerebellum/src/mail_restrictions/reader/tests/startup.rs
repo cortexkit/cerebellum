@@ -442,6 +442,11 @@ async fn i2_eof_cancels_the_outstanding_release_and_receipt_then_new_hello_start
         ModuleEnding::Disconnected(Ok(()))
     ));
     assert!(!module.store.mail_ack_settled_for_startup_test(A));
+    // A store keeps the limits file open, and Windows can't replace it then.
+    // The program that restarts is gone by now, so its store has to be, too.
+    let ended = Arc::downgrade(&module.store);
+    drop((module.store, module.source, module.daemon, module.dial));
+    until(|| ended.strong_count() == 0).await;
 
     let peer = fixture_peer();
     let mut restarted = Module::start(home.path(), &peer, Some(json!(SECOND_MACHINE_ID))).await;
