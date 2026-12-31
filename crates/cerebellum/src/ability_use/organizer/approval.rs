@@ -505,6 +505,8 @@ impl Completion {
         let approval = match (self.save.take(), &outcome) {
             (None, _) => StandingApproval::AsAnswered,
             (Some(save), ApplyOutcome::Done { .. }) => self.save_rule(save),
+            #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+            (Some(save), ApplyOutcome::NotesAppended { .. }) => self.save_rule(save),
             (Some(_), ApplyOutcome::Refused(_) | ApplyOutcome::Uncertain) => {
                 StandingApproval::NotSaved
             }

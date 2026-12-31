@@ -6,7 +6,7 @@ use std::{
 use cerebellum_ability::{
     changes::{self, target::*, Change, ChangeData, Operation},
     helper_server::pim_changes::{
-        InspectedSubject, Inspection, ItemValues, NoteValues, PlaceDisplay, Text,
+        InspectedSubject, Inspection, ItemValues, NoteListItem, NoteValues, PlaceDisplay, Text,
     },
     ids::validate_id,
     items::NoteSummary,
@@ -347,10 +347,10 @@ impl Job {
             let permit = handoff.into_inner().ok_or_else(unavailable)?;
             // Return the proof to the outer scope after the caret and selection
             // have been restored, then check the saved facts without using AX.
-            Ok(Some((permit, proof)))
+            Ok(Some((permit, proof, plan.added_as)))
         })
         .map_err(desk_refusal)??;
-        Ok(written.map(|(permit, proof)| {
+        Ok(written.map(|(permit, proof, added_as)| {
             let outcome = proof
                 .and_then(|proof| {
                     let facts = current(desk, id, folder, field_end).ok()?;
@@ -361,7 +361,24 @@ impl Job {
                         &proof.plaintext,
                         Some(&proof.field),
                     );
-                    Some(done(id.to_owned(), Some(revision)))
+                    Some(match (change.operation(), added_as) {
+                        (
+                            Operation::NotesAppend,
+                            notes::AddedAs::BulletedItem | notes::AddedAs::NumberedItem,
+                        ) => ApplyOutcome::NotesAppended {
+                            id: id.into(),
+                            revision,
+                            added_as: NoteListItem::ListItem,
+                        },
+                        (Operation::NotesAppend, notes::AddedAs::UncheckedItem) => {
+                            ApplyOutcome::NotesAppended {
+                                id: id.into(),
+                                revision,
+                                added_as: NoteListItem::UntickedItem,
+                            }
+                        }
+                        _ => done(id.to_owned(), Some(revision)),
+                    })
                 })
                 .unwrap_or(ApplyOutcome::Uncertain);
             settled(permit, outcome)
@@ -486,11 +503,18 @@ fn existing_inspection(
         (Some(false), Some(false)) => Some(false),
         _ => None,
     };
-    let identity = serde_json::json!([folder.id, item.id]).to_string();
+    let sharing = if shared == Some(false) {
+        // A private standing approval is for the folder, not this particular
+        // note revision. It applies only after both are verified private again.
+        folder_sharing(folder)
+    } else {
+        let identity = serde_json::json!([folder.id, item.id]).to_string();
+        sharing(&identity, &item.revision, shared)
+    };
     inspection(
         folder,
         unique,
-        sharing(&identity, &item.revision, shared),
+        sharing,
         InspectedSubject::Existing {
             fresh: Box::new(FreshTarget {
                 place: folder.id.clone(),
@@ -545,7 +569,7 @@ fn done(id: String, revision: Option<String>) -> ApplyOutcome {
 }
 
 fn settled(permit: Registered<Delivery>, outcome: ApplyOutcome) -> ApplyOutcome {
-    permit.end(if matches!(outcome, ApplyOutcome::Done { .. }) {
+    permit.end(if outcome.saved() {
         HandoffEnd::Done
     } else {
         HandoffEnd::Uncertain

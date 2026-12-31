@@ -83,9 +83,10 @@ pub(crate) fn standing_rule_labels(
         ContactsCreate => ("Create contacts", "The contacts in"),
         ContactsEdit => ("Edit contacts", "The contacts in"),
         ContactsDelete => ("Delete contacts", "The contacts in"),
-        NotesCreate | NotesAppend | NotesEdit | NotesDelete => {
-            unreachable!("stored organizer approvals never name Notes")
-        }
+        NotesCreate => ("Create notes", "The folder"),
+        NotesAppend => ("Add text to notes", "The folder"),
+        NotesEdit => ("Replace text in notes", "The folder"),
+        NotesDelete => unreachable!("deleting a note always asks"),
     };
     // Names come from the person's data, so they lose line breaks here.
     let place = clean_label(place).unwrap_or_else(|| "Untitled".into());

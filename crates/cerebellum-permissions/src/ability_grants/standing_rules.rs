@@ -98,6 +98,7 @@ impl AbilityGrants {
                 rules.push(removed);
             }
         }
+        rules.retain(|rule| rule.key.ability.is_offered());
         if let Some(agent) = agent {
             rules.retain(|rule| rule.key.caller.agent_id == agent);
         }

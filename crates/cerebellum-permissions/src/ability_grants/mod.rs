@@ -292,6 +292,7 @@ impl AbilityGrants {
         (self.has_machine_identity() && self.has_organizer())
             .then(|| crate::ability_changes::image::StoredAbility::for_grant(name))
             .flatten()
+            .filter(|ability| ability.is_offered())
     }
 
     #[cfg(any(test, permission_fixtures, organizer_changes_reviewed))]

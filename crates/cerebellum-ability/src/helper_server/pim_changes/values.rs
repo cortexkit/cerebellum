@@ -102,7 +102,7 @@ pub enum NotePreview {
 }
 
 #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
-#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NoteListItem {
     ListItem,

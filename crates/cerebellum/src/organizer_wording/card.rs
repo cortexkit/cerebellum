@@ -18,7 +18,7 @@ pub(crate) struct Words {
     pub(crate) about_always: String,
 }
 
-/// `None` for the operations of Notes, which no build offers.
+/// A build without the Notes changes review keys has no Notes change cards.
 pub(crate) fn words(operation: Operation) -> Option<Words> {
     use Operation::*;
     let (title, question, always) = match operation {
@@ -61,6 +61,22 @@ pub(crate) fn words(operation: Operation) -> Option<Words> {
             "Delete this contact?",
             "deleting contacts",
         ),
+        NotesCreate if cfg!(all(notes_reviewed, organizer_changes_reviewed)) => {
+            ("Create a note", "Create this note?", "creating notes")
+        }
+        NotesAppend if cfg!(all(notes_reviewed, organizer_changes_reviewed)) => (
+            "Add to a note",
+            "Add this text to the note?",
+            "adding text to notes",
+        ),
+        NotesEdit if cfg!(all(notes_reviewed, organizer_changes_reviewed)) => (
+            "Replace text in a note",
+            "Replace this text in the note?",
+            "replacing text in notes",
+        ),
+        NotesDelete if cfg!(all(notes_reviewed, organizer_changes_reviewed)) => {
+            ("Delete a note", "Delete this note?", "deleting notes")
+        }
         NotesCreate | NotesAppend | NotesEdit | NotesDelete => return None,
     };
     let (app, place) = match operation {
@@ -68,6 +84,7 @@ pub(crate) fn words(operation: Operation) -> Option<Words> {
             ("Reminders", "this list")
         }
         EventsCreate | EventsEdit | EventsDelete => ("Calendar", "this calendar"),
+        NotesCreate | NotesAppend | NotesEdit | NotesDelete => ("Notes", "this folder"),
         // It can be a group or a whole account.
         _ => ("Contacts", "this place"),
     };

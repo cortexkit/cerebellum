@@ -201,6 +201,19 @@ pub(crate) enum ApplyOutcome {
     },
     Refused(ChangeRefusal),
     Uncertain,
+    #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+    NotesAppended {
+        id: String,
+        revision: String,
+        added_as: cerebellum_ability::helper_server::pim_changes::NoteListItem,
+    },
+}
+
+#[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+impl ApplyOutcome {
+    pub(crate) fn saved(&self) -> bool {
+        matches!(self, Self::Done { .. } | Self::NotesAppended { .. })
+    }
 }
 
 /// Why an `apply` was not sent at all. Nothing was changed.

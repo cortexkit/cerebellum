@@ -60,6 +60,8 @@ impl Finalized {
         let applied = run();
         handoff.ended(match applied {
             ApplyOutcome::Done { .. } => HandoffEnd::Done,
+            #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+            ApplyOutcome::NotesAppended { .. } => HandoffEnd::Done,
             ApplyOutcome::Refused(_) => HandoffEnd::Refused,
             ApplyOutcome::Uncertain => HandoffEnd::Uncertain,
         });

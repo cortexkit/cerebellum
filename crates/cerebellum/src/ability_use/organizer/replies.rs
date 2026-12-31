@@ -63,13 +63,26 @@ impl Refusal {
 }
 
 fn refusal_text(code: &str, approval_lost: bool) -> Option<String> {
-    let text = message(code);
+    let text = message(code).map(str::to_owned);
+    #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+    let text = text.or_else(|| match code {
+        "screen_locked" => crate::computer_capability::screen_locked_reply()["remedy"]
+            .as_str()
+            .map(str::to_owned),
+        "accessibility_permission_unavailable" => {
+            Some(crate::computer_capability::permissions::running_accessibility_regrant_remedy())
+        }
+        "permission_missing" => {
+            Some(cerebellum_permissions::ability_grants::card_text::NOTES_PERMISSION_REMEDY.into())
+        }
+        _ => None,
+    });
     if !approval_lost {
-        return text.map(str::to_owned);
+        return text;
     }
     // The codes shared with Apple Mail have no text of their own. Once there is
     // a text it replaces the words made from the code, so it says why too.
-    let text = text.unwrap_or(match code {
+    let text = text.as_deref().unwrap_or(match code {
         "expired" => "Nothing was changed. The time for this call ran out.",
         "withdrawn" => "Nothing was changed. The permission for it ended.",
         "cancelled" => "Nothing was changed. The call was stopped.",
@@ -187,6 +200,8 @@ pub(crate) struct Done {
     revision: Option<String>,
     /// The app gave a new item an alert that the change didn't ask for.
     added_alerts: bool,
+    #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+    added_as: Option<cerebellum_ability::helper_server::pim_changes::NoteListItem>,
     approval: StandingApproval,
 }
 
@@ -195,6 +210,10 @@ impl Done {
         let mut result = json!({"status": "done", "id": self.id});
         if let Some(revision) = self.revision {
             result["revision"] = json!(revision);
+        }
+        #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+        if let Some(added_as) = self.added_as {
+            result["added_as"] = json!(added_as);
         }
         let message = if self.added_alerts {
             SAVED_WITH_ALERT
@@ -271,6 +290,20 @@ pub(crate) fn applied(
             id,
             revision,
             added_alerts,
+            #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+            added_as: None,
+            approval,
+        }),
+        #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+        ApplyOutcome::NotesAppended {
+            id,
+            revision,
+            added_as,
+        } => Outcome::ChangeDone(Done {
+            id,
+            revision: Some(revision),
+            added_alerts: false,
+            added_as: Some(added_as),
             approval,
         }),
         ApplyOutcome::Refused(code) => Outcome::ChangeRefused(Refusal {
