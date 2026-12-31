@@ -38,6 +38,7 @@ use super::{
     texts,
 };
 use crate::{ability_grants::GuardRefusal, ability_use::host_command::Context};
+use cerebellum_core::call::MutationDenied;
 
 const MAX_LISTED: usize = 50;
 const MAX_NAME_CHARS: usize = 255;
@@ -1347,4 +1348,3 @@ mod tests {
         }
     }
 }
-use cerebellum_core::call::MutationDenied;
