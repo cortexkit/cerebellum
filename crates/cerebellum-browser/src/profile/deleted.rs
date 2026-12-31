@@ -20,6 +20,86 @@
 //! the handle on which it checked that identity.
 
 use super::*;
+#[cfg(windows)]
+use crate::profile_custody::{
+    FilesystemProfileCustodyJournal, KernelSupervisorLiveness, ProfileCustodyLockError,
+};
+use crate::profile_custody::{ProfileCustodyAcquisition, ProfileCustodyKey, ProfileCustodyLocks};
+
+/// An error when anything about the profile is in doubt. It is then unchanged,
+/// or at a step from which the next attempt goes on.
+#[doc(hidden)]
+pub fn delete_durable_profile(
+    registry: &ProfileRegistry,
+    agent: &str,
+    executable: Option<&Path>,
+) -> Result<DurableDeletion, RegistryError> {
+    if !registry.durable_projects()?.contains(agent) {
+        return Ok(DurableDeletion::NoProfile);
+    }
+    let taken = |_| RegistryError::Conflict;
+    // A launch takes the same custody first. While a browser of this profile
+    // runs, or couldn't be proven to have ended, it is taken.
+    let mut locks =
+        ProfileCustodyLocks::open_filesystem(registry.root().canonical_path()).map_err(taken)?;
+    // A holder that died gives way. macOS and Linux then look at every process
+    // before anything is moved.
+    #[cfg(not(windows))]
+    let acquired = locks
+        .mint_holder()
+        .and_then(|holder| locks.acquire(ProfileCustodyKey::durable(agent), holder));
+    #[cfg(windows)]
+    let acquired = acquire_from_dead_holder(registry, &mut locks, agent);
+    let ProfileCustodyAcquisition::Acquired(claim) = acquired.map_err(taken)? else {
+        return Err(RegistryError::Conflict);
+    };
+    let deleted =
+        registry.delete_durable_for_good(agent, |folder| is_unused(folder, executable), |_| Ok(()));
+    let _ = locks.release_exact(&claim);
+    deleted
+}
+
+/// On Windows only the registry and the launch journal can say that a holder that
+/// died has left no browser. A deleted Fonso never starts another one that would
+/// clear the lock, so the deletion asks both.
+#[cfg(windows)]
+fn acquire_from_dead_holder(
+    registry: &ProfileRegistry,
+    locks: &mut ProfileCustodyLocks<FilesystemProfileCustodyJournal, KernelSupervisorLiveness>,
+    agent: &str,
+) -> Result<ProfileCustodyAcquisition, ProfileCustodyLockError> {
+    let holder = locks.mint_holder()?;
+    let acquired = locks.acquire_windows_at_rest(ProfileCustodyKey::durable(agent), holder, || {
+        registry.durable_is_at_rest(agent)
+    });
+    // The record can still name a browser that was never started.
+    #[cfg(windows_agent_browser_reviewed)]
+    if matches!(
+        acquired,
+        Err(ProfileCustodyLockError::SupervisorLivenessUnavailable)
+    ) {
+        let holder = locks.mint_holder()?;
+        return crate::browser_launch_service::take_from_holder_without_intent(
+            registry, locks, agent, holder,
+        );
+    }
+    acquired
+}
+
+#[cfg(unix)]
+fn is_unused(folder: &Path, executable: Option<&Path>) -> bool {
+    use crate::launch_recovery::{read_profile_evidence, SystemProcessTable};
+    read_profile_evidence(folder, executable, &SystemProcessTable)
+        .permits_clear()
+        .is_ok()
+}
+
+/// A browser keeps files in its profile open, and Windows moves no folder while
+/// anything in it is open. So the move itself is the proof.
+#[cfg(windows)]
+fn is_unused(_folder: &Path, _executable: Option<&Path>) -> bool {
+    true
+}
 
 const DELETED_PREFIX: &str = ".deleted-";
 #[cfg(unix)]
@@ -39,7 +119,8 @@ pub(crate) enum DeletionStep {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DurableDeletion {
+#[doc(hidden)]
+pub enum DurableDeletion {
     /// This registry has no profile for the Fonso.
     NoProfile,
     Deleted,
@@ -61,7 +142,8 @@ struct Renamed {
 
 impl ProfileRegistry {
     /// The projects that have a durable profile here.
-    pub(crate) fn durable_projects(&self) -> Result<BTreeSet<String>, RegistryError> {
+    #[doc(hidden)]
+    pub fn durable_projects(&self) -> Result<BTreeSet<String>, RegistryError> {
         if !self.artifact_enabled() {
             return Err(RegistryError::InvalidTransition);
         }
@@ -132,7 +214,8 @@ impl ProfileRegistry {
 
     /// Delete the `.deleted-<random>` folders that an interrupted deletion left
     /// in the root. Returns how many are still there.
-    pub(crate) fn finish_deletions(&self) -> Result<usize, RegistryError> {
+    #[doc(hidden)]
+    pub fn finish_deletions(&self) -> Result<usize, RegistryError> {
         // Reading the registry also checks that this is the recorded root.
         if !self.artifact_enabled() || self.read_document()?.is_none() {
             return Ok(0);
