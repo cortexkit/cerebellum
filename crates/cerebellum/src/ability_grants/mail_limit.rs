@@ -554,13 +554,21 @@ impl FreshAnswers for FixtureAnswers {
         cutoff: Instant,
     ) -> FreshAnswer<'a> {
         Box::pin(async move {
-            let Some(state) = store.grants.try_lock() else {
-                return Err(GuardRefusal::MailLimitUnknown { retryable: true });
-            };
-            if Instant::now() >= cutoff || state.ended(owner) {
-                return Err(state.mail.refusal(owner));
+            // Another call can hold the store for a moment, so wait as the real
+            // reader does, but not for as long: some tests never let go of it.
+            let asked = std::time::Instant::now();
+            loop {
+                if let Some(state) = store.grants.try_lock() {
+                    if Instant::now() >= cutoff || state.ended(owner) {
+                        return Err(state.mail.refusal(owner));
+                    }
+                    return state.mail.entry_permit(owner);
+                }
+                if Instant::now() >= cutoff || asked.elapsed().as_secs() >= 2 {
+                    return Err(GuardRefusal::MailLimitUnknown { retryable: true });
+                }
+                tokio::task::yield_now().await;
             }
-            state.mail.entry_permit(owner)
         })
     }
 }
