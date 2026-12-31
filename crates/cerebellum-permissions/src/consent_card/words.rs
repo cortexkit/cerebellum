@@ -1038,7 +1038,7 @@ phrases! {
         format!("Always allow {} in {}", change.ongoing(), change.place()),
     AlwaysAllowChangeNote { change: StandingChange } = "always_allow_change_note", SENTENCE,
         "On a preview with an Always allow answer: explain that it also approves this change and lasts until taken back in Permissions.":
-        format!("“Always allow” also approves this change. This Fonso can then go on {} in {} without asking, until you remove that in Permissions.", change.ongoing(), change.place()),
+        format!("“Always allow” also approves this change. This Fonso can then go on {} in {} without asking, until you revoke that in Permissions.", change.ongoing(), change.place()),
     AlwaysAllowComputer = "always_allow_computer", BUTTON,
         "The answer that lets a Fonso use every app but terminals, the mouse and the keyboard until the person takes it back.":
         "Always allow the whole computer, except terminals",
@@ -1223,7 +1223,7 @@ phrases! {
         "Contact groups it may read",
     ContactLeavesEveryGroup = "contact_leaves_every_group", SENTENCE,
         "On a contact deletion preview: every group and the account lose the contact, not just the named place.":
-        "This removes the contact from its account and from every group it is in, not only from the place named above.",
+        "This removes the contact from its account and from every group it is in, not only from the place on this card.",
     CopyALogin = "copy_a_login", TITLE,
         "The title of the card that asks whether a login is copied from the person's browser into the one of the Fonso.":
         "Copy a login",
@@ -1359,7 +1359,7 @@ phrases! {
         "Note folders it may read",
     NotesKeepsRecentlyDeleted = "notes_keeps_recently_deleted", SENTENCE,
         "On a note deletion preview: Notes keeps the deleted note in its Recently Deleted folder for up to 30 days.":
-        "Notes keeps it in Recently Deleted for up to 30 days.",
+        "Notes keeps the note in Recently Deleted for up to 30 days.",
     NothingWouldBeDifferent { item: UnchangedItem } = "nothing_would_be_different", SENTENCE,
         "On a preview with no differences between the item as it is and the proposed result.":
         format!("Nothing in this {} would be different.", ChangeItem::from(*item).noun()),

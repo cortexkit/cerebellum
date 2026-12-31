@@ -2410,7 +2410,7 @@
     "transient_preview": {
       "complete": true,
       "label": "Change",
-      "text": "Computer: “Studio”\nList: “Groceries” (“iCloud”), may be shared with others\nReminder: “Buy milk”\nDue: Tue 3 Nov 2026, 19:00\n\nTime zone: Europe/Berlin\n\n“Always allow” also approves this change. This Fonso can then go on marking reminders as done in this list without asking, until you remove that in Permissions."
+      "text": "Computer: “Studio”\nList: “Groceries” (“iCloud”), may be shared with others\nReminder: “Buy milk”\nDue: Tue 3 Nov 2026, 19:00\n\nTime zone: Europe/Berlin\n\n“Always allow” also approves this change. This Fonso can then go on marking reminders as done in this list without asking, until you revoke that in Permissions."
     },
     "urgency": "high",
     "words": {

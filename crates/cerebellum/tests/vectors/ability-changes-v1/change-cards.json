@@ -42,7 +42,7 @@
         "transient_preview": {
           "complete": true,
           "label": "Change",
-          "text": "Computer: “Studio”\nList: “Household” (“iCloud”), may be shared with others\nReminder: “Water the plants”\nDue: Tue 3 Nov 2026, 18:00\n\nTime zone: Europe/London\n\n“Always allow” also approves this change. This Fonso can then go on marking reminders as done in this list without asking, until you remove that in Permissions."
+          "text": "Computer: “Studio”\nList: “Household” (“iCloud”), may be shared with others\nReminder: “Water the plants”\nDue: Tue 3 Nov 2026, 18:00\n\nTime zone: Europe/London\n\n“Always allow” also approves this change. This Fonso can then go on marking reminders as done in this list without asking, until you revoke that in Permissions."
         },
         "urgency": "high",
         "words": {
@@ -141,7 +141,7 @@
         "transient_preview": {
           "complete": true,
           "label": "Change",
-          "text": "Computer: “Studio”\nList: “Household” (“iCloud”), may be shared with others\nReminder: “Return the library books”\n\nDue\nBefore: Tue 3 Nov 2026, 18:00\nAfter: Wed 4 Nov 2026, 18:00\n\nAlerts at the old due time\nBefore:\n- Tue 3 Nov 2026, 18:00\nAfter:\n- Wed 4 Nov 2026, 18:00\n\nOther alerts, which stay:\n- Tue 3 Nov 2026, 16:00\n- on arriving at “Library”\n\nTime zone: Europe/London\n\n“Always allow” also approves this change. This Fonso can then go on editing reminders in this list without asking, until you remove that in Permissions."
+          "text": "Computer: “Studio”\nList: “Household” (“iCloud”), may be shared with others\nReminder: “Return the library books”\n\nDue\nBefore: Tue 3 Nov 2026, 18:00\nAfter: Wed 4 Nov 2026, 18:00\n\nAlerts at the old due time\nBefore:\n- Tue 3 Nov 2026, 18:00\nAfter:\n- Wed 4 Nov 2026, 18:00\n\nOther alerts, which stay:\n- Tue 3 Nov 2026, 16:00\n- on arriving at “Library”\n\nTime zone: Europe/London\n\n“Always allow” also approves this change. This Fonso can then go on editing reminders in this list without asking, until you revoke that in Permissions."
         },
         "urgency": "high",
         "words": {
@@ -240,7 +240,7 @@
         "transient_preview": {
           "complete": true,
           "label": "Change",
-          "text": "Computer: “Studio”\nCalendar: “Family” (“iCloud”), may be shared with others\n\nTitle: “Dentist”\nTime: Tue 3 Nov 2026, 18:00 to 19:00\nLocation: “12 Sample Street”\nNotes: “Bring the insurance card.”\n\nTime zone: Europe/London\n\n“Always allow” also approves this change. This Fonso can then go on creating events in this calendar without asking, until you remove that in Permissions."
+          "text": "Computer: “Studio”\nCalendar: “Family” (“iCloud”), may be shared with others\n\nTitle: “Dentist”\nTime: Tue 3 Nov 2026, 18:00 to 19:00\nLocation: “12 Sample Street”\nNotes: “Bring the insurance card.”\n\nTime zone: Europe/London\n\n“Always allow” also approves this change. This Fonso can then go on creating events in this calendar without asking, until you revoke that in Permissions."
         },
         "urgency": "high",
         "words": {

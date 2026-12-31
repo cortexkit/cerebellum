@@ -260,7 +260,7 @@ pub(crate) fn params(
 #[cfg(test)]
 #[test]
 fn the_standing_approval_paragraph_counts_toward_the_preview_limit() {
-    let paragraph = "\n\n“Always allow” also approves this change. This Fonso can then go on marking reminders as done in this list without asking, until you remove that in Permissions.";
+    let paragraph = "\n\n“Always allow” also approves this change. This Fonso can then go on marking reminders as done in this list without asking, until you revoke that in Permissions.";
     let zone = "\n\nTime zone: Europe/Berlin";
     let limit = 81_920;
     let base = format!("{}{zone}", "x".repeat(limit - zone.len() - paragraph.len()));

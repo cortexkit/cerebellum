@@ -142,7 +142,7 @@ async fn notes_organizer_cards_keep_only_the_change_and_match_the_recorded_sampl
             "notes.delete, once only",
             "notes.delete",
             "Delete this note?",
-            "Notes keeps it in Recently Deleted for up to 30 days.",
+            "Notes keeps the note in Recently Deleted for up to 30 days.",
             &["once", "deny"][..],
         ),
     ] {

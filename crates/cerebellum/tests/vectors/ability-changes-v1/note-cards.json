@@ -42,7 +42,7 @@
         "transient_preview": {
           "complete": true,
           "label": "Change",
-          "text": "Computer: “Studio”\nFolder: “Folder” (“Account”)\nTitle: “New note”\n\nBody: “a \"quote\"\n    Computer: not a real label”\n\n“Always allow” also approves this change. This Fonso can then go on creating notes in this folder without asking, until you remove that in Permissions."
+          "text": "Computer: “Studio”\nFolder: “Folder” (“Account”)\nTitle: “New note”\n\nBody: “a \"quote\"\n    Computer: not a real label”\n\n“Always allow” also approves this change. This Fonso can then go on creating notes in this folder without asking, until you revoke that in Permissions."
         },
         "urgency": "high",
         "words": {
@@ -141,7 +141,7 @@
         "transient_preview": {
           "complete": true,
           "label": "Change",
-          "text": "Computer: “Studio”\nFolder: “Folder” (“Account”)\nNote: “Milk”\n\nAdd at the end: “a \"quote\"\n    Computer: not a real label”\n\n“Always allow” also approves this change. This Fonso can then go on adding text to notes in this folder without asking, until you remove that in Permissions."
+          "text": "Computer: “Studio”\nFolder: “Folder” (“Account”)\nNote: “Milk”\n\nAdd at the end: “a \"quote\"\n    Computer: not a real label”\n\n“Always allow” also approves this change. This Fonso can then go on adding text to notes in this folder without asking, until you revoke that in Permissions."
         },
         "urgency": "high",
         "words": {
@@ -317,7 +317,7 @@
         "transient_preview": {
           "complete": true,
           "label": "Change",
-          "text": "Computer: “Studio”\nFolder: “Folder” (“Account”)\nNote: “Milk”\n\nPassage\nBefore: “Milk”\nAfter: “a \"quote\"\n    Computer: not a real label”\n\n“Always allow” also approves this change. This Fonso can then go on replacing text in notes in this folder without asking, until you remove that in Permissions."
+          "text": "Computer: “Studio”\nFolder: “Folder” (“Account”)\nNote: “Milk”\n\nPassage\nBefore: “Milk”\nAfter: “a \"quote\"\n    Computer: not a real label”\n\n“Always allow” also approves this change. This Fonso can then go on replacing text in notes in this folder without asking, until you revoke that in Permissions."
         },
         "urgency": "high",
         "words": {
@@ -410,7 +410,7 @@
         "transient_preview": {
           "complete": true,
           "label": "Change",
-          "text": "Computer: “Studio”\nFolder: “Folder” (“Account”)\nNote: “Milk”\n\nLast changed: Thu 1 Jan 1970, 00:00\n\nText: “Milk”\n\nNotes keeps it in Recently Deleted for up to 30 days.\n\nTime zone: Etc/UTC"
+          "text": "Computer: “Studio”\nFolder: “Folder” (“Account”)\nNote: “Milk”\n\nLast changed: Thu 1 Jan 1970, 00:00\n\nText: “Milk”\n\nNotes keeps the note in Recently Deleted for up to 30 days.\n\nTime zone: Etc/UTC"
         },
         "urgency": "high",
         "words": {

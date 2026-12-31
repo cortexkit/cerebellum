@@ -254,7 +254,7 @@ async fn one_card_shows_the_whole_change_and_nothing_personal_is_stored() {
     assert!(text.starts_with("Computer: "), "{text}");
     assert!(text.contains("Reminder: “private-title”"), "{text}");
     assert!(text.contains("List: “private-list” (“private-account”)"));
-    assert!(text.ends_with("\n\n“Always allow” also approves this change. This Fonso can then go on marking reminders as done in this list without asking, until you remove that in Permissions."), "{text}");
+    assert!(text.ends_with("\n\n“Always allow” also approves this change. This Fonso can then go on marking reminders as done in this list without asking, until you revoke that in Permissions."), "{text}");
     assert_eq!(card["title"], "Mark a reminder as done");
     assert_eq!(card["prompt"], "Mark this reminder as done?");
     assert!(card.get("require_presence").is_none());

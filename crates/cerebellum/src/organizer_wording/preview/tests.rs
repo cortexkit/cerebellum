@@ -504,7 +504,7 @@ Emails:
 Postal addresses:
 - Home: street “Main St 1”, city “Bern”, postal code “3000”, country “Switzerland” (“ch”)
 
-This removes the contact from its account and from every group it is in, not only from the place named above.
+This removes the contact from its account and from every group it is in, not only from the place on this card.
 
 The contact may have details that aren't shown here. This can't be undone in Alfonso.
 
