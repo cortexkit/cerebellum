@@ -26,6 +26,8 @@ use crate::{
 #[derive(Clone, Copy)]
 enum Write {
     Exact,
+    /// Notes moves the time of the last change only some looks later.
+    LateTime,
     NotIssued,
     MissingCharacter,
     OtherRun,
@@ -83,6 +85,7 @@ struct Fake {
     shared: Option<bool>,
     locked: bool,
     now: i64,
+    late: usize,
     writes: usize,
     script: Write,
     unresponsive: bool,
@@ -157,7 +160,11 @@ impl NotesDesk for Fake {
         }
         issued();
         self.writes += 1;
-        self.now += 1;
+        if matches!(self.script, Write::LateTime) {
+            self.late = 3;
+        } else {
+            self.now += 1;
+        }
         if matches!(self.script, Write::Unanswered) {
             self.unresponsive = true;
             return Err(DeskError::Unavailable);
@@ -169,7 +176,7 @@ impl NotesDesk for Fake {
             }
             Write::OtherRun => self.field.runs[0].format.style_name = Some("changed".into()),
             Write::OtherNote => self.selected = "another".into(),
-            Write::Exact | Write::Unanswered | Write::NotIssued => {}
+            Write::Exact | Write::LateTime | Write::Unanswered | Write::NotIssued => {}
         }
         Ok(())
     }
@@ -199,6 +206,10 @@ impl ChangeDesk for Fake {
     }
 
     fn facts(&mut self, id: &str, _: Clock) -> Result<NoteSummary, ChangeStop> {
+        if self.late > 0 {
+            self.late -= 1;
+            self.now += i64::from(self.late == 0);
+        }
         Ok(NoteSummary {
             id: id.into(),
             changed_ms: Some(self.now),
@@ -275,6 +286,7 @@ fn arrange_with_reads(script: Write) -> (Arc<NotesTurns>, FakeState, Arc<Worker<
         shared: Some(false),
         locked: false,
         now: 1,
+        late: 0,
         writes: 0,
         script,
         unresponsive: false,
@@ -426,6 +438,27 @@ async fn notes_unanswered_create_delete_and_append_end_uncertain_and_pause() {
         ));
         assert_eq!(fake.lock().unwrap().writes, 1);
     }
+}
+
+#[tokio::test]
+async fn notes_revision_of_a_change_holds_the_time_that_notes_saved_last() {
+    let (source, fake) = arrange(Write::LateTime);
+    let (session, expected) = ready(&source, &request("notes.append", true)).await;
+    let done = session
+        .apply(expected, async { Ok::<_, ()>(Ends::default()) })
+        .await;
+    let fake = fake.lock().unwrap();
+    assert_eq!(fake.late, 0);
+    let saved = revision::for_note(
+        "n",
+        "picked",
+        Some(fake.now),
+        &fake.field.text,
+        Some(&fake.field),
+    );
+    assert!(
+        matches!(&done, Ok(ApplyOutcome::Done { revision: Some(revision), .. }) if *revision == saved)
+    );
 }
 
 #[tokio::test]

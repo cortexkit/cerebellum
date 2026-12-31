@@ -319,6 +319,14 @@ impl Kit {
                 "Field questions, round {round}: selection {selected} {selection_ms} ms, position {position} {position_ms} ms, text {shown} {shown_ms} ms, front app {idle} {} ms",
                 front.elapsed().as_millis()
             );
+            if !position {
+                println!(
+                    "Without a field, Notes has: {}",
+                    ui_answer(&self.ui, &["shape", &notes.pid().to_string()])
+                        .unwrap_or_default()
+                        .replace('\n', " | ")
+                );
+            }
         }
         let searched = Instant::now();
         let field_one = read_field(&mut desk, &first);
@@ -1033,14 +1041,15 @@ fn deleted_folder(notes: &NotesProcess, id: &str) -> (bool, String) {
         Err(error) => return (false, format!("Notes' own words: {error:?}")),
     };
     let container = notes.note_container(id, wait());
-    let accounts = notes.accounts(wait()).unwrap_or_default();
     let mut top = Vec::new();
-    for account in accounts {
-        top.extend(
-            notes
-                .folders(Some(&Container::Account(account.id)), wait())
-                .unwrap_or_default(),
-        );
+    let listed = notes.accounts(wait()).and_then(|accounts| {
+        for account in accounts {
+            top.extend(notes.folders(Some(&Container::Account(account.id)), wait())?);
+        }
+        Ok(())
+    });
+    if let Err(error) = listed {
+        return (false, format!("the folders: {error:?}"));
     }
     let named: Vec<_> = top
         .iter()

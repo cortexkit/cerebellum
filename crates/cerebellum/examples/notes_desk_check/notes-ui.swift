@@ -226,6 +226,18 @@ func run() -> Int32 {
             return false
         }
         print("\(seen) elements; focused window \(value(root, "AXFocusedWindow") != nil)")
+        if let focused = element(value(root, "AXFocusedWindow")) {
+            var roles: [String: Int] = [:]
+            _ = walk([focused]) { node in
+                let role = string(node, "AXRole") ?? "?"
+                roles[role, default: 0] += 1
+                return false
+            }
+            let windows = children(root, "AXWindows")
+            let place = windows.firstIndex { CFEqual($0, focused) }.map(String.init) ?? "none"
+            print("focused \(string(focused, "AXSubrole") ?? "-") is window \(place) of \(windows.count): \(roles.sorted { $0.key < $1.key }.map { "\($0.key) \($0.value)" }.joined(separator: ", "))")
+        }
+        print("hidden \(value(root, "AXHidden") as? Bool ?? false)")
         return 0
     case "items": return until(1, { shoppingField(root) != nil }) && describeItems(root) ? 0 : 1
     case "attachments": return until(1, { describeAttachments(root) }) ? 0 : 1
