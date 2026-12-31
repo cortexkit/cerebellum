@@ -8,8 +8,8 @@ const STORAGE_KEY = "agentGroup";
 // or disabled, so a copy of the group record also lives in storage.local.
 // It lets a reloaded extension recognise the Agent groups it made before.
 const LOCAL_KEY = "agentGroupRecord";
-const GROUP_TITLE = "Fonso";
-const GROUP_COLOR = "blue";
+export const GROUP_TITLE = "Fonso";
+export const GROUP_COLOR = "blue";
 // Every tab handle minted during the current extension load, current or
 // retired. storage.session outlives a worker restart, so a restarted worker
 // never mints a handle an agent may still hold for a different tab.
@@ -128,8 +128,8 @@ export class AgentTabs {
     try { await write; } catch { throw handleStorageFailed(); }
   }
 
-  remember(tabId, kind, handle, groupId) {
-    const record = { handle, kind, groupId };
+  remember(tabId, kind, handle, groupId, demoGroup) {
+    const record = { handle, kind, groupId, ...(demoGroup && { demoGroup }) };
     this.tabs.set(tabId, record);
     this.custodyChanged();
     return record;
@@ -257,16 +257,17 @@ export class AgentTabs {
   async save() {
     // Written on every membership change, so the stored record never names
     // a tab the person has taken back.
-    const tabs = [...this.tabs];
+    const record = this.groups.record();
+    const tabs = [...this.tabs].filter(([, tab]) => !tab.demoGroup);
     const membersOf = group => tabs.filter(([, tab]) => tab.groupId === group.id).map(([id]) => id);
     await Promise.all([
-      this.chrome.storage.session.set({ [STORAGE_KEY]: this.groups.size ? {
-        ...this.groups.record(),
+      this.chrome.storage.session.set({ [STORAGE_KEY]: record.groups.length ? {
+        ...record,
         kinds: Object.fromEntries(tabs.map(([id, tab]) => [id, tab.kind])),
         // Lets a restarted worker keep each tab's handle (see restore).
         handles: Object.fromEntries(tabs.map(([id, tab]) => [id, tab.handle])),
       } : null }),
-      this.groups.size
+      record.groups.length
         ? this.chrome.storage.local.set({ [LOCAL_KEY]: this.groups.record(group => ({ members: membersOf(group) })) })
         : this.chrome.storage.local.remove(LOCAL_KEY),
     ]);
@@ -311,7 +312,7 @@ export class AgentTabs {
     // happened to reuse the same Chrome tab id.
     if (this.tabs.get(tabId) !== record) throw notInGroup();
     const group = this.groups.of(tab);
-    if (!group) {
+    if (!group || (group.demoTab !== undefined || record.demoGroup) && group !== record.demoGroup) {
       this.withdraw(tabId, record);
       throw notInGroup();
     }
@@ -402,6 +403,7 @@ export class AgentTabs {
     if (!record || addedId === removedId || claimed(addedId)) return false;
     // A new object, so an action or check holding the old one sees its tab gone.
     const moved = { ...record };
+    if (moved.demoGroup) moved.demoGroup.demoTab = addedId;
     this.tabs.delete(removedId);
     this.tabs.set(addedId, moved);
     this.custodyChanged();
@@ -446,6 +448,22 @@ export class AgentTabs {
     return record;
   }
 
+  // The demo gets a fresh group and an in-memory handle that never enters the
+  // native service's inventory or either copy of the group record.
+  async joinDemo(tabId, check, assertRunning) {
+    this.joining.add(tabId);
+    try {
+      await this.ready;
+      const tab = await this.chrome.tabs.get(tabId);
+      await check(tab);
+      const current = await this.chrome.tabs.get(tabId);
+      assertRunning();
+      if (this.tabs.has(tabId) || current.groupId !== -1 || current.url !== tab.url || current.pendingUrl) throw notInGroup();
+      const group = await this.createGroup(tabId, current.windowId, tabId);
+      return this.remember(tabId, "handed", "demo-tab", group.id, group);
+    } finally { this.joining.delete(tabId); }
+  }
+
   // Puts a tab into the Agent group of the window it is in and returns that
   // group, making one if the window has none. The tab never changes windows:
   // Chrome would move it to the window of any other group it is added to.
@@ -454,7 +472,7 @@ export class AgentTabs {
       await this.refreshGroups();
       const tab = await this.chrome.tabs.get(tabId);
       unchanged();
-      const inThisWindow = group => this.groups.keeps(group) && group.windowId === tab.windowId;
+      const inThisWindow = group => this.groups.keeps(group) && group.demoTab === undefined && group.windowId === tab.windowId;
       const group = [this.groups.of(tab), preferred, this.groups.inWindow(tab.windowId)].find(inThisWindow);
       if (group) {
         await this.chrome.tabs.group({ groupId: group.id, tabIds: [tabId] });
@@ -473,12 +491,19 @@ export class AgentTabs {
     }
   }
 
-  async createGroup(tabId, windowId) {
+  async createGroup(tabId, windowId, demoTab) {
     // Without a window id Chrome makes the group in its current window and
     // moves the tab there.
     const id = await this.chrome.tabs.group({ tabIds: [tabId], createProperties: { windowId } });
-    const group = await this.chrome.tabGroups.update(id, { title: GROUP_TITLE, color: GROUP_COLOR });
-    return this.groups.add({ id, windowId: group.windowId });
+    try {
+      const group = await this.chrome.tabGroups.update(id, { title: GROUP_TITLE, color: GROUP_COLOR });
+      return this.groups.add({ id, windowId: group.windowId, demoTab });
+    } catch (error) {
+      if (demoTab !== undefined && (await this.chrome.tabs.get(tabId).catch(() => null))?.groupId === id) {
+        await this.chrome.tabs.ungroup(tabId);
+      }
+      throw error;
+    }
   }
 
   adoptionDecision(tabId, source, decision, group = this.groups.get(this.tabs.get(tabId)?.groupId)) {
@@ -506,7 +531,7 @@ export class AgentTabs {
     // Only a recorded group's identity conveys handover, never its title.
     // A delayed group event must not re-adopt a tab the person already removed.
     const group = this.groups.of(tab);
-    const member = () => this.groups.keeps(group) && !this.tabs.has(tabId) && !this.joining.has(tabId);
+    const member = () => this.groups.keeps(group) && group.demoTab === undefined && !this.tabs.has(tabId) && !this.joining.has(tabId);
     if (!member()) {
       this.adoptionDecision(tabId, source, "membership_changed_or_recorded", group);
       return false;

@@ -17,7 +17,7 @@ use super::{
 /// running an old copy that reports the same `version`, and replies
 /// from such a copy must refuse with a remedy instead of failing to
 /// decode.
-pub const EXTENSION_REVISION: u64 = 46;
+pub const EXTENSION_REVISION: u64 = 47;
 
 // An extension newer than this build stamps this build's revision, so that number
 // has to meet every minimum below. A revision never switches a check off. A lower

@@ -6,6 +6,7 @@ import { BrowserEvents } from "./events.mjs";
 import { bounded } from "./errors.mjs";
 import { DocumentPeers } from "./document-peers.mjs";
 import { handoverFailure } from "./handover-text.mjs";
+import { Demo } from "./demo.mjs";
 
 export function start(chrome) {
   const handoverFailed = async (tabId, error) => {
@@ -22,31 +23,41 @@ export function start(chrome) {
       chrome.action.setTitle({ tabId, title: sentence }),
     ]);
   };
-  let agent;
+  let agent, demo;
   const tabs = new AgentTabs(chrome, (tabId, record) => {
     peers.withdraw(tabId);
     agent?.withdraw(tabId, record);
+    demo?.withdraw(tabId, record);
   }, tabId => epochs.install(tabId), (removedId, record, addedId) => {
     peers.withdraw(removedId);
     agent?.replace(addedId, removedId, record);
+    demo?.withdraw(removedId, record, addedId);
   });
   const peers = new DocumentPeers(chrome, tabs);
   peers.listen();
-  const epochs = new InteractionEpochs(chrome, tabs);
+  const epochs = new InteractionEpochs(chrome, tabs, tabId => demo?.person(tabId));
   agent = new Agent(chrome, tabs, epochs, peers);
-  const bridge = new NativeBridge(chrome, agent);
+  const bridge = new NativeBridge(chrome, agent, {
+    beforeConnect: () => demo.stop(),
+    ownsOfflineAgent: () => !!demo.session && agent.connectionEpoch === demo.session.epoch,
+  });
+  demo = new Demo(chrome, tabs, agent, bridge);
+  demo.listen();
   const events = new BrowserEvents(chrome, tabs, epochs, agent, handoverFailed);
   events.listen();
-  const toggle = async tab => {
+  let startup;
+  const toggle = async (tab, toolbarClick) => {
     if (!tab?.id) return;
+    if (startup) await startup;
+    if (demo.toolbar(tab, toolbarClick)) return;
     events.remember(tab);
     const handed = await tabs.toggle(tab.id);
     if (handed) await epochs.install(tab.id);
     await chrome.action.setBadgeText({ tabId: tab.id, text: "" });
     await chrome.action.setTitle({ tabId: tab.id, title: "Hand this tab to a Fonso / take it back" });
   };
-  const handover = tab => { void toggle(tab).catch(error => handoverFailed(tab?.id, error)); };
-  chrome.action.onClicked.addListener(handover);
+  const handover = (tab, toolbarClick) => { void toggle(tab, toolbarClick).catch(error => handoverFailed(tab?.id, error)); };
+  chrome.action.onClicked.addListener(tab => handover(tab, true));
   chrome.contextMenus.onClicked.addListener((info, tab) => {
     if (info.menuItemId === "agent-handover") handover(tab);
   });
@@ -54,14 +65,21 @@ export function start(chrome) {
     await chrome.contextMenus.removeAll();
     chrome.contextMenus.create({ id: "agent-handover", title: "Hand tab to a Fonso / take it back", contexts: ["all"] });
   };
-  chrome.runtime.onInstalled.addListener(() => { void menu().catch(() => {}); });
-  chrome.alarms.onAlarm.addListener(alarm => { if (alarm.name === "agent-reconnect") bridge.connect(); });
-  chrome.runtime.onStartup.addListener(() => {
-    // A browser start invalidates the stored Agent groups (tabs.mjs).
-    void tabs.startedBrowser().catch(() => {});
-    bridge.connect();
+  chrome.runtime.onInstalled.addListener(({ reason } = {}) => {
+    void menu().catch(() => {});
+    void initialized.then(() => demo.welcome(reason)).catch(() => {});
   });
-  void tabs.ready.then(async () => {
+  const connect = () => {
+    if (startup) return startup.then(() => bridge.connect()).catch(() => {});
+    else bridge.connect();
+  };
+  chrome.alarms.onAlarm.addListener(alarm => { if (alarm.name === "agent-reconnect") connect(); });
+  chrome.runtime.onStartup.addListener(() => {
+    // Let go of restored practice tabs before there can be any new handovers.
+    startup ??= tabs.startedBrowser().then(() => demo.browserStarted());
+    void connect();
+  });
+  const initialized = tabs.ready.then(async () => {
     // Remember ids so a script popup that steals focus can return the person to
     // their previous tab/window. No outside URL, title or page text is retained.
     const active = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
@@ -75,9 +93,8 @@ export function start(chrome) {
       if (tabs.tabs.get(tabId) !== record) continue;
       await epochs.install(tabId);
     }
-    bridge.connect();
-  }).catch(() => bridge.connect());
-  return { tabs, epochs, agent, bridge, events, peers };
+  }).catch(() => {}).then(connect);
+  return { tabs, epochs, agent, bridge, events, peers, demo };
 }
 
 if (globalThis.chrome?.runtime?.id) start(globalThis.chrome);

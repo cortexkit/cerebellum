@@ -49,9 +49,10 @@ const inputCause = (kind, frameId) => OBSERVED_INPUT_EVENTS.includes(kind) ? `in
 // Only group members are instrumented. The observer has no debugger dependency,
 // so human input while the per-action debugger is detached still invalidates refs.
 export class InteractionEpochs {
-  constructor(chrome, tabs) {
+  constructor(chrome, tabs, onPerson = () => {}) {
     this.chrome = chrome;
     this.tabs = tabs;
+    this.onPerson = onPerson;
     this.records = new Map();
     this.installing = new WeakMap();
     this.recentInputStamps = new Map();
@@ -350,6 +351,7 @@ export class InteractionEpochs {
       if (record.coverageLost && message.sequence > 0) {
         record.epoch += 1;
         record.cause = inputCause(message.interactions?.at(-1)?.kind, sender.frameId);
+        this.onPerson(sender.tab.id);
       }
       return;
     }
@@ -397,6 +399,7 @@ export class InteractionEpochs {
     record.documents.set(frameId, { documentId: observation.documentId, sequence,
       age: sameDocument && previous.age !== undefined ? Math.max(previous.age, age ?? 0) : age,
       observedAt: Math.max(sameDocument ? previous.observedAt : 0, observation.observedAt) });
+    if (increments) this.onPerson(tabId);
   }
 
   async sample(tabId, stage = "sample", recover = false) {

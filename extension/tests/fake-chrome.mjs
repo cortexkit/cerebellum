@@ -181,7 +181,8 @@ export function fakeChrome({ documentAgeMs, os = "linux", wallFractionMs, pageGl
       return observer?.event({ isTrusted: true, timeStamp: observer.eventTimestamp(params.timestamp), ...event });
     },
     runtime: {
-      id: "test-extension", onMessage: new Event(), onStartup: new Event(), onInstalled: new Event(),
+      id: "test-extension", onMessage: new Event(), onConnect: new Event(), onStartup: new Event(), onInstalled: new Event(),
+      getURL: path => `chrome-extension://test-extension/${path}`,
       async getPlatformInfo() { calls.push(["platformInfo"]); return { os }; },
       connectNative(name) {
         calls.push(["connectNative", name]);
@@ -279,6 +280,7 @@ export function fakeChrome({ documentAgeMs, os = "linux", wallFractionMs, pageGl
     },
     tabGroups: {
       onCreated: new Event(), onRemoved: new Event(), onUpdated: new Event(), onMoved: new Event(),
+      async query({ title, color }) { return [...groups.values()].filter(group => group.title === title && group.color === color); },
       async get(id) { if (!groups.has(id)) throw new Error(`No group with id: ${id}.`); return { ...groups.get(id) }; },
       async update(id, value) { Object.assign(groups.get(id), value); calls.push(["groupUpdate", id, value]); return { ...groups.get(id) }; },
     },
