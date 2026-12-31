@@ -113,7 +113,7 @@ pub struct Planes {
     pub(super) browser_detection_for_test:
         Option<management_dispatch::browser_detect::TestDetector>,
     pub browser_config: Option<BrowserConfig>,
-    #[cfg(test)]
+    #[cfg(any(test, module_fixtures))]
     pub(super) synthetic_browser_dispatch: bool,
     pub(super) runtime_browser: Option<BrowserSurface>,
     pub sessions: browser_session::BrowserSessions,
@@ -276,7 +276,7 @@ impl Planes {
     }
 
     pub(super) fn browser_dispatch_admitted(&self) -> bool {
-        #[cfg(test)]
+        #[cfg(any(test, module_fixtures))]
         if self.synthetic_browser_dispatch {
             return self.runtime_browser.is_some() || self.browser_config.is_some();
         }
@@ -285,11 +285,11 @@ impl Planes {
 
     #[cfg(windows)]
     pub(super) fn enforce_windows_browser_refusals(&self) -> bool {
-        #[cfg(test)]
+        #[cfg(any(test, module_fixtures))]
         {
             !self.synthetic_browser_dispatch
         }
-        #[cfg(not(test))]
+        #[cfg(not(any(test, module_fixtures)))]
         {
             true
         }
@@ -787,7 +787,7 @@ impl Planes {
             computer_admitted: Arc::default(),
             #[cfg(test)]
             browser_detection_for_test: None,
-            #[cfg(test)]
+            #[cfg(any(test, module_fixtures))]
             synthetic_browser_dispatch: false,
             #[cfg(any(test, module_fixtures))]
             route_test_handler: None,
@@ -908,7 +908,7 @@ impl Clone for Planes {
             #[cfg(test)]
             browser_detection_for_test: self.browser_detection_for_test.clone(),
             browser_config: self.browser_config.clone(),
-            #[cfg(test)]
+            #[cfg(any(test, module_fixtures))]
             synthetic_browser_dispatch: self.synthetic_browser_dispatch,
             runtime_browser: self.runtime_browser.clone(),
             sessions: self.sessions.clone(),

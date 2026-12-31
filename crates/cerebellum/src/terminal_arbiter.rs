@@ -488,7 +488,7 @@ impl TerminalArbiter {
         CheckedMutation(self, result)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, module_fixtures))]
     pub(crate) fn registered_restore_for_test(&self) -> Option<Arc<RestoreCell>> {
         self.state.lock().unwrap().restore.clone()
     }
@@ -575,7 +575,7 @@ impl TerminalArbiter {
         self.state.lock().unwrap().reply_finalized = true;
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, module_fixtures))]
     pub(crate) fn chosen_body_for_test(&self) -> Option<Value> {
         self.state
             .lock()

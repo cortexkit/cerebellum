@@ -2,28 +2,71 @@
 
 use std::sync::Arc;
 
+mod terminal;
+pub use terminal::TerminalFixture;
+pub(crate) mod routes;
 pub use crate::computer_grants_wire_tests::install_cards;
 pub use crate::planes::RouteTestHandler;
 pub use crate::runtime::replies::{send_route_error, send_tool_response};
 pub use crate::tool_result::encode as encode_tool_result;
 pub use crate::tool_result::model_view_problems;
+#[cfg(target_os = "macos")]
+pub use routes::consent_planes;
+#[cfg(test)]
+pub(crate) use routes::management_bound_planes_with_admission_facts;
+pub use routes::{bind_content_reader, management_bound_planes};
 
 /// Fixtures use in-memory state and must supply a scripted macOS desktop before serving a call.
 pub fn desktop_planes(
     health: Arc<crate::HealthState>,
     browser: Option<crate::BrowserConfig>,
 ) -> crate::Planes {
-    let planes = crate::Planes::with_browser_config_journaling(
+    guard_desktop(crate::Planes::with_browser_config_journaling(
         health,
         browser,
         crate::JournalPersistence::Isolated,
-    );
+    ))
+}
+
+fn guard_desktop(planes: crate::Planes) -> crate::Planes {
     #[cfg(module_fixtures)]
     let planes = crate::Planes {
         desktop_fixture: true,
         ..planes
     };
     planes
+}
+
+pub fn script_desktop_route(planes: &mut crate::Planes, handler: RouteTestHandler) {
+    planes.route_test_handler = Some(handler);
+}
+
+pub fn route_terminal(frame: subc_protocol::Frame) -> Arc<crate::TerminalArbiter> {
+    Arc::new(crate::TerminalArbiter::new(frame))
+}
+
+pub fn route_facts(
+    planes: &crate::Planes,
+    channel: u16,
+    epoch: u32,
+) -> Option<crate::AcceptedBindFacts> {
+    planes.routes.get(channel, epoch)
+}
+
+pub fn with_process_gauges(report: crate::ModuleControlResponse) -> crate::ModuleControlResponse {
+    crate::with_process_gauges(report)
+}
+
+pub async fn with_terminal<T>(
+    terminal: Arc<crate::TerminalArbiter>,
+    future: impl std::future::Future<Output = T>,
+) -> T {
+    crate::terminal_arbiter::scope_call(terminal, future).await
+}
+
+#[cfg(ability_package_host_reviewed)]
+pub fn begin_scripted_ability_block(terminal: &crate::TerminalArbiter) -> bool {
+    terminal.begin_ability_block(crate::fixture_dispatch_witness())
 }
 
 pub fn consent_service(

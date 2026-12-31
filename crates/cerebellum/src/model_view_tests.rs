@@ -19,32 +19,7 @@ use cerebellum_desktop::for_tests::root::ComputerPlaneFixture;
 const CHANNEL: u16 = 7;
 const EPOCH: u32 = 1;
 
-/// Bind the test route as a session caller whose consumer declares that it
-/// reads tool-result/v1 results (and can relay a consent question).
-pub(super) fn bind_content_reader(planes: &Planes) {
-    planes.routes.insert(
-        CHANNEL,
-        EPOCH,
-        AcceptedBindFacts::from_bind(
-            &subc_protocol::BindIdentity::new("test", "test-session".to_string()),
-            session_caller_principal_for_test(),
-            Some(&json!({
-                "agentProjectId": "test-project",
-                "sessionKind": "primary",
-                      "effectiveCapabilityScope": ["*"],
-                      "browserControlOperations": [crate::browser_session::BROWSER_STATUS],
-            })),
-            Some(&[
-                "elicitation".to_string(),
-                cortexkit_role_tool_provider::TOOL_RESULT_V1_CAPABILITY.to_string(),
-            ]),
-            &subc_protocol::RouteTarget::ToolProvider {
-                module_id: "cerebellum".to_string(),
-            },
-        ),
-    );
-}
-
+pub(super) use crate::for_tests::bind_content_reader;
 fn request(corr: u64, tool: &str, arguments: Value) -> Frame {
     Frame::build(
         FrameType::Request,
