@@ -198,7 +198,33 @@ async fn covered_send_never_files_and_replays_while_block_stops_before_make() {
     let f = rig_for(&fake, true);
     add(&f, Effect::Allow).await;
     add(&f, Effect::Block).await;
-    assert_eq!(send(&f, SEND).await["outcome"], "blocked_by_rule");
+    let mut facts = f.planes.routes.get(CHANNEL, 1).unwrap();
+    facts.consumer_capabilities =
+        vec![cortexkit_role_tool_provider::TOOL_RESULT_V1_CAPABILITY.into()];
+    f.planes.routes.insert(CHANNEL, 1, facts);
+    let blocked = send(&f, SEND).await;
+    assert_eq!(blocked["structuredContent"]["outcome"], "blocked_by_rule");
+    assert_eq!(blocked["errorCode"], "blocked_by_rule");
+    assert_eq!(blocked["isError"], true);
+    assert_eq!(blocked["refused"], json!({"by":"policy"}));
+    assert!(blocked.get("held").is_none());
+
+    // Ability calls do not return held replies. Exercise the late renderer with
+    // the reply produced by the real rule check, not a stand-in for that check.
+    let mut late = cortexkit_role_tool_provider::late_results::LateEntry::new(
+        "result",
+        "prefrontal",
+        "ability-scope",
+        1,
+        "prefrontal",
+        "send-key",
+        "event",
+        1,
+    )
+    .with_result(blocked["structuredContent"].clone());
+    crate::tool_provider::render_late_entry(&mut late, true).unwrap();
+    assert_eq!(late.result, Some(blocked));
+
     assert_eq!(snapshot(&f, "send-key").state, CallState::Refused);
     assert_eq!(fake.steps(), [Accounts]);
     evidence(&fake, false, false);

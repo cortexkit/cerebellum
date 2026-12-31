@@ -823,7 +823,10 @@ pub(crate) async fn serve(
 
 // Render only for readers that declared tool-result/v1, and leave the stored
 // result unchanged for legacy pulls and keyed replays.
-fn render_late_entry(entry: &mut LateEntry, reads_content: bool) -> Result<(), ModuleError> {
+pub(super) fn render_late_entry(
+    entry: &mut LateEntry,
+    reads_content: bool,
+) -> Result<(), ModuleError> {
     if reads_content {
         if let Some(result) = entry.result.take() {
             entry.result = Some(

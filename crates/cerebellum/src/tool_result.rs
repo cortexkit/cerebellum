@@ -2,7 +2,9 @@
 //! the identifiers and outcomes programs need without repeating image bytes in text.
 
 use crate::{Frame, ModuleError, Planes};
-use cortexkit_role_tool_provider::result::{self, ContentPart, ImageContent, ToolResult};
+use cortexkit_role_tool_provider::result::{
+    self, ContentPart, ImageContent, RefusedReply, ToolResult,
+};
 use serde_json::{json, Map, Value};
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -32,6 +34,7 @@ use cerebellum_core::reply_notes::{Posted, INPUT_POSTED};
 use sha2::{Digest, Sha256};
 
 mod plain;
+mod refused;
 pub(crate) use cerebellum_core::refusal_text;
 #[cfg(test)]
 #[path = "tool_result/refusal_text/tests.rs"]
@@ -284,6 +287,9 @@ fn project(reply: Value) -> ToolResult {
     let mut result = ToolResult::new(content).with_structured_content(structured);
     if let Some(code) = error {
         result = result.with_error(code);
+        if let Some(by) = refused::refused_by(code, object) {
+            result = result.with_refused(RefusedReply::new(by));
+        }
     }
     if let Some(image) = image {
         result.content.push(ContentPart::image(image));
@@ -650,6 +656,7 @@ pub(crate) fn encode_with_held(
     if let Some(held) = held {
         result.is_error = None;
         result.error_code = None;
+        result.refused = None;
         result.held = Some(held);
     }
     let program = crate::codemode::active();

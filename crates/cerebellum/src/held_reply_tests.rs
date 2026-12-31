@@ -603,10 +603,10 @@ async fn assert_held_open_grant_reports(
 
 #[tokio::test]
 async fn denied_withdrawn_and_expired_consent_settle_terminally() {
-    for (state, choice, expected) in [
-        ("answered", Some("deny"), "denied"),
-        ("withdrawn", None, "withdrawn"),
-        ("expired", None, "expired"),
+    for (state, choice, expected, by) in [
+        ("answered", Some("deny"), "denied", Some("person")),
+        ("withdrawn", None, "withdrawn", None),
+        ("expired", None, "expired", Some("no_answer")),
     ] {
         let consent = tests::ScriptedConsent::new();
         consent.raises("terminal-site");
@@ -630,6 +630,11 @@ async fn denied_withdrawn_and_expired_consent_settle_terminally() {
         assert_eq!(entry["result"]["isError"], true);
         assert_eq!(entry["result"]["errorCode"], expected);
         assert!(entry["result"].get("held").is_none());
+        assert_eq!(
+            entry["result"].get("refused").cloned(),
+            by.map(|by| json!({"by":by})),
+            "{entry}"
+        );
         assert!(!planes.calls.has_pending_consents());
         assert_eq!(planes.calls.browser_request_count(), 0);
     }
