@@ -148,7 +148,7 @@ fn sources() -> BTreeMap<String, String> {
         }
     }
     let mut found = BTreeMap::new();
-    for sources in ["../cerebellum/src", "src"] {
+    for sources in ["../cerebellum/src", "../cerebellum-browser/src", "src"] {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join(sources);
         let before = found.len();
         read(&root, root.clone(), &mut found);

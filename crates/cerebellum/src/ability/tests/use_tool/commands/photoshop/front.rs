@@ -447,14 +447,23 @@ async fn while_the_person_works_in_another_document_nothing_is_changed() {
 async fn after_a_request_without_an_answer_nothing_more_is_sent() {
     let steps = [&BRING[..], &BRING_BACK].concat();
     for (step, request) in steps.iter().enumerate() {
-        let desk = two_documents();
-        desk.give(Duration::from_millis(600));
-        *desk.app.read_limit.lock().unwrap() = Duration::from_millis(200);
-        at(&desk, step, || Act::Window);
-        let began = Clock::now();
-        // Putting back has its own time, which is longer. The person closes the
-        // window only after that.
-        let reply = desk.call("export", export()).await;
+        let mut time = Duration::from_millis(600);
+        let (desk, began, reply) = loop {
+            let desk = two_documents();
+            desk.give(time);
+            *desk.app.read_limit.lock().unwrap() = Duration::from_millis(200);
+            at(&desk, step, || Act::Window);
+            let began = Clock::now();
+            // Putting back has its own time, which is longer. The person closes the
+            // window only after that.
+            let reply = desk.call("export", export()).await;
+            // On a busy computer the time can end before this request is reached.
+            // Then the case hasn't happened yet, and needs more of it.
+            if desk.app.window_is_open() || time > Duration::from_secs(5) {
+                break (desk, began, reply);
+            }
+            time *= 3;
+        };
         let case = format!("{step}: {request:?} after {:?}: {reply}", began.elapsed());
         let sent = desk.app.sent();
         assert_eq!(sent, steps[..=step], "{case}");

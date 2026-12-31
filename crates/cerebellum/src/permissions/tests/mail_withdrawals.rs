@@ -370,6 +370,9 @@ mod outstanding {
         let after = f.settings(ability_access::LIST, &params).await;
         // The recording covers Mail Drafts, not the other reviewed abilities.
         let [during, after] = [during, after].map(|mut list| {
+            // The recording is older than this report on the whole of Mail.
+            let result = list["result"].as_object_mut().unwrap();
+            result.remove("apple_mail_access");
             let abilities = list["result"]["abilities"].as_array_mut().unwrap();
             abilities.retain(|row| {
                 row["ability"] != cerebellum_ability::package::MAIL_ADDRESS

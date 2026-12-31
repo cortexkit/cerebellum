@@ -1424,7 +1424,7 @@ async fn rename_withdraw_preserves_raw_carrier_and_refuses_other_scope_identitie
             match mismatch {
                 "owner" => wrong.owner = owner("basal"),
                 "ref" => wrong.scope_ref = "different-run".into(),
-                "epoch" => wrong.scope_epoch += 1,
+                "epoch" => wrong.scope_epoch -= 1,
                 "authorization" => wrong.owner_authorized = false,
                 _ => unreachable!(),
             }

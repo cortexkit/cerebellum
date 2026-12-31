@@ -25,6 +25,12 @@ use cerebellum_ability::{
 
 #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
 mod notes;
+// Only the card for a change to a note uses it.
+#[cfg(all(
+    target_os = "macos",
+    not(all(notes_reviewed, organizer_changes_reviewed))
+))]
+use unicode_segmentation as _;
 #[cfg(test)]
 mod tests;
 
