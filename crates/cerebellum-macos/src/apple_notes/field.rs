@@ -285,16 +285,21 @@ fn without_addresses(description: &str) -> String {
     rest
 }
 
-/// A cell can say its text itself or leave it to an element below. One that is
-/// empty at every level is an empty cell.
+/// Notes gives a cell's text as its title. It could also be its value or stand in
+/// an element below. A cell without any of them is empty.
 fn cell_text(
     element: &AxRetainedElement,
     depth: usize,
     deadline: Instant,
 ) -> Result<Option<String>, NotesError> {
     remaining(deadline)?;
-    if let Some(text) = element_text_value(element)?.filter(|text| !text.is_empty()) {
-        return Ok(Some(text));
+    for text in [
+        element_string(element, "AXTitle")?,
+        element_text_value(element)?,
+    ] {
+        if text.as_ref().is_some_and(|text| !text.is_empty()) {
+            return Ok(text);
+        }
     }
     if depth > 0 {
         for child in element_list(element, "AXChildren", 16)? {
