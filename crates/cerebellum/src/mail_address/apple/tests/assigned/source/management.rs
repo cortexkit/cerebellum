@@ -524,6 +524,47 @@ async fn impossible_inbox_dates_do_not_stop_the_check() {
 }
 
 #[tokio::test]
+async fn recovery_after_a_clock_reversal_with_only_an_in_memory_check() {
+    let registry = first().await;
+    let ahead = 3 * DAY;
+    let rig = served(&registry, vec![], ahead);
+    assert_eq!(
+        rig.wait_state("ok").await["result"]["last_checked_ms"],
+        ahead
+    );
+    rig.now.store(12_000, Ordering::Release);
+    assert_eq!(
+        rig.settled_batch(Json::Null).await["result"]["state"],
+        json!({"code":"position_reset"})
+    );
+    assert_eq!(
+        rig.settled_batch(Json::Null).await["result"]["outcome"],
+        "nothing"
+    );
+}
+
+#[tokio::test]
+async fn recovery_after_a_clock_reversal_with_a_saved_future_gap() {
+    let registry = first().await;
+    let ahead = 3 * DAY;
+    let rig = served(&registry, vec![], ahead);
+    assert_eq!(
+        rig.settled_batch(json!("lost-position")).await["result"]["state"],
+        json!({"code":"position_reset"})
+    );
+    assert_eq!(rig.state().await["result"]["gap"]["to_ms"], ahead);
+    rig.now.store(12_000, Ordering::Release);
+    assert_eq!(
+        rig.settled_batch(Json::Null).await["result"]["state"],
+        json!({"code":"position_reset"})
+    );
+    assert_eq!(
+        rig.settled_batch(Json::Null).await["result"]["outcome"],
+        "nothing"
+    );
+}
+
+#[tokio::test]
 async fn a_year_of_clock_skew_reconciles_but_ten_minutes_only_pauses() {
     let registry = first().await;
     let ahead = 365 * 24 * 3_600_000_u64;

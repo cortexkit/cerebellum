@@ -390,6 +390,7 @@ impl Driver {
             }
             Err(NotChecked::Unavailable(state)) => *state,
             Err(NotChecked::NotCurrent) => State::Unknown,
+            Err(NotChecked::ClockReset) => State::ClockWrong,
         };
         if self
             .index

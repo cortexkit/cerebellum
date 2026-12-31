@@ -195,19 +195,12 @@ impl Service {
                 .map_err(|reason| wire::notice(Err(reason)))?;
             progress = draw.commit(proposal).await?.0;
         }
-        if reset_clock {
-            let transition = progress.next_batch(scope, request, Observation::ClockUncertain, now);
-            let reply = draw.persist(transition).await?;
-            self.task.recheck(id, scope.revision, true).await;
-            self.task.progress_changed(id, scope.revision).await;
-            return draw.finish(reply).await;
-        }
         let lost_position = if progress.needs_baseline() {
             !request.is_null()
         } else {
             progress.expired_pending(now)
         };
-        if lost_position {
+        if lost_position && !reset_clock {
             // These losses are already proved by the saved progress. A Mail
             // outage cannot turn a lost range into a settlement refusal.
             let transition = progress.next_batch(scope, request, Observation::Unavailable, now);
@@ -218,14 +211,33 @@ impl Service {
         if !(draw.open)() {
             return Err(wire::avoided());
         }
-        let complete = self
-            .task
-            .check_now(id, scope.revision, end)
-            .await
-            .map_err(|reason| match reason {
-                NotChecked::Unavailable(state) => wire::not_now(state),
-                NotChecked::NotCurrent => wire::avoided(),
-            })?;
+        let check = if reset_clock {
+            Err(NotChecked::ClockReset)
+        } else {
+            self.task.check_now(id, scope.revision, end).await
+        };
+        let complete = match check {
+            Ok(complete) => complete,
+            Err(NotChecked::ClockReset) => {
+                let now = self
+                    .time()
+                    .ok_or_else(|| wire::not_now(State::ClockWrong))?;
+                let transition = progress.next_batch(
+                    scope,
+                    request,
+                    Observation::ClockUncertain {
+                        far_in_memory: !reset_clock,
+                    },
+                    now,
+                );
+                let reply = draw.persist(transition).await?;
+                self.task.recheck(id, scope.revision, true).await;
+                self.task.progress_changed(id, scope.revision).await;
+                return draw.finish(reply).await;
+            }
+            Err(NotChecked::Unavailable(state)) => return Err(wire::not_now(state)),
+            Err(NotChecked::NotCurrent) => return Err(wire::avoided()),
+        };
         let now = self
             .time()
             .ok_or_else(|| wire::not_now(State::ClockWrong))?;
@@ -326,6 +338,7 @@ fn initial_refusal(reason: NotChecked) -> Vec<u8> {
     match reason {
         NotChecked::NotCurrent => wire::notice(Err(Refusal::StaleRevision)),
         NotChecked::Unavailable(state) => wire::not_now(state),
+        NotChecked::ClockReset => wire::not_now(State::ClockWrong),
     }
 }
 

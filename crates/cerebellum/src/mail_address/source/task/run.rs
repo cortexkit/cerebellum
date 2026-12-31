@@ -113,8 +113,14 @@ async fn observe(
         if effective_ms > crate::mail_address::LAST_MAIL_MS {
             return Err(NotChecked::Unavailable(State::ClockWrong));
         }
-        if ((services.wall)()).is_none_or(|ms| ms < effective_ms) {
+        let Some(now) = (services.wall)().filter(|&ms| ms >= effective_ms) else {
             return Err(NotChecked::Unavailable(State::ClockWrong));
+        };
+        if memory
+            .moment
+            .is_some_and(|previous| batches::clock_ahead(previous, now))
+        {
+            return Err(NotChecked::ClockReset);
         }
 
         let (_file, progress, rules, activation) = match &prepared {

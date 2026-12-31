@@ -375,7 +375,13 @@ fn reversed_or_unknown_clock_and_missing_history_deny_even_a_null_retry() {
         None,
     );
     not_now(
-        h.poll(request(1), Observation::ClockUncertain, START + 101),
+        h.poll(
+            request(1),
+            Observation::ClockUncertain {
+                far_in_memory: false,
+            },
+            START + 101,
+        ),
         NotNow::PositionReset,
     );
     assert!(h.warning().gap_id != clock_gap.gap_id);

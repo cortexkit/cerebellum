@@ -23,6 +23,10 @@ const MAX_KEPT: usize = 40;
 const WINDOW_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
 const BATCH_AGE_MS: u64 = 30 * 24 * 60 * 60 * 1_000;
 const MS_PER_SECOND: u64 = 1_000;
+#[cfg(any(test, mail_source_reviewed))]
+pub(super) fn clock_ahead(previous_ms: u64, now_ms: u64) -> bool {
+    previous_ms.saturating_sub(now_ms) > 3_600_000
+}
 pub(super) const VERSION: u32 = cerebellum_core::format_floor::MAIL_SOURCE_FORMAT.version as u32;
 
 type Fingerprint = [u8; 32];
@@ -56,7 +60,9 @@ pub(super) enum Observation<'a> {
     Complete(Scan<'a>),
     Unavailable,
     ProofLost,
-    ClockUncertain,
+    ClockUncertain {
+        far_in_memory: bool,
+    },
     /// The service has resolved the outstanding submission and checked that
     /// the new receipt cutoff excludes omitted previously seen identities from
     /// every later notice scan. A complete scan alone does not prove that.

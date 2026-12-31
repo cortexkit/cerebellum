@@ -93,7 +93,10 @@ impl Progress {
     pub(in super::super) fn clock_reset_due(&self, now_ms: u64) -> bool {
         self.0
             .checked
-            .is_some_and(|times| times.now_ms.saturating_sub(now_ms) > 3_600_000)
+            .map(|times| times.now_ms)
+            .into_iter()
+            .chain(self.0.gap.and_then(|gap| gap.to_ms))
+            .any(|previous| clock_ahead(previous, now_ms))
     }
 
     pub(in super::super) fn expired_pending(&self, now_ms: u64) -> bool {
@@ -264,8 +267,21 @@ impl Progress {
         let image = &self.0;
         let mut mint = image.mint(entropy);
 
-        if matches!(observation, Observation::ClockUncertain) && self.clock_reset_due(now_ms) {
-            return self.reset(GapCause::Clock, now_ms, &mut mint);
+        if let Observation::ClockUncertain { far_in_memory } = observation {
+            if far_in_memory || self.clock_reset_due(now_ms) {
+                let mut next = image.clone();
+                // Timestamps far ahead of the corrected clock cannot anchor a baseline.
+                next.checked = None;
+                next.receipt_cutoff_second = None;
+                next.admissions.clear();
+                next.accepted = None;
+                next.pending = None;
+                next.kept.clear();
+                next.discarded = None;
+                next.settled = None;
+                next.record_gap(GapCause::Clock, now_ms, &mut mint)?;
+                return Ok(self.propose(next, Reply::NotNow(NotNow::PositionReset)));
+            }
         }
 
         if let Observation::Reconciled(scan) = observation {
@@ -340,18 +356,6 @@ impl Progress {
         mint: &mut Mint<impl FnMut() -> Result<Nonce, Refusal>>,
     ) -> Result<Handoff, Refusal> {
         let mut next = self.0.clone();
-        if cause == GapCause::Clock && self.clock_reset_due(now_ms) {
-            // Progress written far ahead of this clock cannot anchor a new
-            // baseline. Retire that history and its references with the gap.
-            next.checked = None;
-            next.receipt_cutoff_second = None;
-            next.admissions.clear();
-            next.accepted = None;
-            next.pending = None;
-            next.kept.clear();
-            next.discarded = None;
-            next.settled = None;
-        }
         next.record_gap(cause, now_ms, mint)?;
         Ok(self.propose(next, Reply::NotNow(NotNow::PositionReset)))
     }
@@ -530,7 +534,7 @@ impl Image {
     }
 
     fn lost_proof(&self, observation: &Observation<'_>, now_ms: u64) -> Option<GapCause> {
-        if matches!(observation, Observation::ClockUncertain)
+        if matches!(observation, Observation::ClockUncertain { .. })
             || self.checked.is_some_and(|times| times.now_ms > now_ms)
             || matches!(observation, Observation::Complete(scan) if scan.checked_at_ms > now_ms)
         {

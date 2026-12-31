@@ -64,6 +64,7 @@ pub(crate) struct PageState {
 pub(crate) enum NotChecked {
     NotCurrent,
     Unavailable(State),
+    ClockReset,
 }
 
 pub(crate) struct Complete {
