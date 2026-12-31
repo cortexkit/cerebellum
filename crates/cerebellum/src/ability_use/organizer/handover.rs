@@ -168,7 +168,16 @@ impl Admission {
         }
         // Checking the ordinary grants and the desk may read their stores.
         // Only consuming the checked mutation belongs inside the change locks.
-        let checked = Arc::clone(&self.terminal).check_mutation(cutoff);
+        let checked = Arc::clone(&self.terminal)
+            .check_mutation(cutoff)
+            .map_err(|denied| match denied {
+                MutationDenied::OrdinaryGrant | MutationDenied::Invocation => {
+                    Refusal::new("withdrawn")
+                }
+                MutationDenied::Desk | MutationDenied::Stopped => {
+                    Refusal::new(self.stop_code().unwrap_or("cancelled"))
+                }
+            })?;
         let terminal = &self.terminal;
         let route = &self.route;
         let stopped = || refusal_of_stop(terminal.as_ref(), self.cancel.as_ref());

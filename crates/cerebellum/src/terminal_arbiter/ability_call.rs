@@ -4,6 +4,9 @@ use super::TerminalArbiter;
 use crate::ability::call::AbilityCall;
 use serde_json::Value;
 
+#[cfg(test)]
+mod defaults_tests;
+
 pub(crate) fn unowned_ability_call(
     request: subc_protocol::Frame,
 ) -> std::sync::Arc<dyn AbilityCall> {
@@ -107,8 +110,9 @@ impl AbilityCall for TerminalArbiter {
     fn check_mutation(
         self: std::sync::Arc<Self>,
         cutoff: tokio::time::Instant,
-    ) -> Box<dyn crate::ability::call::CheckedMutation> {
-        Box::new(TerminalArbiter::check_mutation(self, cutoff))
+    ) -> Result<Box<dyn crate::ability::call::CheckedMutation>, cerebellum_core::call::MutationDenied>
+    {
+        Ok(Box::new(TerminalArbiter::check_mutation(self, cutoff)))
     }
 
     #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]

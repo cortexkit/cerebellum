@@ -985,15 +985,18 @@ impl<'a, P: Photoshop> Asking<'a, P> {
     fn take_gate(&self) -> Result<(), Refusal> {
         self.check()?;
         let cutoff = self.deadline.into();
-        let checked = Arc::clone(&self.context.terminal).check_mutation(cutoff);
-        // Those checks read files and can take a while.
-        self.check_stop()?;
-        checked.begin(cutoff).map_err(|denied| {
+        let denied = |denied| {
             self.check().err().unwrap_or_else(|| match denied {
                 MutationDenied::OrdinaryGrant | MutationDenied::Invocation => withdrawn(),
                 MutationDenied::Desk | MutationDenied::Stopped => Refusal::new("cancelled"),
             })
-        })
+        };
+        let checked = Arc::clone(&self.context.terminal)
+            .check_mutation(cutoff)
+            .map_err(denied)?;
+        // Those checks read files and can take a while.
+        self.check_stop()?;
+        checked.begin(cutoff).map_err(denied)
     }
 
     /// Mark the call as committed while the permission is held, in time and

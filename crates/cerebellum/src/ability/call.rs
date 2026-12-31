@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use cerebellum_core::call::Call;
+use cerebellum_core::call::{Call, MutationDenied};
 use cerebellum_permissions::ability_grants::mail_limit;
 
 tokio::task_local! {
@@ -21,7 +21,10 @@ pub(crate) enum MailReservation {
 }
 
 /// A pending mark from a particular call, which may instead be discarded.
-#[cfg(any(mail_command_worker, test, organizer_changes_reviewed))]
+#[cfg_attr(
+    not(any(mail_command_worker, test, organizer_changes_reviewed)),
+    allow(dead_code, reason = "unreviewed builds do not run change workers")
+)]
 pub(crate) trait CheckedMutation: Send {
     fn begin(
         self: Box<Self>,
@@ -105,8 +108,17 @@ pub(crate) trait AbilityCall: Call {
     fn stop_cause(&self) -> Option<cerebellum_core::call::TerminalCause>;
     #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
     fn request_identity(&self) -> (u16, u32, u64);
-    #[cfg(any(mail_command_worker, test, organizer_changes_reviewed))]
-    fn check_mutation(self: Arc<Self>, cutoff: tokio::time::Instant) -> Box<dyn CheckedMutation>;
+    /// A caller with no mutation check cannot reserve or start work.
+    #[cfg_attr(
+        not(any(mail_command_worker, test, organizer_changes_reviewed)),
+        allow(dead_code, reason = "unreviewed builds do not run change workers")
+    )]
+    fn check_mutation(
+        self: Arc<Self>,
+        _cutoff: tokio::time::Instant,
+    ) -> Result<Box<dyn CheckedMutation>, MutationDenied> {
+        Err(MutationDenied::Stopped)
+    }
     #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
     fn ordinary_grants_live(&self) -> bool;
     #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]

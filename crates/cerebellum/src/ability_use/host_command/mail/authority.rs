@@ -252,7 +252,7 @@ impl Commit {
                 hook();
             }
             check_cutoff(cutoff)?;
-            Ok(terminal.check_mutation(cutoff))
+            terminal.check_mutation(cutoff).map_err(mark_failure)
         })
         .await?;
         #[cfg(all(test, any_app_commands_reviewed))]

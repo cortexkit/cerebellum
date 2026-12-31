@@ -588,7 +588,12 @@ impl Call<'_, '_> {
     }
 
     #[cfg(any(mail_command_worker, test, organizer_changes_reviewed))]
-    fn bind_proof(&self) -> Box<dyn crate::ability::routes::BindProof> {
+    fn bind_proof(
+        &self,
+    ) -> Result<
+        Box<dyn crate::ability::routes::BindProof>,
+        cerebellum_permissions::cingulate_client::live_call::NotLive,
+    > {
         let header = &self.frame.header;
         self.planes
             .routes

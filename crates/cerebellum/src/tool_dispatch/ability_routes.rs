@@ -28,12 +28,12 @@ impl AbilityRoutes for RouteBindings {
         self: Arc<Self>,
         facts: &AcceptedBindFacts,
         (channel, epoch): (u16, u32),
-    ) -> Box<dyn BindProof> {
-        Box::new(AdmissionBind {
+    ) -> Result<Box<dyn BindProof>, NotLive> {
+        Ok(Box::new(AdmissionBind {
             sequence: self.bind_sequence(channel, epoch),
             routes: self,
             facts: facts.clone(),
-        })
+        }))
     }
 
     #[cfg(ability_package_host_reviewed)]
@@ -70,16 +70,49 @@ mod tests {
     const ROUTE: (u16, u32) = (1, 1);
 
     #[test]
+    fn a_binding_lookup_without_a_proof_refuses() {
+        struct LookupOnly;
+        impl AbilityRoutes for LookupOnly {
+            fn is_bound(&self, _: u16, _: u32) -> bool {
+                true
+            }
+
+            fn live(
+                self: Arc<Self>,
+                _: &AcceptedBindFacts,
+                _: (u16, u32),
+            ) -> Result<LiveCall, NotLive> {
+                Err(NotLive::CallEnded)
+            }
+
+            #[cfg(ability_package_host_reviewed)]
+            fn suppress_nested_browser(&self, _: (u16, u32, u64), _: &str) -> bool {
+                true
+            }
+        }
+
+        let planes = crate::tests::management_bound_planes(ROUTE.0, ROUTE.1);
+        let facts = planes.routes.get(ROUTE.0, ROUTE.1).unwrap();
+        let routes = Arc::new(LookupOnly);
+        assert!(routes.is_bound(ROUTE.0, ROUTE.1));
+        assert!(matches!(
+            routes.bind(&facts, ROUTE),
+            Err(NotLive::CallEnded)
+        ));
+        assert!(!facts.identity.witness.committed());
+    }
+
+    #[test]
     fn ability_bind_proof_refuses_unbound_and_rebound_routes() {
         let planes = crate::tests::management_bound_planes(ROUTE.0, ROUTE.1);
         let routes: Arc<dyn AbilityRoutes> = planes.routes.clone();
         let facts = planes.routes.get(ROUTE.0, ROUTE.1).unwrap();
-        let proof = routes.clone().bind(&facts, ROUTE);
+        let proof = routes.clone().bind(&facts, ROUTE).unwrap();
         assert!(proof.present(ROUTE.0, ROUTE.1));
 
         planes.routes.remove(ROUTE.0, ROUTE.1);
         assert!(!proof.present(ROUTE.0, ROUTE.1));
-        let unbound = routes.bind(&facts, ROUTE);
+        let unbound = routes.bind(&facts, ROUTE).unwrap();
         planes.routes.insert(ROUTE.0, ROUTE.1, facts);
         assert!(!proof.present(ROUTE.0, ROUTE.1));
         assert!(!unbound.present(ROUTE.0, ROUTE.1));
@@ -92,7 +125,10 @@ mod tests {
         let mut facts = planes.routes.get(ROUTE.0, ROUTE.1).unwrap();
         facts.identity.origin = CallOriginRecord::OriginInvalid;
         facts.identity.witness = DispatchWitness::armed();
-        assert!(routes.bind(&facts, ROUTE).present(ROUTE.0, ROUTE.1));
+        assert!(routes
+            .bind(&facts, ROUTE)
+            .unwrap()
+            .present(ROUTE.0, ROUTE.1));
     }
 
     #[tokio::test]

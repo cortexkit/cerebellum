@@ -219,7 +219,7 @@ pub(super) async fn invoke(
         live: call.live().ok(),
         gave_approval: Arc::clone(&gave_approval),
         route: Route {
-            bind: call.bind_proof(),
+            bind: call.bind_proof().map_err(|_| refused("withdrawn"))?,
             address: (header.channel, header.epoch),
             in_flight: call_context::ROUTE_GUARD.try_with(Arc::clone).ok(),
         },

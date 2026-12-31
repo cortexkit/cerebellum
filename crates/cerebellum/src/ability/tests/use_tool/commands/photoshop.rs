@@ -1288,7 +1288,9 @@ async fn a_lost_mail_worker_keeps_its_answers() {
         let adapter: TestAdapter = Arc::new(move |context, _| {
             if marked {
                 let cutoff = Instant::now() + HANG_GUARD;
-                let checked = Arc::clone(&context.terminal).check_mutation(cutoff);
+                let checked = Arc::clone(&context.terminal)
+                    .check_mutation(cutoff)
+                    .unwrap();
                 assert!(checked.begin(cutoff).is_ok());
                 context.terminal.witness().mark_committed();
             }

@@ -19,7 +19,9 @@ use tokio::time::Instant;
 fn checked_mutation_past_the_cutoff_does_not_mark_the_gate() {
     let terminal = Arc::new(TerminalArbiter::new(app_request(22)));
     let call: Arc<dyn crate::ability::call::AbilityCall> = terminal.clone();
-    let pending = call.check_mutation(Instant::now() + Duration::from_secs(60));
+    let pending = call
+        .check_mutation(Instant::now() + Duration::from_secs(60))
+        .unwrap();
 
     assert_eq!(pending.begin(Instant::now()), Err(MutationDenied::Stopped));
     assert_eq!(terminal.gate.0.load(Ordering::SeqCst) & MUTATION_BEGUN, 0);
@@ -30,11 +32,11 @@ fn discarded_checked_mutation_does_not_mark_the_gate() {
     let terminal = Arc::new(TerminalArbiter::new(app_request(22)));
     let call: Arc<dyn crate::ability::call::AbilityCall> = terminal.clone();
     let cutoff = Instant::now() + Duration::from_secs(60);
-    drop(call.clone().check_mutation(cutoff));
+    drop(call.clone().check_mutation(cutoff).unwrap());
 
     assert_eq!(terminal.gate.0.load(Ordering::SeqCst) & MUTATION_BEGUN, 0);
     assert!(!terminal.gate.stopped());
-    assert_eq!(call.check_mutation(cutoff).begin(cutoff), Ok(()));
+    assert_eq!(call.check_mutation(cutoff).unwrap().begin(cutoff), Ok(()));
     assert_ne!(terminal.gate.0.load(Ordering::SeqCst) & MUTATION_BEGUN, 0);
 }
 
@@ -49,9 +51,9 @@ async fn refused_checked_mutation_only_stops_the_gate_at_begin() {
             let cutoff = Instant::now() + Duration::from_secs(60);
             editor.track();
             assert_eq!(editor.replace(), editor.id());
-            drop(call.clone().check_mutation(cutoff));
+            drop(call.clone().check_mutation(cutoff).unwrap());
             assert!(!terminal.gate.stopped());
-            let pending = call.check_mutation(cutoff);
+            let pending = call.check_mutation(cutoff).unwrap();
             assert!(!terminal.gate.stopped());
             assert_eq!(pending.begin(cutoff), Err(MutationDenied::OrdinaryGrant));
             assert!(terminal.gate.stopped());

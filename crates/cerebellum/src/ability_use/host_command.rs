@@ -481,7 +481,7 @@ where
         #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
         activity: Arc::clone(&activity),
         #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
-        bind: call.bind_proof(),
+        bind: call.bind_proof().map_err(|_| refusal("withdrawn"))?,
         #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
         commit: Default::default(),
         #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
