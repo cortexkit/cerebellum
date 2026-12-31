@@ -9,11 +9,41 @@ use subc_protocol::config::CONFIG_GATE_CAPABILITY;
 use tokio::task::JoinHandle;
 
 use super::*;
+use crate::ability_catalog::route::CatalogOpener;
 use crate::agent_grants::AppApproval;
 use crate::health_sentences::{Report, Sentence};
 use crate::settings::{LiveSettings, Session, StartupSettings};
 
 pub(crate) mod shared_bus;
+
+pub(super) struct RegistryInputs<B = cortexkit_bus_client::BusClient> {
+    bus: Arc<shared_bus::SharedBus<B>>,
+    opener: Arc<dyn CatalogOpener>,
+    #[cfg(not(test))]
+    shared_bus: Arc<shared_bus::SharedBus>,
+}
+
+#[cfg(all(test, mail_address_reviewed))]
+impl<B> RegistryInputs<B> {
+    pub(crate) fn for_test(bus: shared_bus::SharedBus<B>, opener: Arc<dyn CatalogOpener>) -> Self {
+        Self {
+            bus: Arc::new(bus),
+            opener,
+        }
+    }
+}
+
+#[cfg(not(test))]
+impl RegistryInputs {
+    pub(super) fn production(config: &ModuleConfig) -> Self {
+        let bus = Arc::new(shared_bus::SharedBus::new(config));
+        Self {
+            bus: bus.clone(),
+            opener: Arc::new(ability_catalog::route::DaemonCatalog::from_config(config)),
+            shared_bus: bus,
+        }
+    }
+}
 
 const STARTUP_WAIT: Duration = Duration::from_secs(5);
 
@@ -89,11 +119,12 @@ impl ConnectionControl<'_> {
     }
 }
 
-pub(super) async fn run(
+pub(super) async fn run<B: crate::mail_restrictions::watch::Bus + Send + Sync + 'static>(
     config: ModuleConfig,
     prepare: impl FnOnce(&mut Planes) + Send + 'static,
     real_module: bool,
     handoff: Option<registration::Handoff>,
+    registry: Option<RegistryInputs<B>>,
 ) -> ModuleEnding {
     // A SIGTERM arriving during connection or startup is held until the
     // module can act on it and join any recovery work it already started.
@@ -196,14 +227,25 @@ pub(super) async fn run(
         let _permission_notices = real_module
             .then(|| crate::permission_notice::start(&config, &planes.permission_notices));
         #[cfg(not(test))]
-        let bus = real_module.then(|| Arc::new(shared_bus::SharedBus::new(&config)));
+        let bus = registry.as_ref().map(|registry| &registry.shared_bus);
+        let mail_reader = registry.as_ref().and_then(|registry| {
+            crate::mail_restrictions::start(
+                planes.management.abilities.ability_grants.clone()?,
+                registry.bus.clone(),
+                planes.catalog.clone(),
+                registry.opener.clone(),
+                ack.machine_id.as_deref(),
+            )
+        });
+        // EOF can be observed while earlier frames are still being handled.
+        // End Mail authority on that read, not when the dispatch loop returns.
+        if let Some(mail_reader) = mail_reader {
+            incoming.on_end = Some(Box::new(move || drop(mail_reader)));
+        }
         #[cfg(not(test))]
-        let _install_watch = bus
-            .as_ref()
-            .zip(planes.catalog.as_ref())
-            .map(|(bus, consumer)| {
-                ability_catalog::marker_watch::start(consumer.clone(), bus.clone())
-            });
+        let _install_watch = bus.zip(planes.catalog.as_ref()).map(|(bus, consumer)| {
+            ability_catalog::marker_watch::start(consumer.clone(), bus.clone())
+        });
         #[cfg(not(test))]
         let _deleted_fonsos = real_module
             .then(|| crate::deleted_fonso::start(planes.clone()))
@@ -212,9 +254,8 @@ pub(super) async fn run(
         let _shared_permissions = real_module
             .then(|| crate::fleet_permissions::start(Arc::clone(planes.management.agent_grants())));
         #[cfg(not(test))]
-        let _grant_revokes = bus
-            .as_ref()
-            .map(|bus| crate::grant_revokes::start(bus.clone(), planes.clone()));
+        let _grant_revokes =
+            bus.map(|bus| crate::grant_revokes::start(bus.clone(), planes.clone()));
         #[cfg(not(test))]
         let _answers = real_module.then(|| {
             use crate::consent_drain::{arrivals, own_cards};
@@ -225,7 +266,7 @@ pub(super) async fn run(
             ]
         });
         #[cfg(not(test))]
-        let _settled_cards = bus.as_ref().map(|bus| {
+        let _settled_cards = bus.map(|bus| {
             use crate::consent_drain::arrivals::{card_settled::settled_cards, Task};
             Task::spawn(settled_cards(
                 bus.clone(),
@@ -235,7 +276,7 @@ pub(super) async fn run(
         });
         #[cfg(not(test))]
         let connection_control = ConnectionControl {
-            shared_bus: bus.as_deref(),
+            shared_bus: bus.map(Arc::as_ref),
             ..connection_control
         };
         let _consent_shutdown = ConsentShutdown(Arc::clone(&planes.drain_signal));

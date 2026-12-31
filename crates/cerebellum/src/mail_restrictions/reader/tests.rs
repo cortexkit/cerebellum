@@ -28,6 +28,8 @@ mod commands;
 mod confirmations;
 #[cfg(mail_address_reviewed)]
 mod release;
+#[cfg(mail_address_reviewed)]
+mod startup;
 
 const ID: &str = "01010101010101010101010101010101";
 const A: &str = "agent_0123456789abcdef";
@@ -52,6 +54,8 @@ struct Script {
     inventory: VecDeque<(Value, Reply)>,
     default_inventory: Option<Reply>,
     access: BTreeMap<String, Reply>,
+    #[cfg(mail_address_reviewed)]
+    next_access: BTreeMap<String, VecDeque<Reply>>,
     ack: BTreeMap<String, Reply>,
     ack_open_gate: Option<Arc<Notify>>,
     ack_opened: usize,
@@ -154,10 +158,16 @@ impl CatalogReadRoute for Route {
                 }
                 ACCESS => {
                     assert_eq!(params["fresh"], true);
-                    peer.access
-                        .get(params["agent_id"].as_str().unwrap())
-                        .cloned()
-                        .unwrap_or(Reply::Refused)
+                    let owner = params["agent_id"].as_str().unwrap();
+                    #[cfg(mail_address_reviewed)]
+                    if let Some(reply) = peer
+                        .next_access
+                        .get_mut(owner)
+                        .and_then(VecDeque::pop_front)
+                    {
+                        return Self::answer(method, reply);
+                    }
+                    peer.access.get(owner).cloned().unwrap_or(Reply::Refused)
                 }
                 ACK => peer
                     .ack
@@ -167,6 +177,12 @@ impl CatalogReadRoute for Route {
                 _ => panic!("the Mail reader must not send {method}"),
             }
         };
+        Self::answer(method, reply)
+    }
+}
+
+impl Route {
+    fn answer(method: &'static str, reply: Reply) -> CatalogReadReply<'static> {
         Box::pin(async move {
             match reply {
                 Reply::Body(value) => Ok(value),

@@ -13,10 +13,10 @@ const OWNER: &str = CommandHarness::OWNER;
 const HARDWARE: &str = "synthetic-hardware";
 
 #[derive(Clone, Default)]
-struct TerminalFailure {
+pub(super) struct TerminalFailure {
     bytes: InMemoryCallRecordStorage,
-    fail: Arc<AtomicBool>,
-    rejected: Arc<AtomicUsize>,
+    pub(super) fail: Arc<AtomicBool>,
+    pub(super) rejected: Arc<AtomicUsize>,
 }
 
 impl CallRecordStorage for TerminalFailure {
