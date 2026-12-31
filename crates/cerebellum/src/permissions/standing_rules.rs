@@ -75,7 +75,7 @@ async fn remove(planes: &Planes, id: &str) -> Result<(Removal, Settlement), Stor
 /// The outcome for the revoke feed. It delivers a request again until it is
 /// confirmed, so it is told what the request did, also when an earlier delivery
 /// did it.
-#[cfg(test)]
+#[cfg(any(test, module_fixtures))]
 pub(super) async fn revoke(planes: &Planes, id: &str) -> Result<RevokeOutcome, StoreError> {
     match remove(planes, id).await? {
         (_, Settlement::Unsettled) => Err(StoreError::ChangeOutstanding),

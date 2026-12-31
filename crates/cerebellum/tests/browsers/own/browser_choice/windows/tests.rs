@@ -1,26 +1,16 @@
-use crate::browser_choice::{
-    BrowserChoice, BrowserProduct, BrowserSettings, BrowserTiming, PlaneInputs,
-};
+use crate::browser_choice::{BrowserChoice, BrowserTiming};
 use crate::browser_launch::{
     AuthorizedLaunchIntent, DurableLaunchJournal, ExecutableIdentityCheckpoints,
     VerifiedExecutableIdentity,
 };
-use crate::browser_launch_service::ProductionLaunchService;
 use crate::browser_session::{BrowserSessionTerminalOutcome, LaunchedBrowser};
-use crate::windows_launch::{
-    data_root,
-    discovery::{DiscoveryRoots, CHROME_PUBLISHER},
-};
+use crate::windows_launch::{data_root, discovery::CHROME_PUBLISHER};
 use crate::BrowserTestPlanes as _;
-use crate::{HealthState, JournalPersistence, Planes};
 use cerebellum_browser::for_tests::resolution::{ResolutionWorkers, TEST_LOCK as SERVICE_TESTS};
 use cerebellum_browser::for_tests::windows::{
-    creation_clock, discovery_count, hold_install_during_launch, install_trace,
-    mismatch_final_image, open_test_root, publish_recovery, set_session_active, signed_roots,
-    spawn_attempts as spawn_attempts_for_test, wrong_machine_signature, AutomaticHooks,
-    LaunchTrace,
+    creation_clock, discovery_count, hold_install_during_launch, mismatch_final_image,
+    signed_roots, spawn_attempts as spawn_attempts_for_test, wrong_machine_signature,
 };
-use cerebellum_browser::for_tests::{set_hooks, ConstructionHooks};
 use cerebellum_core::{
     identity::{AcceptedBindFacts, ProfileDisposition, SessionKind},
     journal::{FilesystemJournalStorage, JournalError, LifecycleState},

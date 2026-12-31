@@ -262,16 +262,15 @@ fn windows_production_fixture_view_configures_the_browser() {
     use crate::browser_choice::{BrowserChoice, BrowserProduct};
 
     let view = fixture_browser_view();
-    let startup = crate::settings::StartupSettings::from_view(&view).unwrap();
+    let browser = crate::settings::browser_settings(&view).unwrap();
     assert_eq!(
-        startup.browser.choice,
+        browser.choice,
         BrowserChoice::Automatic {
             product: BrowserProduct::ChromeStable
         }
     );
     assert_eq!(
-        startup
-            .browser
+        browser
             .timing
             .into_pathless_config()
             .launch_handshake_deadline_ms,

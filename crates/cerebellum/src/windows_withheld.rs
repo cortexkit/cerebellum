@@ -419,6 +419,7 @@ mod tests {
             &state,
             DiscoveryRoots::new(None, None, Some(local_app_data)),
             environment,
+            false,
         )
         .unwrap();
         assert!(planes.browser_admitted());

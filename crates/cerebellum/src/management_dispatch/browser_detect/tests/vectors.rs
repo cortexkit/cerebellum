@@ -1,4 +1,9 @@
 use super::*;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "linux",
+    all(windows, windows_agent_browser_reviewed)
+))]
 use cerebellum_browser::for_tests::resolution::ResolutionFailure;
 use sha2::{Digest, Sha256};
 

@@ -16,5 +16,5 @@ pub(crate) use cerebellum_permissions::test_support::contains_uuid;
 #[cfg(any(test, module_fixtures))]
 pub(crate) use cerebellum_permissions::test_support::head_website_facts;
 pub mod photoshop_vectors;
-#[cfg(all(unix, photoshop_export_reviewed))]
+#[cfg(all(unix, photoshop_export_reviewed, any(test, app_commands_test_support)))]
 pub(crate) mod pretend_photoshop;
