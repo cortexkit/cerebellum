@@ -38,25 +38,42 @@ use crate::classification::{
 };
 use crate::consent_drain::{AppliedSettlement, ConsentEffects};
 use crate::snapshot_store::{BackendNodeIdentity, CommittedDocument, FrameDocument};
-use crate::tool_provider::argument_check::matches_schema;
+use cerebellum_browser::browser_tool_schema::{
+    browser_action_schema, browser_required_fields, BROWSER_USE,
+};
+use cerebellum_core::argument_check::matches_schema;
 use crate::user_browser_bridge::{
     ActionOutcome, ClaimRelease, DispatchFence, Route, Terminal, UserBrowserBridge,
 };
-use crate::{AcceptedBindFacts, CancelHandle, RouteBindings};
+use crate::{AcceptedBindFacts, CancelHandle};
 use call::{ChromeCall, CHROME_CALL};
+
+pub(crate) trait BoundRoutes: Send + Sync {
+    fn is_bound(&self, route: Route) -> bool;
+    fn has_user_browser_session(&self, owner: &str, scope_ref: &str) -> bool;
+    fn live(
+        self: Arc<Self>,
+        facts: &AcceptedBindFacts,
+        route: Route,
+    ) -> Result<crate::cingulate_client::live_call::LiveCall, Ending>;
+}
+
+pub(crate) type RequestCancel<'a> =
+    dyn Fn((u16, u32, u64)) -> Option<CancelHandle> + Sync + 'a;
 
 pub(crate) struct Services<'a> {
     pub(crate) activity: &'a cerebellum_core::activity::ActivityLog,
+    pub(crate) agent_grants: &'a Arc<crate::agent_grants::AgentGrants>,
     pub(crate) approvals: &'a std::sync::RwLock<crate::settings::ApprovalSettings>,
-    pub(crate) cancellations: &'a crate::request_cancellations::RequestCancellations,
+    pub(crate) cancellation: &'a RequestCancel<'a>,
     pub(crate) consent: &'a Arc<crate::cingulate_client::desk::ConsentDesk>,
     pub(crate) consent_drain: &'a crate::consent_drain::ConsentDrain,
     pub(crate) drain_signal: &'a tokio::sync::watch::Sender<bool>,
-    pub(crate) management: &'a Arc<crate::management::ManagementPlane>,
     pub(crate) navigation_settle_limit: u64,
-    pub(crate) routes: &'a Arc<RouteBindings>,
+    pub(crate) routes: Arc<dyn BoundRoutes>,
     pub(crate) user_browser: &'a UserBrowserBridge,
     pub(crate) user_browser_cards: &'a Arc<SiteCardHolders>,
+    pub(crate) websites: &'a crate::website_grants::Websites,
 }
 
 impl Services<'_> {
@@ -576,7 +593,7 @@ impl UserBrowser {
             next_ref: std::sync::atomic::AtomicU64::new(1),
             grants,
             workers: crate::blocking_permits::PermitPool::new(
-                crate::budgets::MAX_BLOCKING_WORKERS_BROWSER,
+                cerebellum_browser::browser::budgets::MAX_BLOCKING_WORKERS_BROWSER,
             ),
             claims_ended: tokio::sync::Notify::new(),
         }
@@ -592,7 +609,7 @@ impl UserBrowser {
         &self,
         route: Route,
         tab: Option<&str>,
-    ) -> Option<crate::browser_queue::QueueRefusal> {
+    ) -> Option<cerebellum_core::browser_queue_refusal::QueueRefusal> {
         let state = self.state();
         state.executions.values().find_map(|execution| {
             // A tab is busy for whoever names it. The work of one tab doesn't
@@ -608,8 +625,8 @@ impl UserBrowser {
             let watch = execution.state.lock().unwrap();
             watch
                 .quarantined
-                .then(|| crate::browser_queue::QueueRefusal::TargetBusy {
-                    capability: crate::flat_tools::BROWSER_USE,
+                .then(|| cerebellum_core::browser_queue_refusal::QueueRefusal::TargetBusy {
+                    capability: BROWSER_USE,
                     remedy: Some(if tab.is_some() {
                         unproven::TAB_BUSY_REMEDY
                     } else {
@@ -629,12 +646,12 @@ impl UserBrowser {
         route: Route,
         action: &str,
         args: &Value,
-        budget: &crate::budgets::ActionBudget,
+        budget: &cerebellum_core::budgets::ActionBudget,
     ) -> Arc<UserExecution> {
         let work_ms = budget.work_ms;
         // The consent allowance follows the budget, not the action name: an
         // `open_tab` that also navigates asks about its site like navigate.
-        let consents = crate::budgets::user_consent_count(budget.action);
+        let consents = budgets::user_consent_count(budget.action);
         let tab = args["tab"].as_str().map(str::to_owned);
         let key = tab
             .clone()
@@ -654,11 +671,11 @@ impl UserBrowser {
                     .unwrap_or_else(|_| {
                         tokio::time::Instant::now()
                             + Duration::from_millis(
-                                work_ms + consents * crate::budgets::USER_CONSENT_MS,
+                                work_ms + consents * budgets::USER_CONSENT_MS,
                             )
                     }),
                 parked: Duration::ZERO,
-                park_left: Duration::from_millis(consents * crate::budgets::USER_CONSENT_MS),
+                park_left: Duration::from_millis(consents * budgets::USER_CONSENT_MS),
                 parking: None,
             }),
             clock_changed: tokio::sync::Notify::new(),
@@ -1167,7 +1184,7 @@ impl Drop for SiteCardHold<'_> {
 /// site and severity, not the action requested by the call reading the answer feed.
 struct SiteCardEffects {
     holders: Arc<SiteCardHolders>,
-    management: std::sync::Weak<crate::management::ManagementPlane>,
+    agent_grants: std::sync::Weak<crate::agent_grants::AgentGrants>,
     desk: std::sync::Weak<crate::cingulate_client::desk::ConsentDesk>,
 }
 
@@ -1188,15 +1205,15 @@ impl ConsentEffects for SiteCardEffects {
             ));
         }
         let applied = if matches!(ending, Ending::Granted { .. }) {
-            let management = self
-                .management
+            let agent_grants = self
+                .agent_grants
                 .upgrade()
                 .ok_or_else(|| ApplyFailed("grant store is unavailable".into()))?;
             let desk = self
                 .desk
                 .upgrade()
                 .ok_or_else(|| ApplyFailed("consent registry is unavailable".into()))?;
-            desk.settle_website(card, record, management.agent_grants(), true)
+            desk.settle_website(card, record, &agent_grants, true)
                 .map_err(ApplyFailed)?
         } else {
             false
@@ -1216,14 +1233,14 @@ impl ConsentEffects for SiteCardEffects {
 pub(crate) fn register(
     consent_drain: &crate::consent_drain::ConsentDrain,
     holders: &Arc<SiteCardHolders>,
-    management: &Arc<crate::management::ManagementPlane>,
+    agent_grants: &Arc<crate::agent_grants::AgentGrants>,
     desk: &Arc<crate::cingulate_client::desk::ConsentDesk>,
 ) {
     consent_drain.register(
         CardKind::UserBrowserSite,
         Arc::new(SiteCardEffects {
             holders: Arc::clone(holders),
-            management: Arc::downgrade(management),
+            agent_grants: Arc::downgrade(agent_grants),
             desk: Arc::downgrade(desk),
         }),
     );
@@ -1764,7 +1781,7 @@ pub(crate) async fn serve(
     action: &str,
     args: &Value,
 ) -> Value {
-    let Some(budget) = crate::budgets::user_browser_call(action, args) else {
+    let Some(budget) = budgets::user_browser_call(action, args) else {
         return static_refusal(invalid("action", "unsupported_value"));
     };
     let what = format!("browser.{action}");
@@ -1792,7 +1809,7 @@ async fn serve_with_budget(
     route: Route,
     action: &str,
     args: &Value,
-    budget: &'static crate::budgets::ActionBudget,
+    budget: &'static cerebellum_core::budgets::ActionBudget,
 ) -> Value {
     if matches!(action, "navigate" | "open_tab") {
         if let Some(url) = args["url"].as_str() {
@@ -1871,7 +1888,7 @@ async fn serve_scoped(
     }
     embedded_blocks::report(&mut reply);
     reply = dispatched_outcome(reply);
-    if let Some(store) = planes.management.websites.unified_agent_grants() {
+    if let Some(store) = planes.websites.unified_agent_grants() {
         crate::permission_cards::apply_pending_grant_recovery_remedy(&mut reply, store);
     }
     if crate::browser::validate_user_browser_result(action, &reply).is_err() {
@@ -1916,7 +1933,7 @@ fn note_settlement_once(target: &UserBrowser, reply: &Value) {
         return;
     };
     if !target.state().settlement_noted.insert(tab.to_owned()) {
-        crate::tool_result::omit_settlement_note();
+        cerebellum_core::reply_notes::omit_settlement_note();
     }
 }
 
@@ -1926,7 +1943,7 @@ fn validate(action: &str, args: &Value) -> Result<(), Value> {
     let object = args
         .as_object()
         .ok_or_else(|| invalid("arguments", "wrong_type"))?;
-    let mut fields = crate::flat_tools::browser_action_schema(action).unwrap_or_default();
+    let mut fields = browser_action_schema(action).unwrap_or_default();
     if action == "close" {
         fields.clear();
     }
@@ -1995,7 +2012,7 @@ fn validate(action: &str, args: &Value) -> Result<(), Value> {
             return Err(reply);
         }
     }
-    let mut required: Vec<&str> = crate::flat_tools::browser_required_fields(action).to_vec();
+    let mut required: Vec<&str> = browser_required_fields(action).to_vec();
     if matches!(action, "close" | "present") {
         required.clear();
     }
@@ -2174,7 +2191,7 @@ impl Context<'_> {
                             && demand().covers(used.row())));
             }
         }
-        if let Some(store) = self.planes.management.websites.unified_agent_grants() {
+        if let Some(store) = self.planes.websites.unified_agent_grants() {
             return crate::permission_scope::authorizing_holder(self.facts)
                 .and_then(|holder| {
                     store.authorize_filtered(&holder, demand(), |row| peer.permits(row))
@@ -2224,7 +2241,7 @@ impl Context<'_> {
         if severity.tier > 4 {
             return Err(refusal("severity_ungrantable"));
         }
-        if let Some(store) = self.planes.management.websites.unified_agent_grants() {
+        if let Some(store) = self.planes.websites.unified_agent_grants() {
             let holder = crate::permission_scope::authorizing_holder(self.facts);
             let demand = crate::agent_grants::GrantDemand::Browser {
                 target: crate::agent_grants::BrowserTarget::UserBrowser,
@@ -2264,7 +2281,6 @@ impl Context<'_> {
         }
         if self
             .planes
-            .management
             .websites
             .unified_agent_grants()
             .is_none()
@@ -2276,12 +2292,11 @@ impl Context<'_> {
             crate::grant_enforcement::reply_release::untracked_permission();
             return Ok(grant);
         }
-        if self.facts.flow_id.is_some() || crate::browser_held::resuming() {
+        if self.facts.flow_id.is_some() || cerebellum_core::call_context::resuming_browser_call() {
             return Err(refusal("consent_unavailable"));
         }
         let store = self
             .planes
-            .management
             .websites
             .unified_agent_grants()
             .map(Arc::as_ref);
@@ -2302,16 +2317,12 @@ impl Context<'_> {
         register(
             self.planes.consent_drain,
             self.planes.user_browser_cards,
-            self.planes.management,
+            self.planes.agent_grants,
             self.planes.consent,
         );
-        let live = crate::browser_consent::live(
-            self.facts,
-            self.planes.routes,
-            self.inbound.channel,
-            self.inbound.epoch,
-        )
-        .map_err(|ending| consent_unavailable(&ending))?;
+        let live = Arc::clone(&self.planes.routes)
+            .live(self.facts, self.inbound)
+            .map_err(|ending| consent_unavailable(&ending))?;
         let mut session = self
             .planes
             .consent
@@ -2337,7 +2348,7 @@ impl Context<'_> {
         }
         // Register the exact offer and its hold before this session can drain
         // an answer. A program that does not wait leaves its offer to the drain.
-        let codemode = crate::codemode::active();
+        let codemode = cerebellum_core::call_context::program_active();
         let serialization = self.planes.consent.settlement_lock(live.session());
         let settlement = serialization.lock().await;
         if session.delivered_grant_ids(&card) != grant_ids {
@@ -2371,7 +2382,7 @@ impl Context<'_> {
             }
             Some(_) => return Err(refusal("unrecognized_answer")),
             None => {
-                let store = self.planes.management.agent_grants();
+                let store = self.planes.agent_grants;
                 let raising = self
                     .planes
                     .consent
@@ -2389,7 +2400,7 @@ impl Context<'_> {
                 let expected = raising
                     .register(&raised, store)
                     .map_err(|_| refusal("grant_storage_unavailable"))?;
-                if crate::codemode::ends_on_card() {
+                if cerebellum_core::call_context::program_ends_on_card() {
                     match session
                         .detach_or_withdraw_locked(&ask_id)
                         .await
@@ -2418,7 +2429,7 @@ impl Context<'_> {
                 .hold_for_program(ask_id, CardKind::UserBrowserSite)
                 .await
                 .map_err(|ending| consent_unavailable(&ending))?;
-            crate::codemode::origin(origin);
+            cerebellum_core::reply_notes::record_chrome_origin(origin);
             let mut pending = crate::website_grants::website_offer::website_pending_reply(ask_id);
             pending["browser"] = json!("user");
             pending["input_dispatched"] = json!(false);
@@ -2456,7 +2467,7 @@ impl Context<'_> {
         // Run this only under the settlement lock. A joining call takes that
         // lock too, so it can't join between the check and the save.
         let leave_to_program = || {
-            let held = crate::codemode::program_holds(ask_id);
+            let held = crate::cingulate_client::desk::program::program_holds(ask_id);
             if held && holding.is_last() {
                 self.planes.consent.set_program_waits(ask_id, true);
             }
@@ -2490,7 +2501,7 @@ impl Context<'_> {
             InCall::RouteClosed => return Err(refusal("route_closed")),
             InCall::Pending { ask_id } => {
                 let _settlement = serialization.lock().await;
-                if !crate::codemode::program_holds(&ask_id)
+                if !crate::cingulate_client::desk::program::program_holds(&ask_id)
                     && (!session.is_held()
                         || self.cancel.is_cancelled()
                         || *self.planes.drain_signal.borrow())
@@ -2509,7 +2520,7 @@ impl Context<'_> {
                 return Err(pending);
             }
         };
-        let removals = &self.planes.management.agent_grants().revoke_drain;
+        let removals = &self.planes.agent_grants.revoke_drain;
         removals.wait().await;
         let _settlement = serialization.lock().await;
         if !session.is_held() || self.cancel.is_cancelled() {
@@ -2702,7 +2713,7 @@ async fn serve_inner(
             },
             None => RevokeTarget::Everything,
         };
-        let mut reply = if let Some(store) = planes.management.websites.unified_agent_grants() {
+        let mut reply = if let Some(store) = planes.websites.unified_agent_grants() {
             agent_enforcement::revoke_access(
                 store,
                 crate::permission_scope::authorizing_holder(facts),
@@ -2717,7 +2728,7 @@ async fn serve_inner(
         reply["browser"] = json!("user");
         return Ok(provider_metadata(reply));
     }
-    let Some(cancel) = planes.cancellations.get(request) else {
+    let Some(cancel) = (planes.cancellation)(request) else {
         return Err(static_refusal(refusal("request_not_interruptible")));
     };
     let Some(connection) = bridge.connected_epoch() else {
@@ -2822,7 +2833,7 @@ async fn serve_inner(
     if matches!(action, "open_tab" | "claim_tab") {
         if action == "claim_tab" {
             let tab = args["tab"].as_str().expect("validated tab");
-            if let Some(stale) = target.stale_claim(tab, route, planes.routes) {
+            if let Some(stale) = target.stale_claim(tab, route, planes.routes.as_ref()) {
                 bridge.goodbye(stale, ClaimRelease::IdleTakeover);
             }
             if target
@@ -4057,7 +4068,7 @@ async fn capture_attempt(
     }
     let max_bytes = args["max_bytes"]
         .as_u64()
-        .unwrap_or(if crate::codemode::program() {
+        .unwrap_or(if cerebellum_core::call_context::program() {
             262_144
         } else {
             5000

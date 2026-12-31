@@ -63,6 +63,24 @@ impl Completion {
     }
 }
 
+impl crate::user_browser::BoundRoutes for crate::RouteBindings {
+    fn is_bound(&self, route: crate::user_browser_bridge::Route) -> bool {
+        self.get(route.channel, route.epoch).is_some()
+    }
+
+    fn has_user_browser_session(&self, owner: &str, scope_ref: &str) -> bool {
+        self.has_user_browser_session(owner, scope_ref)
+    }
+
+    fn live(
+        self: Arc<Self>,
+        facts: &AcceptedBindFacts,
+        route: crate::user_browser_bridge::Route,
+    ) -> Result<LiveCall, Ending> {
+        live(facts, &self, route.channel, route.epoch)
+    }
+}
+
 pub(crate) fn live(
     facts: &AcceptedBindFacts,
     routes: &Arc<crate::RouteBindings>,

@@ -496,7 +496,8 @@ async fn a_landed_page_whose_peer_changes_while_it_is_read_is_left_out_of_the_re
             channel: 1,
             epoch: 1,
         };
-        let services = fixture.planes.chrome_services();
+        let cancellation = |request| fixture.planes.cancellations.get(request);
+        let services = fixture.planes.chrome_services(&cancellation);
         let context = Context {
             waited_for_revoke_drain: Default::default(),
             planes: &services,

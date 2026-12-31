@@ -114,7 +114,7 @@ impl Context<'_> {
     }
 
     fn can_already_browse(&self, holder: &GrantHolder, origin: &str, peer: PeerScope) -> bool {
-        let store = self.planes.management.agent_grants();
+        let store = self.planes.agent_grants;
         let now = store.now_ms();
         let browse = GrantDemand::Browser {
             target: BrowserTarget::UserBrowser,

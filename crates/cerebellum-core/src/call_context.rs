@@ -9,6 +9,7 @@
 //! from a call sees neither, and has to be handed what it needs before it is
 //! spawned.
 
+use std::cell::RefCell;
 use std::sync::Arc;
 use subc_protocol::scope::{ScopeKind, ScopeStamp};
 
@@ -26,6 +27,12 @@ tokio::task_local! {
     /// Admission lookups spend the same action budget as dispatch, rather than
     /// acquiring a fresh timeout near the end of a call.
     pub static CALL_DEADLINE: tokio::time::Instant;
+    /// Details of the program step, when the inbound call is part of one.
+    pub static CALL_DETAIL: RefCell<Option<serde_json::Value>>;
+    /// Reads whether the current program can suspend for its pending card.
+    pub static PROGRAM_ENDS_ON_CARD: fn() -> bool;
+    /// Scoped by the dispatcher when it continues a held browser call.
+    pub static RESUMING_BROWSER_CALL: ();
 }
 
 /// The key of the tool call this task serves, when it serves one.
@@ -37,6 +44,20 @@ pub fn program() -> bool {
     CALL_MODE
         .try_with(|mode| *mode == subc_protocol::call_mode::CallMode::Codemode)
         .unwrap_or(false)
+}
+
+pub fn program_active() -> bool {
+    CALL_DETAIL
+        .try_with(|detail| detail.borrow().is_some())
+        .unwrap_or(false)
+}
+
+pub fn program_ends_on_card() -> bool {
+    PROGRAM_ENDS_ON_CARD.try_with(|ends| ends()).unwrap_or(false)
+}
+
+pub fn resuming_browser_call() -> bool {
+    RESUMING_BROWSER_CALL.try_with(|_| true).unwrap_or(false)
 }
 
 pub fn legacy_run(facts: &AcceptedBindFacts) -> bool {

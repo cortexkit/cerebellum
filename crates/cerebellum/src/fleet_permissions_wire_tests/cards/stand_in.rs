@@ -7,7 +7,7 @@ use crate::browser_standing_grants::RevokeTarget;
 use crate::fleet_permissions::tests::cards::stand_in::fonso;
 use crate::fleet_permissions::tests::{browse, removal_of};
 use crate::fleet_permissions::{EverywhereRequest, Problem};
-use crate::management::retained_browser_ops::revoke_rows;
+use cerebellum_permissions::retained_browser_ops::revoke_rows;
 use crate::permission_revoke::{RevokeOutcome, StoreError};
 use crate::permissions;
 

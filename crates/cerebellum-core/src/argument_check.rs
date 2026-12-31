@@ -1,11 +1,11 @@
-//! Check the schema subset emitted by `crate::flat_tools`. The live action
+//! Check the schema subset emitted by the flat tools. The live action
 //! parsers still own action-specific requirements and authorization.
 
 use serde_json::{Map, Value};
 
-pub(super) struct Failure {
-    pub(super) field: String,
-    pub(super) reason_code: &'static str,
+pub struct Failure {
+    pub field: String,
+    pub reason_code: &'static str,
 }
 
 impl Failure {
@@ -22,7 +22,7 @@ impl Failure {
     }
 }
 
-pub(super) fn check_arguments(arguments: Option<&Value>, schema: &Value) -> Result<(), Failure> {
+pub fn check_arguments(arguments: Option<&Value>, schema: &Value) -> Result<(), Failure> {
     let empty = Value::Object(Map::new());
     let arguments = arguments.unwrap_or(&empty);
     let result = if arguments.is_object() {
@@ -36,7 +36,7 @@ pub(super) fn check_arguments(arguments: Option<&Value>, schema: &Value) -> Resu
     })
 }
 
-pub(crate) fn matches_schema(value: &Value, schema: &Value) -> bool {
+pub fn matches_schema(value: &Value, schema: &Value) -> bool {
     // User-browser validation predates uniqueItems and keeps that acceptance.
     check(value, schema, false).is_ok()
 }

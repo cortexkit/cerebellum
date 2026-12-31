@@ -53,6 +53,13 @@ pub const WRITE_DEADLINE: Duration = Duration::from_secs(5);
 pub const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
 pub const MAX_CHUNK_BYTES: usize = 128 * 1024;
 
+/// Process-lifetime history of the Chrome extension's native-host connection:
+/// when it last connected and disconnected, and why it last ended. A drop of
+/// this connection normally makes the extension release the tabs agents had
+/// claimed and hand them back to the person, so health is where that drop can
+/// be timed.
+pub(crate) static USER_BROWSER_CONNECTION_GAUGES: ConnectionGauges = ConnectionGauges::new();
+
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Route {
@@ -577,7 +584,7 @@ impl UserBrowserBridge {
     pub(crate) fn with_user_grants(
         grants: Arc<crate::browser_standing_grants::StandingBrowserGrants>,
     ) -> Self {
-        Self::with_gauges(grants, &crate::USER_BROWSER_CONNECTION_GAUGES)
+        Self::with_gauges(grants, &USER_BROWSER_CONNECTION_GAUGES)
     }
 
     /// A bridge that records its connection history into `gauges` instead of

@@ -25,6 +25,7 @@ pub mod browser_launch_service;
 #[path = "browser_launch_service/shared.rs"]
 pub mod browser_launch_shared;
 pub mod browser_session;
+pub mod browser_tool_schema;
 pub mod browser_type;
 pub mod cdp;
 pub mod coordinate;

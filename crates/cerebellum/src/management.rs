@@ -626,6 +626,5 @@ pub(crate) fn decode_grant(token: &str) -> Result<Value, String> {
     Ok(value)
 }
 
-pub(crate) mod retained_browser_ops;
 #[cfg(test)]
 mod retained_browser_ops_tests;

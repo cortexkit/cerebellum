@@ -366,7 +366,8 @@ async fn user_browser_retains_the_authorizing_row_and_rechecks_it_before_plan_di
     approve(&store, BrowserTarget::UserBrowser, GrantSubject::AllSites).await;
     let fixture = Fixture::with_agent_grants(None, Some(store.clone()));
     let facts = fixture.planes.routes.get(1, 1).unwrap();
-    let services = fixture.planes.chrome_services();
+    let cancellation = |request| fixture.planes.cancellations.get(request);
+    let services = fixture.planes.chrome_services(&cancellation);
     let context = Context {
         waited_for_revoke_drain: Default::default(),
         planes: &services,

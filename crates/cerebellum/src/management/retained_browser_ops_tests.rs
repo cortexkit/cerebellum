@@ -1,4 +1,4 @@
-use super::retained_browser_ops::revoke_rows;
+use cerebellum_permissions::retained_browser_ops::revoke_rows;
 use crate::agent_grants::{
     older_domains, AgentGrantStoreError, AgentGrants, BrowserTarget, GrantHolder,
 };

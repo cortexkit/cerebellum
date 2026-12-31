@@ -66,7 +66,7 @@ async fn corrupt_pending_marker_blocks_loading_even_valid_live_grants() {
         assert_marker_remedy(store.pending_recovery_remedy().unwrap());
         let error = store.shown_rows(Some("head"), NOW + 1).unwrap_err();
         assert_marker_remedy(&store.store_error_detail(&error));
-        let refusal = crate::management::retained_browser_ops::revoke_rows(
+        let refusal = cerebellum_permissions::retained_browser_ops::revoke_rows(
             &store,
             BrowserTarget::UserBrowser,
             &crate::browser_standing_grants::RevokeTarget::Everything,

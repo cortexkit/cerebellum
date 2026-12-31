@@ -1200,7 +1200,7 @@ async fn revoke_own_browser_access(
         .unified_agent_grants()
         .zip(holder)
     {
-        let own = management::retained_browser_ops::revoke_own_rows(store, &target, &holder);
+        let own = cerebellum_permissions::retained_browser_ops::revoke_own_rows(store, &target, &holder);
         return Ok(own.await);
     }
     Ok(planes

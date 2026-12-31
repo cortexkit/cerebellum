@@ -63,7 +63,11 @@ pub(crate) async fn with_context<F: std::future::Future>(
             crate::grant_revokes::IN_CALL_ANSWER
                 .scope(
                     context.ask_id.clone(),
-                    RESUMING.scope(context, call_context::CALL_KEY.scope(key, future)),
+                    RESUMING.scope(
+                        context,
+                        call_context::RESUMING_BROWSER_CALL
+                            .scope((), call_context::CALL_KEY.scope(key, future)),
+                    ),
                 )
                 .await
         }

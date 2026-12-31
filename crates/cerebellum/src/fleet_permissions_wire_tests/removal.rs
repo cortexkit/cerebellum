@@ -10,7 +10,7 @@ const SITE: &str = "https://www.example.com";
 #[tokio::test]
 async fn a_fonso_that_gives_up_its_access_loses_the_shared_one_here_only() {
     use crate::browser_standing_grants::RevokeTarget;
-    use crate::management::retained_browser_ops::revoke_rows;
+    use cerebellum_permissions::retained_browser_ops::revoke_rows;
     let desk = desk_with(&[1]).await;
     let mine = |holder: &GrantHolder| *holder == cedar();
     let target = crate::agent_grants::BrowserTarget::AgentProfile;
@@ -35,7 +35,7 @@ async fn a_fonso_that_gives_up_its_access_loses_the_shared_one_here_only() {
 #[tokio::test]
 async fn a_fonso_can_give_up_everything_whatever_the_names_of_the_sites() {
     use crate::browser_standing_grants::RevokeTarget;
-    use crate::management::retained_browser_ops::revoke_rows;
+    use cerebellum_permissions::retained_browser_ops::revoke_rows;
     let desk = Desk::ready().await;
     let label = "a".repeat(60);
     for number in 0..4 {
@@ -99,7 +99,7 @@ pub(super) fn fill_the_room_for_removals(desk: &Desk) {
 #[tokio::test]
 async fn a_removal_without_room_says_that_the_permission_still_counts() {
     use crate::browser_standing_grants::RevokeTarget;
-    use crate::management::retained_browser_ops::revoke_rows;
+    use cerebellum_permissions::retained_browser_ops::revoke_rows;
     let mut desk = desk_with(&[1]).await;
     fill_the_room_for_removals(&desk);
     desk.restart();

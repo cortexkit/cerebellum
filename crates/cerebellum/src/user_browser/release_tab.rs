@@ -97,7 +97,7 @@ fn local_claim(context: &Context<'_>, tab: &str) -> Result<Arc<Route>, Value> {
     if *claim != context.route {
         let live = context
             .target()
-            .claim_route_is_live(*claim, context.planes.routes);
+            .claim_route_is_live(*claim, context.planes.routes.as_ref());
         return Err(static_refusal(refusal(if live {
             "tab_claimed_by_other_route"
         } else {
@@ -198,11 +198,7 @@ pub(super) async fn release(context: &Context<'_>, tab: &str) -> Result<Value, V
         || released.connection_epoch != context.connection
         || !bridge.connection_is_live(context.connection)
         || context.cancel.is_cancelled()
-        || context
-            .planes
-            .routes
-            .get(context.inbound.channel, context.inbound.epoch)
-            .is_none()
+        || !context.planes.routes.is_bound(context.inbound)
     {
         return Err(static_refusal(unconfirmed()));
     }

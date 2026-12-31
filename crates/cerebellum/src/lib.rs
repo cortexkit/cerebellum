@@ -4168,14 +4168,6 @@ fn record_turn_ended_received(at_ms: u64) {
     TURN_ENDED_RECEIVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Process-lifetime history of the Chrome extension's native-host connection:
-/// when it last connected and disconnected, and why it last ended. A drop of
-/// this connection normally makes the extension release the tabs agents had
-/// claimed and hand them back to the person, so health is where that drop can
-/// be timed.
-static USER_BROWSER_CONNECTION_GAUGES: user_browser_bridge::ConnectionGauges =
-    user_browser_bridge::ConnectionGauges::new();
-
 /// Write `engram-catalog.json` into the module's data directory, so the
 /// backup module knows what that directory holds on every machine,
 /// including a new one where nobody placed the file by hand.

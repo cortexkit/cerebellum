@@ -27,7 +27,7 @@ const OTHER_COMPUTERS_REMAIN: &str = "This access is revoked on this computer on
 
 /// What `own` gives up in the browser that agents have for themselves. The holder is known by
 /// name, so a site can be closed for it also while nobody can say what is shared for the site.
-pub(crate) async fn revoke_own_rows(
+pub async fn revoke_own_rows(
     store: &AgentGrants,
     target: &RevokeTarget,
     own: &GrantHolder,
@@ -36,7 +36,7 @@ pub(crate) async fn revoke_own_rows(
     revoke(store, BrowserTarget::AgentProfile, target, mine, Some(own)).await
 }
 
-pub(crate) async fn revoke_rows(
+pub async fn revoke_rows(
     store: &AgentGrants,
     browser_target: BrowserTarget,
     target: &RevokeTarget,

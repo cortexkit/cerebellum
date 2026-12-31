@@ -1,6 +1,6 @@
 //! Reply facts shared by the dispatcher and its call planes.
 
-use std::sync::Arc;
+use std::{cell::Cell, sync::Arc};
 
 use crate::identity::AcceptedBindFacts;
 
@@ -15,6 +15,20 @@ tokio::task_local! {
     /// Set after a `keys` or `type` post returns, not when Select All changes
     /// the selection directly through accessibility without posting a key.
     pub static INPUT_POSTED: InputPosted;
+    /// Set when an earlier read of the same tab already explained that page
+    /// settlement is unconfirmed. The dispatcher scopes this with `false`.
+    pub static SETTLEMENT_NOTE_OMITTED: Cell<bool>;
+    /// Updates the dispatcher-owned display and records when a call names a site.
+    pub static CHROME_ORIGIN_RECEIVER: fn(&str);
+}
+
+/// Leave the repeated settlement notice out of the reply text, not its fields.
+pub fn omit_settlement_note() {
+    let _ = SETTLEMENT_NOTE_OMITTED.try_with(|omitted| omitted.set(true));
+}
+
+pub fn record_chrome_origin(origin: &str) {
+    let _ = CHROME_ORIGIN_RECEIVER.try_with(|record| record(origin));
 }
 
 /// What a call sent to an app with the keyboard.

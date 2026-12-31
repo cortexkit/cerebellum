@@ -1170,8 +1170,9 @@ fn start_site_holder(
         let _registration = registration;
         let facts = planes.routes.get(1, 1).unwrap();
         let (writer, _replies) = mpsc::channel(1);
+        let cancellation = |request| planes.cancellations.get(request);
         serve_inner(
-            &planes.chrome_services(),
+            &planes.chrome_services(&cancellation),
             &facts,
             &writer,
             request,
@@ -1221,7 +1222,8 @@ fn start_classification_holder(
             channel: 1,
             epoch: 1,
         };
-        let services = planes.chrome_services();
+        let cancellation = |request| planes.cancellations.get(request);
+        let services = planes.chrome_services(&cancellation);
         let context = Context {
             waited_for_revoke_drain: Default::default(),
             planes: &services,
@@ -1298,7 +1300,7 @@ async fn both_classifying_holders_can_use_the_same_answer_but_the_live_drain_can
         // The old permission remains live until a waiting call applies the answer.
         assert!(SiteCardEffects {
             holders: Arc::clone(&fixture.planes.user_browser_cards),
-            management: Arc::downgrade(&fixture.planes.management),
+            agent_grants: Arc::downgrade(fixture.planes.management.agent_grants()),
             desk: Arc::downgrade(desk),
         }
         .apply(

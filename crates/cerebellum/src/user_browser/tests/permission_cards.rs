@@ -774,10 +774,11 @@ async fn fenced_user_browser_flow_and_resume_report_recovery_only_while_fenced()
                 let facts = fixture.planes.routes.get(1, 1).unwrap();
                 let registration = fixture.planes.cancellations.register((1, 1, 90));
                 let (writer, _replies) = tokio::sync::mpsc::channel(1);
+                let cancellation = |request| fixture.planes.cancellations.get(request);
                 let reply = crate::browser_held::with_context(
                     Some(crate::browser_held::resume_context_for_test()),
                     crate::user_browser::serve(
-                        &fixture.planes.chrome_services(),
+                        &fixture.planes.chrome_services(&cancellation),
                         &facts,
                         &writer,
                         (1, 1, 90),

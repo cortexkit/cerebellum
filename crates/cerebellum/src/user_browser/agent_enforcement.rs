@@ -38,7 +38,7 @@ impl SiteUse<'_> {
         };
         context.planes.consent.hold_website_classification(
             expected,
-            context.planes.management.agent_grants(),
+            context.planes.agent_grants,
             read,
             GrantDemand::Browser {
                 target: BrowserTarget::UserBrowser,
@@ -59,7 +59,7 @@ pub(super) async fn revoke_access(
     let Some(holder) = holder else {
         return serde_json::json!({"outcome":"nothing_to_revoke","revoked":0});
     };
-    crate::management::retained_browser_ops::revoke_rows(
+    cerebellum_permissions::retained_browser_ops::revoke_rows(
         store,
         BrowserTarget::UserBrowser,
         target,
@@ -72,7 +72,7 @@ impl Context<'_> {
     pub(super) fn grant_answer_refusal(&self, reason: &str, remedy: &str) -> Value {
         let mut reply = refusal(reason);
         reply["remedy"] = serde_json::json!(remedy);
-        if let Some(store) = self.planes.management.websites.unified_agent_grants() {
+        if let Some(store) = self.planes.websites.unified_agent_grants() {
             crate::permission_cards::finalize_known_grant_reply(&mut reply, store);
         }
         reply
@@ -99,7 +99,7 @@ impl Context<'_> {
     ) -> Result<InvocationGrant, Value> {
         let holder = crate::permission_scope::minting_holder(self.facts)
             .ok_or_else(|| refusal("agent_not_attested"))?;
-        let store = self.planes.management.agent_grants();
+        let store = self.planes.agent_grants;
         if expected
             .lifecycle
             .user_browser_grant

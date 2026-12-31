@@ -207,19 +207,23 @@ impl Planes {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    pub(crate) fn chrome_services(&self) -> user_browser::Services<'_> {
+    pub(crate) fn chrome_services<'a>(
+        &'a self,
+        cancellation: &'a user_browser::RequestCancel<'a>,
+    ) -> user_browser::Services<'a> {
         user_browser::Services {
             activity: &self.activity,
+            agent_grants: self.management.agent_grants(),
             approvals: &self.approvals,
-            cancellations: &self.cancellations,
+            cancellation,
             consent: &self.consent,
             consent_drain: &self.consent_drain,
             drain_signal: &self.drain_signal,
-            management: &self.management,
             navigation_settle_limit: self.browser.navigation_settle_limit(),
-            routes: &self.routes,
+            routes: self.routes.clone(),
             user_browser: &self.user_browser,
             user_browser_cards: &self.user_browser_cards,
+            websites: &self.management.websites,
         }
     }
 
@@ -319,7 +323,7 @@ impl Planes {
         user_browser::register(
             &self.consent_drain,
             &self.user_browser_cards,
-            &self.management,
+            self.management.agent_grants(),
             &self.consent,
         );
         consent_drain::own_cards::install_gate(&self);

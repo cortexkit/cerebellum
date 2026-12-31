@@ -132,7 +132,7 @@ impl UserBrowser {
         &self,
         tab: &str,
         claimant: Route,
-        routes: &crate::RouteBindings,
+        routes: &dyn super::BoundRoutes,
     ) -> Option<Route> {
         let owner = self.state().claim_owner(tab)?;
         if owner == claimant {
@@ -156,8 +156,8 @@ impl UserBrowser {
 
     /// A retained alias can remain live after its initial tools route closes.
     /// Check liveness without retiring the session or taking over its claims.
-    pub(super) fn claim_route_is_live(&self, owner: Route, routes: &crate::RouteBindings) -> bool {
-        if routes.get(owner.channel, owner.epoch).is_some() {
+    pub(super) fn claim_route_is_live(&self, owner: Route, routes: &dyn super::BoundRoutes) -> bool {
+        if routes.is_bound(owner) {
             return true;
         }
         let sessions = self.sessions.lock().unwrap();

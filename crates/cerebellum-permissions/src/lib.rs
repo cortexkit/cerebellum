@@ -89,6 +89,7 @@ pub mod public_suffix;
 pub mod removal_reports;
 pub mod website_access;
 pub mod website_grants;
+pub mod retained_browser_ops;
 
 #[cfg(any(test, permission_fixtures))]
 pub mod test_support {
