@@ -4587,14 +4587,7 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
         assert_eq!(release["scope"], "partial_runtime_advertisement");
         release["scope"] = json!("all_frozen_rows");
     }
-    // The personal-data abilities added five mapped capability tokens and
-    // four management operations. Remove exactly those, so the historical
-    // digests below still pin everything else.
-    let ability_provides: Vec<String> = ability::manifest_capabilities().collect();
-    let provides = legacy["capabilities"]["provides"].as_array_mut().unwrap();
-    let before = provides.len();
-    provides.retain(|name| !ability_provides.iter().any(|token| name == token.as_str()));
-    assert_eq!(before - provides.len(), ability_provides.len());
+    reader_manifest_history::remove_original_reader_capabilities(&mut legacy);
     let mut removed_operations = 0;
     for role in legacy["provides"].as_array_mut().unwrap() {
         if let Some(operations) = role.get_mut("operations").and_then(Value::as_array_mut) {
