@@ -23,6 +23,7 @@ use super::*;
 
 #[cfg(mail_address_reviewed)]
 mod admission;
+mod assigned;
 #[cfg(all(app_commands_reviewed, mail_reviewed))]
 mod commands;
 mod confirmations;
@@ -328,6 +329,11 @@ impl Drop for Rig {
 }
 
 const FROZEN: &[(&str, &[u8], &str)] = &[
+    (
+        "restrictions",
+        include_bytes!("fixtures/restrictions.json"),
+        "afd63468c4b699fbc900f4685acf9905eae95927524b1c3463d7982c242770b2",
+    ),
     (
         "access",
         include_bytes!("fixtures/access.json"),

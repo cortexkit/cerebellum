@@ -1,5 +1,4 @@
-//! Only complete current snapshots and the restriction fields of access replies
-//! are evidence. Assignment metadata is neither decoded nor retained here.
+//! Decode restriction evidence independently of the optional assignment view.
 
 use std::{collections::BTreeSet, num::NonZeroU64};
 
@@ -16,6 +15,14 @@ pub struct Inventory {
 impl Inventory {
     pub fn position(&self) -> u64 {
         self.position
+    }
+
+    #[cfg(any(test, permission_fixtures, mail_source_reviewed))]
+    pub fn limited_owners(&self) -> impl Iterator<Item = &str> {
+        self.rows
+            .iter()
+            .filter(|row| row.restricted)
+            .map(|row| row.agent_id.as_str())
     }
 
     #[cfg(any(test, permission_fixtures))]
@@ -39,14 +46,31 @@ pub(super) enum Residence {
     Unknown,
 }
 
-#[derive(Debug)]
+#[cfg_attr(
+    not(any(test, permission_fixtures, mail_source_reviewed)),
+    derive(Debug)
+)]
 pub struct Access {
     pub(super) position: u64,
     pub(super) residence: Residence,
     pub(super) residence_revision: u64,
     pub(super) restriction_revision: u64,
     pub(super) restricted: bool,
+    #[cfg(any(test, permission_fixtures, mail_source_reviewed))]
+    assignments: Option<Value>,
 }
+
+#[cfg(any(test, permission_fixtures, mail_source_reviewed))]
+impl std::fmt::Debug for Access {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Access").finish_non_exhaustive()
+    }
+}
+
+#[cfg(any(test, permission_fixtures, mail_source_reviewed))]
+mod assignments;
+#[cfg(any(test, permission_fixtures, mail_source_reviewed))]
+pub use assignments::Assignment;
 
 fn decimal(value: &Value) -> Option<u64> {
     let text = value.as_str()?;
@@ -82,6 +106,8 @@ impl Access {
             residence_revision: decimal(value.get("residence_revision")?)?,
             restriction_revision,
             restricted,
+            #[cfg(any(test, permission_fixtures, mail_source_reviewed))]
+            assignments: assignments::retain(value),
         })
     }
 }

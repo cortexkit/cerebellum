@@ -32,6 +32,8 @@ mod notice_cursor;
 pub(crate) mod page;
 pub(crate) mod permission;
 pub(crate) mod reads;
+#[cfg(any(test, mail_source_reviewed))]
+pub(crate) mod source;
 pub(crate) mod tool;
 pub(crate) mod visible;
 mod worker;

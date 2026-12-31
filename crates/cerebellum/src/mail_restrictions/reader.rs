@@ -25,6 +25,8 @@ use crate::{
 use super::watch::Update;
 use super::wire;
 
+#[cfg(any(test, mail_source_reviewed))]
+mod assigned;
 mod confirmation;
 #[cfg(test)]
 mod tests;
@@ -34,6 +36,8 @@ struct Published {
     attempt: u64,
     stamp: WatchStamp,
     inventory: Option<Arc<Inventory>>,
+    #[cfg(any(test, mail_source_reviewed))]
+    assignment_index: assigned::IndexSlot,
 }
 
 struct Reader {
@@ -50,6 +54,8 @@ struct Reader {
     attempts_done: AtomicU64,
     order: AtomicU64,
     limit: Option<usize>,
+    #[cfg(any(test, mail_source_reviewed))]
+    index_build: tokio::sync::Mutex<()>,
 }
 
 // Ending the bus watcher closes the authority even if the service task still exists.
@@ -72,6 +78,8 @@ impl std::ops::Deref for Lease {
 pub(crate) struct Task {
     lease: Arc<WatchLease>,
     worker: JoinHandle<()>,
+    #[cfg(any(test, mail_source_reviewed))]
+    reader: Arc<Reader>,
 }
 
 impl Drop for Task {
@@ -94,6 +102,8 @@ pub(crate) fn start<B: super::watch::Bus + Send + Sync + 'static>(
 ) -> Option<Task> {
     let (reader, lease, inventory) = Reader::attach(&store, route, machine_id, None)?;
     let events = lease.0.clone();
+    #[cfg(any(test, mail_source_reviewed))]
+    let index_reader = Arc::clone(&reader);
     let worker = tokio::spawn(async move {
         let triggers = catalog.as_deref().map(Consumer::triggers);
         tokio::join!(
@@ -106,6 +116,8 @@ pub(crate) fn start<B: super::watch::Bus + Send + Sync + 'static>(
     Some(Task {
         lease: events,
         worker,
+        #[cfg(any(test, mail_source_reviewed))]
+        reader: index_reader,
     })
 }
 
@@ -122,6 +134,8 @@ impl Reader {
             attempt: 0,
             stamp: *events.borrow(),
             inventory: None,
+            #[cfg(any(test, mail_source_reviewed))]
+            assignment_index: Default::default(),
         });
         let reader = Arc::new(Self {
             store: Arc::downgrade(store),
@@ -137,6 +151,8 @@ impl Reader {
             attempts_done: AtomicU64::new(0),
             order: AtomicU64::new(0),
             limit,
+            #[cfg(any(test, mail_source_reviewed))]
+            index_build: Default::default(),
         });
         if !store
             .install_mail_reader(
@@ -261,6 +277,8 @@ impl Reader {
                         .expect("Mail inventory attempts exhausted"),
                     stamp,
                     inventory,
+                    #[cfg(any(test, mail_source_reviewed))]
+                    assignment_index: Default::default(),
                 };
                 published.send_replace(last.clone());
                 self.confirm.notify_one();
@@ -270,6 +288,10 @@ impl Reader {
             if changed {
                 last.stamp = stamp;
                 last.inventory = None;
+                #[cfg(any(test, mail_source_reviewed))]
+                {
+                    last.assignment_index = Default::default();
+                }
                 published.send_replace(last.clone());
             }
             tokio::select! {
@@ -457,5 +479,15 @@ impl FreshAnswers for MailAnswers {
         cutoff: Instant,
     ) -> FreshAnswer<'a> {
         Box::pin(self.0.lookup(owner, cutoff))
+    }
+
+    #[cfg(any(test, mail_source_reviewed))]
+    fn assigned<'a>(
+        &'a self,
+        _store: &'a AbilityGrants,
+        owner: &'a str,
+        cutoff: Instant,
+    ) -> crate::ability_grants::mail_limit::AssignedAnswer<'a> {
+        Box::pin(self.0.lookup_assigned(owner, cutoff))
     }
 }

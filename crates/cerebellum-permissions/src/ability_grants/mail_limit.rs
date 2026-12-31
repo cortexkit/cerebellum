@@ -16,6 +16,8 @@ pub(in crate::ability_grants) use disk::Disk;
 pub use registry::{
     AckCheck, CheckedAccess, ConfirmationWork, SentAck, Update, WatchLease, WatchStamp,
 };
+#[cfg(any(test, permission_fixtures, mail_source_reviewed))]
+pub use registry::{AssignedAnswer, AssignedMail, AssignedRefusal};
 
 use std::{collections::BTreeMap, future::Future, num::NonZeroU64, pin::Pin, sync::Arc};
 
@@ -164,6 +166,16 @@ pub trait FreshAnswers: Send + Sync {
         owner: &'a str,
         cutoff: Instant,
     ) -> FreshAnswer<'a>;
+
+    #[cfg(any(test, permission_fixtures, mail_source_reviewed))]
+    fn assigned<'a>(
+        &'a self,
+        _store: &'a AbilityGrants,
+        _owner: &'a str,
+        _cutoff: Instant,
+    ) -> AssignedAnswer<'a> {
+        Box::pin(async { Err(AssignedRefusal::Unknown { retryable: true }) })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -179,6 +191,8 @@ struct Owner {
     residence_revision: u64,
     residence: Option<Residence>,
     residence_barrier: u64,
+    #[cfg(any(test, permission_fixtures, mail_source_reviewed))]
+    access_position: u64,
     elsewhere: bool,
     restriction_mark: u64,
     retirement: u64,
@@ -252,6 +266,8 @@ pub(super) struct Limits {
     watch: Option<tokio::sync::watch::Receiver<WatchStamp>>,
     seen_watch: WatchStamp,
     service_identified: bool,
+    #[cfg(any(test, permission_fixtures, mail_source_reviewed))]
+    service_machine: Option<Arc<str>>,
     inventory: Option<Arc<Inventory>>,
     lifts: BTreeMap<String, disk::Lift>,
     registry_work: Option<Arc<Notify>>,
@@ -268,6 +284,8 @@ impl Default for Limits {
             watch: None,
             seen_watch: WatchStamp::INITIAL,
             service_identified: false,
+            #[cfg(any(test, permission_fixtures, mail_source_reviewed))]
+            service_machine: None,
             inventory: None,
             lifts: BTreeMap::new(),
             registry_work: None,

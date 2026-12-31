@@ -61,6 +61,7 @@ fn main() {
         )),
     );
     bind_mail_reviews(module_test_support);
+    println!("cargo::rustc-check-cfg=cfg(mail_source_reviewed)");
     organizer_changes_review::bind();
     notes_review::bind();
     println!("cargo:rerun-if-changed=../cerebellum-ability/organizer-changes-review.rs");
