@@ -452,6 +452,16 @@ async fn mail_c19_a_cancelled_filing_still_withdraws_its_returned_id() {
 
 #[tokio::test]
 async fn a_retired_mail_filing_with_a_lost_withdrawal_is_taken_back_by_the_next_sweep() {
+    for reply in [
+        Reply::Transport,
+        Reply::Result(json!({"elicitation_id":"other-card","state":"withdrawn"})),
+        Reply::Result(json!({"elicitation_id":"other-card","state":"answered"})),
+    ] {
+        retry_retired_mail_withdrawal(reply).await;
+    }
+}
+
+async fn retry_retired_mail_withdrawal(first_withdrawal: Reply) {
     let t = Test::new();
     let offered = offer(&t.package, &[BOX]).await;
     let answer = mail_allow(&offered);
@@ -459,7 +469,7 @@ async fn a_retired_mail_filing_with_a_lost_withdrawal_is_taken_back_by_the_next_
     let (give_id, reply) = oneshot::channel();
     t.service
         .then(wire::CONSENT_REQUEST, Reply::Controlled { called, reply })
-        .then(wire::CONSENT_WITHDRAW, Reply::Transport);
+        .then(wire::CONSENT_WITHDRAW, first_withdrawal);
     {
         let file = t.file(offered);
         tokio::pin!(file);

@@ -2500,22 +2500,28 @@ impl DeskSession<'_> {
     /// leaves an open entry for a later consent cleanup pass to take back.
     pub(crate) async fn withdraw_mail_filing(&mut self, id: &str, retired: bool) {
         self.desk.note_taken_back(id);
-        if tokio::time::timeout(
+        let Ok(Ok(record)) = tokio::time::timeout(
             program::PERSON_STOP_LIMIT,
-            self.send_withdraw(id, program::person_stopped()),
+            self.withdraw_record(id, program::person_stopped()),
         )
         .await
-        .is_ok_and(|result| {
-            result.is_ok_and(|record| {
-                retired && record.elicitation_id == id && record.state == CardState::Answered
-            })
-        }) {
-            if let Some(card) = lock(&self.desk.registry).get_mut(id) {
-                card.applied = true;
-                card.lifecycle.answered = true;
-                card.lifecycle.ack_owed = true;
+        else {
+            return;
+        };
+        if record.elicitation_id != id {
+            return;
+        }
+        match record.state {
+            CardState::Withdrawn => self.forget_unanswerable(id),
+            CardState::Answered if retired => {
+                if let Some(card) = lock(&self.desk.registry).get_mut(id) {
+                    card.applied = true;
+                    card.lifecycle.answered = true;
+                    card.lifecycle.ack_owed = true;
+                }
+                let _ = self.desk.save();
             }
-            let _ = self.desk.save();
+            _ => {}
         }
     }
 
@@ -2534,15 +2540,7 @@ impl DeskSession<'_> {
         elicitation_id: &str,
         person_stopped: bool,
     ) -> Result<Record, Ending> {
-        let mut params = wire::id_params(elicitation_id);
-        if person_stopped
-            && self
-                .features()
-                .is_some_and(|features| features.withdraw_person_stopped)
-        {
-            params["reason"] = json!("person_stopped");
-        }
-        match self.record(wire::CONSENT_WITHDRAW, params).await {
+        match self.withdraw_record(elicitation_id, person_stopped).await {
             Ok(record) => {
                 // A withdrawal never appears in the answers feed, so nothing
                 // would ever clear it from the registry otherwise. A card that
@@ -2561,6 +2559,22 @@ impl DeskSession<'_> {
                 Err(Ending::of_refusal(&error))
             }
         }
+    }
+
+    async fn withdraw_record(
+        &mut self,
+        id: &str,
+        person_stopped: bool,
+    ) -> Result<Record, CallError> {
+        let mut params = wire::id_params(id);
+        if person_stopped
+            && self
+                .features()
+                .is_some_and(|features| features.withdraw_person_stopped)
+        {
+            params["reason"] = json!("person_stopped");
+        }
+        self.record(wire::CONSENT_WITHDRAW, params).await
     }
 
     /// Report what became of an answered card.
