@@ -8,8 +8,17 @@ use subc_protocol::{
 };
 
 fn direct(conversation: &str) -> AcceptedBindFacts {
+    bound(&BindIdentity::new("", conversation))
+}
+
+/// `ck restore` as it binds in subc-core (`restore/host.rs`).
+fn ck_restore() -> AcceptedBindFacts {
+    bound(&BindIdentity::new("ck", "restore"))
+}
+
+fn bound(identity: &BindIdentity) -> AcceptedBindFacts {
     AcceptedBindFacts::from_bind(
-        &BindIdentity::new("", conversation),
+        identity,
         Some(Principal::Direct),
         None,
         None,
@@ -52,10 +61,9 @@ async fn restore_here_answers_only_local_operators_with_the_closed_request() {
         operator_app: Some(OperatorApp::new("alfonso-desktop", 42)),
         ..direct("")
     };
-    assert_eq!(
-        request(direct(""), HERE, true).await,
-        json!({"here_now": []})
-    );
+    for caller in [ck_restore(), direct("")] {
+        assert_eq!(request(caller, HERE, true).await, json!({"here_now": []}));
+    }
     assert_eq!(
         request(desktop, HERE, false).await,
         json!({"here_now": [], "refused": {"code": "records_not_moved"}})
@@ -69,7 +77,7 @@ async fn restore_here_answers_only_local_operators_with_the_closed_request() {
     };
     let flow = AcceptedBindFacts {
         flow_id: Some("fixture-flow".into()),
-        ..direct("")
+        ..ck_restore()
     };
     let phone = AcceptedBindFacts {
         principal: Some(Principal::Reserved {
@@ -78,13 +86,13 @@ async fn restore_here_answers_only_local_operators_with_the_closed_request() {
         paired_device: Some(cerebellum_core::identity::PairedDevice::ProductionPhone),
         ..direct("")
     };
-    let worker = direct("").with_scope(Some(ScopeStamp::new(
+    let worker = ck_restore().with_scope(Some(ScopeStamp::new(
         Principal::Direct,
         "worker",
         1,
         ScopeKind::Worker,
     )));
-    for caller in [fonso, flow, phone, worker, direct("chat")] {
+    for caller in [fonso, flow, phone, worker] {
         assert_eq!(
             request(caller, HERE, true).await,
             json!({"outcome":"operator_authority_required"})

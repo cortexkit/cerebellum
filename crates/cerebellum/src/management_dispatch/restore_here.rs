@@ -29,16 +29,17 @@ pub(super) async fn serve(
     {
         return Ok(());
     }
-    let reply =
-        if !ability_access::local_operator(facts) || !facts.identity.conversation_key.is_empty() {
-            ability_access::refusal("operator_authority_required")
-        } else if !serde_json::from_slice::<Object<Request>>(&frame.body)
-            .is_ok_and(|Object(request)| request.method == crate::management::RESTORE_HERE)
-        {
-            ability_access::refusal("invalid_request")
-        } else {
-            crate::restored::here(calls)
-        };
+    // `ck` binds with the session "restore". A session label is the caller's
+    // own choice, so it neither admits nor refuses anybody here.
+    let reply = if !ability_access::local_operator(facts) {
+        ability_access::refusal("operator_authority_required")
+    } else if !serde_json::from_slice::<Object<Request>>(&frame.body)
+        .is_ok_and(|Object(request)| request.method == crate::management::RESTORE_HERE)
+    {
+        ability_access::refusal("invalid_request")
+    } else {
+        crate::restored::here(calls)
+    };
     let h = &frame.header;
     crate::send_tool_response(writer, h.ver, h.channel, h.epoch, h.corr, reply).await
 }
