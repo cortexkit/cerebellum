@@ -129,32 +129,14 @@ def exercise(call, exited, wait, extension, requested, pictures):
             call("Input.dispatchMouseEvent", {"type": kind, "x": rect["x"] + rect["width"] / 2,
                  "y": rect["y"] + rect["height"] / 2, "button": "left", "clickCount": 1}, session_id=session)
 
-    def capture(session, *, full=False):
-        params = {"format": "png", "fromSurface": True}
-        if full:
-            size = call("Page.getLayoutMetrics", {}, session_id=session)["cssContentSize"]
-            params.update(captureBeyondViewport=True, clip={"x": 0, "y": 0, "width": size["width"],
-                          "height": size["height"], "scale": 1})
-        return call("Page.captureScreenshot", params, session_id=session)["data"]
+    def picture(name, session):
+        if pictures:
+            shot = call("Page.captureScreenshot", {"format": "png"}, session_id=session)["data"]
+            (pictures / name).write_bytes(base64.b64decode(shot))
 
-    def paired(name, page, panel):
-        if not pictures:
-            return
-        images = [capture(page, full=True), capture(panel, full=True)]
-        html = "<!doctype html><body style='display:flex;align-items:flex-start;margin:0;gap:8px;background:#dfe5ef'>" + "".join(
-            f"<img style='width:{width}px' src='data:image/png;base64,{image}'>" for image, width in zip(images, (610, 350)))
-        url = "data:text/html;base64," + base64.b64encode(html.encode()).decode()
-        target_id = call("Target.createTarget", {"url": url})["targetId"]
-        combined = attach(target_id)
-        wait("the paired screenshots", lambda: evaluate(combined, "document.images.length === 2"), exited, 10)
-        height = evaluate(combined, "Promise.all(Array.from(document.images, image => image.decode())).then(() => Math.ceil(Math.max(...Array.from(document.images, image => image.getBoundingClientRect().height))))")
-        call("Emulation.setDeviceMetricsOverride", {"width": 968, "height": height, "deviceScaleFactor": 1, "mobile": False}, session_id=combined)
-        (pictures / name).write_bytes(base64.b64decode(capture(combined)))
-        call("Target.closeTarget", {"targetId": target_id})
-
-    chrome_version = call("Browser.getVersion", {})["product"]
+    chrome_version = call("Browser.getVersion", {}, timeout=60)["product"]
     print(f"Offline demo in {chrome_version}", flush=True)
-    extension_id = call("Extensions.loadUnpacked", {"path": str(extension)})["id"]
+    extension_id = call("Extensions.loadUnpacked", {"path": str(extension)}, timeout=20)["id"]
     origin = f"chrome-extension://{extension_id}/"
     worker = attach(target(origin + "service-worker.mjs", "service_worker"))
     welcome_url = origin + "welcome.html"
@@ -162,8 +144,7 @@ def exercise(call, exited, wait, extension, requested, pictures):
     welcome = attach(call("Target.createTarget", {"url": welcome_url})["targetId"])
     wait("welcome button", lambda: evaluate(welcome, "!!document.querySelector('#try-demo') && document.readyState === 'complete'"), exited, 10)
     assert evaluate(welcome, "document.querySelector('h1').textContent") == "Alfonso isn't on this computer yet"
-    if pictures:
-        (pictures / "01-welcome.png").write_bytes(base64.b64decode(capture(welcome)))
+    picture("01-welcome.png", welcome)
     evaluate(welcome, "document.querySelector('#try-demo').click()")
     assert not matching(PRACTICE, "page"), "a synthetic DOM click must not open the demo"
     click(welcome, "#try-demo")
@@ -189,7 +170,8 @@ def exercise(call, exited, wait, extension, requested, pictures):
     assert evaluate(page, "document.querySelector('output').textContent") == RESULT
     group = evaluate(worker, f"chrome.tabs.query({{url: {json.dumps(PRACTICE)}}}).then(([tab]) => chrome.tabGroups.get(tab.groupId))")
     assert group["title"] == "Fonso", group
-    paired("02-practice-and-steps.png", page, panel)
+    picture("02-practice.png", page)
+    picture("03-steps.png", panel)
 
     click(page, "input[name=cups]")
     wait("person input stopped the demo", lambda: step(6), exited, 10)
@@ -198,7 +180,7 @@ def exercise(call, exited, wait, extension, requested, pictures):
     wait("the return instruction is complete", lambda: evaluate(panel, "document.querySelectorAll('li.done').length === 6"), exited, 20)
     assert evaluate(worker, f"chrome.tabs.query({{url: {json.dumps(PRACTICE)}}}).then(([tab]) => tab.groupId)") == -1
     assert evaluate(page, "document.querySelector('output').textContent") == RESULT
-    paired("03-returned.png", page, panel)
+    picture("04-returned.png", panel)
     detach(page)
     assert not evaluate(worker, f"chrome.debugger.getTargets().then(targets => targets.some(target => target.url === {json.dumps(PRACTICE)} && target.attached))")
     assert evaluate(worker, "Promise.all([chrome.storage.session.get(), chrome.storage.local.get()]).then(records => !JSON.stringify(records).includes('demo-tab') && !records[1].agentGroupRecord)")

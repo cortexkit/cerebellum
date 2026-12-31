@@ -164,8 +164,17 @@ def posix_browser(args, env, stderr, child_ends):
             stack.callback(os.close, fd)
             actions.append((os.POSIX_SPAWN_DUP2, fd, destination))
         pid = os.posix_spawn(args[0], args, env, file_actions=actions, setpgroup=0)
+
+    def exited():
+        # The cleanup below reaps the child, so this only looks. Python has no
+        # waitid on macOS.
+        if hasattr(os, "waitid"):
+            return os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+        state = subprocess.run(["/bin/ps", "-o", "stat=", "-p", str(pid)], stdout=subprocess.PIPE, timeout=10).stdout
+        return not state or state.startswith(b"Z")
+
     try:
-        yield pid, lambda: os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+        yield pid, exited
     finally:
         with contextlib.suppress(ProcessLookupError):
             os.killpg(pid, signal.SIGTERM)
