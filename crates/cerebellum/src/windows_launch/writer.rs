@@ -12,7 +12,9 @@ use std::{
 };
 
 use cerebellum_core::{
-    journal::{BindingError, FilesystemJournalStorage, InMemoryJournalStorage},
+    journal::{
+        BindingError, FilesystemJournalStorage, InMemoryJournalStorage, PlaneJournalStorage,
+    },
     private_fs::open_lock,
 };
 
@@ -29,7 +31,6 @@ use crate::{
         data_root,
         recovery::{prove_orphan_gone, release_exact, CustodyLocks, WindowsOrphanProcessControl},
     },
-    PlaneJournalStorage,
 };
 
 pub(super) type Journal = DurableLaunchJournal<PlaneJournalStorage>;

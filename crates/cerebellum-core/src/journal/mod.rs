@@ -18,6 +18,7 @@ mod appended;
 mod codec;
 mod legacy_metadata;
 mod origin;
+mod plane_storage;
 mod step;
 mod storage;
 
@@ -26,6 +27,7 @@ pub use origin::{
     message_position_from_request_member, message_position_invalid_count, origin_invalid_count,
     CallOriginRecord, ComputerOrderRecord, ComputerOrdering, OriginCarrier,
 };
+pub use plane_storage::{JournalPersistence, PlaneJournalStorage};
 pub use storage::{
     journal_data_path, FilesystemJournalStorage, InMemoryJournalStorage, JournalStorage,
     AUDIT_JOURNAL_FORMAT,
