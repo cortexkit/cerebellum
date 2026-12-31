@@ -698,8 +698,8 @@ fn agent_browser_selector_is_visible_and_restart_only() {
         browser["properties"]["mode"],
         json!({
             "type": "string",
-            "title": "Fonso browser",
-            "description": "Find and verify the stable version of Google Chrome when a Fonso needs a browser.",
+            "title": "Own browser for each Fonso",
+            "description": "Lets each Fonso open websites in a browser of its own, the stable version of Google Chrome. With Off, Fonsos have no browser of their own.",
             "default": "off",
             "oneOf": [{"const":"automatic", "title":"Automatic"}, {"const":"off", "title":"Off"}],
             "x-ck-apply": ApplyKind::ModuleRestart,
@@ -1345,7 +1345,7 @@ fn every_declared_setting_has_a_heading_in_the_module_page() {
     );
 }
 
-/// "Close an unused browser after" is set in minutes. A settings file that
+/// "Close an unused browser after (minutes)" is set in minutes. A settings file that
 /// sets only the older milliseconds member keeps working, rounded up to whole
 /// minutes; when both are set, the minutes win; with neither, it is 10 minutes.
 #[test]

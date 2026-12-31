@@ -75,7 +75,7 @@ const _: () = assert!(
 #[doc(hidden)]
 pub use crate::windows_launch::discovery::CHROME_PUBLISHER;
 
-/// "Close an unused browser after", in whole minutes: 10 by default, at most
+/// "Close an unused browser after (minutes)", in whole minutes: 10 by default, at most
 /// a day.
 #[doc(hidden)]
 pub const DEFAULT_IDLE_TIMEOUT_MINUTES: u64 = 10;

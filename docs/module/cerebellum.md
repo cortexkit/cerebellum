@@ -34,7 +34,7 @@ Other modules it works with:
 
 ### Let a Fonso browse in its own browser
 
-1. Install Google Chrome Stable if it isn't already installed. Setup has turned the Fonso's browser on. If you turned it off, choose **Automatic** under **Fonso browser** in Settings and restart Browser and Computer Use with `ck module restart cerebellum`.
+1. Install Google Chrome Stable if it isn't already installed. Setup has turned the Fonso's browser on. If you turned it off, choose **Automatic** under **Own browser for each Fonso** in Settings and restart Browser and Computer Use with `ck module restart cerebellum`.
 2. Ask your Fonso to do something on a site. When it needs your approval for that site, an approval card appears in the Alfonso apps.
 3. Choose how long the approval lasts, or decline.
 
@@ -118,7 +118,7 @@ A terminal, such as Apple Terminal, Windows Terminal or GNOME Terminal, is diffe
 
 Moving, clicking, dragging and scrolling with your real pointer need your approval. The card asks, for example, "Allow use of your mouse in Notes for 30 minutes?" With **Allow in Notes for 30 minutes**, this Fonso can use your mouse in that app until the time is over, also in a program it runs for your chat. You'll see **Mouse control in Notes** on the Permissions page, where you can withdraw it. It ends earlier if the app closes or Browser and Computer Use restarts.
 
-If you set **Takeover approval** in Settings to ask for every action, you get the **Allow mouse and keyboard control** card instead. **Allow your mouse and keyboard once, only for this one action** covers that one action only; the next one asks again.
+If you set **Approval for using your mouse** in Settings to ask for every action, you get the **Allow mouse and keyboard control** card instead. **Allow your mouse and keyboard once, only for this one action** covers that one action only; the next one asks again.
 
 Each pointer action is checked on its own even under a longer approval, so an approval never lets an action repeat by itself.
 
@@ -404,7 +404,7 @@ If Settings protection is off, `signed_apps` counts only after you confirmed it 
 
 ### `/computer_use/takeover_approval`
 
-**Takeover approval.** With `each_action`, takeover asks for each action. With `timed` (the default), a takeover approval covers the Fonso's use of your mouse in the same running app for 30 minutes from approval. A program that the Fonso runs for your chat uses the same approval. Using it does not extend it. The approval ends if the app exits, Cerebellum restarts, you return to `each_action`, or you withdraw it on the Permissions page. Takeover still stops when you move the mouse or press a key. Applies to the next call.
+**Approval for using your mouse.** With `each_action`, takeover asks for each action. With `timed` (the default), a takeover approval covers the Fonso's use of your mouse in the same running app for 30 minutes from approval. A program that the Fonso runs for your chat uses the same approval. Using it does not extend it. The approval ends if the app exits, Cerebellum restarts, you return to `each_action`, or you withdraw it on the Permissions page. Takeover still stops when you move the mouse or press a key. Applies to the next call.
 
 Withdrawing an approval stops every action that hasn't started yet. An action that has started can finish. It counts as started from the moment it prepares the app, shortly before its first key or click.
 
@@ -414,7 +414,7 @@ Withdrawing an approval stops every action that hasn't started yet. An action th
 
 ### `/browser/mode`
 
-**Fonso browser.** Choose **Automatic** to find and verify Google Chrome Stable when a Fonso needs a browser, or **Off** to disable the Fonso browser. Changes apply after the module restarts. The default is Off: existing installations without an explicit mode become Off at the first restart after upgrade. New installations are set to Automatic by setup. Off doesn't affect tabs you hand over from your own Chrome.
+**Own browser for each Fonso.** Choose **Automatic** to find and verify Google Chrome Stable when a Fonso needs a browser, or **Off** to disable the Fonso browser. Changes apply after the module restarts. The default is Off: existing installations without an explicit mode become Off at the first restart after upgrade. New installations are set to Automatic by setup. Off doesn't affect tabs you hand over from your own Chrome.
 
 ### `/browser/website_approval`
 
@@ -454,7 +454,7 @@ Hidden former setting. The browser gets 5 seconds to close by itself before it i
 
 ### `/browser/browser_idle_timeout_minutes`
 
-**Close an unused browser after.** How many minutes the Fonso's own browser may go unused before it closes. Default `10`; from 1 to 1,440 (one day). Applies after a module restart. A longer time keeps the browser and its sessions open longer, but it doesn't let Fonsos do anything new.
+**Close an unused browser after (minutes).** How many minutes the Fonso's own browser may go unused before it closes. Default `10`; from 1 to 1,440 (one day). Applies after a module restart. A longer time keeps the browser and its sessions open longer, but it doesn't let Fonsos do anything new.
 
 ### `/browser/browser_idle_timeout_ms`
 
@@ -510,7 +510,7 @@ When an ability from the Catalog can't be installed because its package breaks a
 - **No usable desktop session on Linux.** Desktop actions need an active desktop session that can be checked; use one.
 - **Typing, shortcuts or mouse takeover refused on Wayland.** Wayland doesn't allow them; the Fonso can still read, press and write into fields.
 - **Windows isn't signed in.** On Windows, the Fonso's browser can't start unless CortexKit runs in a signed-in Windows session. Sign in to Windows on this computer, then start CortexKit from that session.
-- **The Fonso's browser is off.** Choose **Automatic** under **Fonso browser** and restart Browser and Computer Use. Until the restart, browser status and Fonso actions use the earlier mode.
+- **The Fonso's browser is off.** Choose **Automatic** under **Own browser for each Fonso** and restart Browser and Computer Use. Until the restart, browser status and Fonso actions use the earlier mode.
 - **Chrome not found or not verified.** Only Google Chrome Stable is supported. If only Beta or Unstable is installed, browser status is `not_installed` only when every Stable source was checked and confirmed absent. An unreadable Stable source gives `unverified` even if Beta or Unstable is present. `unsupported` means that this version has no Fonso browser for your system, not that Chrome is missing. Checking browser status does not start Chrome.
 - **The extension isn't connected.** Load the Alfonso extension in Chrome and make sure Chrome is running. On a Mac, the connection registers by itself after you open Chrome once. You can also run `ck-cerebellum-native-host --register` by hand; on Linux and Windows, run that command to register the connection.
 - **The extension is out of date, or newer than the module.** Install the extension copy that came with your installed version, then click its reload button in `chrome://extensions`. If the extension is newer, you can update CortexKit instead.

@@ -168,7 +168,7 @@ fn schema_declaration() -> Value {
             "One approval allows use of your mouse in an app for 30 minutes",
         );
         properties["takeover_approval"] = bounded_approval(
-            "Takeover approval",
+            "Approval for using your mouse",
             "Choose whether using your mouse in an app asks for every action or every 30 minutes.",
             [
                 json!({"const": "timed", "title": "Allow up to 30 minutes in one app"}),
@@ -248,8 +248,8 @@ fn schema_declaration() -> Value {
     };
     let mut browser_mode = field(
         "string",
-        "Fonso browser",
-        "Find and verify the stable version of Google Chrome when a Fonso needs a browser.",
+        "Own browser for each Fonso",
+        "Lets each Fonso open websites in a browser of its own, the stable version of Google Chrome. With Off, Fonsos have no browser of their own.",
         json!("off"),
         ModuleRestart,
     );
@@ -330,7 +330,7 @@ fn schema_declaration() -> Value {
                 "expected_identity": hidden(level(expected_identity, "advanced")),
                 "launch_handshake_deadline_ms": level(retired("Browser start time limit", browser_config::LAUNCH_HANDSHAKE_DEADLINE_MS, 1, MAX_LAUNCH_DEADLINE_MS), "expert"),
                 "termination_grace_period_ms": level(retired("Browser close time limit", browser_config::TERMINATION_GRACE_PERIOD_MS, 1, MAX_TERMINATION_DEADLINE_MS), "expert"),
-                "browser_idle_timeout_minutes": level(integer("Close an unused browser after", "Minutes without browser actions before the Fonso browser closes.", browser_config::DEFAULT_IDLE_TIMEOUT_MINUTES, 1, browser_config::MAX_IDLE_TIMEOUT_MINUTES), "advanced"),
+                "browser_idle_timeout_minutes": level(integer("Close an unused browser after (minutes)", "Minutes without browser actions before the Fonso browser closes.", browser_config::DEFAULT_IDLE_TIMEOUT_MINUTES, 1, browser_config::MAX_IDLE_TIMEOUT_MINUTES), "advanced"),
                 // The former form of the setting above, still read from files
                 // that set it without the minutes.
                 "browser_idle_timeout_ms": hidden(level(integer("Close an unused browser after (milliseconds)", "Former setting, replaced by the minutes setting. Used, rounded up to whole minutes, only when the minutes setting is not set.", 600_000, 1, MAX_STALE_OR_IDLE_MS), "advanced")),
