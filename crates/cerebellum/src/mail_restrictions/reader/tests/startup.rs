@@ -234,7 +234,7 @@ impl Module {
             corr,
             json!({
                 "name": "ability_use",
-                "arguments": {"ability": MAIL, "action": "messages.list", "input": {}}
+                "arguments": {"ability": MAIL, "action": "messages.list", "input": {"mailbox": "first"}}
             }),
         )
         .await;
