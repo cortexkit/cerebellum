@@ -764,6 +764,51 @@ async fn an_answer_after_the_call_sends_nothing_and_its_permission_still_counts(
 }
 
 #[tokio::test]
+async fn a_delivered_mail_rule_cannot_send_for_a_limited_fonso() {
+    let fake = Fake::sole_owner();
+    let (f, phone) = paired(&fake).await;
+    f.store()
+        .observe_mail_limit(AGENT, std::num::NonZeroU64::MIN)
+        .unwrap();
+    let id = phone.allow(30, vec![sending(AGENT, SENDER, ZOE)]).await;
+    assert_limited_despite_stored_mail_rule(&f, &fake, &id).await;
+}
+
+#[tokio::test]
+async fn a_restored_mail_rule_cannot_send_for_a_limited_fonso() {
+    let fake = Fake::sole_owner();
+    let (f, phone) = paired(&fake).await;
+    let id = phone.allow(30, vec![sending(AGENT, SENDER, ZOE)]).await;
+    assert_eq!(in_force(&f).await, [id.clone()]);
+    phone.begin_a_pause().await;
+    assert!(in_force(&f).await.is_empty());
+    f.store()
+        .observe_mail_limit(AGENT, std::num::NonZeroU64::MIN)
+        .unwrap();
+    // Connected Devices replays its saved record before completing recovery.
+    assert_eq!(phone.allow(30, vec![sending(AGENT, SENDER, ZOE)]).await, id);
+    phone.caught_up().await;
+    assert_limited_despite_stored_mail_rule(&f, &fake, &id).await;
+}
+
+async fn assert_limited_despite_stored_mail_rule(f: &Fixture, fake: &Fake, id: &str) {
+    assert_eq!(in_force(f).await, [id]);
+    let reply = wire_call(f, command("send", TO_ZOE, "", Some("signed-limited")))
+        .await
+        .1;
+    assert_eq!(
+        reply["outcome"],
+        crate::ability_grants::GuardRefusal::MailLimited.code()
+    );
+    assert_eq!(cards(f), 0);
+    assert!(
+        fake.steps().is_empty(),
+        "the request must not reach Apple Mail"
+    );
+    assert_eq!(in_force(f).await, [id]);
+}
+
+#[tokio::test]
 async fn mail_command_c5_only_a_signed_late_choice_reconciles_while_limited() {
     for existing_signature in [false, true] {
         let fake = Fake::sole_owner();
