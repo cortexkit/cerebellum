@@ -16,6 +16,8 @@ use std::{
 use serde::{Deserialize, Serialize};
 use subc_protocol::Frame;
 
+#[cfg(target_os = "macos")]
+use super::SetupFeature as _;
 use super::{daemon::DaemonBackend, Backend as _, Error, Permission};
 use crate::Planes;
 

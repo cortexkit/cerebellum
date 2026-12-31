@@ -63,6 +63,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use cerebellum_core::call::indeterminate;
+pub use cerebellum_core::call::{principal_label, valid_call_key, CallState};
 use cerebellum_core::journal::CallOriginRecord;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -114,23 +116,6 @@ pub const CACHE_MAX_REPLY_BYTES: usize = 4 * 1024 * 1024;
 
 /// How long a reply body is held for resends.
 pub const CACHE_MAX_AGE: Duration = Duration::from_secs(30 * 60);
-
-/// Whether `key` is an acceptable `call_key`, by the shared wire crate's own
-/// rule (1 to 256 printable ASCII characters, 0x21 to 0x7E, no space), so every
-/// provider and carrier agrees on the same bound.
-pub fn valid_call_key(key: &str) -> bool {
-    subc_protocol::tool_call::validate_call_key(key).is_ok()
-}
-
-/// The label a record stores for the route's verified principal.
-pub fn principal_label(principal: Option<&Principal>) -> String {
-    match principal {
-        Some(Principal::Reserved { module_id }) => format!("reserved:{module_id}"),
-        Some(Principal::Direct) => "direct".to_string(),
-        Some(Principal::Unverified) => "unverified".to_string(),
-        None => "absent".to_string(),
-    }
-}
 
 /// The scope a call ran under: `(owner, ref, scope_epoch)`.
 ///
@@ -243,26 +228,6 @@ mod rename_tests {
             assert!(calls.held_scope_ended(&make(before, "head", 7)));
         }
     }
-}
-
-/// Where a recorded call stands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CallState {
-    /// Accepted and running, or waiting for a login handoff to finish.
-    Started,
-    /// A dispatch was committed and the reply is final: the action ran.
-    Replied,
-    /// Nothing was dispatched, and that is proven (see [`DispatchEvidence`]):
-    /// the action never ran.
-    Refused,
-    /// The call stopped to ask a person without dispatching. A held browser
-    /// call may resume after approval; an ordinary consent reply cannot.
-    Asked,
-    /// It may or may not have run: a dispatch was committed and its effect is
-    /// indeterminate, or nothing proves that no dispatch was committed, or no
-    /// reply was recorded (the module stopped, or the route closed, first).
-    Unknown,
 }
 
 /// One call, as written to the durable file.
@@ -837,14 +802,6 @@ fn picture_text_retention(
     } else {
         Some(None)
     }
-}
-
-/// Whether a reply with these codes says that the action may have happened.
-pub(crate) fn indeterminate(outcome: Option<&str>, effect_status: Option<&str>) -> bool {
-    matches!(
-        outcome,
-        Some("dispatch_outcome_unknown" | "outcome_unknown")
-    ) || effect_status == Some("effect_indeterminate")
 }
 
 /// A value read as a code only if it looks like one: a short run of lowercase

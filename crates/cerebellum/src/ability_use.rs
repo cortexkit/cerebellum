@@ -432,7 +432,7 @@ pub(super) async fn handle<'a, 'services>(
     } else {
         crate::call_context::current_call_key()
     };
-    let principal = crate::journal::call_records::principal_label(facts.principal.as_ref());
+    let principal = cerebellum_core::call::principal_label(facts.principal.as_ref());
     if let (Some(kept), Some(key)) = (&kept, &key) {
         planes
             .calls
@@ -725,7 +725,7 @@ impl Call<'_, '_> {
                 .or_else(crate::call_context::current_call_key)
             {
                 self.planes.calls.bind_mail_admission(
-                    crate::journal::call_records::principal_label(self.facts.principal.as_ref()),
+                    cerebellum_core::call::principal_label(self.facts.principal.as_ref()),
                     key,
                     mail.recorded(),
                 );
@@ -1174,7 +1174,7 @@ struct Audit {
     progress: Progress,
     /// Set once a covering grant is found and the ability is about to run.
     grant: Option<KeptGrant>,
-    setup_feature: Option<crate::permission_setup::Feature>,
+    setup_feature: Option<cerebellum_core::permission_feature::Feature>,
 }
 
 impl Audit {

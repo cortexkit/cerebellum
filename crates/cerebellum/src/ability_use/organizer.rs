@@ -165,7 +165,7 @@ pub(super) async fn invoke(
     let stamp = permission.stamp();
     let kept = KeptGrant::for_change(version.ability.clone(), stamp, permission.generation());
     call.planes.calls.bind_ability_grant(
-        crate::journal::call_records::principal_label(call.facts.principal.as_ref()),
+        cerebellum_core::call::principal_label(call.facts.principal.as_ref()),
         key.to_owned(),
         kept.clone(),
     );

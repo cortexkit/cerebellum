@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::json;
 
 use super::{
-    inner::{AdmittedBlock, Request},
+    inner::{AdmittedBlock, FlatDispatch, Request},
     plane::SeamResult,
     reply::packaged::{Answer, Ending},
     Failure, InvocationServices, SeamOutcome,
@@ -12,7 +12,6 @@ use crate::ability::call::AbilityCall;
 use crate::{
     ability_grants::{invocation::CommitRefused, InvocationGuard},
     browser::{BrowserError, NAVIGATE},
-    flat_tools::FlatDispatch,
     RouteIdentity,
 };
 

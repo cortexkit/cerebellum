@@ -431,7 +431,7 @@ pub(crate) struct BlockReply {
     answer: Answer,
     delivered: Option<(
         crate::RouteIdentity,
-        crate::private_content::ReplyPlane,
+        cerebellum_core::private_content::ReplyPlane,
         Value,
     )>,
 }
@@ -557,7 +557,7 @@ async fn plane(
             return plane_reply(reply, Vocabulary::Browser, reach);
         }
         Ok(mut block) => {
-            let crate::flat_tools::FlatDispatch::Computer {
+            let super::inner::FlatDispatch::Computer {
                 capability,
                 arguments,
             } = block.translated_mut()

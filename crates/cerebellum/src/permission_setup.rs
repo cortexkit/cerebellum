@@ -27,18 +27,16 @@ pub(crate) const RESTART_FORMAT: DurableFormat = DurableFormat::new("permission-
 /// Switches both the advertisement and the requests to the daemon.
 pub(crate) const SETUP_BACKEND_AVAILABLE: bool = true;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Feature {
-    ComputerUse,
-    Calendar,
-    Reminders,
-    Contacts,
-    Mail,
-    Messages,
-    Notes,
+pub(crate) use cerebellum_core::permission_feature::Feature;
+
+trait SetupFeature {
+    const ALL: [Feature; 6];
+
+    fn name(self) -> &'static str;
+    fn permissions(self) -> &'static [Permission];
 }
 
-impl Feature {
+impl SetupFeature for Feature {
     const ALL: [Self; 6] = [
         Self::ComputerUse,
         Self::Calendar,
@@ -69,18 +67,6 @@ impl Feature {
             Self::Contacts => &[Contacts],
             Self::Mail | Self::Messages => &[FullDiskAccess],
             Self::Notes => &[],
-        }
-    }
-
-    pub(crate) fn reader(token: cerebellum_ability::Token) -> Self {
-        use cerebellum_ability::Token;
-        match token {
-            Token::Calendar => Self::Calendar,
-            Token::Reminders => Self::Reminders,
-            Token::Contacts => Self::Contacts,
-            Token::Mail => Self::Mail,
-            Token::Messages => Self::Messages,
-            Token::Notes => Self::Notes,
         }
     }
 }

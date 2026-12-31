@@ -105,7 +105,7 @@ pub(crate) async fn send_replay(
         let (ver, channel, epoch, corr) = address;
         return crate::send_tool_response(writer, ver, channel, epoch, corr, reply).await;
     };
-    let principal = crate::journal::call_records::principal_label(facts.principal.as_ref());
+    let principal = cerebellum_core::call::principal_label(facts.principal.as_ref());
     let record = Some((principal, key));
     send(services, facts, writer, address, reply, kept, record).await
 }

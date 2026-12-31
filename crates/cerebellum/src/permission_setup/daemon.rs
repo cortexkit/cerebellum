@@ -25,7 +25,7 @@ use tokio::{
     time::{timeout_at, Instant},
 };
 
-use super::{Backend, Error, Feature, Permission, Reply, RequestId};
+use super::{Backend, Error, Feature, Permission, Reply, RequestId, SetupFeature};
 use crate::scope_watch::{CorrelationRange, Correlations};
 
 /// The daemon answers from memory. Tool replies never wait for this.

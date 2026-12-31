@@ -17,10 +17,11 @@
 //!   every check again and can run, with a card or a live standing rule.
 
 use cerebellum_ability::changes::{self, target::GrantGeneration, DecodeError};
+use cerebellum_core::call::{indeterminate, CallState};
 use serde_json::Value;
 
 use super::{lookup, AbilityVersion, KeptGrant, Replay, Stamp};
-use crate::{journal::call_records, journal::call_records::CallState, Planes, TerminalArbiter};
+use crate::{Planes, TerminalArbiter};
 
 impl KeptGrant {
     /// The grant and opt-in a change runs under. Bind it to the call record
@@ -67,7 +68,7 @@ pub(crate) fn check(
         Some(body) => {
             let member = |name: &str| body.get(name).and_then(Value::as_str);
             let outcome = member("outcome");
-            let uncertain = call_records::indeterminate(outcome, member("effect_status"));
+            let uncertain = indeterminate(outcome, member("effect_status"));
             if outcome.is_some() && !uncertain {
                 // A refusal holds only a code and fixed text.
                 return Replay::Kept;

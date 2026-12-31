@@ -242,9 +242,21 @@ pub(crate) struct StoreCall<'a> {
     scope: Option<&'a Value>,
 }
 
+pub(crate) fn reader_feature(token: Token) -> cerebellum_core::permission_feature::Feature {
+    use cerebellum_core::permission_feature::Feature;
+    match token {
+        Token::Calendar => Feature::Calendar,
+        Token::Reminders => Feature::Reminders,
+        Token::Contacts => Feature::Contacts,
+        Token::Mail => Feature::Mail,
+        Token::Messages => Feature::Messages,
+        Token::Notes => Feature::Notes,
+    }
+}
+
 impl<'a> StoreCall<'a> {
-    pub(crate) fn setup_feature(&self) -> crate::permission_setup::Feature {
-        crate::permission_setup::Feature::reader(self.token)
+    pub(crate) fn setup_feature(&self) -> cerebellum_core::permission_feature::Feature {
+        reader_feature(self.token)
     }
 
     /// Validate arguments without consulting a source or a grant. The tool can

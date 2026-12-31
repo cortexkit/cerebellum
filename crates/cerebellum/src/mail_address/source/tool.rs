@@ -100,7 +100,7 @@ pub(crate) async fn handle(
     // Never enter the keyed call journal or retain a result to replay. A key
     // can still let the program's end stop work on an active request.
     let _run = match envelope.get("call_key") {
-        Some(Value::String(key)) if crate::journal::call_records::valid_call_key(key) => planes
+        Some(Value::String(key)) if cerebellum_core::call::valid_call_key(key) => planes
             .run_calls
             .register(&facts, key, planes.cancellations.get_call(route)),
         None => None,

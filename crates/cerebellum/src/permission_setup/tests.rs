@@ -409,7 +409,7 @@ fn reader_permission_refusals_do_not_confuse_fda_with_a_missing_store() {
         (Token::Mail, Permission::FullDiskAccess),
         (Token::Messages, Permission::FullDiskAccess),
     ] {
-        let feature = Feature::reader(token);
+        let feature = crate::ability::reader_feature(token);
         assert_eq!(
             reader_observation(feature, &json!({"outcome":"permission_missing"})),
             Some(Observation::Missing(permission))

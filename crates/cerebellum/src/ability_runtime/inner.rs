@@ -5,11 +5,14 @@ use super::plane::SeamResult;
 use super::SeamOutcome;
 use crate::ability_grants::InvocationGuard;
 use crate::computer_grants::ExpectedApp;
-use crate::flat_tools::{self, FlatDispatch, InvalidFlatRequest};
-use crate::private_content::{ReplyPlane, Source};
+use crate::flat_tools;
 use crate::{AcceptedBindFacts, RouteIdentity, Value};
+use cerebellum_core::flat_dispatch::InvalidFlatRequest;
+use cerebellum_core::private_content::{ReplyPlane, Source};
 
 type Future<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+pub(crate) type FlatDispatch =
+    cerebellum_core::flat_dispatch::FlatDispatch<cerebellum_browser::browser::keys::Key>;
 type Admission = dyn Fn(&AcceptedBindFacts, Kind) -> Result<(), SeamOutcome> + Send + Sync;
 type Dispatch = dyn for<'a> Fn(
         Request<'a>,
