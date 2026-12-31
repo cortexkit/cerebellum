@@ -8,14 +8,26 @@ pub(crate) struct Delivery {
     after: AssignedMail,
     before: Arc<AssignedMail>,
     assignment: String,
-    pub(crate) owner: String,
-    pub(crate) end: Instant,
-    pub(crate) fallback: Frame,
+    owner: String,
+    end: Instant,
+    fallback: Frame,
     activity: Activity,
     references: Option<memory::Pending>,
 }
 
 impl Delivery {
+    pub(crate) fn owner(&self) -> &str {
+        &self.owner
+    }
+
+    pub(crate) fn end(&self) -> Instant {
+        self.end
+    }
+
+    pub(crate) fn with_fallback<T>(self, send: impl FnOnce(Frame) -> T) -> T {
+        send(self.fallback)
+    }
+
     pub(crate) async fn refresh(&mut self) -> bool {
         match read::unchanged(
             &self.store,

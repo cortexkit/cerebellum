@@ -29,6 +29,12 @@ pub(crate) struct StoredDelivery {
     pub(crate) check: DeliveryCheck,
 }
 
+impl StoredDelivery {
+    pub(crate) fn into_parts(self) -> (Frame, DeliveryCheck) {
+        (self.frame, self.check)
+    }
+}
+
 pub(crate) enum DeliveryCheck {
     Ability {
         grant: DeliveryGrant,

@@ -186,22 +186,127 @@ pub(crate) fn cutoff(ready: Instant, deadline: Option<Instant>, command: bool) -
     }
 }
 
+#[non_exhaustive]
 pub(crate) struct Delivery {
-    pub(crate) store: Arc<AbilityGrants>,
-    pub(crate) call: RecordedMail,
-    pub(crate) policy: Policy,
-    pub(crate) cutoff: Instant,
-    pub(crate) grant: Option<(String, Stamp)>,
-    pub(crate) grant_precheck: Option<GuardRefusal>,
-    pub(crate) record: Option<(Arc<dyn CallNotes>, NoteKey)>,
-    pub(crate) activity: Option<Activity>,
-    pub(crate) admission: Option<Arc<AdmittedCall>>,
-    pub(crate) replay: Option<ReplayHold>,
+    pub(in crate::ability_use) store: Arc<AbilityGrants>,
+    pub(in crate::ability_use) call: RecordedMail,
+    pub(in crate::ability_use) policy: Policy,
+    pub(in crate::ability_use) cutoff: Instant,
+    pub(in crate::ability_use) grant: Option<(String, Stamp)>,
+    pub(in crate::ability_use) grant_precheck: Option<GuardRefusal>,
+    pub(in crate::ability_use) record: Option<(Arc<dyn CallNotes>, NoteKey)>,
+    pub(in crate::ability_use) activity: Option<Activity>,
+    pub(in crate::ability_use) admission: Option<Arc<AdmittedCall>>,
+    pub(in crate::ability_use) replay: Option<ReplayHold>,
     /// The format is fixed by the request, even when the full frame is an Error.
-    pub(crate) content_v1: bool,
+    pub(in crate::ability_use) content_v1: bool,
 }
 
 impl Delivery {
+    /// Keep a replay under the grant of its original read. Commands disclose
+    /// what was done and do not release data under an ability grant.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "each required replay input is explicit"
+    )]
+    pub(crate) fn for_replay(
+        store: Arc<AbilityGrants>,
+        call: RecordedMail,
+        policy: Policy,
+        cutoff: Instant,
+        kept: Option<&super::KeptGrant>,
+        grant_precheck: Option<GuardRefusal>,
+        record: (Arc<dyn CallNotes>, NoteKey),
+        replay: Option<ReplayHold>,
+    ) -> Self {
+        let grant = kept.filter(|_| !policy.is_command()).map(|kept| {
+            let (ability, stamp) = kept.release_stamp();
+            (ability.to_owned(), stamp)
+        });
+        Self {
+            store,
+            call,
+            policy,
+            cutoff,
+            grant,
+            grant_precheck,
+            record: Some(record),
+            activity: None,
+            admission: None,
+            replay,
+            content_v1: content_v1(),
+        }
+    }
+
+    /// Report a stopped command while holding its original Mail admission.
+    pub(crate) fn for_stopped_command(
+        store: Arc<AbilityGrants>,
+        call: RecordedMail,
+        policy: Policy,
+        cutoff: Instant,
+        record: Option<(Arc<dyn CallNotes>, NoteKey)>,
+        admission: Arc<AdmittedCall>,
+    ) -> Self {
+        Self {
+            store,
+            call,
+            policy,
+            cutoff,
+            grant: None,
+            grant_precheck: None,
+            record,
+            activity: None,
+            admission: Some(admission),
+            replay: None,
+            content_v1: false,
+        }
+    }
+
+    pub(crate) fn cutoff(&self) -> Instant {
+        self.cutoff
+    }
+
+    pub(crate) fn call(&self) -> &RecordedMail {
+        &self.call
+    }
+
+    pub(crate) fn policy(&self) -> &Policy {
+        &self.policy
+    }
+
+    pub(crate) fn store(&self) -> &Arc<AbilityGrants> {
+        &self.store
+    }
+
+    pub(crate) fn grant_precheck(&self) -> Option<GuardRefusal> {
+        self.grant_precheck
+    }
+
+    pub(crate) fn grant(&self) -> Option<(&str, Stamp)> {
+        self.grant
+            .as_ref()
+            .map(|(ability, stamp)| (ability.as_str(), *stamp))
+    }
+
+    pub(crate) fn finish_activity(&mut self, safe: Option<&SafeReply>) {
+        if let Some(activity) = &mut self.activity {
+            activity.finish(safe);
+        }
+    }
+
+    pub(crate) fn take_record(&mut self) -> Option<(Arc<dyn CallNotes>, NoteKey)> {
+        self.record.take()
+    }
+
+    pub(crate) fn content_v1(&self) -> bool {
+        self.content_v1
+    }
+
+    /// A relayed reply uses the format negotiated for the destination request.
+    pub(crate) fn use_negotiated_content_format(&mut self, content_v1: bool) {
+        self.content_v1 = content_v1;
+    }
+
     pub(crate) fn release_hold(&mut self) {
         self.admission.take();
         self.replay.take();

@@ -22,7 +22,8 @@ pub(crate) struct StoredReply {
 
 impl From<StoredDelivery> for StoredReply {
     fn from(delivery: StoredDelivery) -> Self {
-        let check = match delivery.check {
+        let (frame, check) = delivery.into_parts();
+        let check = match check {
             DeliveryCheck::Ability { grant, fallback } => Disclosure::Ability {
                 grant,
                 fallback: Some(fallback),
@@ -31,10 +32,7 @@ impl From<StoredDelivery> for StoredReply {
             #[cfg(any(test, mail_source_reviewed))]
             DeliveryCheck::AssignedMail(mail) => Disclosure::AssignedMail(mail),
         };
-        Self {
-            frame: delivery.frame,
-            check,
-        }
+        Self { frame, check }
     }
 }
 
@@ -194,7 +192,9 @@ impl StoredReply {
 impl Disclosure {
     pub(crate) fn finish_arbitrated(&mut self, planes: &Planes, request: &Frame) {
         if let Self::Mail(delivery) = self {
-            delivery.content_v1 = crate::tool_result::route_negotiates_tool_result(planes, request);
+            delivery.use_negotiated_content_format(
+                crate::tool_result::route_negotiates_tool_result(planes, request),
+            );
         }
         if let Self::Single { fallback, .. }
         | Self::Image { fallback, .. }

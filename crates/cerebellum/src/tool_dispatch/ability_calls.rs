@@ -241,19 +241,11 @@ pub(super) async fn send_mail_replay(
             }
         }
     };
-    let grant = replay
-        .kept
-        .as_ref()
-        .filter(|_| !replay.policy.is_command())
-        .map(|kept| {
-            let (ability, stamp) = kept.release_stamp();
-            (ability.to_owned(), stamp)
-        });
     let grant_precheck = if flight.is_some()
         && frame.header.ty == subc_protocol::FrameType::Response
         && !replay.policy.is_command()
     {
-        if let Some(kept) = replay.kept {
+        if let Some(kept) = replay.kept.as_ref().cloned() {
             let owner = replay.mail.owner().to_owned();
             let planes = planes.clone();
             let check = tokio::time::timeout_at(cutoff, async move {
@@ -278,19 +270,16 @@ pub(super) async fn send_mail_replay(
     };
     crate::egress::StoredReply {
         frame,
-        check: crate::egress::Disclosure::Mail(Box::new(mail::Delivery {
-            store: Arc::clone(store),
-            call: replay.mail,
-            policy: replay.policy,
+        check: crate::egress::Disclosure::Mail(Box::new(mail::Delivery::for_replay(
+            Arc::clone(store),
+            replay.mail,
+            replay.policy,
             cutoff,
-            grant,
+            replay.kept.as_ref(),
             grant_precheck,
-            record: Some((planes.calls.clone(), key)),
-            activity: None,
-            admission: None,
-            replay: flight,
-            content_v1: mail::content_v1(),
-        })),
+            (planes.calls.clone(), key),
+            flight,
+        ))),
     }
     .send(writer, planes)
     .await

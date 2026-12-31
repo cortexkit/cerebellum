@@ -100,19 +100,16 @@ impl TerminalArbiter {
         if let Some((calls, key)) = &record {
             calls.bind_mail_reply_policy(key, &call, policy.clone());
         }
-        Some(crate::egress::Disclosure::Mail(Box::new(mail::Delivery {
-            store: store.clone(),
-            call,
-            cutoff: mail::cutoff(tokio::time::Instant::now(), Some(deadline), true),
-            policy,
-            grant: None,
-            grant_precheck: None,
-            record,
-            activity: None,
-            admission: Some(command.admission),
-            replay: None,
-            content_v1: false,
-        })))
+        Some(crate::egress::Disclosure::Mail(Box::new(
+            mail::Delivery::for_stopped_command(
+                store.clone(),
+                call,
+                policy,
+                mail::cutoff(tokio::time::Instant::now(), Some(deadline), true),
+                record,
+                command.admission,
+            ),
+        )))
     }
 
     pub(crate) fn bind_stored_proxy(&self, writer: &mpsc::Sender<Frame>) {
