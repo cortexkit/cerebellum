@@ -1,0 +1,671 @@
+[
+  {
+    "caller": "automations",
+    "case": "frozen-batch",
+    "reply": {
+      "result": {
+        "batch_ref": "mb-AAAAAAAAAAAAAAAAAAAAAg",
+        "checked_at_ms": 12000,
+        "count": 2,
+        "outcome": "batch",
+        "position": "mp-AAAAAAAAAAAAAAAAAAAAAQ"
+      }
+    },
+    "request": {
+      "method": "mail.next_batch",
+      "params": {
+        "accepted_position": null,
+        "assignment_id": "first-assignment",
+        "revision": "2"
+      }
+    }
+  },
+  {
+    "caller": "automations",
+    "case": "frozen-batch-repeated",
+    "reply": {
+      "result": {
+        "batch_ref": "mb-AAAAAAAAAAAAAAAAAAAAAg",
+        "checked_at_ms": 12000,
+        "count": 2,
+        "outcome": "batch",
+        "position": "mp-AAAAAAAAAAAAAAAAAAAAAQ"
+      }
+    },
+    "request": {
+      "method": "mail.next_batch",
+      "params": {
+        "accepted_position": null,
+        "assignment_id": "first-assignment",
+        "revision": "2"
+      }
+    }
+  },
+  {
+    "caller": "automations",
+    "case": "batch-changed",
+    "reply": {
+      "result": {
+        "batch_ref": "mb-AAAAAAAAAAAAAAAAAAAAAg",
+        "outcome": "not_now",
+        "position": "mp-AAAAAAAAAAAAAAAAAAAAAQ",
+        "state": {
+          "code": "batch_changed"
+        }
+      }
+    },
+    "request": {
+      "method": "mail.next_batch",
+      "params": {
+        "accepted_position": null,
+        "assignment_id": "first-assignment",
+        "revision": "2"
+      }
+    }
+  },
+  {
+    "caller": "automations",
+    "case": "discard-changed-batch",
+    "reply": {
+      "result": {
+        "batch_ref": "mb-AAAAAAAAAAAAAAAAAAAABA",
+        "checked_at_ms": 13000,
+        "count": 1,
+        "outcome": "batch",
+        "position": "mp-AAAAAAAAAAAAAAAAAAAAAw"
+      }
+    },
+    "request": {
+      "method": "mail.next_batch",
+      "params": {
+        "accepted_position": null,
+        "assignment_id": "first-assignment",
+        "discard_batch_ref": "mb-AAAAAAAAAAAAAAAAAAAAAg",
+        "revision": "2"
+      }
+    }
+  },
+  {
+    "caller": "automations",
+    "case": "discard-repeated",
+    "reply": {
+      "result": {
+        "batch_ref": "mb-AAAAAAAAAAAAAAAAAAAABA",
+        "checked_at_ms": 13000,
+        "count": 1,
+        "outcome": "batch",
+        "position": "mp-AAAAAAAAAAAAAAAAAAAAAw"
+      }
+    },
+    "request": {
+      "method": "mail.next_batch",
+      "params": {
+        "accepted_position": null,
+        "assignment_id": "first-assignment",
+        "discard_batch_ref": "mb-AAAAAAAAAAAAAAAAAAAAAg",
+        "revision": "2"
+      }
+    }
+  },
+  {
+    "caller": "automations",
+    "case": "nothing-after-accepting",
+    "reply": {
+      "result": {
+        "more": false,
+        "outcome": "nothing",
+        "position": "mp-AAAAAAAAAAAAAAAAAAAAAw"
+      }
+    },
+    "request": {
+      "method": "mail.next_batch",
+      "params": {
+        "accepted_position": "mp-AAAAAAAAAAAAAAAAAAAAAw",
+        "assignment_id": "first-assignment",
+        "revision": "2"
+      }
+    }
+  },
+  {
+    "caller": "automations",
+    "case": "accepted-position-repeated",
+    "reply": {
+      "result": {
+        "more": false,
+        "outcome": "nothing",
+        "position": "mp-AAAAAAAAAAAAAAAAAAAAAw"
+      }
+    },
+    "request": {
+      "method": "mail.next_batch",
+      "params": {
+        "accepted_position": "mp-AAAAAAAAAAAAAAAAAAAAAw",
+        "assignment_id": "first-assignment",
+        "revision": "2"
+      }
+    }
+  },
+  {
+    "caller": "automations",
+    "case": "position-lost",
+    "reply": {
+      "result": {
+        "outcome": "not_now",
+        "state": {
+          "code": "position_reset"
+        }
+      }
+    },
+    "request": {
+      "method": "mail.next_batch",
+      "params": {
+        "accepted_position": "lost-position",
+        "assignment_id": "first-assignment",
+        "revision": "2"
+      }
+    }
+  },
+  {
+    "caller": "automations",
+    "case": "before-edit-accepted",
+    "reply": {
+      "result": {
+        "batch_ref": "mb-AAAAAAAAAAAAAAAAAAAABg",
+        "checked_at_ms": 12000,
+        "count": 1,
+        "outcome": "batch",
+        "position": "mp-AAAAAAAAAAAAAAAAAAAABQ"
+      }
+    },
+    "request": {
+      "method": "mail.next_batch",
+      "params": {
+        "accepted_position": null,
+        "assignment_id": "first-assignment",
+        "revision": "2"
+      }
+    }
+  },
+  {
+    "caller": "automations",
+    "case": "unsettled-earlier-batch-accepted",
+    "reply": {
+      "result": {
+        "batch_ref": "mb-AAAAAAAAAAAAAAAAAAAABg",
+        "outcome": "not_now",
+        "position": "mp-AAAAAAAAAAAAAAAAAAAABQ",
+        "state": {
+          "code": "batch_changed",
+          "revision": "2"
+        }
+      }
+    },
+    "request": {
+      "method": "mail.next_batch",
+      "params": {
+        "accepted_position": null,
+        "assignment_id": "first-assignment",
+        "revision": "3"
+      }
+    }
+  },
+  {
+    "caller": "automations",
+    "case": "different-earlier-tuple",
+    "reply": {
+      "result": {
+        "batch_ref": "mb-AAAAAAAAAAAAAAAAAAAABg",
+        "outcome": "not_now",
+        "position": "mp-AAAAAAAAAAAAAAAAAAAABQ",
+        "state": {
+          "code": "batch_changed",
+          "revision": "2"
+        }
+      }
+    },
+    "request": {
+      "method": "mail.next_batch",
+      "params": {
+        "accepted_position": null,
+        "assignment_id": "first-assignment",
+        "revision": "3",
+        "settle_previous": {
+          "batch_ref": "mb-AAAAAAAAAAAAAAAAAAAABg",
+          "disposition": "accepted",
+          "position": "wrong-position",
+          "revision": "2"
+        }
+      }
+    }
+  },
+  {
+    "caller": "automations",
+    "case": "settle-accepted-after-lost-reply",
+    "reply": {
+      "result": {
+        "batch_ref": "mb-AAAAAAAAAAAAAAAAAAAACA",
+        "checked_at_ms": 14000,
+        "count": 1,
+        "outcome": "batch",
+        "position": "mp-AAAAAAAAAAAAAAAAAAAABw"
+      }
+    },
+    "request": {
+      "method": "mail.next_batch",
+      "params": {
+        "accepted_position": null,
+        "assignment_id": "first-assignment",
+        "revision": "3",
+        "settle_previous": {
+          "batch_ref": "mb-AAAAAAAAAAAAAAAAAAAABg",
+          "disposition": "accepted",
+          "position": "mp-AAAAAAAAAAAAAAAAAAAABQ",
+          "revision": "2"
+        }
+      }
+    }
+  },
+  {
+    "caller": "automations",
+    "case": "settle-accepted-repeated",
+    "reply": {
+      "result": {
+        "batch_ref": "mb-AAAAAAAAAAAAAAAAAAAACA",
+        "checked_at_ms": 14000,
+        "count": 1,
+        "outcome": "batch",
+        "position": "mp-AAAAAAAAAAAAAAAAAAAABw"
+      }
+    },
+    "request": {
+      "method": "mail.next_batch",
+      "params": {
+        "accepted_position": null,
+        "assignment_id": "first-assignment",
+        "revision": "3",
+        "settle_previous": {
+          "batch_ref": "mb-AAAAAAAAAAAAAAAAAAAABg",
+          "disposition": "accepted",
+          "position": "mp-AAAAAAAAAAAAAAAAAAAABQ",
+          "revision": "2"
+        }
+      }
+    }
+  },
+  {
+    "caller": "automations",
+    "case": "settlement-refused",
+    "reply": {
+      "error": {
+        "code": "settlement_refused",
+        "message": "The earlier notice could not be confirmed. Check this assignment again."
+      }
+    },
+    "request": {
+      "method": "mail.next_batch",
+      "params": {
+        "accepted_position": null,
+        "assignment_id": "first-assignment",
+        "revision": "3",
+        "settle_previous": {
+          "batch_ref": "mb-AAAAAAAAAAAAAAAAAAAABg",
+          "disposition": "accepted",
+          "position": "wrong-position",
+          "revision": "2"
+        }
+      }
+    }
+  },
+  {
+    "caller": "automations",
+    "case": "settlement-history-lost",
+    "reply": {
+      "result": {
+        "outcome": "not_now",
+        "state": {
+          "code": "position_reset"
+        }
+      }
+    },
+    "request": {
+      "method": "mail.next_batch",
+      "params": {
+        "accepted_position": null,
+        "assignment_id": "first-assignment",
+        "revision": "3",
+        "settle_previous": {
+          "batch_ref": "mb-AAAAAAAAAAAAAAAAAAAABg",
+          "disposition": "accepted",
+          "position": "mp-AAAAAAAAAAAAAAAAAAAABQ",
+          "revision": "2"
+        }
+      }
+    }
+  },
+  {
+    "caller": "automations",
+    "case": "settlement-history-lost-with-mail-closed",
+    "reply": {
+      "result": {
+        "outcome": "not_now",
+        "state": {
+          "code": "position_reset"
+        }
+      }
+    },
+    "request": {
+      "method": "mail.next_batch",
+      "params": {
+        "accepted_position": null,
+        "assignment_id": "first-assignment",
+        "revision": "3",
+        "settle_previous": {
+          "batch_ref": "mb-AAAAAAAAAAAAAAAAAAAABg",
+          "disposition": "accepted",
+          "position": "mp-AAAAAAAAAAAAAAAAAAAABQ",
+          "revision": "2"
+        }
+      }
+    }
+  },
+  {
+    "caller": "automations",
+    "case": "invalid-settlement",
+    "reply": {
+      "error": {
+        "code": "invalid_request",
+        "message": "Check the mail source request."
+      }
+    },
+    "request": {
+      "method": "mail.next_batch",
+      "params": {
+        "accepted_position": "wrong-position",
+        "assignment_id": "first-assignment",
+        "revision": "3",
+        "settle_previous": {
+          "batch_ref": "mb-AAAAAAAAAAAAAAAAAAAABg",
+          "disposition": "accepted",
+          "position": "mp-AAAAAAAAAAAAAAAAAAAABQ",
+          "revision": "2"
+        }
+      }
+    }
+  },
+  {
+    "caller": "automations",
+    "case": "before-edit-discard",
+    "reply": {
+      "result": {
+        "batch_ref": "mb-AAAAAAAAAAAAAAAAAAAACg",
+        "checked_at_ms": 12000,
+        "count": 1,
+        "outcome": "batch",
+        "position": "mp-AAAAAAAAAAAAAAAAAAAACQ"
+      }
+    },
+    "request": {
+      "method": "mail.next_batch",
+      "params": {
+        "accepted_position": null,
+        "assignment_id": "first-assignment",
+        "revision": "2"
+      }
+    }
+  },
+  {
+    "caller": "automations",
+    "case": "unsettled-earlier-batch-discard",
+    "reply": {
+      "result": {
+        "batch_ref": "mb-AAAAAAAAAAAAAAAAAAAACg",
+        "outcome": "not_now",
+        "position": "mp-AAAAAAAAAAAAAAAAAAAACQ",
+        "state": {
+          "code": "batch_changed",
+          "revision": "2"
+        }
+      }
+    },
+    "request": {
+      "method": "mail.next_batch",
+      "params": {
+        "accepted_position": null,
+        "assignment_id": "first-assignment",
+        "revision": "3"
+      }
+    }
+  },
+  {
+    "caller": "automations",
+    "case": "settle-discarded",
+    "reply": {
+      "result": {
+        "batch_ref": "mb-AAAAAAAAAAAAAAAAAAAADA",
+        "checked_at_ms": 14000,
+        "count": 2,
+        "outcome": "batch",
+        "position": "mp-AAAAAAAAAAAAAAAAAAAACw"
+      }
+    },
+    "request": {
+      "method": "mail.next_batch",
+      "params": {
+        "accepted_position": null,
+        "assignment_id": "first-assignment",
+        "revision": "3",
+        "settle_previous": {
+          "batch_ref": "mb-AAAAAAAAAAAAAAAAAAAACg",
+          "disposition": "discard",
+          "position": "mp-AAAAAAAAAAAAAAAAAAAACQ",
+          "revision": "2"
+        }
+      }
+    }
+  },
+  {
+    "caller": "automations",
+    "case": "settle-discarded-repeated",
+    "reply": {
+      "result": {
+        "batch_ref": "mb-AAAAAAAAAAAAAAAAAAAADA",
+        "checked_at_ms": 14000,
+        "count": 2,
+        "outcome": "batch",
+        "position": "mp-AAAAAAAAAAAAAAAAAAAACw"
+      }
+    },
+    "request": {
+      "method": "mail.next_batch",
+      "params": {
+        "accepted_position": null,
+        "assignment_id": "first-assignment",
+        "revision": "3",
+        "settle_previous": {
+          "batch_ref": "mb-AAAAAAAAAAAAAAAAAAAACg",
+          "disposition": "discard",
+          "position": "mp-AAAAAAAAAAAAAAAAAAAACQ",
+          "revision": "2"
+        }
+      }
+    }
+  },
+  {
+    "caller": "automations",
+    "case": "nothing-at-first-position",
+    "reply": {
+      "result": {
+        "more": false,
+        "outcome": "nothing",
+        "position": null
+      }
+    },
+    "request": {
+      "method": "mail.next_batch",
+      "params": {
+        "accepted_position": null,
+        "assignment_id": "first-assignment",
+        "revision": "2"
+      }
+    }
+  },
+  {
+    "caller": "automations",
+    "case": "assignment-not-current",
+    "reply": {
+      "error": {
+        "code": "assignment_not_current",
+        "message": "Read the current assignment before checking this address."
+      }
+    },
+    "request": {
+      "method": "mail.next_batch",
+      "params": {
+        "accepted_position": null,
+        "assignment_id": "first-assignment",
+        "revision": "1"
+      }
+    }
+  },
+  {
+    "caller": "automations",
+    "case": "mail-closed",
+    "reply": {
+      "result": {
+        "outcome": "not_now",
+        "state": {
+          "code": "mail_closed"
+        }
+      }
+    },
+    "request": {
+      "method": "mail.next_batch",
+      "params": {
+        "accepted_position": null,
+        "assignment_id": "first-assignment",
+        "revision": "2"
+      }
+    }
+  },
+  {
+    "caller": "automations",
+    "case": "permission-missing",
+    "reply": {
+      "result": {
+        "outcome": "not_now",
+        "state": {
+          "code": "permission_missing",
+          "permission": "automation"
+        }
+      }
+    },
+    "request": {
+      "method": "mail.next_batch",
+      "params": {
+        "accepted_position": null,
+        "assignment_id": "first-assignment",
+        "revision": "2"
+      }
+    }
+  },
+  {
+    "caller": "automations",
+    "case": "sign-in-needed",
+    "reply": {
+      "result": {
+        "outcome": "not_now",
+        "state": {
+          "code": "sign_in_needed"
+        }
+      }
+    },
+    "request": {
+      "method": "mail.next_batch",
+      "params": {
+        "accepted_position": null,
+        "assignment_id": "first-assignment",
+        "revision": "2"
+      }
+    }
+  },
+  {
+    "caller": "automations",
+    "case": "clock-wrong",
+    "reply": {
+      "result": {
+        "outcome": "not_now",
+        "state": {
+          "code": "clock_wrong"
+        }
+      }
+    },
+    "request": {
+      "method": "mail.next_batch",
+      "params": {
+        "accepted_position": null,
+        "assignment_id": "first-assignment",
+        "revision": "2"
+      }
+    }
+  },
+  {
+    "caller": "automations",
+    "case": "unknown",
+    "reply": {
+      "result": {
+        "outcome": "not_now",
+        "state": {
+          "code": "unknown"
+        }
+      }
+    },
+    "request": {
+      "method": "mail.next_batch",
+      "params": {
+        "accepted_position": null,
+        "assignment_id": "first-assignment",
+        "revision": "2"
+      }
+    }
+  },
+  {
+    "caller": "automations",
+    "case": "fonso-elsewhere",
+    "reply": {
+      "result": {
+        "outcome": "not_now",
+        "state": {
+          "code": "fonso_elsewhere"
+        }
+      }
+    },
+    "request": {
+      "method": "mail.next_batch",
+      "params": {
+        "accepted_position": null,
+        "assignment_id": "first-assignment",
+        "revision": "2"
+      }
+    }
+  },
+  {
+    "caller": "automations",
+    "case": "pending",
+    "reply": {
+      "result": {
+        "outcome": "not_now",
+        "state": {
+          "code": "pending"
+        }
+      }
+    },
+    "request": {
+      "method": "mail.next_batch",
+      "params": {
+        "accepted_position": null,
+        "assignment_id": "first-assignment",
+        "revision": "2"
+      }
+    }
+  }
+]

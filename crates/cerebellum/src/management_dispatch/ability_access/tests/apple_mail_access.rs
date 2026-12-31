@@ -88,6 +88,27 @@ async fn expect(f: &Fixture, agent: &str, expected: &str) -> Value {
     reply
 }
 
+#[tokio::test]
+async fn mail_source_vectors_access() {
+    let mut samples = crate::test_support::mail_source_vectors::Samples::default();
+    let mut f = Fixture::on(Platform::MacOs, vec![]);
+    bind_desktop(&f).await;
+    let request = json!({"method": LIST, "params": {"agent_id": AGENT}});
+    for case in ["none", "granted", "unknown"] {
+        match case {
+            "granted" => seed(&f, &[reader()]),
+            "unknown" => without_machine_identity(&mut f),
+            _ => (),
+        }
+        let mut reply = expect(&f, AGENT, case).await;
+        let rows = reply["result"]["abilities"].as_array_mut().unwrap();
+        rows.retain(|row| row["ability"] == MAIL);
+        assert_eq!(rows.len(), 1);
+        samples.push(case, "desktop", request.clone(), reply);
+    }
+    samples.check("access.json");
+}
+
 /// Print exact replies from an isolated store and a synthetic daemon bind naming Desktop.
 #[tokio::test]
 async fn synthetic_desktop_json_replies() {
