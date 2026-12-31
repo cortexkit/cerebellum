@@ -58,6 +58,11 @@ class BoundaryTest(unittest.TestCase):
         """)
         self.assertEqual(self.errors(), ["tool_dispatch::work"])
 
+    def test_explicit_module_path_is_still_part_of_the_cut(self):
+        self.write("ability.rs", '#[path = "elsewhere.rs"] mod nested;')
+        self.write("elsewhere.rs", "use super::super::tool_dispatch;")
+        self.assertEqual(self.errors(), ["tool_dispatch"])
+
     def test_proof_implementation_counts(self):
         self.write("ability.rs", "impl BindProof for AnotherProof {}")
         self.write("terminal_arbiter.rs", "impl CheckedMutation for A {} impl CheckedMutation for B {}")

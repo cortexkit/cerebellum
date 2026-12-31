@@ -89,11 +89,37 @@ def root_edges(words, i, depth):
     return []
 
 
+def leaving_depths(module, scans):
+    """Follow production declarations, including modules whose file has a #[path]."""
+    lib = module / "lib.rs"
+    pending = [
+        (RUST.module_file(lib, name, explicit, enclosing), 1)
+        for name, explicit, in_test, enclosing in scans[lib].modules
+        if not in_test and not enclosing and name in LEAVING
+    ]
+    depths = {}
+    while pending:
+        path, depth = pending.pop()
+        if path is None or path.resolve() not in scans:
+            continue
+        path = path.resolve()
+        if path in depths:
+            continue
+        depths[path] = depth
+        pending.extend(
+            (RUST.module_file(path, name, explicit, enclosing), depth + len(enclosing) + 1)
+            for name, explicit, in_test, enclosing in scans[path].modules
+            if not in_test
+        )
+    return depths
+
+
 def scan(root):
     module = root / MODULE
     scans, production = SCOPES.production_paths(
         sorted(module.rglob("*.rs")), ("test", "app_commands_test_support", "module_fixtures")
     )
+    depths = leaving_depths(module, scans)
     checked_mutation = Path("terminal_arbiter.rs")
     bind_proof = Path("tool_dispatch/ability_routes.rs")
     implementations = {"CheckedMutation": (checked_mutation, 0), "BindProof": (bind_proof, 0)}
@@ -101,8 +127,7 @@ def scan(root):
         file = path.relative_to(module)
         tokens = scans[path].tokens
         words = SCOPES.words_of(tokens)
-        leaving = Path(file.parts[0]).stem in LEAVING
-        depth = len(file.parts) - (file.name == "mod.rs")
+        depth = depths.get(path)
         inline_ends = []
         for i, (_, word, line) in enumerate(tokens):
             if inline_ends and inline_ends[-1] == i:
@@ -111,11 +136,11 @@ def scan(root):
                 continue
             if word == "mod" and words[i + 2:i + 3] == ["{"]:
                 inline_ends.append(RUST._matching(tokens, i + 2))
-            if leaving and word in ("crate", "super", "use", "extern"):
+            if depth is not None and word in ("crate", "super", "use", "extern"):
                 for edge in root_edges(words, i, depth + len(inline_ends)):
                     if not accepted(edge):
                         yield file, line, "::".join(edge) or "the module root"
-            if leaving and word in ("from_inbound", "from_accepted"):
+            if depth is not None and word in ("from_inbound", "from_accepted"):
                 yield file, line, "only the dispatcher may build a LiveCall"
             if word == "CheckedMutation" and file not in {
                 Path("ability/call.rs"), checked_mutation,
