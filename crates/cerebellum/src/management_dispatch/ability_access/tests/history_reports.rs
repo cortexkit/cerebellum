@@ -103,9 +103,19 @@ fn queue_bytes(f: &Fixture) -> String {
     fs::read_to_string(f.home.path().join("removal-reports/save-presses.json")).unwrap()
 }
 
+/// A save says that the person was checked only if it asked for that.
+fn by_person(asked: bool) -> Value {
+    if asked {
+        json!({"place":"this_computer","verified":true})
+    } else {
+        json!({"place":"this_computer"})
+    }
+}
+
+/// A report on a save. The ones that only take something away asked nobody.
 fn expected(report: &Value, pressed: &str, timestamp: &str, rows: &[(&str, &str)]) -> Value {
     json!({
-        "by": {"place":"this_computer","verified":true},
+        "by": by_person(pressed != "ability_reduced"),
         "id": report["id"].as_str().unwrap(),
         "pressed": pressed,
         timestamp: report[timestamp].as_u64().unwrap(),
@@ -340,7 +350,7 @@ async fn messages_reductions_send_chat_counts_or_all_chats_without_contact_data(
         let picks = choose_options(&f, MESSAGES, &[KEPT], by_address).await;
         assert_eq!(withdraw(&f, picks).await["result"]["state"], "granted");
         let bytes = queue_bytes(&f);
-        let body = sent_reduction(&f, MESSAGES, label).await;
+        let body = sent_reduction(&f, MESSAGES, label, false).await;
         for secret in [NAME, KEPT, FIRST, SECOND, THIRD] {
             assert!(!body.contains(secret), "contact data in history: {body}");
             assert!(
@@ -411,7 +421,7 @@ async fn moving_from_one_chat_to_all_chats_is_only_a_widening() {
     assert!(!bytes.contains("Ava Synthetic"));
 }
 
-async fn sent_reduction(f: &Fixture, ability: &str, label: &str) -> String {
+async fn sent_reduction(f: &Fixture, ability: &str, label: &str, asked: bool) -> String {
     let peer = ScriptedCingulate::new();
     peer.report_features(Some(CingulateFeatures {
         history_removals: Some(true),
@@ -445,7 +455,7 @@ async fn sent_reduction(f: &Fixture, ability: &str, label: &str) -> String {
     assert_eq!(
         params,
         &json!({
-            "by":{"place":"this_computer","verified":true},
+            "by":by_person(asked),
             "id":params["id"].as_str().unwrap(),
             "pressed":"ability_reduced",
             "removed_at_ms":params["removed_at_ms"].as_u64().unwrap(),
@@ -504,11 +514,8 @@ async fn a_calendar_withdrawal_counts_removed_picks_even_without_their_names() {
         assert_eq!(labels(&f), [expected]);
         let report = &pending(&f)[0];
         assert_eq!(report["pressed"], "ability_reduced");
-        assert_eq!(
-            report["by"],
-            json!({"place":"this_computer","verified":true})
-        );
-        sent_reduction(&f, ABILITY, expected).await;
+        assert_eq!(report["by"], by_person(false));
+        sent_reduction(&f, ABILITY, expected, false).await;
     }
 }
 
@@ -528,7 +535,7 @@ async fn a_confirmed_save_that_enables_changes_can_name_calendar_or_reminder_pic
         let reply = grant(&f, 20, picked).await;
         assert_eq!(reply["result"]["changes"], true, "{reply}");
         assert_eq!(labels(&f), [expected]);
-        sent_reduction(&f, ability, expected).await;
+        sent_reduction(&f, ability, expected, true).await;
     }
 }
 
@@ -804,4 +811,38 @@ async fn a_bad_queue_file_does_not_stop_a_settings_removal() {
             .unwrap()
             .starts_with("removal-reports.corrupt.")
     }));
+}
+
+/// Approvals and the apps show these labels as they are. `HISTORY_LABELS_OUTPUT=<file>`
+/// writes the samples again.
+#[tokio::test]
+async fn removed_calendars_and_reminder_lists_match_the_recorded_reports() {
+    let mut samples = Vec::new();
+    for ability in [ABILITY, grant_items::REMINDERS] {
+        for before in [&["kept", "work"][..], &["kept", "work", "home"]] {
+            let f = super::organizer_saves::rig_on(
+                choices_fixture(),
+                Platform::Linux,
+                &[(ability, before, false)],
+            );
+            let picked = choose(&f, ability, &["Family"]).await;
+            assert_eq!(withdraw(&f, picked).await["result"]["state"], "granted");
+            let mut reports = pending(&f);
+            assert_eq!(reports.len(), 1);
+            let mut report = reports.remove(0);
+            assert!(report["id"].is_string() && report["removed_at_ms"].is_u64());
+            report["id"] = json!("00000000000000000000000000000001");
+            report["removed_at_ms"] = json!(1_798_700_000_000_u64);
+            samples.push(json!({"method": PERMISSIONS_REPORT_REMOVED, "params": report}));
+        }
+    }
+    let recorded = serde_json::to_string_pretty(&samples).unwrap() + "\n";
+    if let Some(output) = std::env::var_os("HISTORY_LABELS_OUTPUT") {
+        fs::write(output, recorded).unwrap();
+        return;
+    }
+    assert_eq!(
+        recorded,
+        include_str!("../../../../tests/vectors/history-count-labels-v1/reports.json")
+    );
 }
