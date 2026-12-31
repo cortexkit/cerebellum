@@ -279,6 +279,10 @@ const NOT_IN_A_BUILD: &[(&str, &str)] = &[
         "runs the scripts of that check in a pretend Photoshop",
     ),
     (
+        "scripts/lib/ability-boundary-scan.py",
+        "checks which code the abilities may name",
+    ),
+    (
         "scripts/lib/fast-gate-plan.sh",
         "chooses the tests to run before a merge",
     ),
