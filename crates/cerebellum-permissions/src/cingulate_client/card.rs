@@ -296,6 +296,7 @@ pub fn ability_turn_on(
             ("decline", vec![("label", &decline)]),
         ],
         transient_preview: None,
+        preview_notes: &[],
         picks: offer.words(),
     }
     .words();

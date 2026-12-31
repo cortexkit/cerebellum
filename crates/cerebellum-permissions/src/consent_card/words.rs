@@ -21,6 +21,10 @@ use serde::{Serialize, Serializer};
 use serde_json::{Map, Value};
 
 use super::ConsentCard;
+use cerebellum_ability::changes::Operation;
+
+mod organizer;
+pub use organizer::{ListedChange, StandingChange};
 
 /// What a yes for a whole mail account covers.
 pub(crate) const EVERY_MAILBOX: &str = "all mailboxes except Junk, Spam and Trash";
@@ -144,6 +148,8 @@ pub struct Texts<'a> {
     pub options: Vec<(&'a str, Members<'a>)>,
     /// The label of a preview that Approvals doesn't keep.
     pub transient_preview: Option<&'a Said>,
+    /// Phrases already present in the preview, in the order they appear there.
+    pub preview_notes: &'a [Phrase],
     pub picks: Vec<Section<'a>>,
 }
 
@@ -185,6 +191,18 @@ impl Texts<'_> {
             let preview = entries([("label", label)])?;
             words.insert("transient_preview".into(), Value::Object(preview));
         }
+        if !self.preview_notes.is_empty() {
+            if self.transient_preview.is_none() || self.preview_notes.len() > 8 {
+                return None;
+            }
+            let notes = self
+                .preview_notes
+                .iter()
+                .cloned()
+                .map(|phrase| Said::from(phrase).sent())
+                .collect::<Option<_>>()?;
+            words.insert("preview_notes".into(), Value::Array(notes));
+        }
         if !self.picks.is_empty() {
             let mut picks = Map::new();
             for section in &self.picks {
@@ -215,6 +233,7 @@ pub(super) fn of_card(card: &ConsentCard) -> Option<Value> {
         facts: &card.facts,
         options,
         transient_preview: None,
+        preview_notes: &[],
         picks: Vec::new(),
     }
     .words()
@@ -459,6 +478,67 @@ macro_rules! choice {
             }
         }
     };
+}
+
+choice! {
+    /// What kind of organizer item the preview talks about.
+    ChangeItem {
+        Reminder = "reminder",
+        Event = "event",
+        Contact = "contact",
+        Note = "note",
+    }
+}
+
+choice! {
+    /// The items whose before and after values can be identical in the preview.
+    UnchangedItem {
+        Reminder = "reminder",
+        Event = "event",
+        Contact = "contact",
+    }
+}
+
+choice! {
+    /// How Permissions names the place covered by a saved change approval.
+    ChangePlace {
+        List = "list",
+        Calendar = "calendar",
+        Contacts = "contacts",
+        Folder = "folder",
+    }
+}
+
+impl ChangeItem {
+    pub fn noun(self) -> &'static str {
+        match self {
+            Self::Reminder => "reminder",
+            Self::Event => "event",
+            Self::Contact => "contact",
+            Self::Note => "note",
+        }
+    }
+}
+
+impl From<UnchangedItem> for ChangeItem {
+    fn from(item: UnchangedItem) -> Self {
+        match item {
+            UnchangedItem::Reminder => Self::Reminder,
+            UnchangedItem::Event => Self::Event,
+            UnchangedItem::Contact => Self::Contact,
+        }
+    }
+}
+
+impl ChangePlace {
+    fn label(self) -> &'static str {
+        match self {
+            Self::List => "The list",
+            Self::Calendar => "The calendar",
+            Self::Contacts => "The contacts in",
+            Self::Folder => "The folder",
+        }
+    }
 }
 
 choice! {
@@ -813,6 +893,12 @@ phrases! {
     AccountWithoutJunk { account: Option<Name>, address: Option<Name>, number: Option<u64> } = "account_without_junk", LABEL,
         "A row to pick in the list of mailboxes: every mailbox of this account but the ones for junk and trash. \"address\" is only there to tell accounts of the same name apart. Without \"account\" it has no readable name, and \"number\" counts such accounts if there are several.":
         format!("{} · {EVERY_MAILBOX}", mail_account(account.as_ref(), address.as_ref(), *number)),
+    AddedAsAListItem = "added_as_a_list_item", SENTENCE,
+        "On the preview of appending to a note: the new text is added as a list item.":
+        "Added as a list item.",
+    AddedAsAnUntickedItem = "added_as_an_unticked_item", SENTENCE,
+        "On the preview of appending to a note: the new text is added as an unchecked checklist item.":
+        "Added as an unticked item.",
     AllChats = "all_chats", LABEL,
         "The only row on the card for Messages: a yes covers every chat.":
         "All chats",
@@ -855,6 +941,9 @@ phrases! {
     AllowOnSitesForAWhile { sites: Names, time: Duration } = "allow_on_sites_for_a_while", BUTTON,
         "The answer that allows the access on these sites for at most the given time.":
         format!("Allow on {sites} for up to {}, without subdomains", minutes(time)),
+    AllowOnce = "allow_once", BUTTON,
+        "The answer that allows only the one change to an event, reminder, contact or note shown on the card.":
+        "Allow once",
     AllowThisCallOnce = "allow_this_call_once", BUTTON,
         "The answer that lets a Fonso use the app for this one step only.":
         "Allow once, only for this one action",
@@ -867,6 +956,12 @@ phrases! {
     AlwaysAllowApp { app: Option<Name> } = "always_allow_app", BUTTON,
         "The answer that lets a Fonso use this app until the person takes it back. The name can be missing.":
         format!("Always allow {}", app_name(app)),
+    AlwaysAllowChange { change: StandingChange } = "always_allow_change", BUTTON,
+        "The answer that approves this edit and lets the Fonso make the same kind of change in the same list, calendar, contacts place or folder without asking again.":
+        format!("Always allow {} in {}", change.ongoing(), change.place()),
+    AlwaysAllowChangeNote { change: StandingChange } = "always_allow_change_note", SENTENCE,
+        "On a preview with an Always allow answer: explain that it also approves this change and lasts until taken back in Permissions.":
+        format!("“Always allow” also approves this change. This Fonso can then go on {} in {} without asking, until you remove that in Permissions.", change.ongoing(), change.place()),
     AlwaysAllowComputer = "always_allow_computer", BUTTON,
         "The answer that lets a Fonso use every app but terminals, the mouse and the keyboard until the person takes it back.":
         "Always allow the whole computer, except terminals",
@@ -926,6 +1021,9 @@ phrases! {
             SiteAccess::Edit => website_question(browser, "allow Edit access", false, public),
             SiteAccess::Full => website_question(browser, "allow Full site access", true, public),
         },
+    AskToChangeItem { change: Operation } = "ask_to_change_item", SENTENCE,
+        "The question on a card to make one change to an event, reminder, contact or note. The operation is the kind of change, not the item's name.":
+        organizer::question(*change),
     AskToClearTheRecord = "ask_to_clear_the_record", SENTENCE,
         "Asks whether to clear the record that says the last Fonso browser may still be running. This keeps the browser profile and its sign-ins.":
         "Forget the last Fonso browser, so that a new one can open?",
@@ -1010,6 +1108,21 @@ phrases! {
     CanReadAndAct = "can_read_and_act", SENTENCE,
         "What an ability can do in the apps and websites that it may use: read them and also operate them.":
         "It can read, and press, fill and type.",
+    Change = "change", LABEL,
+        "The label of the preview that shows the proposed change to an event, reminder, contact or note.":
+        "Change",
+    ChangeCannotBeUndone { item: ChangeItem } = "change_cannot_be_undone", SENTENCE,
+        "On a deletion preview: the item may have details not shown, and the deletion can't be undone in Alfonso.":
+        format!("The {} may have details that aren't shown here. This can't be undone in Alfonso.", item.noun()),
+    ChangeItem { change: Operation } = "change_item", TITLE,
+        "The title of a card asking about one change to an event, reminder, contact or note. The operation is the kind of change, not the item's name.":
+        organizer::title(*change),
+    ChangePermission { change: ListedChange } = "change_permission", LABEL,
+        "On the Permissions page: the heading of a standing approval for this kind of change. Its place is shown on a separate line.":
+        change.action(),
+    ChangePermissionPlace { kind: ChangePlace, place: Option<Name>, account: Option<Name> } = "change_permission_place", LABEL,
+        "On the Permissions page: the list, calendar, contacts place or folder covered by the approval. An unnamed place reads Untitled. The account follows in parentheses when known.":
+        format!("{} “{}”{}", kind.label(), place.as_ref().map_or("Untitled", |name| &name.0), account.as_ref().map_or_else(String::new, |account| format!(" ({account})"))),
     ChatsItMayRead = "chats_it_may_read", LABEL,
         "Above the list of chats to pick from when an ability is switched on.":
         "Chats it may read",
@@ -1031,6 +1144,9 @@ phrases! {
     ContactGroupsItMayRead = "contact_groups_it_may_read", LABEL,
         "Above the list of contact groups to pick from when an ability is switched on.":
         "Contact groups it may read",
+    ContactLeavesEveryGroup = "contact_leaves_every_group", SENTENCE,
+        "On a contact deletion preview: every group and the account lose the contact, not just the named place.":
+        "This removes the contact from its account and from every group it is in, not only from the place named above.",
     CopyALogin = "copy_a_login", TITLE,
         "The title of the card that asks whether a login is copied from the person's browser into the one of the Fonso.":
         "Copy a login",
@@ -1094,6 +1210,9 @@ phrases! {
     InYourLoginStore = "in_your_login_store", SENTENCE,
         "Where a saved login is kept: in the Credential Vault on this computer.":
         "In the Credential Vault on this computer.",
+    InviteesMayBeNotified = "invitees_may_be_notified", SENTENCE,
+        "On an event change preview: Calendar may notify the people invited to the event.":
+        "The invitees may be notified.",
     KeepItLocked = "keep_it_locked", BUTTON,
         "The answer that changes nothing, so the Fonso browser stays closed.":
         "Keep it locked",
@@ -1124,6 +1243,9 @@ phrases! {
     MailboxesItMayRead = "mailboxes_it_may_read", LABEL,
         "Windows only: above the list of mailboxes to pick from when an ability is switched on.":
         "Mailboxes it may read",
+    MapPlaceRemoved = "map_place_removed", SENTENCE,
+        "On an event edit preview: the location's map place is removed, even if the location still has text.":
+        "The event's location is also a place on the map. This change removes that place and leaves only the text of the location, if there is any.",
     MaySignYouOutElsewhere = "may_sign_you_out_elsewhere", SENTENCE,
         "What saving a login can do to the person's other browsers.":
         "Some sites allow one sign-in at a time; signing in here may sign you out of this site in your other browsers.",
@@ -1146,12 +1268,21 @@ phrases! {
     NamedAccessCovers { access: SiteAccess } = "named_access_covers", SENTENCE,
         "Below an answer: the kind of access, and what a Fonso can do with it.":
         format!("{}: {}", access.name(), access.covers()),
+    NoAlertForDueTime = "no_alert_for_due_time", SENTENCE,
+        "On the preview of creating a reminder with a due time: creating it doesn't add an alert.":
+        "No alert is added for the due time.",
     NoCookieIsRead = "no_cookie_is_read", SENTENCE,
         "What the person can rely on when a login is copied. A login is kept in cookies.":
         "The Fonso can then use this site as you. No Fonso or worker reads the cookies themselves.",
     NotAudited = "not_audited", SENTENCE,
         "The ability comes from another publisher, and CortexKit hasn't looked through it.":
         "Not audited by CortexKit.",
+    NotesKeepsRecentlyDeleted = "notes_keeps_recently_deleted", SENTENCE,
+        "On a note deletion preview: Notes keeps the deleted note in its Recently Deleted folder for up to 30 days.":
+        "Notes keeps it in Recently Deleted for up to 30 days.",
+    NothingWouldBeDifferent { item: UnchangedItem } = "nothing_would_be_different", SENTENCE,
+        "On a preview with no differences between the item as it is and the proposed result.":
+        format!("Nothing in this {} would be different.", ChangeItem::from(*item).noun()),
     NounApp = "noun_app", VALUE,
         "One app, as it stands in a sentence such as \"Choose at least one … first\".":
         "app",

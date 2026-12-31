@@ -203,7 +203,10 @@ async fn answer(
     let route = preview_card::open(&desk, &live).await?;
     let (decision, _) = preview_card::file(
         route,
-        Filing { params: card },
+        Filing {
+            params: card,
+            words: None,
+        },
         Instant::now() + Duration::from_secs(10),
         offer,
     )?;

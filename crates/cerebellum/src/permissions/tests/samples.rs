@@ -185,6 +185,39 @@ fn shared_mail() -> Vec<Value> {
         .collect()
 }
 
+fn organizer_rows() -> impl Iterator<Item = Value> {
+    use cerebellum_ability::changes::Operation::*;
+
+    [
+        (RemindersComplete, "Groceries", "iCloud"),
+        (RemindersReopen, "Groceries", "iCloud"),
+        (RemindersCreate, "Groceries", "iCloud"),
+        (RemindersEdit, "Groceries", "iCloud"),
+        (RemindersDelete, "Groceries", "iCloud"),
+        (EventsCreate, "Work", "iCloud"),
+        (EventsEdit, "Work", ""),
+        (EventsDelete, "", "iCloud"),
+        (ContactsCreate, "Team", "Example"),
+        (ContactsEdit, "Team", "Example"),
+        (ContactsDelete, "Team", "Example"),
+        (NotesCreate, "Recipes", "iCloud"),
+        (NotesAppend, "Recipes", "iCloud"),
+        (NotesEdit, "Recipes", "iCloud"),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, (operation, place, account))| {
+        crate::permissions::standing_rules::describe_values(
+            &format!("change_rule_{index:032x}"),
+            AGENT,
+            operation,
+            place,
+            account,
+            AT,
+        )
+    })
+}
+
 #[test]
 fn permission_word_samples_match_the_published_rows() {
     let rows = computer_rows()
@@ -193,6 +226,7 @@ fn permission_word_samples_match_the_published_rows() {
         .chain(shared_sites())
         .chain(local_mail())
         .chain(shared_mail())
+        .chain(organizer_rows())
         .collect();
     let reply = list_reply(rows, false);
     let bytes = serde_json::to_string_pretty(&reply).unwrap() + "\n";

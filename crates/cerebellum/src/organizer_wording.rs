@@ -11,6 +11,11 @@ use cerebellum_ability::label::clean_label;
 
 #[cfg(any(test, organizer_changes_reviewed))]
 use cerebellum_ability::changes::Operation as StoredOperation;
+#[cfg(any(test, organizer_changes_reviewed))]
+use cerebellum_permissions::consent_card::{
+    words::{ChangePlace, ListedChange},
+    Name, Phrase, Said,
+};
 
 #[cfg(any(test, organizer_changes_reviewed))]
 pub(crate) mod card;
@@ -67,31 +72,26 @@ pub(crate) fn standing_rule_labels(
     operation: StoredOperation,
     place: &str,
     account: &str,
-) -> (&'static str, String) {
-    use StoredOperation::*;
-    // A contacts place can be a group or a whole account, so it is not named as
-    // either.
-    let (action, kind) = match operation {
-        RemindersComplete => ("Mark reminders as done", "The list"),
-        RemindersReopen => ("Mark reminders as not done", "The list"),
-        RemindersCreate => ("Create reminders", "The list"),
-        RemindersEdit => ("Edit reminders", "The list"),
-        RemindersDelete => ("Delete reminders", "The list"),
-        EventsCreate => ("Create events", "The calendar"),
-        EventsEdit => ("Edit events", "The calendar"),
-        EventsDelete => ("Delete events", "The calendar"),
-        ContactsCreate => ("Create contacts", "The contacts in"),
-        ContactsEdit => ("Edit contacts", "The contacts in"),
-        ContactsDelete => ("Delete contacts", "The contacts in"),
-        NotesCreate => ("Create notes", "The folder"),
-        NotesAppend => ("Add text to notes", "The folder"),
-        NotesEdit => ("Replace text in notes", "The folder"),
-        NotesDelete => unreachable!("deleting a note always asks"),
+) -> (Said, Said) {
+    use cerebellum_ability::changes::Ability;
+
+    let change = ListedChange::of(operation).expect("deleting a note always asks");
+    let kind = match operation.ability() {
+        Ability::Reminders => ChangePlace::List,
+        Ability::Calendar => ChangePlace::Calendar,
+        // A contacts place can be a group or a whole account.
+        Ability::Contacts => ChangePlace::Contacts,
+        Ability::Notes => ChangePlace::Folder,
     };
-    // Names come from the person's data, so they lose line breaks here.
-    let place = clean_label(place).unwrap_or_else(|| "Untitled".into());
-    let account = clean_label(account).map_or_else(String::new, |account| format!(" ({account})"));
-    (action, format!("{kind} “{place}”{account}"))
+    (
+        Phrase::ChangePermission { change }.into(),
+        Phrase::ChangePermissionPlace {
+            kind,
+            place: clean_label(place).map(Name::new),
+            account: clean_label(account).map(Name::new),
+        }
+        .into(),
+    )
 }
 
 #[cfg(test)]
@@ -118,12 +118,12 @@ mod tests {
             ),
         ] {
             let labels = standing_rule_labels(operation, "Home", "iCloud");
-            assert_eq!(labels, (action, scope.to_owned()));
+            assert_eq!((labels.0.english(), labels.1.english()), (action, scope));
         }
         // Names from the person's data can't break the line, and may be missing.
         let labels = standing_rule_labels(StoredOperation::EventsEdit, " Two\nlines ", "\n");
-        assert_eq!(labels.1, "The calendar “Two lines”");
+        assert_eq!(labels.1.english(), "The calendar “Two lines”");
         let labels = standing_rule_labels(StoredOperation::EventsEdit, "", "iCloud");
-        assert_eq!(labels.1, "The calendar “Untitled” (iCloud)");
+        assert_eq!(labels.1.english(), "The calendar “Untitled” (iCloud)");
     }
 }

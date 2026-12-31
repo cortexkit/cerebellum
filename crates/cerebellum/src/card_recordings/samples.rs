@@ -386,6 +386,7 @@ pub(super) fn all() -> Vec<Sample> {
     cards.extend(login_cards());
     cards.extend(browser_cards());
     cards.extend(websites::cards());
+    cards.push(organizer_card());
     #[cfg(mail_reviewed)]
     cards.extend(
         crate::ability_use::host_command::mail::sample_cards()
@@ -402,6 +403,27 @@ pub(super) fn all() -> Vec<Sample> {
     #[cfg(all(windows, windows_agent_browser_reviewed))]
     cards.retain(|sample| sample.kind != Some(CardKind::LoginCapture));
     cards
+}
+
+fn organizer_card() -> Sample {
+    use crate::{ability_use::organizer::approval::params, organizer_wording::preview::tests};
+    use cerebellum_ability::changes::Operation;
+
+    let filing = params(
+        Operation::RemindersComplete,
+        "reminders.complete",
+        true,
+        "review",
+        tests::reminder_sample(),
+    )
+    .unwrap();
+    let mut params = filing.params;
+    params["expires_in_ms"] = json!(600_000);
+    Sample {
+        name: "organizer-reminders-complete",
+        kind: None,
+        body: json!({"params": params, "words": filing.words.unwrap()}),
+    }
 }
 
 /// A card with more sites than one value can name.
@@ -444,7 +466,13 @@ fn served_cards_can_be_written_for_the_apps() {
 }
 
 fn shown(sample: &Sample) -> Value {
-    let params = sample.body["params"].to_string();
+    let mut params = sample.body["params"].clone();
+    // Keep the older English-only entries unchanged; organizer entries also record
+    // the facts served alongside the English.
+    if sample.name.starts_with("organizer-") {
+        params["words"] = sample.body["words"].clone();
+    }
+    let params = params.to_string();
     let terminal = computer_grants::terminal_apps::FIXTURE;
     let params = params.replace(terminal, TERMINAL);
     if sample.name == TOO_MANY_MAILBOXES {

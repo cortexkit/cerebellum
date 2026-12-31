@@ -49,9 +49,11 @@ pub async fn open(desk: &ConsentDesk, live: &LiveCall) -> Result<PreviewRoute, S
 }
 
 /// A card to file. `params` is the whole request except for how long the card
-/// lasts. Its `requester_ref` must be used for no other card.
+/// lasts and the negotiated `words`. Its `requester_ref` must be used for no other card.
+#[derive(Debug)]
 pub struct Filing {
     pub params: Value,
+    pub words: Option<Value>,
 }
 
 /// A choice that allows something, and that was on the card.
@@ -128,9 +130,7 @@ pub fn file(
             return;
         }
         let expected = Expected::of(&filing);
-        let mut params = filing.params;
-        params["expires_in_ms"] = json!(millis);
-        let filed = route.call(wire::CONSENT_REQUEST, params).await;
+        let filed = request(&mut *route, filing, millis, expires, &answer).await;
         let id = match filed {
             Ok(value) => match value["elicitation_id"].as_str().filter(|id| !id.is_empty()) {
                 Some(id) => id.to_owned(),
@@ -151,6 +151,38 @@ pub fn file(
         }
     });
     Ok((received, expires))
+}
+
+async fn request(
+    route: &mut dyn CingulateRoute,
+    filing: Filing,
+    millis: u64,
+    expires: Instant,
+    answer: &oneshot::Sender<Result<Answer, Stop>>,
+) -> Result<Value, CallError> {
+    let Filing { mut params, words } = filing;
+    params["expires_in_ms"] = json!(millis);
+    let takes_words = route.features().is_some_and(|features| features.card_words);
+    let Some(words) = words.filter(|_| takes_words) else {
+        return route.call(wire::CONSENT_REQUEST, params).await;
+    };
+
+    let mut translated = params.clone();
+    translated["words"] = words;
+    let filed = route.call(wire::CONSENT_REQUEST, translated).await;
+    let left = expires
+        .saturating_duration_since(Instant::now())
+        .as_millis() as u64;
+    // The rejection leaves no card. Retry just once, without the facts, while the
+    // invocation can still take an answer.
+    if matches!(&filed, Err(CallError::Refused(refusal)) if refusal.words_incomplete())
+        && left > 0
+        && !answer.is_closed()
+    {
+        params["expires_in_ms"] = json!(left);
+        return route.call(wire::CONSENT_REQUEST, params).await;
+    }
+    filed
 }
 
 /// What an answer to the filed card must match.
@@ -336,4 +368,84 @@ fn the_digest_is_the_one_approvals_serves() {
             sample.pointer(read).unwrap().as_str().unwrap()
         );
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn preview_card_negotiates_words_and_retries_only_once_without_them() {
+    use crate::cingulate_client::{route::BoxFuture, wire::Refusal};
+
+    struct Peer {
+        card_words: bool,
+        refusals: usize,
+        sent: Vec<Value>,
+    }
+
+    impl CingulateRoute for Peer {
+        fn features(&self) -> Option<CingulateFeatures> {
+            Some(CingulateFeatures {
+                card_words: self.card_words,
+                ..Default::default()
+            })
+        }
+
+        fn call<'a>(
+            &'a mut self,
+            method: &'a str,
+            params: Value,
+        ) -> BoxFuture<'a, Result<Value, CallError>> {
+            assert_eq!(method, wire::CONSENT_REQUEST);
+            self.sent.push(params);
+            let refused = self.sent.len() <= self.refusals;
+            Box::pin(async move {
+                if refused {
+                    Err(CallError::Refused(Refusal {
+                        code: RefusalCode::InvalidRequest,
+                        message: "words.title does not match".into(),
+                        reason: Some("words_incomplete".into()),
+                    }))
+                } else {
+                    Ok(json!({"elicitation_id": "el"}))
+                }
+            })
+        }
+    }
+
+    let preview = json!({"label": "Change", "complete": true, "text": "Title: “Dinner”"});
+    let params = json!({"title": "Delete an event", "transient_preview": preview, "requester_ref": "review"});
+    let words = json!({"title": {"code": "change_item", "values": {"change": "events.delete"}}});
+    for (card_words, refusals, requests) in
+        [(false, 0, 1), (true, 0, 1), (true, 1, 2), (true, 2, 2)]
+    {
+        let mut peer = Peer {
+            card_words,
+            refusals,
+            sent: vec![],
+        };
+        let (answer, _receiver) = oneshot::channel();
+        let expires = Instant::now() + Duration::from_secs(60);
+        let filing = Filing {
+            params: params.clone(),
+            words: Some(words.clone()),
+        };
+        let expected = Expected::of(&filing);
+        let filed = request(&mut peer, filing, 60_000, expires, &answer).await;
+        assert_eq!(filed.is_ok(), refusals < 2);
+        assert_eq!(peer.sent.len(), requests);
+        for (index, mut sent) in peer.sent.into_iter().enumerate() {
+            let object = sent.as_object_mut().unwrap();
+            assert_eq!(
+                object.remove("words"),
+                (card_words && index == 0).then(|| words.clone())
+            );
+            let life = object.remove("expires_in_ms").unwrap().as_u64().unwrap();
+            assert!((1..=60_000).contains(&life));
+            assert_eq!(sent.to_string(), params.to_string());
+            assert_eq!(digest(&sent["transient_preview"]), expected.digest);
+        }
+    }
+
+    let mut altered = preview.clone();
+    altered["text"] = json!("Title: “Lunch”");
+    assert_ne!(digest(&preview), digest(&altered));
 }

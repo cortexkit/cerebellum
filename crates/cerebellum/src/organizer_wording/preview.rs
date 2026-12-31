@@ -22,6 +22,10 @@ use cerebellum_ability::{
     label::clean_label,
     time::{NaiveDate, SourceTimeZone},
 };
+use cerebellum_permissions::consent_card::{
+    words::{ChangeItem, UnchangedItem},
+    Phrase,
+};
 
 #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
 mod notes;
@@ -32,15 +36,13 @@ mod notes;
 ))]
 use unicode_segmentation as _;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// The most the Approvals service shows in full.
 const MAX_BYTES: usize = 81_920;
 
 const UNTITLED: &str = "Untitled";
 const DONE: &str = "Done";
-const NO_ALERT_ADDED: &str = "No alert is added for the due time.";
-const MAY_BE_NOTIFIED: &str = "The invitees may be notified.";
 
 pub(crate) enum PreviewError {
     /// The text is never cut, so this change can't be shown.
@@ -51,12 +53,25 @@ pub(crate) enum PreviewError {
 
 type Shown<T> = Result<T, PreviewError>;
 
-/// Only add this paragraph after discovering that Approvals can check the
-/// person's presence for the standing approval choice.
-pub(crate) fn with_standing_approval(mut text: String, paragraph: &str) -> Option<String> {
-    text.push_str("\n\n");
-    text.push_str(paragraph);
-    within_limit(text)
+pub(crate) struct RenderedPreview {
+    pub(crate) text: String,
+    pub(crate) notes: Vec<Phrase>,
+}
+
+impl RenderedPreview {
+    /// Only add this paragraph after discovering that Approvals can check the
+    /// person's presence for the standing approval choice.
+    pub(crate) fn with_standing_approval(&mut self, paragraph: Phrase) -> Option<()> {
+        self.text.push_str("\n\n");
+        self.text.push_str(&paragraph.english());
+        self.notes.push(paragraph);
+        (self.text.len() <= MAX_BYTES).then_some(())
+    }
+}
+
+fn push_note(sections: &mut Vec<String>, notes: &mut Vec<Phrase>, phrase: Phrase) {
+    sections.push(phrase.english());
+    notes.push(phrase);
 }
 
 fn within_limit(text: String) -> Option<String> {
@@ -138,8 +153,9 @@ impl Value {
 }
 
 impl Preview<'_> {
-    pub(crate) fn text(&self) -> Shown<String> {
-        let item_noun = item_noun(self.change.ability())?;
+    pub(crate) fn render(&self) -> Shown<RenderedPreview> {
+        let item = item_kind(self.change.ability())?;
+        let item_noun = item.noun();
         let place = &self.inspection.place;
         let affected = self.affected()?;
         let seen = match affected.as_slice() {
@@ -171,33 +187,39 @@ impl Preview<'_> {
             return self.notes_text(head, before, after);
         }
         let mut body = Vec::new();
+        let mut notes = Vec::new();
         match (before, after) {
             (Some(before), Some(after)) => {
                 head.extend(self.identity(before, after)?);
-                body = self.differences(before, after)?;
+                body = self.differences(before, after, &mut notes)?;
                 if body.is_empty() && !(self.title_says_done() && before != after) {
-                    body.push(format!("Nothing in this {item_noun} would be different."));
+                    let item = match item {
+                        ChangeItem::Reminder => UnchangedItem::Reminder,
+                        ChangeItem::Event => UnchangedItem::Event,
+                        ChangeItem::Contact => UnchangedItem::Contact,
+                        ChangeItem::Note => return Err(PreviewError::Unknown),
+                    };
+                    push_note(
+                        &mut body,
+                        &mut notes,
+                        Phrase::NothingWouldBeDifferent { item },
+                    );
                 }
-                body.extend(invitees(before, true));
+                invitees(before, true, &mut body, &mut notes);
             }
             (None, Some(item)) => {
                 body.push(self.whole(item, item_noun)?);
                 if matches!(item, ItemValues::Reminder(new) if new.due != ReminderDue::None) {
-                    body.push(NO_ALERT_ADDED.into());
+                    push_note(&mut body, &mut notes, Phrase::NoAlertForDueTime);
                 }
             }
-            (Some(item), None) => {
-                body.push(self.whole(item, item_noun)?);
-                body.extend(invitees(item, false));
-                if let ItemValues::Contact(_) = item {
-                    body.push(
-                        "This removes the contact from its account and from every group it is in, not only from the place named above."
-                            .into(),
-                    );
+            (Some(before), None) => {
+                body.push(self.whole(before, item_noun)?);
+                invitees(before, false, &mut body, &mut notes);
+                if let ItemValues::Contact(_) = before {
+                    push_note(&mut body, &mut notes, Phrase::ContactLeavesEveryGroup);
                 }
-                body.push(format!(
-                    "The {item_noun} may have details that aren't shown here. This can't be undone in Alfonso."
-                ));
+                push_note(&mut body, &mut notes, Phrase::ChangeCannotBeUndone { item });
             }
             (None, None) => return Err(PreviewError::Unknown),
         }
@@ -217,7 +239,7 @@ impl Preview<'_> {
         if let (true, Some(zone)) = (self.shows_a_time.get(), self.zone) {
             sections.push(format!("Time zone: {}", zone.name().replace('_', " ")));
         }
-        within_limit(sections.join("\n\n")).ok_or(PreviewError::TooLarge)
+        finish(sections, notes)
     }
 
     /// The item as it is now, so that the person knows which one it is. Its
@@ -271,7 +293,12 @@ impl Preview<'_> {
     }
 
     /// Each changed field before and after, with what else the change does to it.
-    fn differences(&self, before: &ItemValues, after: &ItemValues) -> Shown<Vec<String>> {
+    fn differences(
+        &self,
+        before: &ItemValues,
+        after: &ItemValues,
+        notes: &mut Vec<Phrase>,
+    ) -> Shown<Vec<String>> {
         let mut sections = Vec::new();
         for (old, new) in self.fields(before)?.iter().zip(&self.fields(after)?) {
             if old.value == new.value || (old.label == DONE && self.title_says_done()) {
@@ -292,10 +319,7 @@ impl Preview<'_> {
         }
         if let (ItemValues::Event(before), ItemValues::Event(after)) = (before, after) {
             if before.map_place && !after.map_place {
-                sections.push(
-                    "The event's location is also a place on the map. This change removes that place and leaves only the text of the location, if there is any."
-                        .into(),
-                );
+                push_note(&mut sections, notes, Phrase::MapPlaceRemoved);
             }
         }
         Ok(sections)
@@ -544,12 +568,17 @@ impl Preview<'_> {
     }
 }
 
-fn item_noun(ability: Ability) -> Shown<&'static str> {
+fn finish(sections: Vec<String>, notes: Vec<Phrase>) -> Shown<RenderedPreview> {
+    let text = within_limit(sections.join("\n\n")).ok_or(PreviewError::TooLarge)?;
+    Ok(RenderedPreview { text, notes })
+}
+
+fn item_kind(ability: Ability) -> Shown<ChangeItem> {
     Ok(match ability {
-        Ability::Reminders => "reminder",
-        Ability::Calendar => "event",
-        Ability::Contacts => "contact",
-        Ability::Notes if cfg!(all(notes_reviewed, organizer_changes_reviewed)) => "note",
+        Ability::Reminders => ChangeItem::Reminder,
+        Ability::Calendar => ChangeItem::Event,
+        Ability::Contacts => ChangeItem::Contact,
+        Ability::Notes if cfg!(all(notes_reviewed, organizer_changes_reviewed)) => ChangeItem::Note,
         Ability::Notes => return Err(PreviewError::Unknown),
     })
 }
@@ -563,18 +592,22 @@ fn difference(label: &str, before: &Value, after: &Value) -> String {
 }
 
 /// The names are part of a whole event already, but not of an edited one.
-fn invitees(item: &ItemValues, with_names: bool) -> Vec<String> {
+fn invitees(
+    item: &ItemValues,
+    with_names: bool,
+    sections: &mut Vec<String>,
+    notes: &mut Vec<Phrase>,
+) {
     let ItemValues::Event(event) = item else {
-        return Vec::new();
+        return;
     };
     if event.invitees.is_empty() {
-        return Vec::new();
+        return;
     }
-    let names = with_names.then(|| Value::list(invitee_names(event)).after("Invitees"));
-    names
-        .into_iter()
-        .chain([MAY_BE_NOTIFIED.to_owned()])
-        .collect()
+    if with_names {
+        sections.push(Value::list(invitee_names(event)).after("Invitees"));
+    }
+    push_note(sections, notes, Phrase::InviteesMayBeNotified);
 }
 
 fn invitee_names(event: &EventValues) -> Vec<String> {

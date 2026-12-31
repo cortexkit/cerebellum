@@ -161,6 +161,7 @@ impl Preview {
             facts: &[],
             options: texts,
             transient_preview: Some(&email),
+            preview_notes: &[],
             picks: Vec::new(),
         }
         .words();

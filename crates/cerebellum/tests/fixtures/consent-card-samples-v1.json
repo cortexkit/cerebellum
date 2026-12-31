@@ -2371,6 +2371,99 @@
     "title": "Allow mouse control in Editor for 30 minutes",
     "urgency": "high"
   },
+  "organizer-reminders-complete": {
+    "default": "deny",
+    "expires_in_ms": 600000,
+    "kind": "consent",
+    "late_execution": "notify_only",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "effect": "grant",
+        "id": "once",
+        "label": "Allow once",
+        "once": true
+      },
+      {
+        "effect": "grant",
+        "id": "always",
+        "label": "Always allow marking reminders as done in this list",
+        "require_presence": true
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't allow"
+      }
+    ],
+    "prompt": "Mark this reminder as done?",
+    "requester_ref": "review",
+    "scope": {
+      "operation": "reminders.complete"
+    },
+    "target": {
+      "kind": "app",
+      "label": "Reminders"
+    },
+    "title": "Mark a reminder as done",
+    "transient_preview": {
+      "complete": true,
+      "label": "Change",
+      "text": "Computer: “Studio”\nList: “Groceries” (“iCloud”), may be shared with others\nReminder: “Buy milk”\nDue: Tue 3 Nov 2026, 19:00\n\nTime zone: Europe/Berlin\n\n“Always allow” also approves this change. This Fonso can then go on marking reminders as done in this list without asking, until you remove that in Permissions."
+    },
+    "urgency": "high",
+    "words": {
+      "options": {
+        "always": {
+          "label": {
+            "code": "always_allow_change",
+            "values": {
+              "change": "reminders.complete"
+            }
+          }
+        },
+        "deny": {
+          "label": {
+            "code": "dont_allow"
+          }
+        },
+        "once": {
+          "label": {
+            "code": "allow_once"
+          }
+        }
+      },
+      "preview_notes": [
+        {
+          "code": "always_allow_change_note",
+          "values": {
+            "change": "reminders.complete"
+          }
+        }
+      ],
+      "prompt": {
+        "code": "ask_to_change_item",
+        "values": {
+          "change": "reminders.complete"
+        }
+      },
+      "target": {
+        "label": "as_written"
+      },
+      "title": {
+        "code": "change_item",
+        "values": {
+          "change": "reminders.complete"
+        }
+      },
+      "transient_preview": {
+        "label": {
+          "code": "change"
+        }
+      }
+    }
+  },
   "running-app": {
     "default": "deny",
     "expires_in_ms": 1800000,

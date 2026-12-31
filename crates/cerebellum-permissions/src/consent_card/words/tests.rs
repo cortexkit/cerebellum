@@ -57,6 +57,19 @@ pub fn assert_words_cover(card: &str, params: &Value, words: &Value) {
     ] {
         assert!(params.get(member).is_none(), "{card}: {member}");
     }
+    if let Some(notes) = words.get("preview_notes") {
+        assert!(
+            params["preview"]["text"].is_string()
+                || params["transient_preview"]["text"].is_string(),
+            "{card}: notes need a preview"
+        );
+        let notes = notes.as_array().expect("preview notes are an array");
+        assert!((1..=8).contains(&notes.len()), "{card}: preview note count");
+        for (index, note) in notes.iter().enumerate() {
+            assert!(note["code"].is_string(), "{card}: note must be a phrase");
+            texts.insert(format!("preview_notes/{index}"));
+        }
+    }
 
     let mut said = BTreeMap::new();
     collect(String::new(), words, &mut said);
@@ -102,6 +115,43 @@ fn collect(path: String, value: &Value, texts: &mut BTreeMap<String, Value>) {
 
 fn list_of_phrases() -> cortexkit_causes::CauseList {
     cortexkit_causes::CauseList::parse(crate::causes::printed_list()).unwrap()
+}
+
+#[test]
+fn preview_notes_need_a_preview_and_fit_at_most_eight() {
+    let title = Said::from(Phrase::ChangeItem {
+        change: Operation::EventsDelete,
+    });
+    let prompt = Said::from(Phrase::AskToChangeItem {
+        change: Operation::EventsDelete,
+    });
+    let target = Said::as_written("Calendar");
+    let label = Said::from(Phrase::Change);
+    let notes = [const { Phrase::InviteesMayBeNotified }; 9];
+    let mut texts = Texts {
+        title: &title,
+        prompt: &prompt,
+        target: &target,
+        facts: &[],
+        options: vec![],
+        transient_preview: Some(&label),
+        preview_notes: &[],
+        picks: vec![],
+    };
+    assert!(texts.words().unwrap().get("preview_notes").is_none());
+    texts.preview_notes = &notes[..8];
+    assert_eq!(
+        texts.words().unwrap()["preview_notes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        8
+    );
+    texts.preview_notes = &notes;
+    assert!(texts.words().is_none());
+    texts.preview_notes = &notes[..1];
+    texts.transient_preview = None;
+    assert!(texts.words().is_none());
 }
 
 fn card(prompt: Said, facts: Vec<Fact>) -> Value {

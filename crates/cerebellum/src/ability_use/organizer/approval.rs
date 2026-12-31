@@ -24,7 +24,7 @@ use cerebellum_ability::{
     helper_server::pim_changes::{ExpectedResult, Inspection},
     label::clean_label,
 };
-use serde_json::{json, Value};
+use serde_json::json;
 use tokio::{sync::oneshot, time::Instant};
 
 use super::{
@@ -39,11 +39,12 @@ use crate::{
     ability_grants::AbilityGrants,
     ability_helper::change_turn::ApplyOutcome,
     ability_use::host_command::Outcome,
-    organizer_wording::{card, preview},
+    organizer_wording::{card, preview::RenderedPreview},
 };
 use cerebellum_permissions::{
     ability_grants::organizer::{ChangeOffer, StandingSave},
     cingulate_client::preview_card::{self, Filing, StandingAnswer},
+    consent_card::{words::Texts, Phrase, Said},
 };
 
 const ONCE: &str = "once";
@@ -95,7 +96,7 @@ impl Admission {
         &self,
         operation: Operation,
         offer: Option<ChangeOffer>,
-        text: String,
+        preview: RenderedPreview,
     ) -> Result<(Choice, Option<StandingAnswer>), Refusal> {
         let (signal, mut stop) = oneshot::channel();
         if !self.terminal.publish_or_close(Box::new(move || {
@@ -121,9 +122,7 @@ impl Admission {
         });
         let always = offer.is_some();
         let review_id = random_review_id()?;
-        let filing = Filing {
-            params: params(operation, &self.action, always, &review_id, text)?,
-        };
+        let filing = params(operation, &self.action, always, &review_id, preview)?;
         let (decision, expires) =
             preview_card::file(route, filing, cutoff, offer).map_err(Refusal::new)?;
         let answer = async {
@@ -200,38 +199,62 @@ fn random_review_id() -> Result<String, Refusal> {
 
 /// The card. Approvals stores all of it except `transient_preview`, so only
 /// that may say anything about the item or its place.
-fn params(
+pub(crate) fn params(
     operation: Operation,
     action: &str,
     always: bool,
     review_id: &str,
-    mut text: String,
-) -> Result<Value, Refusal> {
-    let words = card::words(operation).ok_or(Refusal::new("internal_error"))?;
+    mut preview: RenderedPreview,
+) -> Result<Filing, Refusal> {
+    let card = card::words(operation).ok_or(Refusal::new("internal_error"))?;
+    let once = Said::from(Phrase::AllowOnce);
+    let decline = Said::from(Phrase::DontAllow);
+    let label = Said::from(Phrase::Change);
     let mut options = vec![
-        json!({"id": ONCE, "label": card::ALLOW_ONCE, "effect": "grant", "once": true}),
-        json!({"id": DECLINE, "label": card::DECLINE, "effect": "decline"}),
+        json!({"id": ONCE, "label": once, "effect": "grant", "once": true}),
+        json!({"id": DECLINE, "label": decline, "effect": "decline"}),
     ];
+    let mut texts = vec![
+        (ONCE, vec![("label", &once)]),
+        (DECLINE, vec![("label", &decline)]),
+    ];
+    let always_label;
     if always {
+        let change = card.always.ok_or(Refusal::new("internal_error"))?;
+        always_label = Said::from(Phrase::AlwaysAllowChange { change });
         options.insert(
             1,
-            json!({"id": ALWAYS, "label": words.always, "effect": "grant", "require_presence": true}),
+            json!({"id": ALWAYS, "label": always_label, "effect": "grant", "require_presence": true}),
         );
-        text = preview::with_standing_approval(text, &words.about_always)
+        texts.push((ALWAYS, vec![("label", &always_label)]));
+        preview
+            .with_standing_approval(Phrase::AlwaysAllowChangeNote { change })
             .ok_or(Refusal::new("preview_too_large"))?;
     }
-    Ok(json!({
+    let words = Texts {
+        title: &card.title,
+        prompt: &card.question,
+        target: &card.app,
+        facts: &[],
+        options: texts,
+        transient_preview: Some(&label),
+        preview_notes: &preview.notes,
+        picks: Vec::new(),
+    }
+    .words();
+    let params = json!({
         "kind": "consent",
-        "title": words.title,
-        "prompt": words.question,
-        "target": {"kind": "app", "label": words.app},
+        "title": card.title,
+        "prompt": card.question,
+        "target": {"kind": "app", "label": card.app},
         "scope": {"operation": action},
         "options": options,
         "default": DECLINE, "on_expiry": "deny", "urgency": "high",
         "material_damage": true, "late_execution": "notify_only",
         "requester_ref": review_id,
-        "transient_preview": {"label": card::PREVIEW, "complete": true, "text": text},
-    }))
+        "transient_preview": {"label": label, "complete": true, "text": preview.text},
+    });
+    Ok(Filing { params, words })
 }
 
 #[cfg(test)]
@@ -247,11 +270,14 @@ fn the_standing_approval_paragraph_counts_toward_the_preview_limit() {
             "reminders.complete",
             always,
             "review",
-            text,
+            RenderedPreview {
+                text,
+                notes: vec![],
+            },
         )
     };
 
-    let filed = card(true, base.clone()).unwrap();
+    let filed = card(true, base.clone()).unwrap().params;
     assert_eq!(
         filed["transient_preview"]["text"],
         format!("{base}{paragraph}")
@@ -262,8 +288,82 @@ fn the_standing_approval_paragraph_counts_toward_the_preview_limit() {
         card(true, over.clone()).unwrap_err().code(),
         "preview_too_large"
     );
-    let once = card(false, over.clone()).unwrap();
+    let once = card(false, over.clone()).unwrap().params;
     assert_eq!(once["transient_preview"]["text"], over);
+}
+
+#[cfg(test)]
+#[test]
+fn all_organizer_operations_have_a_title_question_and_the_right_answers() {
+    use Operation::*;
+
+    for (operation, name, always) in [
+        (RemindersComplete, "reminders.complete", true),
+        (RemindersReopen, "reminders.reopen", true),
+        (RemindersCreate, "reminders.create", true),
+        (RemindersEdit, "reminders.edit", true),
+        (RemindersDelete, "reminders.delete", false),
+        (EventsCreate, "events.create", true),
+        (EventsEdit, "events.edit", true),
+        (EventsDelete, "events.delete", false),
+        (ContactsCreate, "contacts.create", true),
+        (ContactsEdit, "contacts.edit", true),
+        (ContactsDelete, "contacts.delete", false),
+        (NotesCreate, "notes.create", true),
+        (NotesAppend, "notes.append", true),
+        (NotesEdit, "notes.edit", true),
+        (NotesDelete, "notes.delete", false),
+    ] {
+        let render = |always| {
+            params(
+                operation,
+                name,
+                always,
+                "review",
+                RenderedPreview {
+                    text: "Complete preview".into(),
+                    notes: vec![],
+                },
+            )
+        };
+        if name.starts_with("notes.") && !cfg!(all(notes_reviewed, organizer_changes_reviewed)) {
+            assert!(render(always).is_err(), "{name}");
+            continue;
+        }
+        let card = render(always).unwrap();
+        let words = card.words.unwrap();
+        crate::consent_card::words::assert_words_cover(name, &card.params, &words);
+        let choice = |code| json!({"code": code, "values": {"change": name}});
+        assert_eq!(words["title"], choice("change_item"));
+        assert_eq!(words["prompt"], choice("ask_to_change_item"));
+        assert_eq!(words["target"]["label"], "as_written");
+        assert_eq!(
+            words["transient_preview"]["label"],
+            json!({"code":"change"})
+        );
+        assert_eq!(
+            words["options"]["once"]["label"],
+            json!({"code":"allow_once"})
+        );
+        assert_eq!(
+            words["options"]["deny"]["label"],
+            json!({"code":"dont_allow"})
+        );
+        if always {
+            assert_eq!(
+                words["options"]["always"]["label"],
+                choice("always_allow_change")
+            );
+            assert_eq!(
+                words["preview_notes"],
+                json!([choice("always_allow_change_note")])
+            );
+        } else {
+            assert!(words.get("preview_notes").is_none());
+            assert!(words["options"].get("always").is_none());
+            assert!(render(true).is_err(), "{name}");
+        }
+    }
 }
 
 /// A change that the person or a standing rule allowed. It is still no

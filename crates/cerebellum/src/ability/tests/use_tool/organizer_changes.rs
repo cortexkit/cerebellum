@@ -804,7 +804,9 @@ async fn a_change_that_asks_has_a_complete_text_and_one_under_a_rule_has_none() 
     let seen = shown.clone();
     rig.finish_with(move |admitted| {
         assert!(matches!(admitted.expected, ExpectedResult::Present { .. }));
-        seen.lock().unwrap().push(admitted.preview);
+        seen.lock()
+            .unwrap()
+            .push(admitted.preview.map(|preview| preview.text));
         Outcome::Created
     });
     rig.list(&[reminder("1", &[])]).await;
@@ -845,7 +847,7 @@ async fn a_contact_is_changed_only_when_the_card_can_name_all_its_groups() {
     let admitted = Arc::new(AtomicUsize::new(0));
     let count = admitted.clone();
     rig.finish_with(move |admitted| {
-        let text = admitted.preview.unwrap();
+        let text = admitted.preview.unwrap().text;
         assert!(text.contains("- The group “private-team”"), "{text}");
         count.fetch_add(1, Ordering::SeqCst);
         Outcome::Created

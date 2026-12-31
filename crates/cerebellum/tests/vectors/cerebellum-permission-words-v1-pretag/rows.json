@@ -2,6 +2,410 @@
   "grants": [
     {
       "agent_id": "agent-alf",
+      "granted_at_ms": 1000000,
+      "holder": {
+        "agent_id": "agent-alf",
+        "kind": "agent"
+      },
+      "id": "change_rule_00000000000000000000000000000000",
+      "module": "cerebellum",
+      "scope": "ability_change",
+      "scope_label": "The list “Groceries” (iCloud)",
+      "subject_label": "Mark reminders as done",
+      "words": {
+        "scope_label": {
+          "code": "change_permission_place",
+          "values": {
+            "account": "iCloud",
+            "kind": "list",
+            "place": "Groceries"
+          }
+        },
+        "subject_label": {
+          "code": "change_permission",
+          "values": {
+            "change": "reminders.complete"
+          }
+        }
+      }
+    },
+    {
+      "agent_id": "agent-alf",
+      "granted_at_ms": 1000000,
+      "holder": {
+        "agent_id": "agent-alf",
+        "kind": "agent"
+      },
+      "id": "change_rule_00000000000000000000000000000001",
+      "module": "cerebellum",
+      "scope": "ability_change",
+      "scope_label": "The list “Groceries” (iCloud)",
+      "subject_label": "Mark reminders as not done",
+      "words": {
+        "scope_label": {
+          "code": "change_permission_place",
+          "values": {
+            "account": "iCloud",
+            "kind": "list",
+            "place": "Groceries"
+          }
+        },
+        "subject_label": {
+          "code": "change_permission",
+          "values": {
+            "change": "reminders.reopen"
+          }
+        }
+      }
+    },
+    {
+      "agent_id": "agent-alf",
+      "granted_at_ms": 1000000,
+      "holder": {
+        "agent_id": "agent-alf",
+        "kind": "agent"
+      },
+      "id": "change_rule_00000000000000000000000000000002",
+      "module": "cerebellum",
+      "scope": "ability_change",
+      "scope_label": "The list “Groceries” (iCloud)",
+      "subject_label": "Create reminders",
+      "words": {
+        "scope_label": {
+          "code": "change_permission_place",
+          "values": {
+            "account": "iCloud",
+            "kind": "list",
+            "place": "Groceries"
+          }
+        },
+        "subject_label": {
+          "code": "change_permission",
+          "values": {
+            "change": "reminders.create"
+          }
+        }
+      }
+    },
+    {
+      "agent_id": "agent-alf",
+      "granted_at_ms": 1000000,
+      "holder": {
+        "agent_id": "agent-alf",
+        "kind": "agent"
+      },
+      "id": "change_rule_00000000000000000000000000000003",
+      "module": "cerebellum",
+      "scope": "ability_change",
+      "scope_label": "The list “Groceries” (iCloud)",
+      "subject_label": "Edit reminders",
+      "words": {
+        "scope_label": {
+          "code": "change_permission_place",
+          "values": {
+            "account": "iCloud",
+            "kind": "list",
+            "place": "Groceries"
+          }
+        },
+        "subject_label": {
+          "code": "change_permission",
+          "values": {
+            "change": "reminders.edit"
+          }
+        }
+      }
+    },
+    {
+      "agent_id": "agent-alf",
+      "granted_at_ms": 1000000,
+      "holder": {
+        "agent_id": "agent-alf",
+        "kind": "agent"
+      },
+      "id": "change_rule_00000000000000000000000000000004",
+      "module": "cerebellum",
+      "scope": "ability_change",
+      "scope_label": "The list “Groceries” (iCloud)",
+      "subject_label": "Delete reminders",
+      "words": {
+        "scope_label": {
+          "code": "change_permission_place",
+          "values": {
+            "account": "iCloud",
+            "kind": "list",
+            "place": "Groceries"
+          }
+        },
+        "subject_label": {
+          "code": "change_permission",
+          "values": {
+            "change": "reminders.delete"
+          }
+        }
+      }
+    },
+    {
+      "agent_id": "agent-alf",
+      "granted_at_ms": 1000000,
+      "holder": {
+        "agent_id": "agent-alf",
+        "kind": "agent"
+      },
+      "id": "change_rule_00000000000000000000000000000005",
+      "module": "cerebellum",
+      "scope": "ability_change",
+      "scope_label": "The calendar “Work” (iCloud)",
+      "subject_label": "Create events",
+      "words": {
+        "scope_label": {
+          "code": "change_permission_place",
+          "values": {
+            "account": "iCloud",
+            "kind": "calendar",
+            "place": "Work"
+          }
+        },
+        "subject_label": {
+          "code": "change_permission",
+          "values": {
+            "change": "events.create"
+          }
+        }
+      }
+    },
+    {
+      "agent_id": "agent-alf",
+      "granted_at_ms": 1000000,
+      "holder": {
+        "agent_id": "agent-alf",
+        "kind": "agent"
+      },
+      "id": "change_rule_00000000000000000000000000000006",
+      "module": "cerebellum",
+      "scope": "ability_change",
+      "scope_label": "The calendar “Work”",
+      "subject_label": "Edit events",
+      "words": {
+        "scope_label": {
+          "code": "change_permission_place",
+          "values": {
+            "kind": "calendar",
+            "place": "Work"
+          }
+        },
+        "subject_label": {
+          "code": "change_permission",
+          "values": {
+            "change": "events.edit"
+          }
+        }
+      }
+    },
+    {
+      "agent_id": "agent-alf",
+      "granted_at_ms": 1000000,
+      "holder": {
+        "agent_id": "agent-alf",
+        "kind": "agent"
+      },
+      "id": "change_rule_00000000000000000000000000000007",
+      "module": "cerebellum",
+      "scope": "ability_change",
+      "scope_label": "The calendar “Untitled” (iCloud)",
+      "subject_label": "Delete events",
+      "words": {
+        "scope_label": {
+          "code": "change_permission_place",
+          "values": {
+            "account": "iCloud",
+            "kind": "calendar"
+          }
+        },
+        "subject_label": {
+          "code": "change_permission",
+          "values": {
+            "change": "events.delete"
+          }
+        }
+      }
+    },
+    {
+      "agent_id": "agent-alf",
+      "granted_at_ms": 1000000,
+      "holder": {
+        "agent_id": "agent-alf",
+        "kind": "agent"
+      },
+      "id": "change_rule_00000000000000000000000000000008",
+      "module": "cerebellum",
+      "scope": "ability_change",
+      "scope_label": "The contacts in “Team” (Example)",
+      "subject_label": "Create contacts",
+      "words": {
+        "scope_label": {
+          "code": "change_permission_place",
+          "values": {
+            "account": "Example",
+            "kind": "contacts",
+            "place": "Team"
+          }
+        },
+        "subject_label": {
+          "code": "change_permission",
+          "values": {
+            "change": "contacts.create"
+          }
+        }
+      }
+    },
+    {
+      "agent_id": "agent-alf",
+      "granted_at_ms": 1000000,
+      "holder": {
+        "agent_id": "agent-alf",
+        "kind": "agent"
+      },
+      "id": "change_rule_00000000000000000000000000000009",
+      "module": "cerebellum",
+      "scope": "ability_change",
+      "scope_label": "The contacts in “Team” (Example)",
+      "subject_label": "Edit contacts",
+      "words": {
+        "scope_label": {
+          "code": "change_permission_place",
+          "values": {
+            "account": "Example",
+            "kind": "contacts",
+            "place": "Team"
+          }
+        },
+        "subject_label": {
+          "code": "change_permission",
+          "values": {
+            "change": "contacts.edit"
+          }
+        }
+      }
+    },
+    {
+      "agent_id": "agent-alf",
+      "granted_at_ms": 1000000,
+      "holder": {
+        "agent_id": "agent-alf",
+        "kind": "agent"
+      },
+      "id": "change_rule_0000000000000000000000000000000a",
+      "module": "cerebellum",
+      "scope": "ability_change",
+      "scope_label": "The contacts in “Team” (Example)",
+      "subject_label": "Delete contacts",
+      "words": {
+        "scope_label": {
+          "code": "change_permission_place",
+          "values": {
+            "account": "Example",
+            "kind": "contacts",
+            "place": "Team"
+          }
+        },
+        "subject_label": {
+          "code": "change_permission",
+          "values": {
+            "change": "contacts.delete"
+          }
+        }
+      }
+    },
+    {
+      "agent_id": "agent-alf",
+      "granted_at_ms": 1000000,
+      "holder": {
+        "agent_id": "agent-alf",
+        "kind": "agent"
+      },
+      "id": "change_rule_0000000000000000000000000000000b",
+      "module": "cerebellum",
+      "scope": "ability_change",
+      "scope_label": "The folder “Recipes” (iCloud)",
+      "subject_label": "Create notes",
+      "words": {
+        "scope_label": {
+          "code": "change_permission_place",
+          "values": {
+            "account": "iCloud",
+            "kind": "folder",
+            "place": "Recipes"
+          }
+        },
+        "subject_label": {
+          "code": "change_permission",
+          "values": {
+            "change": "notes.create"
+          }
+        }
+      }
+    },
+    {
+      "agent_id": "agent-alf",
+      "granted_at_ms": 1000000,
+      "holder": {
+        "agent_id": "agent-alf",
+        "kind": "agent"
+      },
+      "id": "change_rule_0000000000000000000000000000000c",
+      "module": "cerebellum",
+      "scope": "ability_change",
+      "scope_label": "The folder “Recipes” (iCloud)",
+      "subject_label": "Add text to notes",
+      "words": {
+        "scope_label": {
+          "code": "change_permission_place",
+          "values": {
+            "account": "iCloud",
+            "kind": "folder",
+            "place": "Recipes"
+          }
+        },
+        "subject_label": {
+          "code": "change_permission",
+          "values": {
+            "change": "notes.append"
+          }
+        }
+      }
+    },
+    {
+      "agent_id": "agent-alf",
+      "granted_at_ms": 1000000,
+      "holder": {
+        "agent_id": "agent-alf",
+        "kind": "agent"
+      },
+      "id": "change_rule_0000000000000000000000000000000d",
+      "module": "cerebellum",
+      "scope": "ability_change",
+      "scope_label": "The folder “Recipes” (iCloud)",
+      "subject_label": "Replace text in notes",
+      "words": {
+        "scope_label": {
+          "code": "change_permission_place",
+          "values": {
+            "account": "iCloud",
+            "kind": "folder",
+            "place": "Recipes"
+          }
+        },
+        "subject_label": {
+          "code": "change_permission",
+          "values": {
+            "change": "notes.edit"
+          }
+        }
+      }
+    },
+    {
+      "agent_id": "agent-alf",
       "email_scope": {
         "account": {
           "address": "me@example.com",

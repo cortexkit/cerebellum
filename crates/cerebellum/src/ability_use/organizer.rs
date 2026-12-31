@@ -62,7 +62,7 @@ use crate::{
     ability_helper::change_turn::{ChangeDeadline, ChangeStop, FrameError},
     call_context,
     cingulate_client::{desk::ConsentDesk, live_call::LiveCall},
-    organizer_wording::preview::{Preview, PreviewError},
+    organizer_wording::preview::{Preview, PreviewError, RenderedPreview},
     CancelHandle,
 };
 
@@ -350,7 +350,7 @@ pub(crate) struct Admitted {
     pub(crate) expected: ExpectedResult,
     /// The complete text for the card. Absent when a standing rule allows the
     /// change. It holds the person's data, so it is never stored or logged.
-    pub(crate) preview: Option<String>,
+    pub(crate) preview: Option<RenderedPreview>,
     /// The read that allows changing an existing item. Absent for a create.
     pub(crate) read: Option<AuthorizedRead>,
     pub(crate) attempt_id: String,
@@ -596,7 +596,7 @@ fn preview(
     inspection: &Inspection,
     expected: &ExpectedResult,
     (computer, zone): (Option<String>, Option<String>),
-) -> Result<String, Refusal> {
+) -> Result<RenderedPreview, Refusal> {
     let preview = Preview {
         change: pending.change(),
         inspection,
@@ -606,7 +606,7 @@ fn preview(
         zone: SourceTimeZone::from_iana_name(zone.as_deref()).ok(),
         shows_a_time: Default::default(),
     };
-    preview.text().map_err(|error| {
+    preview.render().map_err(|error| {
         Refusal::new(match error {
             PreviewError::TooLarge => "preview_too_large",
             PreviewError::Unknown => "item_unverifiable",

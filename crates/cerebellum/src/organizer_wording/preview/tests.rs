@@ -68,6 +68,10 @@ impl Case {
     }
 
     fn try_text(&self) -> Shown<String> {
+        self.render().map(|preview| preview.text)
+    }
+
+    fn render(&self) -> Shown<RenderedPreview> {
         let (change, inspection) = (self.change(), self.inspection());
         let expected = expected_result(&change, &inspection).unwrap();
         let TargetStore::Readable(places) = &inspection.store else {
@@ -91,7 +95,7 @@ impl Case {
                 .map(|zone| SourceTimeZone::from_iana_name(Some(zone)).unwrap()),
             shows_a_time: Cell::new(false),
         }
-        .text()
+        .render()
     }
 
     fn text(&self) -> String {
@@ -194,6 +198,63 @@ fn ada() -> serde_json::Value {
         "emails": [{"label": "", "value": "ada@example.com"}],
         "addresses": [address("Main St 1", "Switzerland", "ch")],
         "account_id": "account", "group_ids": ["family", "team"]})
+}
+
+pub(crate) fn reminder_sample() -> RenderedPreview {
+    reminder("reminders.complete", milk())
+        .render()
+        .ok()
+        .unwrap()
+}
+
+#[test]
+fn a_change_card_keeps_personal_fields_in_the_preview_only() {
+    let mut values = ada();
+    let mut markers = Vec::new();
+    let mut mark = |key: &str| {
+        let value = format!("personal-{key}");
+        markers.push(value.clone());
+        json!(value)
+    };
+    for (key, value) in values.as_object_mut().unwrap() {
+        if value.is_string() && key != "account_id" {
+            *value = mark(key);
+        }
+    }
+    values["phones"] = json!([{"label": mark("phone-label"), "value": mark("phone-number")}]);
+    values["emails"] = json!([{"label": mark("email-label"), "value": mark("email-address")}]);
+    for (key, value) in values["addresses"][0].as_object_mut().unwrap() {
+        *value = mark(key);
+    }
+    let mut case = contact("contacts.delete", values);
+    case.place["name"] = mark("requested-group");
+    case.place["account"] = mark("owning-account");
+    case.other_groups[0]["name"] = mark("other-group");
+    let preview = case.render().ok().unwrap();
+    let filed = crate::ability_use::organizer::approval::params(
+        Operation::ContactsDelete,
+        case.action,
+        false,
+        "review",
+        preview,
+    )
+    .unwrap();
+    let text = filed.params["transient_preview"]["text"].as_str().unwrap();
+    let words = filed.words.unwrap();
+    for marker in markers {
+        assert!(text.contains(&marker), "fixture didn't show {marker}");
+        assert!(
+            !words.to_string().contains(&marker),
+            "words contain {marker}"
+        );
+    }
+    assert_eq!(
+        words["preview_notes"],
+        json!([
+            {"code": "contact_leaves_every_group"},
+            {"code": "change_cannot_be_undone", "values": {"item": "contact"}},
+        ])
+    );
 }
 
 #[test]
@@ -307,6 +368,10 @@ No alert is added for the due time.
 
 Time zone: Europe/Berlin"
     );
+    assert_eq!(
+        case.render().ok().unwrap().notes,
+        [Phrase::NoAlertForDueTime]
+    );
     case.fields = Some(json!({"title": "Buy milk"}));
     case.places[0].2 = shared("verified_private");
     assert_eq!(
@@ -316,6 +381,7 @@ List: “Groceries” (“iCloud”)
 
 Title: “Buy milk”"
     );
+    assert!(case.render().ok().unwrap().notes.is_empty());
 }
 
 #[test]
@@ -346,6 +412,10 @@ The invitees may be notified.
 
 Time zone: Europe/Berlin"
     );
+    assert_eq!(
+        case.render().ok().unwrap().notes,
+        [Phrase::MapPlaceRemoved, Phrase::InviteesMayBeNotified]
+    );
     // The same text still removes the place on the map.
     case.fields = Some(json!({"location": "Old town"}));
     let text = case.text();
@@ -356,6 +426,20 @@ Time zone: Europe/Berlin"
     assert!(!text.contains("removes that place"), "{text}");
     let time = "Event: “Dinner”\nTime: Tue 3 Nov 2026, 19:00 to 21:00\n\nTitle\n";
     assert!(text.contains(time), "{text}");
+    case.fields = Some(json!({"title": "Dinner"}));
+    let unchanged = case.render().ok().unwrap();
+    assert!(unchanged
+        .text
+        .contains("Nothing in this event would be different."));
+    assert_eq!(
+        unchanged.notes,
+        [
+            Phrase::NothingWouldBeDifferent {
+                item: UnchangedItem::Event
+            },
+            Phrase::InviteesMayBeNotified
+        ]
+    );
 }
 
 #[test]

@@ -279,7 +279,24 @@ async fn cards_for_changes_match_the_recorded_samples() {
         near_the_limit(),
     ] {
         let rig = ready(&sample).await;
+        let (legacy, _) = sample.answered(&rig, |card| chosen(card, "once")).await;
+        let rig = ready(&sample).await;
+        rig.service.report_features(Some(CingulateFeatures {
+            transient_preview_once: true,
+            option_presence: true,
+            card_words: true,
+            ..Default::default()
+        }));
         let (card, reply) = sample.answered(&rig, |card| chosen(card, "once")).await;
+        crate::consent_card::words::assert_words_cover(sample.case, &card, &card["words"]);
+        let mut english = fixed(card.clone());
+        english.as_object_mut().unwrap().remove("words").unwrap();
+        assert_eq!(
+            fixed(legacy).to_string(),
+            english.to_string(),
+            "{}",
+            sample.case
+        );
         assert_eq!(reply["result"]["status"], "done", "{reply}");
         if sample.action == "reminders.delete" {
             let text = card["transient_preview"]["text"].as_str().unwrap();

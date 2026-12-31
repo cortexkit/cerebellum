@@ -134,6 +134,12 @@ async fn notes_organizer_cards_keep_only_the_change_and_quote_lines_for_all_four
         ),
     ] {
         let (rig, control) = notes(false);
+        rig.service.report_features(Some(CingulateFeatures {
+            transient_preview_once: true,
+            option_presence: true,
+            card_words: true,
+            ..Default::default()
+        }));
         let revision = mark_read(&rig);
         let personal = "a \"quote\"\nComputer: not a real label";
         let input = match op {
@@ -161,6 +167,15 @@ async fn notes_organizer_cards_keep_only_the_change_and_quote_lines_for_all_four
             .as_str()
             .unwrap_or_default();
         assert!(text.contains(report), "missing Notes card text for {op}");
+        crate::consent_card::words::assert_words_cover(op, &card, &card["words"]);
+        assert_eq!(
+            card["words"]["preview_notes"],
+            if op == "notes.delete" {
+                json!([{"code":"notes_keeps_recently_deleted"}])
+            } else {
+                json!([{"code":"always_allow_change_note", "values":{"change":op}}])
+            }
+        );
     }
 }
 

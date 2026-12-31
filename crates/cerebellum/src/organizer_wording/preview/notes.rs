@@ -9,12 +9,13 @@ impl Preview<'_> {
         mut head: Vec<String>,
         before: Option<&ItemValues>,
         after: Option<&ItemValues>,
-    ) -> Shown<String> {
+    ) -> Shown<RenderedPreview> {
         let Some(ItemValues::Note(NoteValues { title, change })) = before.or(after) else {
             return Err(PreviewError::Unknown);
         };
         head.push(Value::text(title).after("Title"));
         let mut sections = vec![head.join("\n")];
+        let mut notes = Vec::new();
         match (self.change.operation(), change) {
             (Operation::NotesCreate, NotePreview::Create { body }) => {
                 sections.push(Value::text(body).after("Body"))
@@ -22,12 +23,13 @@ impl Preview<'_> {
             (Operation::NotesAppend, NotePreview::Append { added, as_item }) => {
                 sections.push(Value::text(added).after("Add at the end"));
                 if let Some(item) = as_item {
-                    sections.push(
+                    push_note(
+                        &mut sections,
+                        &mut notes,
                         match item {
-                            NoteListItem::ListItem => "Added as a list item.",
-                            NoteListItem::UntickedItem => "Added as an unticked item.",
-                        }
-                        .into(),
+                            NoteListItem::ListItem => Phrase::AddedAsAListItem,
+                            NoteListItem::UntickedItem => Phrase::AddedAsAnUntickedItem,
+                        },
                     );
                 }
             }
@@ -42,7 +44,7 @@ impl Preview<'_> {
         if let (true, Some(zone)) = (self.shows_a_time.get(), self.zone) {
             sections.push(format!("Time zone: {}", zone.name().replace('_', " ")));
         }
-        within_limit(sections.join("\n\n")).ok_or(PreviewError::TooLarge)
+        finish(sections, notes)
     }
 
     fn delete_text(
@@ -50,11 +52,12 @@ impl Preview<'_> {
         mut sections: Vec<String>,
         changed_ms: Option<i64>,
         text: &Text,
-    ) -> Shown<String> {
+    ) -> Shown<RenderedPreview> {
         if let Some(ms) = changed_ms.and_then(WholeSecondMs::new) {
             sections.push(format!("Last changed: {}", self.moment(ms)?));
         }
-        let mut tail = vec!["Notes keeps it in Recently Deleted for up to 30 days.".into()];
+        let retention = Phrase::NotesKeepsRecentlyDeleted;
+        let mut tail = vec![retention.english()];
         if let (true, Some(zone)) = (self.shows_a_time.get(), self.zone) {
             tail.push(format!("Time zone: {}", zone.name().replace('_', " ")));
         }
@@ -71,7 +74,11 @@ impl Preview<'_> {
             shown.push_str(&tail.join("\n\n"));
             shown
         };
-        fit_delete(text.as_str(), show).ok_or(PreviewError::TooLarge)
+        let text = fit_delete(text.as_str(), show).ok_or(PreviewError::TooLarge)?;
+        Ok(RenderedPreview {
+            text,
+            notes: vec![retention],
+        })
     }
 }
 

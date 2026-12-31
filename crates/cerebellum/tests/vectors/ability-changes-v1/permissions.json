@@ -14,7 +14,23 @@
           "module": "cerebellum",
           "scope": "ability_change",
           "scope_label": "The calendar “A calendar” (An account)",
-          "subject_label": "Edit events"
+          "subject_label": "Edit events",
+          "words": {
+            "scope_label": {
+              "code": "change_permission_place",
+              "values": {
+                "account": "An account",
+                "kind": "calendar",
+                "place": "A calendar"
+              }
+            },
+            "subject_label": {
+              "code": "change_permission",
+              "values": {
+                "change": "events.edit"
+              }
+            }
+          }
         }
       ]
     },
@@ -103,7 +119,23 @@
           "module": "cerebellum",
           "scope": "ability_change",
           "scope_label": "The calendar “A calendar” (An account)",
-          "subject_label": "Edit events"
+          "subject_label": "Edit events",
+          "words": {
+            "scope_label": {
+              "code": "change_permission_place",
+              "values": {
+                "account": "An account",
+                "kind": "calendar",
+                "place": "A calendar"
+              }
+            },
+            "subject_label": {
+              "code": "change_permission",
+              "values": {
+                "change": "events.edit"
+              }
+            }
+          }
         }
       ]
     },

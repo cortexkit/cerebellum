@@ -1,9 +1,10 @@
 //! The `permissions.list` rows and the removal of standing approvals for
 //! changes to Calendar, Contacts and Reminders.
 
+use cerebellum_ability::changes::Operation;
 use serde_json::{json, Value};
 
-use super::StoreError;
+use super::{labels::with_labels, StoreError};
 use crate::ability_grants::{
     organizer::WithdrawalSettlement as Settlement,
     standing_rules::{ListedRules, Removal, RuleView},
@@ -44,19 +45,34 @@ pub(super) fn add_rows(
 }
 
 fn describe(rule: RuleView<'_>) -> Value {
-    let agent_id = rule.agent_id();
-    let (subject_label, scope_label) =
-        standing_rule_labels(rule.operation(), rule.place(), rule.account());
-    json!({
-        "id": rule.id(),
+    describe_values(
+        rule.id(),
+        rule.agent_id(),
+        rule.operation(),
+        rule.place(),
+        rule.account(),
+        rule.created_at_ms(),
+    )
+}
+
+pub(super) fn describe_values(
+    id: &str,
+    agent_id: &str,
+    operation: Operation,
+    place: &str,
+    account: &str,
+    created_at_ms: u64,
+) -> Value {
+    let (subject_label, scope_label) = standing_rule_labels(operation, place, account);
+    let row = json!({
+        "id": id,
         "agent_id": agent_id,
         "holder": {"kind": "agent", "agent_id": agent_id},
         "module": "cerebellum",
-        "subject_label": subject_label,
         "scope": "ability_change",
-        "scope_label": scope_label,
-        "granted_at_ms": rule.created_at_ms(),
-    })
+        "granted_at_ms": created_at_ms,
+    });
+    with_labels(row, subject_label, scope_label)
 }
 
 /// Remove the rule durably, then wait for the changes it allowed.
