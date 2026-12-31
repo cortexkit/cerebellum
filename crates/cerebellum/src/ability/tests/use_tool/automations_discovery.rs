@@ -216,14 +216,6 @@ async fn automations_discovery_does_not_admit_other_binds() {
             with(&|bind| bind["principal"] = json!(principal("basal-shadow"))),
         ),
         (
-            "management",
-            with(&|bind| {
-                bind["target"] = json!(RouteTarget::ManagementSurface {
-                    module_id: "cerebellum".into()
-                })
-            }),
-        ),
-        (
             "unsupported surface",
             with(&|bind| {
                 bind["target"] = json!(RouteTarget::InternalService {

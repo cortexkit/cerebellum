@@ -1291,7 +1291,7 @@ fn management() -> RouteTarget {
 
 #[tokio::test]
 async fn the_registry_and_automations_are_let_in_for_their_one_mail_operation() {
-    let registry = Registry::new(&[], &[]).await;
+    let registry = first().await;
     let rig = served(&registry, vec![sample("a", 1, 10)], 12_000);
     for (channel, module, own, params, other) in [
         (
