@@ -521,7 +521,7 @@ fn linux_browser_real_click_binds_the_words_that_were_read() {
     };
     let mut chrome = Chrome::start();
     let page = concat!(
-        include_str!("../../../../tests/fixtures/browser_shown_words.html"),
+        include_str!("../../../../../cerebellum/tests/fixtures/browser_shown_words.html"),
         r#"<iframe title="Fixture frame" src="EMBEDDED"></iframe>"#
     );
     let read = chrome.open(&sites, page);

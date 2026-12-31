@@ -12,12 +12,12 @@ use cerebellum_linux as cdp_fixture_platform;
 use cerebellum_macos as cdp_fixture_platform;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) const CDP_FIXTURE_PATH: &str = "/bin/bash";
+pub const CDP_FIXTURE_PATH: &str = "/bin/bash";
 
 /// A fixed shell answers DevTools pipe frames for launch and navigation tests.
 /// The script does not invoke other programs or open a window or network socket.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) fn spawn_cdp_fixture(
+pub fn spawn_cdp_fixture(
     command_fd: std::os::fd::RawFd,
     response_fd: std::os::fd::RawFd,
 ) -> Result<cdp_fixture_platform::BarredChild, cdp_fixture_platform::SpawnError> {
@@ -48,7 +48,7 @@ done
 }
 
 #[cfg(all(windows, windows_agent_browser_reviewed))]
-pub(crate) fn windows_headful_ci() -> bool {
+pub fn windows_headful_ci() -> bool {
     std::env::var_os("CI").as_deref() == Some(std::ffi::OsStr::new("true"))
         && std::env::var_os("CK_WINDOWS_BROWSER_HEADFUL_CI").as_deref()
             == Some(std::ffi::OsStr::new("1"))
@@ -94,7 +94,7 @@ fn assert_headless(arguments: &[OsString]) {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn spawn_for_test(
+pub fn spawn_for_test(
     executable: &std::path::Path,
     arguments: &[OsString],
     environment: &[(OsString, OsString)],
@@ -115,7 +115,7 @@ pub(crate) fn spawn_for_test(
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn spawn_barred(
+pub fn spawn_barred(
     executable: &std::path::Path,
     arguments: &[OsString],
     environment: &[(OsString, OsString)],
@@ -136,7 +136,7 @@ pub(crate) fn spawn_barred(
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn spawn_barred(
+pub fn spawn_barred(
     executable: &std::path::Path,
     arguments: &[OsString],
     environment: &[(OsString, OsString)],

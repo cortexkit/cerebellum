@@ -8,7 +8,7 @@ use crate::browser_choice::{
     BrowserProduct,
 };
 use crate::browser_config::BrowserConfig;
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(any(test, browser_fixtures), target_os = "macos"))]
 use crate::browser_crash_reports::test_support::ScriptedQuery;
 use crate::browser_launch::diagnostics::Stage;
 use crate::browser_launch::{
@@ -25,16 +25,12 @@ use serde_json::{json, Value};
 use std::cell::Cell;
 use std::os::fd::RawFd;
 use std::path::Path;
-#[cfg(test)]
-use std::{
-    sync::mpsc,
-    time::{Duration, Instant},
-};
+#[cfg(any(test, browser_fixtures))]
+use std::time::Instant;
 
+#[cfg(any(test, browser_fixtures))]
+pub(crate) mod fixtures;
 mod native;
-
-#[cfg(test)]
-mod tests;
 
 #[derive(Clone, Copy)]
 pub(super) struct ChildFds {
@@ -65,14 +61,14 @@ pub(super) trait VerifiedChild {
     fn release(self: Box<Self>) -> Result<PlatformReleasedChild, PlatformLaunchError>;
 }
 
-#[cfg(test)]
+#[cfg(any(test, browser_fixtures))]
 type TestResolver = dyn Fn(BrowserProduct, ResolutionBudget) -> Result<Box<dyn VerifiedLauncher>, ResolutionFailure>
     + Send
     + Sync;
 
-#[cfg(test)]
+#[cfg(any(test, browser_fixtures))]
 #[derive(Clone, Default)]
-pub(crate) struct Hooks {
+pub struct Hooks {
     resolve: Option<std::sync::Arc<TestResolver>>,
     now: Option<std::sync::Arc<dyn Fn() -> Instant + Send + Sync>>,
     before_creation: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
@@ -86,9 +82,9 @@ pub(crate) struct Hooks {
     pub(crate) journal: Option<cerebellum_core::journal::InMemoryJournalStorage>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, browser_fixtures))]
 impl Hooks {
-    pub(crate) fn report_absence_before_profile_setup() -> Self {
+    pub fn report_absence_before_profile_setup() -> Self {
         Self {
             // If a reader actually starts, it must differ from the refusal
             // of a start that never got a place in the worker pool.
@@ -104,12 +100,12 @@ impl Hooks {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, browser_fixtures))]
 type TestProfileObserver = dyn Fn(bool, &Path, &Path, &str) + Send + Sync;
 
 pub(super) struct Attempt<'a> {
     policy: LaunchAttempt<'a>,
-    #[cfg(test)]
+    #[cfg(any(test, browser_fixtures))]
     hooks: Option<&'a Hooks>,
 }
 
@@ -117,16 +113,16 @@ impl<'a> Attempt<'a> {
     pub(super) fn new(
         config: &BrowserConfig,
         cancelled: &'a dyn Fn() -> bool,
-        #[cfg(test)] hooks: Option<&'a Hooks>,
+        #[cfg(any(test, browser_fixtures))] hooks: Option<&'a Hooks>,
     ) -> Self {
         Self {
             policy: LaunchAttempt::new(
                 config,
                 cancelled,
-                #[cfg(test)]
+                #[cfg(any(test, browser_fixtures))]
                 hooks.and_then(|hooks| hooks.now.as_deref()),
             ),
-            #[cfg(test)]
+            #[cfg(any(test, browser_fixtures))]
             hooks,
         }
     }
@@ -143,13 +139,13 @@ impl<'a> Attempt<'a> {
         };
 
         let query: &dyn BackupExclusionQuery = &Tmutil;
-        #[cfg(test)]
+        #[cfg(any(test, browser_fixtures))]
         let query = self
             .hooks
             .and_then(|hooks| hooks.backup_query.as_deref())
             .map_or(query, |scripted| scripted);
 
-        #[cfg(test)]
+        #[cfg(any(test, browser_fixtures))]
         if let Some(before_query) = self
             .hooks
             .and_then(|hooks| hooks.before_backup_query.as_ref())
@@ -170,7 +166,7 @@ impl<'a> Attempt<'a> {
 
     #[cfg(target_os = "linux")]
     pub(super) fn screen(&self) -> Option<super::BrowserScreen> {
-        #[cfg(test)]
+        #[cfg(any(test, browser_fixtures))]
         if let Some(screen) = self.hooks.and_then(|hooks| hooks.screen.clone()) {
             return screen;
         }
@@ -181,11 +177,11 @@ impl<'a> Attempt<'a> {
         &self,
         product: BrowserProduct,
     ) -> Result<Box<dyn VerifiedLauncher>, Value> {
-        #[cfg(test)]
+        #[cfg(any(test, browser_fixtures))]
         let fake = self.hooks.and_then(|hooks| hooks.resolve.clone());
         self.policy
             .resolve(move |budget| {
-                #[cfg(test)]
+                #[cfg(any(test, browser_fixtures))]
                 if let Some(resolve) = fake {
                     return resolve(product, budget);
                 }
@@ -194,7 +190,7 @@ impl<'a> Attempt<'a> {
             .map_err(Refusal::as_json)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, browser_fixtures))]
     pub(super) fn acquired(
         &self,
         freshly_created: bool,
@@ -219,7 +215,7 @@ impl<'a> Attempt<'a> {
             .map_err(|why| (Stage::BEFORE_SPAWN, why))?;
         self.verify_install(executable)
             .map_err(|why| (Stage::VERIFY_INSTALL, why))?;
-        #[cfg(test)]
+        #[cfg(any(test, browser_fixtures))]
         if let Some(gate) = self.hooks.and_then(|hooks| hooks.before_creation.as_ref()) {
             gate();
         }

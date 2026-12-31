@@ -1,15 +1,18 @@
 use serde_json::{json, Value};
 
-pub(crate) use cerebellum_permissions::authorization::keys::Key;
+#[doc(hidden)]
+pub use cerebellum_permissions::authorization::keys::Key;
 use cerebellum_permissions::classification::NonTypeClassificationRecord;
 
 tokio::task_local! {
     // Set only by the flat-tool boundary after it validates the key. A
     // granular browser.click call cannot send keyboard input.
-    pub(crate) static PRESS_KEY: Key;
+    #[doc(hidden)]
+    pub static PRESS_KEY: Key;
 }
 
-pub(crate) fn event(key_value: Key, down: bool) -> Value {
+#[doc(hidden)]
+pub fn event(key_value: Key, down: bool) -> Value {
     let (key, code, vk) = key_value.cdp_fields();
     let mut params = json!({
         "type": if down { "keyDown" } else { "keyUp" },

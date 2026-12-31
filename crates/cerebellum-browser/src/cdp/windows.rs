@@ -40,7 +40,7 @@ impl CdpPipeIo for WindowsCdpPipe {
                 let result = self.command.write(chunk, Some(deadline));
                 #[cfg(all(test, windows_agent_browser_reviewed))]
                 if let Err(error) = &result {
-                    crate::windows_launch::real_browser_tests::report_failure(
+                    crate::windows_launch::launch_trace::report_failure(
                         "DevTools command pipe write",
                         error,
                     );
@@ -48,7 +48,7 @@ impl CdpPipeIo for WindowsCdpPipe {
                 let count = result?;
                 if count == 0 {
                     #[cfg(all(test, windows_agent_browser_reviewed))]
-                    crate::windows_launch::real_browser_tests::report_failure(
+                    crate::windows_launch::launch_trace::report_failure(
                         "DevTools command pipe write",
                         io::ErrorKind::WriteZero,
                     );
@@ -67,7 +67,7 @@ impl CdpPipeIo for WindowsCdpPipe {
         match self.response.try_read(destination) {
             Ok(0) => {
                 #[cfg(all(test, windows_agent_browser_reviewed))]
-                crate::windows_launch::real_browser_tests::report_failure(
+                crate::windows_launch::launch_trace::report_failure(
                     "DevTools response pipe EOF",
                     (),
                 );
@@ -77,7 +77,7 @@ impl CdpPipeIo for WindowsCdpPipe {
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(PipeRead::WouldBlock),
             Err(error) => {
                 #[cfg(all(test, windows_agent_browser_reviewed))]
-                crate::windows_launch::real_browser_tests::report_failure(
+                crate::windows_launch::launch_trace::report_failure(
                     "DevTools response pipe read",
                     &error,
                 );

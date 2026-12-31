@@ -27,7 +27,7 @@ pub(crate) struct HeldExecutable {
     pub(crate) identity: VerifiedExecutableIdentity,
 }
 
-#[cfg(test)]
+#[cfg(any(test, browser_fixtures))]
 impl HeldExecutable {
     pub(crate) fn for_fixture(bundle: PathBuf, budget: ResolutionBudget) -> Self {
         let fixture_root = bundle.parent().unwrap();

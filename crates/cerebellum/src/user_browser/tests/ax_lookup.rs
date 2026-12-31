@@ -1,5 +1,5 @@
 use super::*;
-use crate::browser::navigation::ax_index::take_node_reads;
+use cerebellum_browser::for_tests::take_node_reads;
 
 /// The accessibility nodes that one snapshot of a page with `rows` buttons looks at.
 async fn node_reads(rows: u64) -> usize {

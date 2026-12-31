@@ -67,10 +67,10 @@ impl WindowsSessionUnavailable {
 #[cfg(all(windows, windows_agent_browser_reviewed))]
 pub(super) fn require_current_session(
     environment: &[(std::ffi::OsString, std::ffi::OsString)],
-    #[cfg(test)] active_override: Option<bool>,
+    #[cfg(any(test, browser_fixtures))] active_override: Option<bool>,
 ) -> Result<(), serde_json::Value> {
     let readings = windows::CurrentSessionReadings::read(environment);
-    #[cfg(test)]
+    #[cfg(any(test, browser_fixtures))]
     let readings = readings.with_active_override(active_override);
     readings.require()
 }
@@ -87,7 +87,7 @@ mod windows {
     use std::ffi::OsString;
     use std::io;
     use std::path::Path;
-    #[cfg(test)]
+    #[cfg(any(test, browser_fixtures))]
     use std::path::PathBuf;
 
     struct KnownFolderReading {
@@ -97,9 +97,9 @@ mod windows {
 
     pub(super) struct CurrentSessionReadings {
         session: io::Result<SessionConnection>,
-        #[cfg(test)]
+        #[cfg(any(test, browser_fixtures))]
         known_folder_path: io::Result<PathBuf>,
-        #[cfg(test)]
+        #[cfg(any(test, browser_fixtures))]
         captured_local_app_data: Option<OsString>,
         known_folder: Option<Result<KnownFolderReading, OpenError>>,
         captured_local_app_data_identity: Option<Result<FileIdentity, OpenError>>,
@@ -107,7 +107,7 @@ mod windows {
     }
 
     impl CurrentSessionReadings {
-        #[cfg(test)]
+        #[cfg(any(test, browser_fixtures))]
         pub(super) fn with_active_override(mut self, active: Option<bool>) -> Self {
             if let Some(active) = active {
                 self.session = Ok(SessionConnection {
@@ -143,9 +143,9 @@ mod windows {
             });
             Self {
                 session,
-                #[cfg(test)]
+                #[cfg(any(test, browser_fixtures))]
                 known_folder_path,
-                #[cfg(test)]
+                #[cfg(any(test, browser_fixtures))]
                 captured_local_app_data: captured_local_app_data.map(ToOwned::to_owned),
                 known_folder,
                 captured_local_app_data_identity,
@@ -175,7 +175,7 @@ mod windows {
             .map_err(WindowsSessionUnavailable::refusal)
         }
 
-        #[cfg(test)]
+        #[cfg(any(test, browser_fixtures))]
         pub(super) fn print_native_diagnostics(&self) {
             let token_owner_sid = cerebellum_windows::current_process_token_owner_sid();
             let administrators_enabled =
@@ -210,7 +210,7 @@ mod windows {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, browser_fixtures))]
     fn hex_identity(identity: &FileIdentity) -> String {
         format!(
             "volume_serial_number={} file_id={:032x}",

@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use cerebellum_core::identity::AcceptedBindFacts;
 use cerebellum_windows::spawn::LaunchEnvironment;
-#[cfg(test)]
+#[cfg(any(test, browser_fixtures))]
 use cerebellum_windows::{spawn::DevToolsProcess, FileIdentity};
 use serde_json::{json, Value};
 
@@ -36,7 +36,7 @@ use cerebellum_core::journal::JournalPersistence;
 #[path = "capture.rs"]
 pub(crate) mod capture;
 #[path = "live.rs"]
-mod live;
+pub(crate) mod live;
 #[path = "profile_guard.rs"]
 mod profile_guard;
 #[path = "writer.rs"]
@@ -48,20 +48,21 @@ pub(crate) use live::{reap_unpublished, take_from_holder_without_intent};
 
 static STRANDED_CAPTURE_RECORDS: AtomicUsize = AtomicUsize::new(0);
 
-pub(crate) fn stranded_capture_records() -> usize {
+#[doc(hidden)]
+pub fn stranded_capture_records() -> usize {
     STRANDED_CAPTURE_RECORDS.load(Ordering::Relaxed)
 }
 
-#[cfg(test)]
-type TestTrace = Mutex<Option<Arc<crate::windows_launch::real_browser_tests::LaunchTrace>>>;
-#[cfg(not(test))]
+#[cfg(any(test, browser_fixtures))]
+type TestTrace = Mutex<Option<Arc<crate::windows_launch::launch_trace::LaunchTrace>>>;
+#[cfg(not(any(test, browser_fixtures)))]
 type TestTrace = ();
-#[cfg(test)]
+#[cfg(any(test, browser_fixtures))]
 type TestSession = Mutex<Option<bool>>;
-#[cfg(not(test))]
+#[cfg(not(any(test, browser_fixtures)))]
 type TestSession = ();
 
-#[cfg(test)]
+#[cfg(any(test, browser_fixtures))]
 thread_local! {
     pub(crate) static DISCOVERY_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static STARTUP_RECOVERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -82,16 +83,16 @@ pub struct ProductionLaunchService {
 pub(crate) struct ChosenLaunchService {
     pub(crate) service: Arc<ProductionLaunchService>,
     pub(crate) choice: BrowserChoice,
-    #[cfg(test)]
+    #[cfg(any(test, browser_fixtures))]
     pub(crate) hooks: Option<AutomaticHooks>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, browser_fixtures))]
 type MapFinalImageId = dyn Fn(&DevToolsProcess, FileIdentity) -> FileIdentity + Send + Sync;
 
-#[cfg(test)]
+#[cfg(any(test, browser_fixtures))]
 #[derive(Clone, Default)]
-pub(crate) struct AutomaticHooks {
+pub struct AutomaticHooks {
     pub(crate) now: Option<Arc<dyn Fn() -> std::time::Instant + Send + Sync>>,
     pub(crate) before_discovery: Option<Arc<dyn Fn() + Send + Sync>>,
     pub(crate) before_creation: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -102,7 +103,7 @@ pub(crate) struct AutomaticHooks {
 pub(crate) struct AutomaticAttempt<'a> {
     product: BrowserProduct,
     pub(crate) policy: LaunchAttempt<'a>,
-    #[cfg(test)]
+    #[cfg(any(test, browser_fixtures))]
     pub(crate) hooks: Option<&'a AutomaticHooks>,
 }
 
@@ -116,9 +117,9 @@ impl ChosenLaunchService {
         let BrowserChoice::Automatic { product } = &self.choice else {
             return None;
         };
-        #[cfg(not(test))]
+        #[cfg(not(any(test, browser_fixtures)))]
         let policy = LaunchAttempt::new(&self.service.config, cancelled);
-        #[cfg(test)]
+        #[cfg(any(test, browser_fixtures))]
         let policy = LaunchAttempt::new(
             &self.service.config,
             cancelled,
@@ -127,7 +128,7 @@ impl ChosenLaunchService {
         let attempt = AutomaticAttempt {
             product: product.clone(),
             policy,
-            #[cfg(test)]
+            #[cfg(any(test, browser_fixtures))]
             hooks: self.hooks.as_ref(),
         };
         Some(attempt)
@@ -135,12 +136,16 @@ impl ChosenLaunchService {
 }
 
 impl ProductionLaunchService {
+    #[cfg(any(test, browser_fixtures))]
+    pub(crate) fn set_test_session_active(&self, active: Option<bool>) {
+        *self._test_session_active.lock().unwrap() = active;
+    }
     pub(super) fn require_launch_session(&self) -> Result<(), Value> {
-        #[cfg(not(test))]
+        #[cfg(not(any(test, browser_fixtures)))]
         {
             crate::windows_session_preflight::require_current_session(&self.environment)
         }
-        #[cfg(test)]
+        #[cfg(any(test, browser_fixtures))]
         {
             crate::windows_session_preflight::require_current_session(
                 &self.environment,
@@ -230,7 +235,7 @@ impl ProductionLaunchService {
         }));
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, browser_fixtures))]
     pub(crate) fn open_test_root(
         config: BrowserConfig,
         home: &Path,
@@ -253,7 +258,7 @@ impl ProductionLaunchService {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, browser_fixtures))]
     pub(crate) fn pending_recovery(&self) -> &[crate::browser_launch::AuthorizedLaunchIntent] {
         &self
             .startup
@@ -265,7 +270,7 @@ impl ProductionLaunchService {
     pub(crate) fn prepare_executable(
         &self,
     ) -> Result<PreparedExecutable, crate::windows_launch::discovery::DiscoveryError> {
-        #[cfg(test)]
+        #[cfg(any(test, browser_fixtures))]
         DISCOVERY_ATTEMPTS.with(|count| count.set(count.get() + 1));
         self.roots.prepare(&self.config)
     }
@@ -279,14 +284,14 @@ impl ProductionLaunchService {
             Some(attempt) => {
                 let roots = self.roots.clone();
                 let product = attempt.product.clone();
-                #[cfg(test)]
+                #[cfg(any(test, browser_fixtures))]
                 let before_discovery = attempt
                     .hooks
                     .and_then(|hooks| hooks.before_discovery.clone());
                 attempt
                     .policy
                     .resolve(move |_| {
-                        #[cfg(test)]
+                        #[cfg(any(test, browser_fixtures))]
                         if let Some(gate) = before_discovery {
                             gate();
                         }
@@ -340,8 +345,8 @@ impl ProductionLaunchService {
         accepted: &AcceptedBindFacts,
         automatic: Option<&AutomaticAttempt<'_>>,
     ) -> Result<LaunchedBrowser, Value> {
-        #[cfg(test)]
-        let _trace = crate::windows_launch::real_browser_tests::setup_trace(
+        #[cfg(any(test, browser_fixtures))]
+        let _trace = crate::windows_launch::launch_trace::setup_trace(
             self._test_trace.lock().unwrap().clone(),
         );
         self.require_launch_session()?;
@@ -353,8 +358,8 @@ impl ProductionLaunchService {
             })
         })?;
         let image = self.resolve_executable(automatic)?;
-        #[cfg(test)]
-        crate::windows_launch::real_browser_tests::mark("discovered");
+        #[cfg(any(test, browser_fixtures))]
+        crate::windows_launch::launch_trace::mark("discovered");
         state
             .with_journal(|journal| self.launch_coordinated(state, journal, image, accepted))
             .map_err(|_| crate::browser_session::internal_failure_reply("launch_journal"))?

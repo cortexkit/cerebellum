@@ -119,7 +119,11 @@ impl<'de> Deserialize<'de> for LaunchProfile {
 
 pub(crate) mod capture_ownership;
 mod commit;
-pub(crate) mod diagnostics;
+pub(crate) mod module_worker;
+#[doc(hidden)]
+pub use module_worker::start_browser_launch;
+#[doc(hidden)]
+pub mod diagnostics;
 mod identity;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use commit::commit_barred_observing_intent;
@@ -1316,7 +1320,7 @@ impl<S: JournalStorage> LaunchJournalPort for DurableLaunchJournal<S> {
         let bytes = serde_json::to_vec(intent).map_err(|_| CoreJournalError::CodecFailed)?;
         self.core.reserve(identity, bytes).map(|reservation| {
             #[cfg(all(test, windows, windows_agent_browser_reviewed))]
-            crate::windows_launch::real_browser_tests::mark("durable intent");
+            crate::windows_launch::launch_trace::mark("durable intent");
             LaunchIntentHandle {
                 reservation,
                 attachment_revision: 0,
@@ -1365,7 +1369,7 @@ impl<S: JournalStorage> LaunchJournalPort for DurableLaunchJournal<S> {
             commitment,
         );
         #[cfg(all(test, windows, windows_agent_browser_reviewed))]
-        crate::windows_launch::real_browser_tests::mark("barred commitment");
+        crate::windows_launch::launch_trace::mark("barred commitment");
         Ok(())
     }
 
@@ -2144,7 +2148,7 @@ mod tests {
     /// re-encode to the same bytes.
     #[test]
     fn frozen_v4_launch_intent_still_decodes_to_a_registry_profile() {
-        let fixture = include_str!("../tests/fixtures/launch-intent-v4.json").trim();
+        let fixture = include_str!("../../cerebellum/tests/fixtures/launch-intent-v4.json").trim();
         let intent: AuthorizedLaunchIntent =
             serde_json::from_str(fixture).expect("decode frozen v4 launch intent");
         assert_eq!(intent.format_version, "ck-browser-launch-attestation/v4");

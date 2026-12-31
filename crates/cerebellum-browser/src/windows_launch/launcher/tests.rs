@@ -8,15 +8,16 @@ use cerebellum_core::journal::{FilesystemJournalStorage, InMemoryJournalStorage}
 use cerebellum_windows::profile_fs::{HeldRoot, OpenError};
 use cerebellum_windows::spawn::read_command_line_arguments;
 
+use crate::browser_config::short_test_browser_config;
 use crate::browser_launch::{
     AuthorizedLaunchIntent, DurableLaunchJournal, LaunchGenerationRecord, LaunchProfile,
     LAUNCH_JOURNAL_FILE_NAME,
 };
+use crate::browser_launch_service::ProductionLaunchService;
 use crate::browser_launch_shared::launch_journal_config;
 use crate::launch_recovery::ClearRefusal;
 use crate::profile_custody::current_supervisor_generation;
 use crate::windows_launch::discovery::DiscoveryRoots;
-use crate::{HealthState, Planes};
 
 mod teardown;
 
@@ -70,9 +71,8 @@ fn snapshot(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
 fn windows_launch_fixture_does_not_fall_back_from_an_invalid_root() {
     let absent = TestHome::new();
     let absent = absent.0.join("absent");
-    assert!(Planes::with_windows_browser_test_root(
-        std::sync::Arc::new(HealthState::new()),
-        Planes::short_test_browser_config(),
+    assert!(ProductionLaunchService::open_test_root(
+        short_test_browser_config(),
         &absent,
         DiscoveryRoots::new(None, None, None),
         Vec::new(),
@@ -108,10 +108,9 @@ fn prepare_real(root: &TestHome) -> PreparedReal {
 }
 
 fn prepare_real_image(root: &TestHome, image: PathBuf) -> PreparedReal {
-    let mut config = Planes::short_test_browser_config();
+    let mut config = short_test_browser_config();
     config.executable_path = Some(image);
-    let (_, service) = Planes::with_windows_browser_test_root(
-        std::sync::Arc::new(HealthState::new()),
+    let service = ProductionLaunchService::open_test_root(
         config,
         &root.0,
         DiscoveryRoots::new(None, None, None),
@@ -576,14 +575,44 @@ fn windows_launch_startup_recovers_only_the_exact_dead_holder() {
     let mismatch_before = journal.read_attempt(mismatch_attempt).unwrap();
     drop(journal);
     let count = STARTUP_RECOVERIES.with(std::cell::Cell::get);
-    let (planes, service) = Planes::with_windows_browser_test_root(
-        std::sync::Arc::new(HealthState::new()),
-        Planes::short_test_browser_config(),
-        &home.0,
-        DiscoveryRoots::new(None, None, None),
-        Vec::new(),
-    )
-    .unwrap();
+    let config = short_test_browser_config();
+    let service = std::sync::Arc::new(
+        ProductionLaunchService::open_test_root(
+            config.clone(),
+            &home.0,
+            DiscoveryRoots::new(None, None, None),
+            Vec::new(),
+        )
+        .unwrap(),
+    );
+    let registry = crate::launch_recovery::LaunchRecoveryRegistry::new();
+    let mut input = crate::browser_choice::PlaneInputs::new(
+        crate::browser_choice::BrowserSettings {
+            timing: crate::browser_choice::BrowserTiming::from_config(&config),
+            choice: crate::browser_choice::BrowserChoice::Explicit(
+                crate::browser_config::BrowserSurface::Available(config),
+            ),
+        },
+        false,
+    );
+    crate::for_tests::set_hooks(
+        &mut input,
+        crate::for_tests::ConstructionHooks {
+            open_launch: Some(Box::new({
+                let service = service.clone();
+                move |_, _, registry| {
+                    service.publish_recovery(registry);
+                    service
+                }
+            })),
+            ..Default::default()
+        },
+    );
+    let construction = input.build(crate::browser_choice::SessionInputs {
+        journal: cerebellum_core::journal::JournalPersistence::Isolated,
+        signed_in: None,
+        recovery: &registry,
+    });
     assert_eq!(STARTUP_RECOVERIES.with(std::cell::Cell::get), count + 1);
     assert!(
         !helper.exit_signaled().unwrap(),
@@ -626,5 +655,7 @@ fn windows_launch_startup_recovers_only_the_exact_dead_holder() {
     assert!(owner.verify_exact_holder(&dead_claim).is_err());
     owner.verify_exact_holder(&live_claim).unwrap();
     owner.verify_exact_holder(&mismatch_claim).unwrap();
-    assert!(planes.launch_service.is_some());
+    assert!(construction
+        .attach_launcher(&construction.capture())
+        .is_some());
 }

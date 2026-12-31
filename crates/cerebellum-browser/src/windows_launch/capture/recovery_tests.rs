@@ -99,7 +99,7 @@ fn capture_intent(
     supervisor: SupervisorGeneration,
 ) -> AuthorizedLaunchIntent {
     let fixture: AuthorizedLaunchIntent = serde_json::from_str(include_str!(
-        "../../../tests/fixtures/launch-intent-v4.json"
+        "../../../../cerebellum/tests/fixtures/launch-intent-v4.json"
     ))
     .unwrap();
     let mut profile = fixture.profile;

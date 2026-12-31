@@ -4,10 +4,12 @@ use serde_json::{json, Value};
 use std::{future::Future, time::Duration};
 use tokio::time::Instant;
 
-pub(crate) const MATCH_FIELD: &str = "_filter_matched";
+#[doc(hidden)]
+pub const MATCH_FIELD: &str = "_filter_matched";
 const WAIT_LINE_BYTES: usize = "wait: timed_out\n".len();
 
-pub(crate) fn text_budget(args: &Value, max_bytes: usize) -> usize {
+#[doc(hidden)]
+pub fn text_budget(args: &Value, max_bytes: usize) -> usize {
     if args.get("wait_for_ms").is_some() {
         max_bytes.saturating_sub(WAIT_LINE_BYTES)
     } else {
@@ -32,7 +34,8 @@ fn finished(mut reply: Value, matched: bool, max_bytes: Option<usize>) -> Value 
     reply
 }
 
-pub(crate) fn validate(args: &Value, action: &str) -> Result<Option<u64>, super::BrowserError> {
+#[doc(hidden)]
+pub fn validate(args: &Value, action: &str) -> Result<Option<u64>, super::BrowserError> {
     let Some(value) = args.get("wait_for_ms") else {
         return Ok(None);
     };
@@ -53,7 +56,8 @@ pub(crate) fn validate(args: &Value, action: &str) -> Result<Option<u64>, super:
 }
 
 /// The caller keeps its normal cancellation and deadline around this loop.
-pub(crate) async fn read<E, F, Fut>(
+#[doc(hidden)]
+pub async fn read<E, F, Fut>(
     wait_ms: Option<u64>,
     max_bytes: Option<usize>,
     mut read: F,

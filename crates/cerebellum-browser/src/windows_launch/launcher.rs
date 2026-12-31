@@ -1,7 +1,7 @@
 //! Launch preparation and suspended-process attestation for Windows Chrome.
 
 use std::cell::Cell;
-#[cfg(test)]
+#[cfg(any(test, browser_fixtures))]
 use std::ffi::OsString;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::os::windows::io::AsHandle;
@@ -40,7 +40,7 @@ use super::teardown::{drain_failure, drain_job, Released};
 use super::writability::{record_ready_install_writability, InstallWritability};
 use process_dacl::browser_descriptors;
 
-#[cfg(test)]
+#[cfg(any(test, browser_fixtures))]
 thread_local! {
     static SPAWN_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static RESUMES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -49,7 +49,7 @@ thread_local! {
     static LAST_SPAWN_ERROR: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
-#[cfg(test)]
+#[cfg(any(test, browser_fixtures))]
 pub(crate) fn spawn_attempts_for_test() -> usize {
     SPAWN_ATTEMPTS.get()
 }
@@ -70,7 +70,7 @@ pub(crate) struct PreparedWindowsLaunch {
 }
 
 impl PreparedWindowsLaunch {
-    #[cfg(test)]
+    #[cfg(any(test, browser_fixtures))]
     pub(crate) fn intent_for_test(&self) -> crate::browser_launch::AuthorizedLaunchIntent {
         self.request.durable_intent()
     }
@@ -87,12 +87,12 @@ impl PreparedWindowsLaunch {
         let pipe = PreparedDevToolsPipe::new().map_err(|_| PlatformLaunchError::Spawn)?;
         let mut arguments = browser_launch_arguments(&input.profile_directory, &crash_dumps);
         arguments.push(pipe.handle_argument());
-        #[cfg(test)]
+        #[cfg(any(test, browser_fixtures))]
         let headful_ci = crate::test_browser::windows_headful_ci();
-        #[cfg(test)]
+        #[cfg(any(test, browser_fixtures))]
         if !headful_ci {
             arguments.push("--headless=new".into());
-            super::real_browser_tests::append_startup_logging(&mut arguments, &input.attempt_id);
+            super::launch_trace::append_startup_logging(&mut arguments, &input.attempt_id);
         }
         let exact_text = arguments
             .iter()
@@ -123,8 +123,8 @@ impl PreparedWindowsLaunch {
             .map_err(|_| PlatformLaunchError::Spawn)?;
         let (process_dacl, thread_dacl) = browser_descriptors()?;
         let spawn = spawn.with_security(process_dacl, thread_dacl);
-        #[cfg(test)]
-        super::real_browser_tests::observe_invocation(
+        #[cfg(any(test, browser_fixtures))]
+        super::launch_trace::observe_invocation(
             &input.canonical_directory,
             Path::new(&spawn.working_directory()),
             spawn.command_line(),
@@ -173,9 +173,9 @@ impl PreparedWindowsLaunch {
                     pipe,
                     executable,
                 }),
-                #[cfg(test)]
+                #[cfg(any(test, browser_fixtures))]
                 headful_ci,
-                #[cfg(test)]
+                #[cfg(any(test, browser_fixtures))]
                 quarantined: exact_text,
             },
         })
@@ -234,7 +234,7 @@ impl PreparedWindowsLaunch {
                 .map_err(|error| rollback_failed_launch(rollback, error))?;
 
         let policy = &attempt.policy;
-        #[cfg(test)]
+        #[cfg(any(test, browser_fixtures))]
         if let Some(gate) = attempt.hooks.and_then(|hooks| hooks.before_resume.as_ref()) {
             gate();
         }
@@ -245,7 +245,7 @@ impl PreparedWindowsLaunch {
                 .executable
                 .compare_spawn_image(
                     barred.process.process().as_handle(),
-                    #[cfg(test)]
+                    #[cfg(any(test, browser_fixtures))]
                     |observed| {
                         attempt
                             .hooks
@@ -349,9 +349,9 @@ struct Prepared {
 
 struct WindowsLauncher {
     prepared: Option<Prepared>,
-    #[cfg(test)]
+    #[cfg(any(test, browser_fixtures))]
     headful_ci: bool,
-    #[cfg(test)]
+    #[cfg(any(test, browser_fixtures))]
     quarantined: Vec<String>,
 }
 
@@ -407,7 +407,7 @@ impl WindowsLauncher {
         } = self.prepared.take().ok_or(PlatformLaunchError::Spawn)?;
         let attempt = attempt_key()?;
         if let Some((automatic, refusal)) = automatic {
-            #[cfg(test)]
+            #[cfg(any(test, browser_fixtures))]
             if let Some(gate) = automatic
                 .hooks
                 .and_then(|hooks| hooks.before_creation.as_ref())
@@ -419,9 +419,9 @@ impl WindowsLauncher {
                 return Err(PlatformLaunchError::Spawn);
             }
         }
-        #[cfg(not(test))]
+        #[cfg(not(any(test, browser_fixtures)))]
         let spawn_result = spawn.spawn(pipe, attempt);
-        #[cfg(test)]
+        #[cfg(any(test, browser_fixtures))]
         let spawn_result = {
             SPAWN_ATTEMPTS.with(|count| count.set(count.get() + 1));
             crate::test_browser::spawn_windows_barred(
@@ -450,7 +450,7 @@ impl WindowsLauncher {
         let image = executable
             .compare_spawn_image(
                 process.process().as_handle(),
-                #[cfg(test)]
+                #[cfg(any(test, browser_fixtures))]
                 std::convert::identity,
             )
             .map_err(|_| drain_failure(&process, PlatformLaunchError::WindowsImageMismatch))?;
@@ -517,17 +517,17 @@ impl BarredLaunchProcess for WindowsBarredProcess {
             response,
             ..
         } = self;
-        #[cfg(test)]
+        #[cfg(any(test, browser_fixtures))]
         let primary_tid = process.barred_primary_thread_id().ok();
         process
             .resume()
             .map_err(|_| drain_failure(&process, PlatformLaunchError::ProcessControl))?;
         drop(executable);
-        #[cfg(test)]
+        #[cfg(any(test, browser_fixtures))]
         let (command, response) = {
             RESUMES.with(|count| count.set(count.get() + 1));
-            super::real_browser_tests::mark("resumed");
-            super::real_browser_tests::observe_root(&process, primary_tid);
+            super::launch_trace::mark("resumed");
+            super::launch_trace::observe_root(&process, primary_tid);
             if BREAK_RELEASED_PIPE.replace(false) {
                 let (broken_command, broken_response, reader, writer) = PreparedDevToolsPipe::new()
                     .expect("private pipe for the released failure fixture")

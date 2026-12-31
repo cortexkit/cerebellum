@@ -5,7 +5,8 @@ use crate::profile::{HeldManagedRoot, RootError};
 use std::{io, path::Path};
 
 #[cfg(target_os = "macos")]
-pub(crate) fn protect_at(browser: &Path) -> Result<(), RootError> {
+#[doc(hidden)]
+pub fn protect_at(browser: &Path) -> Result<(), RootError> {
     protect(&HeldManagedRoot::open(browser)?)
 }
 

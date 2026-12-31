@@ -2,7 +2,8 @@
 
 use std::net::{IpAddr, Ipv6Addr};
 
-pub(crate) use cerebellum_permissions::authorization::address_policy::address_is_public;
+#[doc(hidden)]
+pub use cerebellum_permissions::authorization::address_policy::address_is_public;
 use cerebellum_permissions::classification::{canonical_grant_origin, canonical_origin_from_url};
 
 /// Ephemeral evidence copied with committed document identities, never stored
@@ -61,7 +62,8 @@ pub(super) fn frame_site(origin: &str, url: &str) -> String {
 /// Chrome's debugging connection writes an IPv6 address in brackets, and an extension gets
 /// it without them. An address that nobody can read isn't the same as none: it counts as
 /// one that isn't public, or a page of the local network would open like a public one.
-pub(crate) fn peer_address(text: &str) -> Option<IpAddr> {
+#[doc(hidden)]
+pub fn peer_address(text: &str) -> Option<IpAddr> {
     if text.is_empty() {
         return None;
     }

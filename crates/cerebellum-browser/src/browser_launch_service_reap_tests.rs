@@ -202,13 +202,17 @@ impl FailedReapFixture {
         let storage = InMemoryJournalStorage::new();
         let mut service = ProductionLaunchService::open_with_recovery(
             test_config(),
-            ProfileStateRoot::for_persistence(crate::JournalPersistence::Isolated),
+            ProfileStateRoot::for_persistence(
+                cerebellum_core::journal::JournalPersistence::Isolated,
+            ),
             |_, _| {
                 (
                     Some(
                         DurableLaunchJournal::open(
                             launch_journal_config(),
-                            crate::PlaneJournalStorage::InMemory(storage.clone()),
+                            cerebellum_core::journal::PlaneJournalStorage::InMemory(
+                                storage.clone(),
+                            ),
                         )
                         .unwrap(),
                     ),

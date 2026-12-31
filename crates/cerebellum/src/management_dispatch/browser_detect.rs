@@ -16,15 +16,15 @@ use crate::{
 #[cfg(test)]
 type TestResolve = dyn Fn(
         crate::browser_choice::BrowserProduct,
-        crate::browser_choice::resolution::ResolutionBudget,
-    ) -> Result<(), crate::browser_choice::resolution::ResolutionFailure>
+        cerebellum_browser::for_tests::resolution::ResolutionBudget,
+    ) -> Result<(), cerebellum_browser::for_tests::resolution::ResolutionFailure>
     + Send
     + Sync;
 
 #[cfg(test)]
 #[derive(Clone)]
 pub(crate) struct TestDetector {
-    pub(crate) hooks: crate::browser_choice::detection::DetectionHooks,
+    pub(crate) hooks: cerebellum_browser::for_tests::resolution::DetectionHooks,
     pub(crate) resolve: std::sync::Arc<TestResolve>,
 }
 
@@ -84,7 +84,7 @@ async fn detect(planes: &Planes) -> Detection {
     #[cfg(test)]
     if let Some(detector) = &planes.browser_detection_for_test {
         let resolve = detector.resolve.clone();
-        return crate::browser_choice::detection::detect(
+        return cerebellum_browser::for_tests::resolution::detect(
             choice,
             &config,
             move |product, budget| resolve(product, budget),

@@ -12,7 +12,7 @@ use cerebellum_windows::{
 
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 
-pub(super) fn report(root: &Path) -> String {
+pub fn report(root: &Path) -> String {
     let mut report = String::from("Paths remaining after the failed removal:\n");
     let mut files = Vec::new();
     let mut pending = vec![root.to_owned()];
@@ -100,7 +100,7 @@ fn image(pid: u32, start_time: u64) -> Option<PathBuf> {
 fn test_home_removal_failure_names_the_leftover_file() {
     use std::os::windows::fs::OpenOptionsExt;
 
-    let home = super::TestHome::new();
+    let home = super::attachment_tests::TestHome::new();
     let root = home.0.clone();
     let locked_path = root.join("held-open.txt");
     let handle = fs::OpenOptions::new()

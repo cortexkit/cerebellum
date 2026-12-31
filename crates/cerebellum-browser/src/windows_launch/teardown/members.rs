@@ -6,15 +6,15 @@ pub(super) struct MemberTracker<H> {
     history: Option<u32>,
     last_total: u32,
     handles: BTreeMap<u32, H>,
-    #[cfg(test)]
+    #[cfg(any(test, browser_fixtures))]
     last_observation_error: Option<String>,
-    #[cfg(test)]
+    #[cfg(any(test, browser_fixtures))]
     retention_errors: BTreeMap<u32, String>,
 }
 
 pub(super) struct DrainAccounting {
     pub(super) unseen: Option<u32>,
-    #[cfg(test)]
+    #[cfg(any(test, browser_fixtures))]
     pub(super) diagnostic: String,
 }
 
@@ -28,11 +28,11 @@ impl<H> MemberTracker<H> {
             history,
             last_total: total,
             handles: BTreeMap::new(),
-            #[cfg(test)]
+            #[cfg(any(test, browser_fixtures))]
             last_observation_error: history
                 .is_none()
                 .then(|| format!("invalid entry counts: total={total}, active={active}")),
-            #[cfg(test)]
+            #[cfg(any(test, browser_fixtures))]
             retention_errors: BTreeMap::new(),
         }
     }
@@ -47,11 +47,11 @@ impl<H> MemberTracker<H> {
                 match retain(pid) {
                     Ok(handle) => {
                         slot.insert(handle);
-                        #[cfg(test)]
+                        #[cfg(any(test, browser_fixtures))]
                         self.retention_errors.remove(&pid);
                     }
                     Err(_error) => {
-                        #[cfg(test)]
+                        #[cfg(any(test, browser_fixtures))]
                         self.retention_errors.insert(pid, _error.to_string());
                     }
                 }
@@ -60,7 +60,7 @@ impl<H> MemberTracker<H> {
     }
 
     pub(super) fn note_error(&mut self, _error: impl std::fmt::Display) {
-        #[cfg(test)]
+        #[cfg(any(test, browser_fixtures))]
         {
             self.last_observation_error = Some(_error.to_string());
         }
@@ -68,7 +68,7 @@ impl<H> MemberTracker<H> {
 
     pub(super) fn record_total(&mut self, total: u32) {
         if total < self.last_total {
-            #[cfg(test)]
+            #[cfg(any(test, browser_fixtures))]
             {
                 self.last_observation_error = Some(format!(
                     "total decreased from {} to {total}",
@@ -110,12 +110,12 @@ impl<H> MemberTracker<H> {
         });
         Some(DrainAccounting {
             unseen,
-            #[cfg(test)]
+            #[cfg(any(test, browser_fixtures))]
             diagnostic: self.count_diagnostic(unseen),
         })
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, browser_fixtures))]
     fn count_diagnostic(&self, unseen: Option<u32>) -> String {
         let show = |count: Option<u32>| count.map_or_else(|| "unknown".into(), |n| n.to_string());
         let mut detail = format!(

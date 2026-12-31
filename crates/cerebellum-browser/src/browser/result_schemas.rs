@@ -10,13 +10,15 @@ use super::{
 
 type SchemaTable = Result<BTreeMap<String, Value>, CapabilityResultValidationError>;
 
-pub(crate) struct ResultSchemas {
+#[doc(hidden)]
+pub struct ResultSchemas {
     additional: fn() -> Vec<BrowserToolDefinition>,
     table: OnceLock<SchemaTable>,
 }
 
 impl ResultSchemas {
-    pub(crate) const fn new(additional: fn() -> Vec<BrowserToolDefinition>) -> Self {
+    #[doc(hidden)]
+    pub const fn new(additional: fn() -> Vec<BrowserToolDefinition>) -> Self {
         Self {
             additional,
             table: OnceLock::new(),

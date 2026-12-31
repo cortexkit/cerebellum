@@ -6,7 +6,8 @@ use serde_json::{Map, Value};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Stage(&'static str);
+#[doc(hidden)]
+pub struct Stage(&'static str);
 
 // Keep zero-count stages visible, and use only these fixed words as metric keys.
 macro_rules! stages {
@@ -42,7 +43,8 @@ stages! {
 
 static COUNTS: [AtomicU64; STAGES.len()] = [const { AtomicU64::new(0) }; STAGES.len()];
 
-pub(crate) fn add_health_metrics(metrics: &mut Map<String, Value>) {
+#[doc(hidden)]
+pub fn add_health_metrics(metrics: &mut Map<String, Value>) {
     let counts = STAGES
         .iter()
         .zip(&COUNTS)
@@ -77,8 +79,8 @@ impl Stage {
         reply
     }
 
-    #[cfg(ability_package_host_reviewed)]
-    pub(crate) fn from_reply(reply: &Value) -> Option<&str> {
+    #[doc(hidden)]
+    pub fn from_reply(reply: &Value) -> Option<&str> {
         ["reason_code", "stage"].into_iter().find_map(|key| {
             reply[key]
                 .as_str()

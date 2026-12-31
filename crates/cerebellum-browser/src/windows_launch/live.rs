@@ -83,8 +83,8 @@ impl ProductionLaunchService {
         ),
         Value,
     > {
-        #[cfg(test)]
-        crate::windows_launch::real_browser_tests::mark("custody acquired");
+        #[cfg(any(test, browser_fixtures))]
+        crate::windows_launch::launch_trace::mark("custody acquired");
         let holder = profile.holder.clone();
         if guard_profile(profile.directory()).is_err() {
             let refusal = BrowserLaunchOutcome::ProfileStorageUnavailable {
@@ -178,8 +178,8 @@ impl ProductionLaunchService {
                 json!({"outcome": "cleanup_failure", "stage": "reap"})
             });
         };
-        #[cfg(test)]
-        crate::windows_launch::real_browser_tests::mark("ready");
+        #[cfg(any(test, browser_fixtures))]
+        crate::windows_launch::launch_trace::mark("ready");
         Ok((
             ready,
             LiveCleanup {
@@ -188,8 +188,8 @@ impl ProductionLaunchService {
                 commitment,
                 outcome: None,
                 result: None,
-                #[cfg(test)]
-                trace: crate::windows_launch::real_browser_tests::current_trace(),
+                #[cfg(any(test, browser_fixtures))]
+                trace: crate::windows_launch::launch_trace::current_trace(),
             },
         ))
     }
@@ -604,8 +604,8 @@ pub(super) struct LiveCleanup {
     commitment: SessionCommitment,
     outcome: Option<BrowserSessionTerminalOutcome>,
     result: Option<Result<SessionCleanupOutcome, CleanupStage>>,
-    #[cfg(test)]
-    trace: Option<Arc<crate::windows_launch::real_browser_tests::LaunchTrace>>,
+    #[cfg(any(test, browser_fixtures))]
+    trace: Option<Arc<crate::windows_launch::launch_trace::LaunchTrace>>,
 }
 
 pub(crate) fn reap_unpublished(mut browser: crate::browser_session::UnestablishedBrowser) -> Value {
@@ -644,7 +644,7 @@ impl SessionCleanup for LiveCleanup {
                 journal
                     .finish_windows_session(&self.commitment, outcome)
                     .map_err(|_| CleanupStage::RecordTerminalization)?;
-                #[cfg(test)]
+                #[cfg(any(test, browser_fixtures))]
                 if let Some(trace) = &self.trace {
                     trace
                         .events
@@ -667,6 +667,10 @@ impl Drop for LiveCleanup {
         }
     }
 }
+
+#[cfg(any(test, browser_fixtures))]
+#[path = "live/fixtures.rs"]
+pub(crate) mod fixtures;
 
 #[cfg(test)]
 #[path = "live/tests.rs"]

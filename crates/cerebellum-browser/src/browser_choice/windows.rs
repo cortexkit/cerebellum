@@ -2,6 +2,8 @@
 
 #[cfg(test)]
 use super::BrowserTiming;
+#[cfg(test)]
+mod tests;
 use super::{resolution::ResolutionFailure, BrowserProduct};
 use crate::windows_launch::discovery::{
     DiscoveryError, DiscoveryRoots, PreparedExecutable, SkipReason, CHROME_PUBLISHER,
@@ -27,6 +29,3 @@ pub(crate) fn resolve(
             _ => ResolutionFailure::Unverified,
         })
 }
-
-#[cfg(test)]
-pub(crate) mod tests;

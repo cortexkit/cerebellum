@@ -26,7 +26,8 @@ mod handoff;
 #[doc(hidden)]
 pub use drive_context::pass_effect_gate_for_test;
 pub(crate) use drive_context::{drive_context, DriveContext, DriveScope};
-pub(crate) use handoff::{handoff_close_deadline, handoff_present_deadline};
+#[doc(hidden)]
+pub use handoff::{handoff_close_deadline, handoff_present_deadline};
 
 pub const BROWSER_LAUNCH: &str = "browser.launch";
 pub const BROWSER_STATUS: &str = "browser.status";
@@ -2890,14 +2891,16 @@ impl BrowserSessions {
 
     /// A call's work and release permits from the browser plane's pool, or
     /// `None` when every pair is held.
-    pub(crate) fn try_call_permits(&self) -> Option<blocking_permits::CallPermits> {
+    #[doc(hidden)]
+    pub fn try_call_permits(&self) -> Option<blocking_permits::CallPermits> {
         self.permits.0.try_call()
     }
 
     /// One work permit from the browser plane's pool for a blocking job that
     /// belongs to no call, such as one handoff poll, or `None` when none is
     /// free. The job keeps it until it really ends.
-    pub(crate) fn try_job_permit(&self) -> Option<Arc<tokio::sync::OwnedSemaphorePermit>> {
+    #[doc(hidden)]
+    pub fn try_job_permit(&self) -> Option<Arc<tokio::sync::OwnedSemaphorePermit>> {
         self.permits.0.try_resolution()
     }
 
@@ -7344,18 +7347,8 @@ mod tests {
     }
 
     /// A call's terminal decision, as the route installs it around a call.
-    fn call_terminal() -> Arc<crate::TerminalArbiter> {
-        let request = subc_protocol::Frame::build_with_version(
-            subc_protocol::PROTOCOL_VERSION,
-            subc_protocol::FrameType::Request,
-            crate::wire::control_flags(),
-            9,
-            3,
-            1,
-            serde_json::to_vec(&json!({"name": crate::browser::SCREENSHOT})).unwrap(),
-        )
-        .unwrap();
-        Arc::new(crate::TerminalArbiter::new(request))
+    fn call_terminal() -> Arc<crate::test_call::TestCall> {
+        crate::test_call::TestCall::new()
     }
 
     /// Admit an operation inside `terminal`'s call, as a browser handler does.
@@ -7363,9 +7356,9 @@ mod tests {
         sessions: &BrowserSessions,
         route: &str,
         clock: &FakeClock,
-        terminal: &Arc<crate::TerminalArbiter>,
+        terminal: &Arc<crate::test_call::TestCall>,
     ) -> OperationGuard {
-        match crate::terminal_arbiter::scope_call_sync(Arc::clone(terminal), || {
+        match crate::test_call::scope_call_sync(Arc::clone(terminal), || {
             sessions.accept_dispatch(route, clock)
         }) {
             DispatchAdmission::Accepted(operation) => operation,
@@ -7875,5 +7868,8 @@ mod image_operations;
 mod launch_slots;
 mod shutdown_threads;
 mod sweep;
-pub(crate) use held_idle::IdleHold;
+#[doc(hidden)]
+pub use held_idle::IdleHold;
+#[doc(hidden)]
+pub use launch_slots::LaunchAttemptGuard;
 pub(crate) use launch_slots::PendingBrowser;

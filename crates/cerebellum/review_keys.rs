@@ -13,8 +13,6 @@ pub(super) const ABILITY_PACKAGE_HOST_KEY: &str = "CEREBELLUM_ABILITY_PACKAGE_HO
 pub(super) const PERMISSION_NOTICE_KEY: &str = "CEREBELLUM_PERMISSION_NOTICE_REVIEW_REVISION";
 pub(super) const TAKEOVER_TIMED_APPROVAL_KEY: &str =
     "CEREBELLUM_TAKEOVER_TIMED_APPROVAL_REVIEW_REVISION";
-pub(super) const WINDOWS_AGENT_BROWSER_KEY: &str =
-    "CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION";
 
 /// The review keys whose reviewed commit is compared with the tree.
 pub(super) struct MacReviewRevisions {
@@ -848,16 +846,4 @@ pub(super) fn permission_notice_reviewed(
             .map(|_| true)
             .ok_or("must have the form permission-notice-review/v1@<7–40 lowercase hex digits>"),
     }
-}
-
-pub(super) fn windows_agent_browser_reviewed(revision: &str) -> bool {
-    // Keep the Windows launcher and its test hooks out of builds without a review.
-    if std::env::var_os("CARGO_CFG_WINDOWS").is_none() || revision.trim().is_empty() {
-        return false;
-    }
-    assert!(
-        revision != "windows-browser-ci" || std::env::var("PROFILE").as_deref() != Ok("release"),
-        "{WINDOWS_AGENT_BROWSER_KEY}=windows-browser-ci is for CI tests only and must not be used in a Windows release build"
-    );
-    true
 }

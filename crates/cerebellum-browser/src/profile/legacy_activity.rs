@@ -2,7 +2,7 @@ use super::{ProfileKind, ProfileRegistry, RegistryError};
 use std::path::Path;
 
 /// Profiles that could have acquired a sign-in before the separate list existed.
-pub(crate) fn profiles(root: &Path) -> Result<Vec<(String, String, String)>, RegistryError> {
+pub fn profiles(root: &Path) -> Result<Vec<(String, String, String)>, RegistryError> {
     let registry = ProfileRegistry::open(root)?;
     Ok(registry
         .read_document()?

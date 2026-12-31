@@ -418,7 +418,8 @@ pub enum FillRefusal {
 }
 
 /// The decision of a call that stopped waiting for the person's answer.
-pub(crate) const WAITING: &str = "waiting";
+#[doc(hidden)]
+pub const WAITING: &str = "waiting";
 
 impl FillRefusal {
     pub(super) fn outcome(self) -> &'static str {
@@ -929,7 +930,8 @@ impl BrowserPlane {
         self
     }
 
-    pub(crate) fn login_material_source(&self) -> Option<Arc<dyn LoginMaterialSource>> {
+    #[doc(hidden)]
+    pub fn login_material_source(&self) -> Option<Arc<dyn LoginMaterialSource>> {
         self.login_material.clone()
     }
 
@@ -945,7 +947,7 @@ impl BrowserPlane {
     }
 
     /// Have the tab remember this document as one that a login was filled into before.
-    #[cfg(test)]
+    #[cfg(any(test, browser_fixtures))]
     pub(crate) async fn note_filled_page_for_test(&self, identity: &RouteIdentity, loader: &str) {
         let mut state = self.state.lock().await;
         let context = state.contexts.get_mut(&identity.conversation_key).unwrap();
@@ -1057,11 +1059,14 @@ impl BrowserPlane {
 /// A fill whose fields were checked against the snapshot, before any login
 /// material exists.
 #[derive(Debug)]
-pub(crate) struct FillPlan {
+#[doc(hidden)]
+pub struct FillPlan {
     /// The saved login's name, as the agent gave it.
-    pub(crate) secret: String,
+    #[doc(hidden)]
+    pub secret: String,
     /// The one https origin of every field's frame.
-    pub(crate) origin: String,
+    #[doc(hidden)]
+    pub origin: String,
     document: CommittedDocument,
     fields: Vec<PlannedField>,
 }
@@ -1304,7 +1309,8 @@ fn required_ref<'a>(
 impl BrowserPlane {
     /// Resolve and check a fill's fields in the snapshot they were shown in.
     /// Runs before the vault is asked, so a refusal here never holds a secret.
-    pub(crate) async fn plan_fill_login(
+    #[doc(hidden)]
+    pub async fn plan_fill_login(
         &self,
         identity: &RouteIdentity,
         args: &Value,
@@ -1460,7 +1466,8 @@ impl BrowserPlane {
     /// Run every value-independent live check before asking the vault. The
     /// empty values stand in for the planned fields; check_fill_login checks
     /// them but never inserts a value.
-    pub(crate) async fn check_planned_login(
+    #[doc(hidden)]
+    pub async fn check_planned_login(
         &self,
         identity: &RouteIdentity,
         plan: &FillPlan,
@@ -1526,7 +1533,8 @@ impl BrowserPlane {
     /// returns, except the material kept for the tab's fill window redaction.
     /// `may_press` says whether a Fonso or its worker fills the login; only then
     /// can the person's approval cover the press that sends it as well.
-    pub(crate) async fn fill_planned_login(
+    #[doc(hidden)]
+    pub async fn fill_planned_login(
         &self,
         identity: &RouteIdentity,
         plan: FillPlan,
@@ -1693,7 +1701,8 @@ impl BrowserPlane {
     }
 
     /// The finished reply for a fill's result, with its context.
-    pub(crate) async fn fill_reply(
+    #[doc(hidden)]
+    pub async fn fill_reply(
         &self,
         identity: &RouteIdentity,
         result: Result<Value, BrowserError>,
@@ -1704,7 +1713,8 @@ impl BrowserPlane {
     /// Certify a fill's reply against its result schema before it reaches
     /// the module wire, as [`BrowserPlane::finish_reply`] does for the
     /// advertised capabilities.
-    pub(crate) fn finish_fill_reply(
+    #[doc(hidden)]
+    pub fn finish_fill_reply(
         &self,
         reply: Value,
     ) -> Result<Value, CapabilityResultValidationError> {
@@ -1891,14 +1901,14 @@ mod tests {
         for (bytes, expected) in [
             (
                 include_bytes!(
-                    "../../tests/vectors/secret-multi-host-v1/upstream-login-cases.json"
+                    "../../../cerebellum/tests/vectors/secret-multi-host-v1/upstream-login-cases.json"
                 )
                 .as_slice(),
                 "9bc6bee78eeea6ae004b021682967871dc8ef261e3daa7b8d3d38d164bcf54b3",
             ),
             (
                 include_bytes!(
-                    "../../tests/vectors/secret-multi-host-v1/derived-origin-cases.json"
+                    "../../../cerebellum/tests/vectors/secret-multi-host-v1/derived-origin-cases.json"
                 )
                 .as_slice(),
                 "aaf173d271308ac9adb69ca792d983bf68954c5da91d388c39d3ffc0f20c4312",
@@ -1911,7 +1921,7 @@ mod tests {
     #[test]
     fn fill_login_targets_preserve_the_vault_multi_host_vector_origins() {
         let vectors: Value = serde_json::from_str(include_str!(
-            "../../tests/vectors/secret-multi-host-v1/upstream-login-cases.json"
+            "../../../cerebellum/tests/vectors/secret-multi-host-v1/upstream-login-cases.json"
         ))
         .unwrap();
         let mut targets = 0;
@@ -1943,7 +1953,7 @@ mod tests {
     #[test]
     fn fill_login_targets_follow_the_derived_multi_host_origin_examples() {
         let vectors: Value = serde_json::from_str(include_str!(
-            "../../tests/vectors/secret-multi-host-v1/derived-origin-cases.json"
+            "../../../cerebellum/tests/vectors/secret-multi-host-v1/derived-origin-cases.json"
         ))
         .unwrap();
         let cases = vectors["cases"].as_array().unwrap();

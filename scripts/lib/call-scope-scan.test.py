@@ -159,7 +159,7 @@ use cerebellum_desktop::for_tests::root;
 #[cfg(any(test, windows))]
 use cerebellum_desktop::{for_tests::root};
 ''')
-        self.assert_rejected(f"{path}:2: desktop for_tests requires cfg(test)")
+        self.assert_rejected(f"{path}:2: for_tests requires cfg(test)")
 
     def test_desktop_fixture_file_cannot_also_be_included_as_product_code(self):
         self.complete_tree()
@@ -172,7 +172,7 @@ mod product_reader;
 ''')
         path = "crates/cerebellum/src/shared.rs"
         self.write(path, "use cerebellum_desktop::for_tests::root;\n")
-        self.assert_rejected(f"{path}:1: desktop for_tests requires cfg(test)")
+        self.assert_rejected(f"{path}:1: for_tests requires cfg(test)")
 
     def test_omitted_slot_declaration_fails(self):
         self.complete_tree()

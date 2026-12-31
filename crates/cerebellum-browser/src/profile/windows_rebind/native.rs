@@ -500,5 +500,7 @@ impl ProfileRegistry {
     }
 }
 
+#[cfg(any(test, browser_fixtures))]
+pub(crate) mod test_root;
 #[cfg(test)]
 mod tests;

@@ -5,7 +5,8 @@ use crate::browser::screenshot_frame::ImageViewport;
 const POINT_VIEWPORT_STEP: &str = "click_point.viewport";
 
 /// Whether a point click was refused because the page moved since its picture.
-pub(crate) fn page_moved_since_picture(error: &NavigationDriveError) -> bool {
+#[doc(hidden)]
+pub fn page_moved_since_picture(error: &NavigationDriveError) -> bool {
     matches!(error, NavigationDriveError::NodeUnavailable { method } if method == POINT_VIEWPORT_STEP)
 }
 

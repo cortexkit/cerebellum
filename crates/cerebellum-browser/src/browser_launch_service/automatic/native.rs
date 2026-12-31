@@ -15,9 +15,9 @@ mod linux;
 pub(super) use linux::resolve;
 #[cfg(target_os = "macos")]
 mod macos;
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(any(test, browser_fixtures), target_os = "linux"))]
 pub(super) use linux::{fixture, fixture_with_package_subject};
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(any(test, browser_fixtures), target_os = "macos"))]
 pub(super) use macos::fixture;
 #[cfg(target_os = "macos")]
 pub(super) use macos::resolve;

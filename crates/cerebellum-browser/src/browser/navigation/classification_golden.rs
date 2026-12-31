@@ -34,7 +34,7 @@ fn settings_classification_matches_preindexed_fixture_bytes() {
         })
         .collect::<Vec<_>>();
     let bytes = serde_json::to_vec(&classified).unwrap();
-    let digest = crate::manifest::sha256_hex(&bytes);
+    let digest = cerebellum_core::artifact_bytes::sha256_hex(&bytes);
     // Freeze complete pre-indexing results for a recorded DOM plus settings
     // navigation: identities, form hazards and unavailable reasons must all
     // remain byte-identical, not merely produce the same rendered labels.

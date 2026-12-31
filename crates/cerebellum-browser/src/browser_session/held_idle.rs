@@ -14,14 +14,16 @@ pub(super) struct IdleHolds {
 /// Only a recorded consent hold activates it; dropping an ordinary call does
 /// not renew its lease. A weak reference cannot keep a closed session alive.
 #[derive(Debug)]
-pub(crate) struct IdleHold {
+#[doc(hidden)]
+pub struct IdleHold {
     cell: Weak<SessionCell>,
     clock: Arc<SystemClock>,
     id: Option<u64>,
 }
 
 impl IdleHold {
-    pub(crate) fn start(&mut self, max_age: Duration) {
+    #[doc(hidden)]
+    pub fn start(&mut self, max_age: Duration) {
         let Some(cell) = self.cell.upgrade() else {
             return;
         };
@@ -86,7 +88,8 @@ pub(super) fn idle_expired<C: MonotonicClock>(
 }
 
 impl BrowserSessions {
-    pub(crate) fn idle_hold(&self, route_key: &str, clock: Arc<SystemClock>) -> Option<IdleHold> {
+    #[doc(hidden)]
+    pub fn idle_hold(&self, route_key: &str, clock: Arc<SystemClock>) -> Option<IdleHold> {
         let cell = self.active_cell(route_key).ok()??;
         Some(IdleHold {
             cell: Arc::downgrade(&cell),

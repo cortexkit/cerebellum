@@ -18,17 +18,17 @@ const MAX_ACTIVE_READERS: usize = 2;
 const CANCELLATION_INTERVAL: Duration = Duration::from_millis(10);
 
 #[derive(Clone, Copy)]
-pub(crate) struct ResolutionBudget {
+pub struct ResolutionBudget {
     deadline: Instant,
 }
 
 impl ResolutionBudget {
-    pub(crate) fn until(deadline: Instant) -> Self {
+    pub fn until(deadline: Instant) -> Self {
         Self { deadline }
     }
 
     /// Use the same `now` to compute a bounded helper's absolute deadline.
-    pub(crate) fn remaining_at(self, now: Instant, limit: Duration) -> Option<Duration> {
+    pub fn remaining_at(self, now: Instant, limit: Duration) -> Option<Duration> {
         let remaining = self.deadline.checked_duration_since(now)?.min(limit);
         (!remaining.is_zero()).then_some(remaining)
     }
@@ -39,7 +39,7 @@ impl ResolutionBudget {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ResolutionFailure {
+pub enum ResolutionFailure {
     /// Every supported source for the selected product confirmed absence.
     #[cfg_attr(
         not(any(
@@ -55,23 +55,23 @@ pub(crate) enum ResolutionFailure {
     Expired,
 }
 
-pub(crate) struct ResolutionWorkers(Semaphore);
+pub struct ResolutionWorkers(Semaphore);
 
-#[cfg(test)]
-pub(crate) static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+#[cfg(any(test, browser_fixtures))]
+pub static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 impl ResolutionWorkers {
     pub(super) const fn new() -> Self {
         Self(Semaphore::const_new(MAX_ACTIVE_READERS))
     }
 
-    pub(crate) fn shared() -> &'static Self {
+    pub fn shared() -> &'static Self {
         static WORKERS: ResolutionWorkers = ResolutionWorkers::new();
         &WORKERS
     }
 
-    #[cfg(test)]
-    pub(crate) async fn wait_until_idle(&self) {
+    #[cfg(any(test, browser_fixtures))]
+    pub async fn wait_until_idle(&self) {
         let _all = self
             .0
             .acquire_many(MAX_ACTIVE_READERS as u32)
@@ -80,7 +80,7 @@ impl ResolutionWorkers {
     }
 
     /// Wait for a place, first come, first served. The caller limits the wait.
-    pub(crate) async fn place(&'static self) -> ReadingPlace {
+    pub async fn place(&'static self) -> ReadingPlace {
         ReadingPlace(self.0.acquire().await.expect("the places are never closed"))
     }
 
@@ -93,7 +93,7 @@ impl ResolutionWorkers {
         target_os = "macos",
         all(windows, windows_agent_browser_reviewed)
     ))]
-    pub(crate) fn place_blocking<E>(
+    pub fn place_blocking<E>(
         &'static self,
         budget: ResolutionBudget,
         go_on: impl Fn() -> Result<(), E>,
@@ -144,14 +144,14 @@ impl std::task::Wake for WakeThread {
 
 /// A place for one read. The read keeps it until it is over, even when its
 /// caller has stopped waiting.
-pub(crate) struct ReadingPlace(SemaphorePermit<'static>);
+pub struct ReadingPlace(SemaphorePermit<'static>);
 
 impl ReadingPlace {
     /// Start one read of the selected product.
     /// `resolve` owns its reader state and may return a held executable. The
     /// reply only delivers that result to the waiting caller; it does not act
     /// on the result. A caller that stops waiting drops its receiver.
-    pub(crate) fn start<T: Send + 'static>(
+    pub fn start<T: Send + 'static>(
         self,
         product: BrowserProduct,
         budget: ResolutionBudget,
@@ -163,7 +163,7 @@ impl ReadingPlace {
         self.start_read(budget, move |budget| resolve(product, budget), reply)
     }
 
-    pub(crate) fn start_read<T: Send + 'static>(
+    pub fn start_read<T: Send + 'static>(
         self,
         budget: ResolutionBudget,
         read: impl FnOnce(ResolutionBudget) -> Result<T, ResolutionFailure> + Send + 'static,

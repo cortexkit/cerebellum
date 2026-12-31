@@ -40,7 +40,8 @@ impl BrowserSessions {
         )
     }
 
-    pub(crate) fn guard_launch_attempt<'a>(
+    #[doc(hidden)]
+    pub fn guard_launch_attempt<'a>(
         &'a self,
         route_key: &'a str,
         session_id: &'a str,
@@ -92,7 +93,8 @@ impl BrowserSessions {
     }
 }
 
-pub(crate) struct LaunchAttemptGuard<'a> {
+#[doc(hidden)]
+pub struct LaunchAttemptGuard<'a> {
     sessions: &'a BrowserSessions,
     route_key: &'a str,
     session_id: &'a str,

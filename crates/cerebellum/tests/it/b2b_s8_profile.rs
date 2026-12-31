@@ -350,7 +350,7 @@ fn pinned_implementation_digest_matches_the_module_source() {
     assert_eq!(
         pinned, computed,
         "\nthe pinned implementation digest is stale.\n\
-         if the edit to crates/cerebellum/src/profile/mod.rs was intended, set\n\
+         if the edit to crates/cerebellum-browser/src/profile/mod.rs was intended, set\n\
          implementation_digest.value in crates/cerebellum/resources/\
          ck-browser-profile-registry-v1.json to:\n  {computed}\n"
     );

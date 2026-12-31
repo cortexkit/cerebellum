@@ -189,7 +189,7 @@ pub(super) fn findings(doctor: &Doctor, mode: Mode) -> io::Result<Vec<Finding>> 
     let mut unreadable = Vec::new();
     let registry = read_module_file(doctor, Path::new(REGISTRY_RELATIVE), SMALL_STORE_LIMIT);
     if let Ok(bytes) = &registry {
-        if crate::profile::validate_registry_snapshot(bytes).is_err() {
+        if cerebellum_browser::validate_registry_snapshot(bytes).is_err() {
             unreadable.push(("profile_registry", REGISTRY_RELATIVE));
         } else {
             if let Ok(registry) =

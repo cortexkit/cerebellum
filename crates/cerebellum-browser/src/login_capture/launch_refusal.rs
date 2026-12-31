@@ -68,7 +68,7 @@ impl CaptureLaunchRefusal {
     }
 
     /// The refusal's fields in the capture's reply.
-    pub(super) fn reply(&self) -> Value {
+    pub(crate) fn reply(&self) -> Value {
         let mut reply = json!({
             "stage": self.stage,
             "message": self.message,

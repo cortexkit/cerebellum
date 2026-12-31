@@ -32,7 +32,8 @@ use crate::snapshot_store::{
 /// the model as text rather than as an escaped JSON string.
 pub use cerebellum_core::reply_notes::STATE_TEXT_FIELD;
 
-pub(crate) const ROOT_ONLY_NOTICE: &str = "Chrome exposed no page content beyond the document root. This may be an empty or still-loading page; read again before assuming controls are absent.";
+#[doc(hidden)]
+pub const ROOT_ONLY_NOTICE: &str = "Chrome exposed no page content beyond the document root. This may be an empty or still-loading page; read again before assuming controls are absent.";
 
 pub(super) fn root_notice_budget(
     mode: SnapshotKind,
@@ -166,9 +167,11 @@ pub struct NodeFacts {
 /// hold any row a filter can print; a longer chain is cut at this many.
 pub const MAX_IGNORED_ANCESTORS: usize = 16;
 
-pub(crate) const BYTE_CUT_NOTICE: &str = "This snapshot is partial: max_bytes cut the rendered text. Zoom into a container ref or raise max_bytes before assuming absent controls are unavailable.";
+#[doc(hidden)]
+pub const BYTE_CUT_NOTICE: &str = "This snapshot is partial: max_bytes cut the rendered text. Zoom into a container ref or raise max_bytes before assuming absent controls are unavailable.";
 
-pub(crate) fn capture_cut_notice(filters: &Filters) -> String {
+#[doc(hidden)]
+pub fn capture_cut_notice(filters: &Filters) -> String {
     let unsearched = if filters.narrows() {
         "; matches beyond the captured portion were not searched"
     } else {
@@ -187,7 +190,8 @@ pub struct Zoom<'a> {
     pub target: Option<&'a str>,
 }
 
-pub(crate) mod action_report;
+#[doc(hidden)]
+pub mod action_report;
 
 pub struct RenderInput<'a> {
     /// The accessibility tree in document order, each record carrying its
@@ -440,10 +444,8 @@ fn render_with_presentation(
 
 /// Neighbours are numeric ref neighbours, not DOM siblings. Callers pass only
 /// live records whose refs were printed in an earlier snapshot.
-pub(crate) fn missing_zoom<'a>(
-    requested: &str,
-    records: impl Iterator<Item = &'a AxRecord>,
-) -> String {
+#[doc(hidden)]
+pub fn missing_zoom<'a>(requested: &str, records: impl Iterator<Item = &'a AxRecord>) -> String {
     let number = |reference: &str| reference.strip_prefix('e')?.parse::<u64>().ok();
     let wanted = number(requested);
     let mut before = None;

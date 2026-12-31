@@ -61,7 +61,7 @@ fn account_directories<'a>(
 }
 
 #[cfg(windows)]
-mod native;
+pub(crate) mod native;
 #[cfg(all(windows, windows_agent_browser_reviewed))]
 pub(crate) use native::descriptor_parts;
 #[cfg(windows)]

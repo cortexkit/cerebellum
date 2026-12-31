@@ -39,7 +39,7 @@ fn open_journal(home: &Path) -> Journal {
 }
 
 fn config(chrome: bool) -> BrowserConfig {
-    let mut config = Planes::short_test_browser_config();
+    let mut config = short_test_browser_config();
     config.launch_handshake_deadline_ms = 10_000;
     config.termination_grace_period_ms = 1_000;
     if chrome {
@@ -52,15 +52,30 @@ fn config(chrome: bool) -> BrowserConfig {
     config
 }
 
-fn open_plane(home: &Path, config: &BrowserConfig) -> (Planes, Arc<ProductionLaunchService>) {
-    Planes::with_windows_browser_test_root(
-        Arc::new(HealthState::new()),
-        config.clone(),
-        home,
-        DiscoveryRoots::new(None, None, None),
-        std::env::vars_os().collect(),
+struct TestPlane {
+    sessions: crate::browser_session::BrowserSessions,
+    profiles: crate::profile::managed::Profiles,
+}
+
+fn open_plane(home: &Path, config: &BrowserConfig) -> (TestPlane, Arc<ProductionLaunchService>) {
+    let service = Arc::new(
+        ProductionLaunchService::open_test_root(
+            config.clone(),
+            home,
+            DiscoveryRoots::new(None, None, None),
+            std::env::vars_os().collect(),
+        )
+        .unwrap(),
+    );
+    let profiles = crate::profile::managed::Profiles::new().with_isolated_storage(true);
+    service.publish_recovery(&profiles.launch_recovery_registry());
+    (
+        TestPlane {
+            sessions: crate::browser_session::BrowserSessions::default(),
+            profiles,
+        },
+        service,
     )
-    .unwrap()
 }
 
 struct Reservation {
@@ -822,7 +837,7 @@ fn pending_profile_path(audit: &cerebellum_core::journal::ObligationAuditRecord)
         .canonical_profile_path
 }
 
-fn assert_clear_is_read_only(home: &Path, planes: &Planes, pending: &AuthorizedLaunchIntent) {
+fn assert_clear_is_read_only(home: &Path, planes: &TestPlane, pending: &AuthorizedLaunchIntent) {
     let lifecycle = crate::windows_launch::data_root::open_at_data_home(home)
         .unwrap()
         .unwrap();
@@ -834,7 +849,7 @@ fn assert_clear_is_read_only(home: &Path, planes: &Planes, pending: &AuthorizedL
         )
     };
     let before = read();
-    let registry = planes.management.profiles.launch_recovery_registry();
+    let registry = planes.profiles.launch_recovery_registry();
     let reason = registry.preview(PROJECT, Some(1)).unwrap_err();
     assert_eq!(reason.reason_code(), "process_table_unreadable");
     let preview = ClearPreview {

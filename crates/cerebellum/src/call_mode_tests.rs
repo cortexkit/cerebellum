@@ -1042,7 +1042,7 @@ async fn run_resolves_head_computer_images_and_elements_not_run_bind_handles() {
 
 #[tokio::test]
 async fn codemode_capture_consent_detaches_without_starting_a_handoff() {
-    let fixture = login_capture::test_support::fixture();
+    let fixture = cerebellum_browser::for_tests::capture_fixture::fixture();
     let consent = tests::ScriptedConsent::new();
     detach(&consent, "run-capture");
     let planes = attach_consent(tests::capture_planes(&fixture), &consent);

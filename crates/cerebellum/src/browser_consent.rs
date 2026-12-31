@@ -1846,7 +1846,8 @@ mod tests {
             "el_opaque_old"
         );
         let new = Fixture::new(false);
-        new.planes.management.profiles.copy_pending_clear_for_test(
+        cerebellum_browser::for_tests::copy_pending_clear(
+            &new.planes.management.profiles,
             &old.planes.management.profiles,
             "el_opaque_old",
             "el_no_incarnation_prefix",

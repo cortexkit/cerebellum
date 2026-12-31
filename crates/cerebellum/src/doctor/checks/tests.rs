@@ -130,7 +130,7 @@ impl Fixture {
 /// `fs::create_dir` would never be reported as needing a rebind.
 fn create_profile_root(path: &Path) {
     #[cfg(windows)]
-    drop(crate::profile::HeldManagedRoot::open_windows(path, true).unwrap());
+    cerebellum_browser::for_tests::rebind::create_profile_root(path);
     #[cfg(not(windows))]
     fs::create_dir(path).unwrap();
 }

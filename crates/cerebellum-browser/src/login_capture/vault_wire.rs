@@ -82,7 +82,8 @@ pub(super) fn wipe(bytes: &mut [u8]) {
 pub struct SecretBytes(Vec<u8>);
 
 impl SecretBytes {
-    pub(crate) fn from_channel_route(bytes: Vec<u8>) -> Self {
+    #[doc(hidden)]
+    pub fn from_channel_route(bytes: Vec<u8>) -> Self {
         Self(bytes)
     }
     /// Serialize `value` into a buffer reserved up front, so the buffer never
@@ -178,7 +179,8 @@ pub fn route_open_request(
     management_route_open_request(identity, consumer_identity, VAULT_MODULE_ID)
 }
 
-pub(crate) fn management_route_open_request(
+#[doc(hidden)]
+pub fn management_route_open_request(
     identity: &BindIdentity,
     consumer_identity: Option<ConsumerIdentity<'_>>,
     module_id: &str,

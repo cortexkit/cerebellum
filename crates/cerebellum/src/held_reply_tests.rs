@@ -107,7 +107,7 @@ async fn capture_waiting(planes: &Planes) {
     tokio::time::timeout(HANG_GUARD, async {
         // A login-capture consent can already be pending for this scope. Wait
         // until the capture has actually transferred to its detached task.
-        while !planes.capture.is_detached() {
+        while !cerebellum_browser::for_tests::capture_is_detached(&planes.capture) {
             tokio::task::yield_now().await;
         }
     })
@@ -643,7 +643,7 @@ fn capture_request(key: &str) -> Value {
 
 #[tokio::test]
 async fn consent_approval_resumes_original_capture_into_login_capture() {
-    let fixture = login_capture::test_support::fixture_with(|env| {
+    let fixture = cerebellum_browser::for_tests::capture_fixture::fixture_with(|env| {
         env.poll_interval = Duration::from_millis(20);
         env.handoff_duration = Duration::from_secs(60);
     });
@@ -1190,7 +1190,7 @@ async fn login_scope_ended_describe_requires_the_exact_epoch() {
 
 #[tokio::test]
 async fn capture_scope_ended_settles_once_and_disposes_without_deposit() {
-    let fixture = login_capture::test_support::fixture_with(|env| {
+    let fixture = cerebellum_browser::for_tests::capture_fixture::fixture_with(|env| {
         env.poll_interval = Duration::from_millis(10);
         env.handoff_duration = Duration::from_secs(60);
     });
@@ -1203,7 +1203,7 @@ async fn capture_scope_ended_settles_once_and_disposes_without_deposit() {
         &decode(exchange(&planes, 9, 3, capture_request("scope-held")).await),
         "consent",
     );
-    let finalized = planes.capture.expect_detached_settlement();
+    let finalized = cerebellum_browser::for_tests::expect_capture_settlement(&planes.capture);
     consent.feed(json!([answered("scope-capture-card", "allow")]));
     let waiting = late(&planes, 9).await;
     capture_waiting(&planes).await;
@@ -1249,7 +1249,7 @@ async fn capture_scope_ended_settles_once_and_disposes_without_deposit() {
 
 #[tokio::test]
 async fn capture_scope_ended_before_consent_approval_never_launches_or_deposits() {
-    let fixture = login_capture::test_support::fixture();
+    let fixture = cerebellum_browser::for_tests::capture_fixture::fixture();
     let consent = tests::ScriptedConsent::new();
     consent.raises("scope-capture-card");
     let planes = attach_consent(tests::capture_planes(&fixture), &consent);
@@ -1288,10 +1288,11 @@ async fn capture_scope_ended_before_consent_approval_never_launches_or_deposits(
 #[tokio::test]
 async fn capture_of_a_fonso_deleted_while_its_browser_closes_saves_nothing() {
     for deleted in [true, false] {
-        let fixture = login_capture::test_support::fixture_with(|env| {
+        let fixture = cerebellum_browser::for_tests::capture_fixture::fixture_with(|env| {
             env.poll_interval = Duration::from_millis(10);
         });
-        let closing = Arc::new(login_capture::test_support::BlockingGate::default());
+        let closing =
+            Arc::new(cerebellum_browser::for_tests::capture_fixture::BlockingGate::default());
         *fixture.launcher.close_gate.lock().unwrap() = Some(Arc::clone(&closing));
         let consent = tests::ScriptedConsent::new();
         consent.raises("deleted-card");
@@ -1301,7 +1302,7 @@ async fn capture_of_a_fonso_deleted_while_its_browser_closes_saves_nothing() {
             &decode(exchange(&planes, 9, 3, capture_request("scope-held")).await),
             "consent",
         );
-        let finalized = planes.capture.expect_detached_settlement();
+        let finalized = cerebellum_browser::for_tests::expect_capture_settlement(&planes.capture);
         consent.feed(json!([answered("deleted-card", "allow")]));
         let _ = late(&planes, 9).await;
         capture_waiting(&planes).await;
@@ -1346,7 +1347,7 @@ async fn capture_of_a_fonso_deleted_while_its_browser_closes_saves_nothing() {
 
 #[tokio::test]
 async fn capture_scope_ended_during_deposit_preserves_the_observed_result_or_unknown() {
-    use login_capture::test_support::FakeReply;
+    use cerebellum_browser::for_tests::capture_fixture::FakeReply;
     use login_capture::vault::VaultReachError;
     for (reply, expected) in [
         (
@@ -1366,7 +1367,7 @@ async fn capture_scope_ended_during_deposit_preserves_the_observed_result_or_unk
         ),
         (FakeReply::Hangs, "unknown"),
     ] {
-        let fixture = login_capture::test_support::fixture_with(|env| {
+        let fixture = cerebellum_browser::for_tests::capture_fixture::fixture_with(|env| {
             env.poll_interval = Duration::from_millis(10);
             env.deposit_deadline = Duration::from_secs(20);
         });
@@ -1381,7 +1382,7 @@ async fn capture_scope_ended_during_deposit_preserves_the_observed_result_or_unk
             &decode(exchange(&planes, 9, 3, capture_request("scope-held")).await),
             "consent",
         );
-        let finalized = planes.capture.expect_detached_settlement();
+        let finalized = cerebellum_browser::for_tests::expect_capture_settlement(&planes.capture);
         consent.feed(json!([answered("deposit-card", "allow")]));
         let waiting = late(&planes, 9).await;
         capture_waiting(&planes).await;

@@ -2,7 +2,8 @@ use super::state_text::action_report::{self, Readback, READBACK};
 use super::*;
 
 impl BrowserPlane {
-    pub(crate) fn navigation_settle_limit(&self) -> u64 {
+    #[doc(hidden)]
+    pub fn navigation_settle_limit(&self) -> u64 {
         self.session_gate
             .as_ref()
             .map_or(10_000, |(_, _, limit)| *limit)

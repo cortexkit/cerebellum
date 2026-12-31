@@ -11,8 +11,7 @@
 //! wants to settle an application's grant ahead of time. Listing and revoking
 //! the grants of every agent is Approvals' work, see [`crate::permissions`].
 
-use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex as SyncMutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use cerebellum_computer::app_state::session::AppStateSessions;
@@ -28,9 +27,11 @@ use crate::profile::ProfileLifecycle;
 use crate::website_grants::{BrowserQuestion, PendingBrowserGrant, Websites};
 
 #[cfg(test)]
-pub(crate) use crate::profile::managed::{launch_recovery_clear_question, sample_rebind_question};
+pub(crate) use crate::profile::managed::launch_recovery_clear_question;
 #[cfg(test)]
 pub(crate) use crate::website_grants::{website_offer, BrowserGrantChoice};
+#[cfg(test)]
+pub(crate) use cerebellum_browser::for_tests::sample_rebind_question;
 
 /// Settle an application's app grant ahead of any action on it.
 pub const OPEN_TARGET: &str = "computer.open_target";
@@ -254,7 +255,7 @@ impl ManagementPlane {
         profile_lifecycle: Arc<ProfileLifecycle>,
     ) -> Self {
         let mut plane = Self::new(resolver);
-        plane.profiles.profile_lifecycle = Some(profile_lifecycle);
+        plane.profiles.set_profile_lifecycle(profile_lifecycle);
         plane
     }
 
@@ -283,25 +284,8 @@ impl ManagementPlane {
             CardKind::WebsiteAccessInCall | CardKind::WebsiteAccessInAdvance => {
                 self.websites.pending_subject(ask_id)
             }
-            CardKind::ProfileReidentification => self
-                .profiles
-                .pending_profile_root_rebinds
-                .lock()
-                .unwrap()
-                .get(ask_id)
-                .map(PendingProfileRootRebind::subject),
-            CardKind::StuckProfileClearance => self
-                .profiles
-                .pending_launch_recovery_clears
-                .lock()
-                .unwrap()
-                .get(ask_id)
-                .map(|p| {
-                    subject::stuck_profile_clearance(
-                        &p.preview.agent_project_id,
-                        p.preview.sequence,
-                    )
-                }),
+            CardKind::ProfileReidentification => self.profiles.pending_rebind_subject(ask_id),
+            CardKind::StuckProfileClearance => self.profiles.pending_recovery_clear_subject(ask_id),
             _ => None,
         }
     }
@@ -312,25 +296,13 @@ impl ManagementPlane {
         old: &str,
         new: Option<&str>,
     ) {
-        fn rekey<T>(map: &SyncMutex<BTreeMap<String, T>>, old: &str, new: Option<&str>) {
-            let mut map = map.lock().unwrap();
-            if let Some(pending) = map.remove(old) {
-                if let Some(new) = new {
-                    map.insert(new.to_string(), pending);
-                }
-            }
-        }
         use crate::cingulate_client::card::CardKind;
         match kind {
             CardKind::WebsiteAccessInCall | CardKind::WebsiteAccessInAdvance => {
                 self.websites.rekey_pending(old, new);
             }
-            CardKind::ProfileReidentification => {
-                rekey(&self.profiles.pending_profile_root_rebinds, old, new)
-            }
-            CardKind::StuckProfileClearance => {
-                rekey(&self.profiles.pending_launch_recovery_clears, old, new)
-            }
+            CardKind::ProfileReidentification => self.profiles.rekey_rebind(old, new),
+            CardKind::StuckProfileClearance => self.profiles.rekey_recovery_clear(old, new),
             _ => {}
         }
     }
@@ -463,14 +435,10 @@ impl Question {
     }
 
     pub(crate) fn subject(&self) -> String {
-        use crate::cingulate_client::subject;
         match &self.prepared {
             PreparedConsent::Browser(pending) => pending.subject(),
             PreparedConsent::Rebind(pending) => pending.subject(),
-            PreparedConsent::Clear(pending) => subject::stuck_profile_clearance(
-                &pending.preview.agent_project_id,
-                pending.preview.sequence,
-            ),
+            PreparedConsent::Clear(pending) => pending.subject(),
         }
     }
 }

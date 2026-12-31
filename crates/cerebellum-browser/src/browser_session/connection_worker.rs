@@ -176,7 +176,7 @@ impl ConnectionWorker {
                 }));
                 if result.is_err() {
                     #[cfg(all(test, windows, windows_agent_browser_reviewed))]
-                    crate::windows_launch::real_browser_tests::report_failure(
+                    crate::windows_launch::launch_trace::report_failure(
                         "connection owner panicked",
                         (),
                     );
@@ -340,7 +340,7 @@ async fn run(
                     }
                     Err(_error) => {
                         #[cfg(all(test, windows, windows_agent_browser_reviewed))]
-                        crate::windows_launch::real_browser_tests::report_failure(
+                        crate::windows_launch::launch_trace::report_failure(
                             "connection owner idle read",
                             _error,
                         );
@@ -368,7 +368,7 @@ async fn run(
                 let since = readable_since.get_or_insert(started);
                 if since.elapsed() >= readable_limit {
                     #[cfg(all(test, windows, windows_agent_browser_reviewed))]
-                    crate::windows_launch::real_browser_tests::report_failure(
+                    crate::windows_launch::launch_trace::report_failure(
                         "connection owner readable limit",
                         since.elapsed(),
                     );
@@ -400,7 +400,7 @@ async fn run(
                 Ok(false) => {}
                 Err(_error) => {
                     #[cfg(all(test, windows_agent_browser_reviewed))]
-                    crate::windows_launch::real_browser_tests::report_failure(
+                    crate::windows_launch::launch_trace::report_failure(
                         "connection owner native wait",
                         _error,
                     );

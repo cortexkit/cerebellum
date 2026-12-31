@@ -252,7 +252,7 @@ impl ProfileRegistry {
 
     /// The record as a launch leaves it that was stopped after it attached its
     /// browser and before anything else.
-    #[cfg(all(test, windows_agent_browser_reviewed))]
+    #[cfg(all(any(test, browser_fixtures), windows_agent_browser_reviewed))]
     pub(crate) fn attach_for_test(
         &self,
         project: &str,

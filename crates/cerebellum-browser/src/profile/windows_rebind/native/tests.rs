@@ -1,126 +1,15 @@
+use super::test_root::Fixture;
 use super::*;
 use crate::cingulate_client::desk::Apply;
-use crate::computer_capability::apps::PlatformResolver;
-use crate::management::ManagementPlane;
 use crate::profile::managed::windows_rebind_pending::fixture as pending;
+use crate::profile::managed::windows_rebind_pending::fixture::ManagementPlane;
 use crate::profile::{
-    stamped_bind_context, BindFacts, HeldManagedRoot, ProfileLifecycle, ProfileState,
-    RegistryConfig, RegistryRecord, PROFILE_ROOT_REBINDS_FILE, REGISTRY_FILE,
+    HeldManagedRoot, ProfileState, RegistryConfig, PROFILE_ROOT_REBINDS_FILE, REGISTRY_FILE,
 };
 use std::fs;
 use std::os::windows::fs::{symlink_dir, symlink_file};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Arc;
-
-struct Fixture {
-    scratch: PathBuf,
-    old: PathBuf,
-    restored: PathBuf,
-    records: Vec<RegistryRecord>,
-}
-
-impl Fixture {
-    fn new() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let scratch = std::env::temp_dir().join(format!(
-            "ck-profile-rebind-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, AtomicOrdering::Relaxed)
-        ));
-        fs::create_dir(&scratch).unwrap();
-        let scratch = fs::canonicalize(scratch).unwrap();
-        let old = scratch.join("old");
-        let restored = scratch.join("restored");
-        let held = HeldManagedRoot::open_windows(&old, true).unwrap();
-        let registry = ProfileRegistry::from_held_root(
-            held,
-            RegistryConfig {
-                uuid_protocol_compatible: true,
-                ..RegistryConfig::default()
-            },
-        )
-        .unwrap();
-        let records = ["project-one", "project-two"]
-            .iter()
-            .map(|project| {
-                let context = stamped_bind_context(BindFacts {
-                    principal: "direct:agent".into(),
-                    conversation_key: "conversation".into(),
-                    agent_project_id: (*project).into(),
-                    session_kind: Some("primary".into()),
-                    session_kind_attested: true,
-                    profile_disposition: Some("durable".into()),
-                    effective_capability_scope: Some(vec!["browser.navigate".into()]),
-                    provenance: "daemon_attested_spec_a".into(),
-                })
-                .unwrap();
-                let (record, held) = registry.create_durable_record(&context).unwrap();
-                fs::write(held.path().join("Preferences"), project.as_bytes()).unwrap();
-                record
-            })
-            .collect();
-        Self {
-            scratch,
-            old,
-            restored,
-            records,
-        }
-    }
-
-    fn move_root(&self) {
-        fs::rename(&self.old, &self.restored).unwrap();
-    }
-
-    fn copy_root(&self) {
-        let root = HeldManagedRoot::open_windows(&self.restored, true).unwrap();
-        for record in &self.records {
-            let path = Path::new(&record.target);
-            let profile = root.native.create_profile(path).unwrap();
-            fs::copy(
-                self.old.join(path).join("Preferences"),
-                profile.path().join("Preferences"),
-            )
-            .unwrap();
-        }
-        fs::copy(
-            self.old.join(REGISTRY_FILE),
-            self.restored.join(REGISTRY_FILE),
-        )
-        .unwrap();
-    }
-
-    fn open(&self) -> ProfileRegistry {
-        ProfileRegistry::open(&self.restored).unwrap()
-    }
-
-    fn bytes(&self) -> Vec<u8> {
-        fs::read(self.restored.join(REGISTRY_FILE)).unwrap()
-    }
-
-    fn assert_opens(&self, registry: &ProfileRegistry) {
-        let document = registry.read_document().unwrap().unwrap();
-        assert_eq!(document.records.len(), self.records.len());
-        for original in &self.records {
-            let record = &document.records[&original.project_id];
-            let held = registry.open_pinned_profile(record, false).unwrap();
-            let mut unchanged = original.clone();
-            unchanged.windows_pin = record.windows_pin.clone();
-            unchanged.integrity = record_integrity(&unchanged);
-            assert_eq!(record, &unchanged);
-            assert_eq!(
-                fs::read(held.path().join("Preferences")).unwrap(),
-                original.project_id.as_bytes()
-            );
-        }
-    }
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.scratch);
-    }
-}
 
 fn provenance() -> RebindProvenance {
     RebindProvenance {
@@ -737,12 +626,9 @@ async fn windows_rebind_drain_reports_refusal_after_approval_and_profile_drift()
 }
 
 fn management(fixture: &Fixture) -> ManagementPlane {
-    let mut plane = ManagementPlane::with_profile_lifecycle(
-        Arc::new(PlatformResolver::new()),
-        Arc::new(ProfileLifecycle::open(&fixture.restored).unwrap()),
-    );
-    plane.profiles = plane.profiles.with_isolated_storage(true);
-    pending::with_store(plane, &fixture.scratch)
+    ManagementPlane {
+        profiles: fixture.profiles(),
+    }
 }
 
 async fn open_rebind(
@@ -920,43 +806,6 @@ async fn windows_rebind_startup_sweep_discards_orphaned_preview_before_deadline(
     fixture.copy_root();
     let expires = save_question_for_restart(&fixture).await;
     pending::assert_orphan_sweep(&fixture.scratch, expires);
-}
-
-#[tokio::test]
-async fn windows_rebind_admitted_drain_cleans_only_remote_terminal_previews() {
-    use crate::cingulate_client::Reply;
-    use serde_json::json;
-
-    let record = |id, state| {
-        Reply::Result(json!({
-            "elicitation_id": id, "state": state, "answered_choice_id": "allow"
-        }))
-    };
-    let id = "assigned-by-cingulate";
-    for (reply, keep_preview, keep_card) in [
-        (record(id, "pending"), true, true),
-        (record(id, "answered"), true, true),
-        (record("other-card", "withdrawn"), true, true),
-        (Reply::Transport, true, true),
-        (record(id, "expired"), false, true),
-        (record(id, "withdrawn"), false, false),
-        (Reply::Refused("elicitation_not_found"), false, false),
-    ] {
-        let fixture = Fixture::new();
-        fixture.copy_root();
-        save_question_for_restart(&fixture).await;
-        let before = fixture.bytes();
-        pending::assert_remote_cleanup(
-            &fixture.scratch,
-            management(&fixture),
-            reply,
-            keep_preview,
-            keep_card,
-        )
-        .await;
-        assert_eq!(fixture.bytes(), before);
-        assert!(!fixture.restored.join(PROFILE_ROOT_REBINDS_FILE).exists());
-    }
 }
 
 #[tokio::test]
@@ -1255,95 +1104,4 @@ async fn windows_rebind_refusal_requires_the_raised_cards_session_and_agent() {
     assert_eq!(reply["outcome"], "refused");
     assert_eq!(reply["reason"], "io");
     assert!(question.is_none());
-}
-
-#[tokio::test]
-async fn windows_rebind_refusal_is_cleared_on_conversation_teardown() {
-    let fixture = Fixture::new();
-    fixture.copy_root();
-    let mut planes = crate::Planes::new(Arc::new(crate::HealthState::new()));
-    planes.management = Arc::new(management(&fixture));
-    let plane = &planes.management;
-    let (live, _guard) = pending::live();
-    let (other, _other_guard) = pending::live_for(&pending::stamp(2, "test-project"));
-    seed_deadline_refusal(&fixture, plane, "conversation", &live, "card").await;
-    seed_deadline_refusal(&fixture, plane, "other", &other, "other-card").await;
-
-    crate::consent_drain::forget_session(&planes, live.session());
-    crate::revoke_scope(&planes, &["conversation".into()].into()).await;
-
-    let (reply, question) = open_rebind(plane, "conversation").await;
-    assert_eq!(reply["outcome"], "consent_pending");
-    assert!(question.is_some());
-    let (reply, _) = plane
-        .profiles
-        .open_profile_root_rebind("other", true, Some(&other))
-        .await;
-    assert_eq!(reply["reason"], "io");
-}
-
-#[tokio::test]
-async fn windows_rebind_scope_end_preserves_another_scopes_shared_label_refusal() {
-    let fixture = Fixture::new();
-    fixture.copy_root();
-    let mut planes = crate::Planes::new(Arc::new(crate::HealthState::new()));
-    planes.management = Arc::new(management(&fixture));
-    let (ended, _ended_guard) = pending::live();
-    let mut stamp = pending::stamp(1, "test-project");
-    stamp.scope_ref = "other-test-ref".into();
-    let (still_live, _still_live_guard) = pending::live_for(&stamp);
-    let plane = &planes.management;
-    seed_deadline_refusal(&fixture, plane, "conversation", &ended, "ended-card").await;
-    seed_deadline_refusal(&fixture, plane, "conversation", &still_live, "live-card").await;
-    assert!(plane.profiles.has_windows_rebind_refusals(ended.session()));
-    assert!(plane
-        .profiles
-        .has_windows_rebind_refusals(still_live.session()));
-
-    crate::consent_drain::forget_session(&planes, ended.session());
-    crate::revoke_scope(&planes, &["conversation".into()].into()).await;
-
-    assert!(!plane.profiles.has_windows_rebind_refusals(ended.session()));
-    let (reply, question) = plane
-        .profiles
-        .open_profile_root_rebind("conversation", true, Some(&still_live))
-        .await;
-    assert_eq!(reply["reason"], "io");
-    assert!(question.is_none());
-}
-
-#[tokio::test]
-async fn windows_rebind_refusal_is_cleared_on_scope_end_or_epoch_advance() {
-    let fixture = Fixture::new();
-    fixture.copy_root();
-    let mut planes = crate::Planes::new(Arc::new(crate::HealthState::new()));
-    planes.management = Arc::new(management(&fixture));
-    let (old, _old_guard) = pending::live();
-    let stamp = pending::stamp(2, "test-project");
-    let (current, _current_guard) = pending::live_for(&stamp);
-    let plane = &planes.management;
-    seed_deadline_refusal(&fixture, plane, "conversation", &old, "old-card").await;
-    seed_deadline_refusal(&fixture, plane, "conversation", &current, "card").await;
-    seed_deadline_refusal(&fixture, plane, "other", &current, "other-card").await;
-
-    crate::consent_drain::forget_sessions_before(&planes, &stamp);
-    let (reply, question) = open_rebind(plane, "conversation").await;
-    assert_eq!(reply["outcome"], "consent_pending");
-    assert!(question.is_some());
-    let (reply, _) = plane
-        .profiles
-        .open_profile_root_rebind("conversation", true, Some(&current))
-        .await;
-    assert_eq!(reply["reason"], "io");
-
-    crate::consent_drain::forget_session(&planes, current.session());
-    assert!(!plane
-        .profiles
-        .has_windows_rebind_refusals(current.session()));
-    let (reply, question) = plane
-        .profiles
-        .open_profile_root_rebind("other", true, Some(&current))
-        .await;
-    assert_eq!(reply["outcome"], "consent_pending");
-    assert!(question.is_some());
 }

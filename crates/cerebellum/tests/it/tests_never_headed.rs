@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 const BRIDGE_PROCESS_TEST: &str = "cerebellum/src/user_browser_bridge/linux/tests/process.rs";
 const WINDOWS_LAUNCH_TEST: &str = "cerebellum/src/desktop_tests/windows_app_state_tests/launch.rs";
 const WINDOWS_PROCESS_SECURITY_TEST: &str =
-    "cerebellum/src/windows_launch/real_browser_tests/process_security.rs";
+    "cerebellum-browser/src/windows_launch/real_browser_tests/process_security.rs";
 const LINUX_DESKTOP_LAUNCH_TEST: &str = "cerebellum/src/desktop_tests/linux_launch_tests.rs";
 const LINUX_X11_PICTURE_TEST: &str = "cerebellum/src/desktop_tests/linux_picture_tests.rs";
 const MODULE_LOCK_TEST: &str = "cerebellum/src/module_liveness.rs";
@@ -66,7 +66,7 @@ const MODULE_LOCK_SPAWN: &str = r#"
 "#;
 const MACOS_PEER_TEST: &str = "cerebellum-macos/src/peer_attestation.rs";
 const MACOS_BARRED_STAND_IN_TEST: &str =
-    "cerebellum/src/browser_launch_service/automatic/tests/boundaries.rs";
+    "cerebellum/src/browser_tests/browser_launch_service/automatic/tests/boundaries.rs";
 const BARRED_STAND_IN_SOURCE: &str = r#"
     fn prepare_macos_install(path: &Path) -> (PathBuf, PathBuf) {
     use sha2::{Digest, Sha256};
@@ -306,7 +306,7 @@ fn fixture_binding(path: &str, before: &[Token], name: &str) -> bool {
                 "std", "::", "env", "::", "current_exe", "(", ")",
                 ".", "unwrap", "(", ")", ")", ";",
             ]))
-        || (path == "cerebellum/src/browser_launch_service.rs"
+        || (path == "cerebellum-browser/src/browser_launch_service.rs"
             && expression.starts_with(&[
                 "crate",
                 "::",
@@ -684,7 +684,7 @@ fn violations(path: &str, source: &str) -> Vec<String> {
         // helper, which checks for headless mode. Integration tests link the
         // shipped library, where that helper is absent, so they must not
         // construct a platform launcher at all.
-        if platform_launcher && !path.starts_with("cerebellum/src/") {
+        if platform_launcher && !path.starts_with("cerebellum-browser/src/") {
             found.push(format!(
                 "{}: platform launcher bypasses the test seam",
                 token.line
@@ -838,7 +838,9 @@ fn module_lock_holder_approval_requires_the_private_copy_and_exact_selector() {
 
 #[test]
 fn macos_barred_stand_in_approval_is_tied_to_its_own_compiled_fixture() {
-    let source = include_str!("../../src/browser_launch_service/automatic/tests/boundaries.rs");
+    let source = include_str!(
+        "../../src/browser_tests/browser_launch_service/automatic/tests/boundaries.rs"
+    );
     assert!(violations(MACOS_BARRED_STAND_IN_TEST, source).is_empty());
     for (own, other) in [
         (".arg(fixture)", ".arg(\"/Applications/Google Chrome.app\")"),
@@ -1114,7 +1116,12 @@ fn pinned_cursor_reexec_accepts_only_its_own_copied_test_binary() {
 
 /// The crates that start browsers, and the one whose tests are those of the
 /// permission rules.
-const LAUNCH_SCAN_CRATES: [&str; 3] = ["cerebellum", "cerebellum-macos", "cerebellum-permissions"];
+const LAUNCH_SCAN_CRATES: [&str; 4] = [
+    "cerebellum",
+    "cerebellum-browser",
+    "cerebellum-macos",
+    "cerebellum-permissions",
+];
 
 /// The launches in test code that bypass the headless helper, and how many files
 /// the scan read of each crate.
@@ -1144,7 +1151,7 @@ fn test_launch_bypasses(crates: &Path) -> (Vec<String>, [usize; LAUNCH_SCAN_CRAT
             .replace(std::path::MAIN_SEPARATOR, "/");
         if matches!(
             relative.as_str(),
-            "cerebellum/src/test_browser.rs" | "cerebellum/tests/it/tests_never_headed.rs"
+            "cerebellum-browser/src/test_browser.rs" | "cerebellum/tests/it/tests_never_headed.rs"
         ) {
             continue;
         }
@@ -1291,7 +1298,7 @@ fn the_launch_scan_reads_the_test_code_of_the_permission_rules() {
     let gone = std::panic::catch_unwind(|| test_launch_bypasses(&scratch));
     std::fs::remove_dir_all(&scratch).unwrap();
 
-    assert_eq!(scanned, [0, 0, 2]);
+    assert_eq!(scanned, [0, 0, 0, 2]);
     assert_eq!(failures.len(), 1, "{failures:?}");
     assert!(
         failures[0].starts_with("cerebellum-permissions/src/planted.rs:1:"),

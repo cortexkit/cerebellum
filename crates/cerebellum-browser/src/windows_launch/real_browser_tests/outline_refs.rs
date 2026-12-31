@@ -1,6 +1,6 @@
 //! Reference lookup for the real-browser fixture's rendered outline rows.
 
-pub(crate) fn find_ref<'a>(text: &'a str, role: &str, label: &str) -> Option<&'a str> {
+pub fn find_ref<'a>(text: &'a str, role: &str, label: &str) -> Option<&'a str> {
     text.lines().find_map(|line| {
         let (reference, actual_role, actual_label) = parse_row(line)?;
         (actual_role == role && actual_label == label).then_some(reference)

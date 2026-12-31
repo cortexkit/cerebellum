@@ -196,7 +196,7 @@ if [ "$self_test" -eq 1 ]; then
 
   # A shipped-source change with no test file in the diff must still run every
   # source scan in cerebellum's `it` target, which reads src/ directly.
-  scan_plan="$(plan_for_files 'crates/cerebellum/src/browser_session.rs' "$metadata")"
+  scan_plan="$(plan_for_files 'crates/cerebellum-browser/src/browser_session.rs' "$metadata")"
   if ! printf '%s\n' "$scan_plan" | grep -Fxq 'T|cerebellum|it'; then
     echo "SELF-TEST FAILED: a cerebellum src change did not select the whole it target" >&2
     exit 1

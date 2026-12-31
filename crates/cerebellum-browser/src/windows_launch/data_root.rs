@@ -4,7 +4,8 @@ use crate::profile::{HeldManagedRoot, ProfileLifecycle, RegistryConfig, Registry
 use std::path::Path;
 
 #[cfg(windows_agent_browser_reviewed)]
-pub(crate) fn launch_journal_dir(home: &Path) -> std::path::PathBuf {
+#[doc(hidden)]
+pub fn launch_journal_dir(home: &Path) -> std::path::PathBuf {
     home.join("cortexkit").join("cerebellum").join("journal")
 }
 

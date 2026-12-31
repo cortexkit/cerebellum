@@ -208,7 +208,7 @@ async fn ending_a_program_hands_its_open_card_to_the_agent() {
         let consent = tests::ScriptedConsent::new();
         consent.script.advertise_answer_uptime();
         consent.raises(CARD);
-        let capture = login_capture::test_support::fixture();
+        let capture = cerebellum_browser::for_tests::capture_fixture::fixture();
         let planes = if matches!(asks, Asks::Capture) {
             attach_consent(tests::capture_planes(&capture), &consent)
         } else {
@@ -414,7 +414,7 @@ async fn a_restart_applies_a_parked_capture_answer_once_and_detaches_an_open_car
         let storage = InMemoryCallRecordStorage::new();
         let consent = tests::ScriptedConsent::new();
         consent.raises(CARD);
-        let capture = login_capture::test_support::fixture();
+        let capture = cerebellum_browser::for_tests::capture_fixture::fixture();
         let planes = restarted(
             attach_consent(tests::capture_planes(&capture), &consent),
             &storage,
@@ -504,7 +504,7 @@ async fn every_held_card_gives_the_program_the_same_next_step() {
     }
     let consent = tests::ScriptedConsent::new();
     consent.raises(CARD);
-    let capture = login_capture::test_support::fixture();
+    let capture = cerebellum_browser::for_tests::capture_fixture::fixture();
     let planes = attach_consent(tests::capture_planes(&capture), &consent);
     bind_held(&planes).await;
     let held = decode(exchange(&planes, 9, 3, capture_request("asked")).await);
@@ -623,7 +623,7 @@ async fn a_leaving_call_does_not_take_the_programs_own_browser_card() {
 async fn a_leaving_call_does_not_take_the_programs_capture_card() {
     let consent = tests::ScriptedConsent::new();
     consent.raises(CARD);
-    let capture = login_capture::test_support::fixture_with(|env| {
+    let capture = cerebellum_browser::for_tests::capture_fixture::fixture_with(|env| {
         env.poll_interval = Duration::from_millis(20);
         env.handoff_duration = Duration::from_secs(60);
     });

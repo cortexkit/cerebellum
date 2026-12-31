@@ -11,7 +11,8 @@ pub enum BrowserSurface {
     Available(BrowserConfig),
 }
 
-pub(crate) fn short_test_browser_config() -> BrowserConfig {
+#[doc(hidden)]
+pub fn short_test_browser_config() -> BrowserConfig {
     BrowserConfig {
         executable_path: None,
         expected_identity: None,
@@ -23,7 +24,10 @@ pub(crate) fn short_test_browser_config() -> BrowserConfig {
     }
 }
 
-pub(crate) fn browser_build_admits() -> bool {
+#[doc(hidden)]
+pub fn browser_build_admits() -> bool {
+    #[cfg(browser_fixtures)]
+    std::hint::black_box(crate::FIXTURES_MARKER);
     cfg!(any(target_os = "macos", target_os = "linux"))
         || (cfg!(all(windows, windows_agent_browser_reviewed))
             && WINDOWS_AGENT_BROWSER_REVIEW.is_some_and(|revision| !revision.trim().is_empty()))
@@ -36,19 +40,26 @@ pub(crate) const WINDOWS_AGENT_BROWSER_REVIEW: Option<&str> =
 // Launch may use the same budget to reach its pipe handshake. Teardown gets
 // two 5s windows (grace and exit observation), matching the shipped defaults:
 // it must not turn a failed launch or close into another full action wait.
-pub(crate) const MAX_ACTION_DEADLINE_MS: u64 = 30_000;
-pub(crate) const MAX_LAUNCH_DEADLINE_MS: u64 = MAX_ACTION_DEADLINE_MS;
-pub(crate) const MAX_TERMINATION_DEADLINE_MS: u64 = 5_000;
+#[doc(hidden)]
+pub const MAX_ACTION_DEADLINE_MS: u64 = 30_000;
+#[doc(hidden)]
+pub const MAX_LAUNCH_DEADLINE_MS: u64 = MAX_ACTION_DEADLINE_MS;
+#[doc(hidden)]
+pub const MAX_TERMINATION_DEADLINE_MS: u64 = 5_000;
 
 // The browser's time limits are fixed. They used to be settings, so settings
 // files may still name them; those values are accepted and ignored.
 //
 // Starting gets 20s on every system: a cold start of real Chrome on Windows can
 // need more than 10s, and a longer limit only delays a refusal.
-pub(crate) const LAUNCH_HANDSHAKE_DEADLINE_MS: u64 = 20_000;
-pub(crate) const TERMINATION_GRACE_PERIOD_MS: u64 = 5_000;
-pub(crate) const BROWSER_EXIT_OBSERVATION_DEADLINE_MS: u64 = 5_000;
-pub(crate) const NAVIGATION_SETTLE_DEADLINE_MS: u64 = 10_000;
+#[doc(hidden)]
+pub const LAUNCH_HANDSHAKE_DEADLINE_MS: u64 = 20_000;
+#[doc(hidden)]
+pub const TERMINATION_GRACE_PERIOD_MS: u64 = 5_000;
+#[doc(hidden)]
+pub const BROWSER_EXIT_OBSERVATION_DEADLINE_MS: u64 = 5_000;
+#[doc(hidden)]
+pub const NAVIGATION_SETTLE_DEADLINE_MS: u64 = 10_000;
 
 // Settlement needs QUIET_MS of network silence after load, so a settle limit at
 // or below it could never succeed on any page. The other limits stay within
@@ -61,24 +72,31 @@ const _: () = assert!(
         && BROWSER_EXIT_OBSERVATION_DEADLINE_MS <= MAX_TERMINATION_DEADLINE_MS
 );
 #[cfg(all(windows, windows_agent_browser_reviewed))]
-pub(crate) use crate::windows_launch::discovery::CHROME_PUBLISHER;
+#[doc(hidden)]
+pub use crate::windows_launch::discovery::CHROME_PUBLISHER;
 
 /// "Close an unused browser after", in whole minutes: 10 by default, at most
 /// a day.
-pub(crate) const DEFAULT_IDLE_TIMEOUT_MINUTES: u64 = 10;
-pub(crate) const MAX_IDLE_TIMEOUT_MINUTES: u64 = 24 * 60;
+#[doc(hidden)]
+pub const DEFAULT_IDLE_TIMEOUT_MINUTES: u64 = 10;
+#[doc(hidden)]
+pub const MAX_IDLE_TIMEOUT_MINUTES: u64 = 24 * 60;
 const MS_PER_MINUTE: u64 = 60_000;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum BrowserMode {
+#[doc(hidden)]
+pub enum BrowserMode {
     #[default]
     Off,
     Automatic,
 }
 
-pub(crate) struct ParsedBrowserConfig {
-    pub(crate) mode: BrowserMode,
-    pub(crate) config: BrowserConfig,
+#[doc(hidden)]
+pub struct ParsedBrowserConfig {
+    #[doc(hidden)]
+    pub mode: BrowserMode,
+    #[doc(hidden)]
+    pub config: BrowserConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -201,7 +219,8 @@ pub fn parse_browser_config(text: &str) -> Result<Option<BrowserConfig>, Browser
     Ok(parse_browser_config_value(&value)?.map(|parsed| parsed.config))
 }
 
-pub(crate) fn parse_browser_config_value(
+#[doc(hidden)]
+pub fn parse_browser_config_value(
     value: &Value,
 ) -> Result<Option<ParsedBrowserConfig>, BrowserConfigError> {
     let top = value.as_object().ok_or_else(|| BrowserConfigError {

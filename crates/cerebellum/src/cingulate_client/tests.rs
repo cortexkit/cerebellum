@@ -176,7 +176,7 @@ fn cards_with_standing(standing: bool) -> Vec<(CardKind, &'static str, Value, Du
             generation_after: 8,
             record_count: 3,
         };
-        crate::profile::managed::profile_root_rebind_question(&new_identity.path, &preview)
+        cerebellum_browser::for_tests::rebind_question(&new_identity.path, &preview)
     };
     let clear = {
         use crate::launch_recovery::{
@@ -245,7 +245,7 @@ fn cards_with_standing(standing: bool) -> Vec<(CardKind, &'static str, Value, Du
         (
             CardKind::LoginImport,
             "login-import.json",
-            crate::login_import::import_question("https://x.com", "x.com", &[presence]),
+            cerebellum_browser::for_tests::import_question("https://x.com", "x.com", &[presence]),
             LOGIN_CARD_LIFETIME,
         ),
         (

@@ -90,12 +90,12 @@ impl InstalledFile {
     pub(super) fn open(bundle: &Path) -> io::Result<Option<Self>> {
         Self::open_inner(
             bundle,
-            #[cfg(test)]
+            #[cfg(any(test, browser_fixtures))]
             None,
         )
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, browser_fixtures))]
     pub(super) fn open_with_trusted_fixture_root(
         bundle: &Path,
         root: &Path,
@@ -112,7 +112,7 @@ impl InstalledFile {
 
     fn open_inner(
         bundle: &Path,
-        #[cfg(test)] trusted_fixture_root: Option<&Path>,
+        #[cfg(any(test, browser_fixtures))] trusted_fixture_root: Option<&Path>,
     ) -> io::Result<Option<Self>> {
         if !bundle.is_absolute() || bundle.components().any(|part| part == Component::ParentDir) {
             return Err(changed());
@@ -128,7 +128,7 @@ impl InstalledFile {
                     let trusted = trusted_ancestor_owner_and_mode(
                         stamp.uid, stamp.gid, stamp.mode, actual_uid,
                     );
-                    #[cfg(test)]
+                    #[cfg(any(test, browser_fixtures))]
                     let trusted = match trusted_fixture_root {
                         Some(root) if directory == root => {
                             stamp.uid == actual_uid && stamp.mode & 0o7777 == 0o700

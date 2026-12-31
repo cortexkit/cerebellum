@@ -68,6 +68,6 @@ async fn bus_notice_counters_are_on_the_health_reply() {
 async fn profile_registry_unlock_failures_are_on_the_health_reply() {
     assert_eq!(
         health_metrics().await["profileRegistryUnlockFailures"],
-        json!(crate::profile::registry_unlock_failures())
+        json!(cerebellum_browser::registry_unlock_failures())
     );
 }

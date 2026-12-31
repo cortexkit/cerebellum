@@ -430,18 +430,8 @@ fn an_idle_wedged_owner_cannot_block_exact_kill_or_release_custody_without_ack()
     assert_eq!(fixture.state.cleanups.load(Ordering::Relaxed), 1);
 }
 
-fn terminal() -> Arc<crate::TerminalArbiter> {
-    let frame = subc_protocol::Frame::build_with_version(
-        subc_protocol::PROTOCOL_VERSION,
-        subc_protocol::FrameType::Request,
-        crate::wire::control_flags(),
-        9,
-        3,
-        1,
-        serde_json::to_vec(&json!({"name":crate::browser::SCREENSHOT})).unwrap(),
-    )
-    .unwrap();
-    Arc::new(crate::TerminalArbiter::new(frame))
+fn terminal() -> Arc<crate::test_call::TestCall> {
+    crate::test_call::TestCall::new()
 }
 
 #[test]
@@ -455,11 +445,11 @@ fn cancelled_queued_jobs_keep_their_admission_until_ack_and_never_dispatch() {
     let active = std::thread::spawn(move || first.set_read_frames(vec![]));
     fixture.entered.recv_timeout(GUARD).unwrap();
     let terminal = terminal();
-    let mut second = crate::terminal_arbiter::scope_call_sync(terminal.clone(), || match sessions
-        .accept_dispatch("route", &clock)
-    {
-        DispatchAdmission::Accepted(operation) => operation,
-        _ => panic!("admission failed"),
+    let mut second = crate::test_call::scope_call_sync(terminal.clone(), || {
+        match sessions.accept_dispatch("route", &clock) {
+            DispatchAdmission::Accepted(operation) => operation,
+            _ => panic!("admission failed"),
+        }
     });
     let (done, wait) = sync_channel(1);
     terminal.stop(crate::TerminalCause::Cancelled);

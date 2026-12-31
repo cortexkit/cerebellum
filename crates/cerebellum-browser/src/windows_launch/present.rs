@@ -72,7 +72,7 @@ impl LiveProcess {
             return Err(NavigationDriveError::StateUnavailable.into());
         }
         cerebellum_windows::flash_taskbar_button(window.number);
-        #[cfg(test)]
+        #[cfg(any(test, browser_fixtures))]
         self.trace.mark("browser taskbar flash requested");
         Err(WindowPresentationError::ForegroundDenied)
     }

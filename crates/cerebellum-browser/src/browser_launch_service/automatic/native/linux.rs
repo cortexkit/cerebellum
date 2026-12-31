@@ -174,12 +174,12 @@ fn require_generation(generation: ProcessGeneration) -> Result<(), ()> {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, browser_fixtures))]
 pub(in super::super) fn fixture(path: &Path, _: ResolutionBudget) -> Box<dyn VerifiedLauncher> {
     fixture_with_package_subject(path, || "dpkg:disposable-test-shell".into())
 }
 
-#[cfg(test)]
+#[cfg(any(test, browser_fixtures))]
 pub(in super::super) fn fixture_with_package_subject(
     path: &Path,
     package_subject: impl Fn() -> String + Send + Sync + 'static,

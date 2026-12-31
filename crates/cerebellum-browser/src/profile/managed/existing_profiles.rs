@@ -7,7 +7,8 @@ use crate::profile::{ProfileRegistry, RegistryConfig, RegistryError, RootError};
 impl Profiles {
     /// `None` when this computer never saved a browser profile, or this build
     /// has no agent browser.
-    pub(crate) fn with_existing_profiles<T>(
+    #[doc(hidden)]
+    pub fn with_existing_profiles<T>(
         &self,
         work: impl FnOnce(&ProfileRegistry) -> Result<T, RegistryError>,
     ) -> Result<Option<T>, RegistryError> {

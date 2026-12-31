@@ -190,7 +190,8 @@ fn active_attempts<S: JournalStorage>(
 }
 
 #[cfg(windows_agent_browser_reviewed)]
-pub(crate) fn active_supervisors<S: JournalStorage>(
+#[doc(hidden)]
+pub fn active_supervisors<S: JournalStorage>(
     journal: &DurableLaunchJournal<S>,
 ) -> Result<impl Iterator<Item = SupervisorGeneration>, Failure> {
     Ok(active_attempts(journal)?

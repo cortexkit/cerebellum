@@ -28,7 +28,8 @@ impl BrowserSessions {
     }
 
     /// Return as soon as a browser is starting or running.
-    pub(crate) async fn wait_until_active(&self) {
+    #[doc(hidden)]
+    pub async fn wait_until_active(&self) {
         self.wait_until_active_after(|| {}).await;
     }
 
@@ -51,8 +52,9 @@ impl BrowserSessions {
     }
 
     /// Whether any browser is starting, running or being closed.
-    #[cfg(any(test, target_os = "macos"))]
-    pub(crate) fn any_open(&self) -> bool {
+    #[cfg(any(test, browser_fixtures, target_os = "macos"))]
+    #[doc(hidden)]
+    pub fn any_open(&self) -> bool {
         self.active_cells_recovering()
             .iter()
             .any(|cell| !recovered(cell.meta()).lifecycle.is_settled())
@@ -64,8 +66,9 @@ impl BrowserSessions {
         self.registry.2.notify_waiters();
     }
 
-    #[cfg(any(test, target_os = "macos"))]
-    pub(crate) fn settled(&self) -> &tokio::sync::Notify {
+    #[cfg(any(test, browser_fixtures, target_os = "macos"))]
+    #[doc(hidden)]
+    pub fn settled(&self) -> &tokio::sync::Notify {
         &self.registry.2
     }
 

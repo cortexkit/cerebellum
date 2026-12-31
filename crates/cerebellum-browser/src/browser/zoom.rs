@@ -50,7 +50,8 @@ pub(super) fn zoom_target(
 /// its own span holding `'event':`, so the span adds quotes and a colon to the
 /// key's text but no content; counting every character would stop the climb
 /// at that span and show the key without its value.
-pub(crate) fn enclosing_element(
+#[doc(hidden)]
+pub fn enclosing_element(
     dom: &Map<String, Value>,
     backend: u64,
 ) -> Result<(u64, Option<&'static str>), ()> {
@@ -115,12 +116,13 @@ pub(crate) fn enclosing_element(
     Ok((target, Some(if kind == 3 { "text" } else { "non-element" })))
 }
 
-pub(crate) fn enclosing_notice(reference: &str, kind: &str) -> String {
+#[doc(hidden)]
+pub fn enclosing_notice(reference: &str, kind: &str) -> String {
     format!("{reference} is a {kind} node; showing its enclosing element\n")
 }
 
-#[cfg(test)]
-pub(crate) fn key_value_fixture() -> Map<String, Value> {
+#[cfg(any(test, browser_fixtures))]
+pub fn key_value_fixture() -> Map<String, Value> {
     serde_json::json!({"nodes":[
         {"nodeId":1,"backendNodeId":1,"nodeType":9,"nodeName":"#document"},
         {"nodeId":2,"parentId":1,"backendNodeId":2,"nodeType":1,"nodeName":"BODY","attributes":[]},

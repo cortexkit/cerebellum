@@ -646,7 +646,10 @@ async fn an_elicited_browser_grant_admits_wire_navigation() {
             "answered_at_ms":planes.management.agent_grants().now_ms(),
             "answered_uptime_ms":planes.management.agent_grants().accepted_uptime_ms()}))
     ));
-    assert_eq!(planes.browser.grant_count_for_test().await, 0);
+    assert_eq!(
+        cerebellum_browser::for_tests::grant_count(&planes.browser).await,
+        0
+    );
     crate::computer_grants_wire_tests::drain_call(&planes, 4, 1).await;
     assert_eq!(
         planes
@@ -1741,7 +1744,7 @@ async fn an_unsolicited_answer_is_dropped_without_closing_the_route() {
         cursor_for_test: None,
         #[cfg(all(test, target_os = "macos"))]
         computer_for_test: None,
-        capture: login_capture::test_support::fixture().module,
+        capture: cerebellum_browser::for_tests::capture_fixture::fixture().module,
         calls: Arc::new(journal::call_records::CallRecords::in_memory()),
         call_record_workers: Arc::new(CallRecordWorkers::default()),
         egress_deadlines: Arc::new(ConnectionDeadlines::default()),
@@ -1980,7 +1983,9 @@ async fn browser_import_login_refuses_without_an_agent_session() {
     );
 }
 
-fn capture_fixture_planes(fixture: &login_capture::test_support::Fixture) -> Planes {
+fn capture_fixture_planes(
+    fixture: &cerebellum_browser::for_tests::capture_fixture::Fixture,
+) -> Planes {
     let mut planes = Planes::with_browser_config_journaling(
         Arc::new(HealthState::default()),
         None,
@@ -1994,7 +1999,9 @@ fn capture_fixture_planes(fixture: &login_capture::test_support::Fixture) -> Pla
 
 /// Planes whose management route declares elicitation, with the capture
 /// module running on the fixture's fakes and an in-memory journal.
-pub(super) fn capture_planes(fixture: &login_capture::test_support::Fixture) -> Planes {
+pub(super) fn capture_planes(
+    fixture: &cerebellum_browser::for_tests::capture_fixture::Fixture,
+) -> Planes {
     let planes = capture_fixture_planes(fixture);
     let admission = json!({
         "agentProjectId": "test-project",
@@ -2144,7 +2151,10 @@ impl ScriptedConsent {
     /// Planes running the fixture's capture module behind the production
     /// frame dispatcher, on the route at channel 4. Each call builds them
     /// anew over the same registry.
-    pub(super) fn planes(&self, fixture: &login_capture::test_support::Fixture) -> Planes {
+    pub(super) fn planes(
+        &self,
+        fixture: &cerebellum_browser::for_tests::capture_fixture::Fixture,
+    ) -> Planes {
         let planes = capture_fixture_planes(fixture);
         let admission = json!({
             "agentProjectId": "test-project",
@@ -2392,7 +2402,7 @@ async fn capture_returns_pending_without_waiting_for_sign_in() {
     // The handoff lasts ten hang guards while the call is allowed one: a
     // reply that waits for sign-in cannot arrive under load before this
     // guard, so the outcome still proves the call handed off promptly.
-    let fixture = login_capture::test_support::fixture_with(|env| {
+    let fixture = cerebellum_browser::for_tests::capture_fixture::fixture_with(|env| {
         env.handoff_duration = HANG_GUARD * 10;
         env.poll_interval = Duration::from_millis(20);
     });
@@ -2439,7 +2449,7 @@ async fn capture_returns_pending_without_waiting_for_sign_in() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn capture_late_entries_cover_all_endings_ack_and_custodian_isolation() {
-    use login_capture::test_support::{fixture_with, ScriptedVerification};
+    use cerebellum_browser::for_tests::capture_fixture::{fixture_with, ScriptedVerification};
     for (corr, expected) in [
         (341, "captured"),
         (342, "session_invalid"),
@@ -2535,7 +2545,7 @@ async fn capture_late_entries_cover_all_endings_ack_and_custodian_isolation() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn capture_and_present_keep_distinct_handoff_rows() {
     use journal::call_records::{Begin, CallRecords, FilesystemCallRecordStorage, ScopeIdentity};
-    let fixture = login_capture::test_support::fixture();
+    let fixture = cerebellum_browser::for_tests::capture_fixture::fixture();
     fixture.launcher.script.lock().unwrap().logs_in = false;
     let cingulate = ScriptedConsent::new();
     cingulate
@@ -2589,7 +2599,7 @@ async fn capture_and_present_keep_distinct_handoff_rows() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn capture_restart_settles_interrupted_and_preserves_retention_and_format() {
     use journal::call_records::{CallRecords, FilesystemCallRecordStorage};
-    let fixture = login_capture::test_support::fixture();
+    let fixture = cerebellum_browser::for_tests::capture_fixture::fixture();
     fixture.launcher.script.lock().unwrap().logs_in = false;
     let cingulate = ScriptedConsent::new();
     cingulate
@@ -2621,10 +2631,12 @@ async fn capture_restart_settles_interrupted_and_preserves_retention_and_format(
             .any(|line| serde_json::from_str::<Value>(line).unwrap()["version"] == 7),
         "{persisted}"
     );
-    assert!(!login_capture::test_support::contains_bytes(
-        &persisted.into_bytes(),
-        login_capture::test_support::PLANTED_VALUE
-    ));
+    assert!(
+        !cerebellum_browser::for_tests::capture_fixture::contains_bytes(
+            &persisted.into_bytes(),
+            cerebellum_browser::for_tests::capture_fixture::PLANTED_VALUE
+        )
+    );
     let mut restarted = cingulate.planes(&fixture);
     restarted.calls = Arc::new(store());
     let entry = capture_late(&restarted, 345).await;
@@ -2651,7 +2663,7 @@ async fn capture_restart_settles_interrupted_and_preserves_retention_and_format(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unkeyed_capture_is_refused_before_consent_or_browser_launch() {
-    let fixture = login_capture::test_support::fixture();
+    let fixture = cerebellum_browser::for_tests::capture_fixture::fixture();
     let cingulate = ScriptedConsent::new();
     let planes = cingulate.planes(&fixture);
     let mut frame = capture_request_frame(346, ollama_capture_params());
@@ -2679,7 +2691,7 @@ async fn unkeyed_capture_is_refused_before_consent_or_browser_launch() {
 
 #[tokio::test]
 async fn capture_login_without_live_carrier_refuses_before_readiness_or_effects() {
-    use login_capture::test_support::{fixture, fixture_without_launcher};
+    use cerebellum_browser::for_tests::capture_fixture::{fixture, fixture_without_launcher};
     use std::sync::atomic::Ordering;
 
     for configured in [false, true] {
@@ -2760,7 +2772,7 @@ async fn capture_login_without_live_carrier_refuses_before_readiness_or_effects(
 /// decoded journal entry.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn capture_login_keeps_the_value_out_of_the_reply_the_log_and_the_ask() {
-    use login_capture::test_support::{contains_bytes, fixture, PLANTED_VALUE};
+    use cerebellum_browser::for_tests::capture_fixture::{contains_bytes, fixture, PLANTED_VALUE};
 
     let fixture = fixture();
     let cingulate = ScriptedConsent::new();
@@ -2842,7 +2854,7 @@ async fn capture_login_keeps_the_value_out_of_the_reply_the_log_and_the_ask() {
 /// gone, even when deletion is slower than handing over the window.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn capture_settlement_is_served_only_after_the_profile_is_deleted() {
-    use login_capture::test_support::fixture;
+    use cerebellum_browser::for_tests::capture_fixture::fixture;
 
     let fixture = fixture();
     *fixture.fs.removal_delay.lock().unwrap() = Duration::from_millis(200);
@@ -2878,7 +2890,7 @@ async fn capture_settlement_is_served_only_after_the_profile_is_deleted() {
 /// answer it, and that answer is kept for a retry rather than acted on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cancel_during_consent_ends_the_capture_and_leaves_its_card_open() {
-    use login_capture::test_support::fixture;
+    use cerebellum_browser::for_tests::capture_fixture::fixture;
 
     let fixture = fixture();
     let cingulate = ScriptedConsent::new();
@@ -2987,7 +2999,7 @@ enum CaptureCancelOrdering {
 /// deadline run only when every task is waiting.
 #[tokio::test(start_paused = true)]
 async fn a_cancelled_capture_sends_the_turn_stop_bytes_in_every_ordering() {
-    use login_capture::test_support::fixture;
+    use cerebellum_browser::for_tests::capture_fixture::fixture;
 
     for ordering in [
         CaptureCancelOrdering::CapturePoll,
@@ -3108,7 +3120,7 @@ async fn await_remembered(planes: &Planes, expected: bool) {
 /// Late approval can authorize a matching retry, not launch a capture itself.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_capture_card_is_sent_for_thirty_minutes_with_late_execution() {
-    use login_capture::test_support::fixture;
+    use cerebellum_browser::for_tests::capture_fixture::fixture;
 
     let fixture = fixture();
     let cingulate = ScriptedConsent::new();
@@ -3135,7 +3147,7 @@ async fn the_capture_card_is_sent_for_thirty_minutes_with_late_execution() {
 /// answer is still received.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unanswered_capture_replies_consent_pending_after_the_park_and_keeps_its_card() {
-    use login_capture::test_support::fixture;
+    use cerebellum_browser::for_tests::capture_fixture::fixture;
 
     let fixture = fixture();
     let cingulate = ScriptedConsent::new();
@@ -3191,11 +3203,11 @@ async fn an_unanswered_capture_replies_consent_pending_after_the_park_and_keeps_
 /// does not use it, and once used it is gone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_late_capture_approval_is_used_once_by_a_retry_with_the_same_parameters() {
+    use cerebellum_browser::for_tests::capture_fixture::fixture;
     use cingulate_client::wire::{
         CONSENT_ACK, CONSENT_ANSWERS, CONSENT_AWAIT, CONSENT_DETACH, CONSENT_REPORT_EXECUTION,
         CONSENT_REQUEST,
     };
-    use login_capture::test_support::fixture;
 
     let fixture = fixture();
     let cingulate = ScriptedConsent::new();
@@ -3300,9 +3312,9 @@ async fn a_late_capture_approval_is_used_once_by_a_retry_with_the_same_parameter
 /// left to apply and opens no route to Cingulate.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_late_capture_approval_survives_a_restart_and_is_applied_once() {
+    use cerebellum_browser::for_tests::capture_fixture::fixture;
     use cingulate_client::desk::RegistryStore;
     use cingulate_client::wire::{CONSENT_ACK, CONSENT_ANSWERS, CONSENT_REPORT_EXECUTION};
-    use login_capture::test_support::fixture;
 
     let fixture = fixture();
     let cingulate = ScriptedConsent::new();
@@ -3370,7 +3382,7 @@ async fn a_late_capture_approval_survives_a_restart_and_is_applied_once() {
 /// with the same parameters as declined, without a second card.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_late_capture_refusal_declines_the_retry_without_a_card() {
-    use login_capture::test_support::fixture;
+    use cerebellum_browser::for_tests::capture_fixture::fixture;
 
     let fixture = fixture();
     let cingulate = ScriptedConsent::new();
@@ -3413,8 +3425,8 @@ async fn a_late_capture_refusal_declines_the_retry_without_a_card() {
 /// than filing a second one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_capture_retry_while_its_card_is_open_rejoins_it() {
+    use cerebellum_browser::for_tests::capture_fixture::fixture;
     use cingulate_client::wire::{CONSENT_ACK, CONSENT_ANSWERS, CONSENT_AWAIT, CONSENT_DETACH};
-    use login_capture::test_support::fixture;
 
     let fixture = fixture();
     let cingulate = ScriptedConsent::new();
@@ -3456,7 +3468,7 @@ async fn a_capture_retry_while_its_card_is_open_rejoins_it() {
 /// call returned, so the next call asks again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn scope_revocation_drops_a_late_capture_approval() {
-    use login_capture::test_support::fixture;
+    use cerebellum_browser::for_tests::capture_fixture::fixture;
 
     let fixture = fixture();
     let cingulate = ScriptedConsent::new();
@@ -3522,7 +3534,7 @@ async fn scope_revocation_drops_a_late_capture_approval() {
 /// silent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_requester_refusal_ends_the_capture_as_not_put_to_anyone() {
-    use login_capture::test_support::fixture;
+    use cerebellum_browser::for_tests::capture_fixture::fixture;
 
     let fixture = fixture();
     let cingulate = ScriptedConsent::new();
@@ -3552,7 +3564,7 @@ async fn a_requester_refusal_ends_the_capture_as_not_put_to_anyone() {
 
 #[tokio::test]
 async fn capture_login_params_are_exactly_closed() {
-    use login_capture::test_support::fixture;
+    use cerebellum_browser::for_tests::capture_fixture::fixture;
 
     let fixture = fixture();
     let planes = capture_planes(&fixture);
@@ -3709,7 +3721,7 @@ async fn an_unsupported_surface_is_refused_by_name() {
         draining: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         drain_signal: Arc::new(tokio::sync::watch::channel(false).0),
         drain_notice: Arc::new(std::sync::OnceLock::new()),
-        capture: login_capture::test_support::fixture().module,
+        capture: cerebellum_browser::for_tests::capture_fixture::fixture().module,
         calls: Arc::new(journal::call_records::CallRecords::in_memory()),
         call_record_workers: Arc::new(CallRecordWorkers::default()),
         egress_deadlines: Arc::new(ConnectionDeadlines::default()),
@@ -3818,7 +3830,7 @@ pub(super) fn management_bound_planes_with_admission_facts(
         draining: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         drain_signal: Arc::new(tokio::sync::watch::channel(false).0),
         drain_notice: Arc::new(std::sync::OnceLock::new()),
-        capture: login_capture::test_support::fixture().module,
+        capture: cerebellum_browser::for_tests::capture_fixture::fixture().module,
         calls: Arc::new(journal::call_records::CallRecords::in_memory()),
         call_record_workers: Arc::new(CallRecordWorkers::default()),
         egress_deadlines: Arc::new(ConnectionDeadlines::default()),

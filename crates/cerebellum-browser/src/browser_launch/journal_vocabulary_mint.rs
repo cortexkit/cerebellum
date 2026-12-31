@@ -62,12 +62,12 @@ fn browser_journal_vocabulary_is_the_pinned_mint() {
     let (bytes, rust, sha) = mint();
     assert_eq!(
         bytes,
-        include_bytes!("../../resources/browser_journal_vocabulary-v1.json")
+        include_bytes!("../../../cerebellum/resources/browser_journal_vocabulary-v1.json")
     );
     assert_eq!(rust, include_str!("journal_vocabulary_generated.rs"));
     assert_eq!(sha, super::journal_vocabulary::SHA256);
     let source_lock: Value = serde_json::from_slice(include_bytes!(
-        "../../resources/implementation-source-lock.json"
+        "../../../cerebellum/resources/implementation-source-lock.json"
     ))
     .unwrap();
     assert_eq!(source_lock["browser_journal_vocabulary_sha256"], sha);

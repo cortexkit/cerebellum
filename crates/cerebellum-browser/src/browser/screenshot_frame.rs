@@ -3,7 +3,8 @@ use serde_json::{json, Value};
 
 const MAX_PIXELS: u64 = 1_150_000;
 
-pub(crate) fn fits_model(width: u32, height: u32) -> bool {
+#[doc(hidden)]
+pub fn fits_model(width: u32, height: u32) -> bool {
     use cerebellum_core::vision::{vision_tokens, VISION_LONG_EDGE_PX, VISION_TOKEN_CAP};
     width <= VISION_LONG_EDGE_PX
         && height <= VISION_LONG_EDGE_PX
@@ -17,7 +18,8 @@ pub(crate) fn model_width(width: f64, height: f64) -> f64 {
 }
 
 /// A selection in the bytes actually delivered to the model, not native or CSS pixels.
-pub(crate) struct PixelRegion {
+#[doc(hidden)]
+pub struct PixelRegion {
     x: u32,
     y: u32,
     width: u32,
@@ -25,7 +27,8 @@ pub(crate) struct PixelRegion {
 }
 
 impl PixelRegion {
-    pub(crate) fn parse(value: &Value) -> Option<Self> {
+    #[doc(hidden)]
+    pub fn parse(value: &Value) -> Option<Self> {
         if value.as_object()?.len() != 4 {
             return None;
         }
@@ -39,7 +42,8 @@ impl PixelRegion {
         (region.width != 0 && region.height != 0).then_some(region)
     }
 
-    pub(crate) fn in_frame(
+    #[doc(hidden)]
+    pub fn in_frame(
         &self,
         transform: TransformInputs,
         width: u32,
@@ -70,7 +74,8 @@ pub struct CaptureRegion {
 pub type ImageViewport = (ViewportObservation, Option<(f64, f64)>);
 
 /// CDP's clip is in document CSS pixels, whereas input uses viewport CSS pixels.
-pub(crate) fn clip_params(
+#[doc(hidden)]
+pub fn clip_params(
     page_origin: (f64, f64),
     viewport: TransformInputs,
     frame: TransformInputs,

@@ -25,7 +25,7 @@ pub(in super::super) fn resolve(
     Ok(Box::new(Launcher {
         held: Arc::new(held),
         requirement: CHROME_PARENT_REQUIREMENT,
-        #[cfg(test)]
+        #[cfg(any(test, browser_fixtures))]
         bundle_fixture: None,
     }))
 }
@@ -33,7 +33,7 @@ pub(in super::super) fn resolve(
 struct Launcher {
     held: Arc<HeldExecutable>,
     requirement: &'static str,
-    #[cfg(test)]
+    #[cfg(any(test, browser_fixtures))]
     bundle_fixture: Option<fn(&Path) -> BundleCodeReading>,
 }
 
@@ -49,14 +49,14 @@ impl VerifiedLauncher for Launcher {
     fn verify_install(&self, budget: ResolutionBudget) -> Result<(), ()> {
         let held = self.held.clone();
         let requirement = self.requirement;
-        #[cfg(test)]
+        #[cfg(any(test, browser_fixtures))]
         let bundle_fixture = self.bundle_fixture;
         read(budget, move |budget| {
             held.image.unchanged().map_err(|_| ())?;
             remaining(budget)?;
-            #[cfg(test)]
+            #[cfg(any(test, browser_fixtures))]
             let fixture = bundle_fixture.map(|read| read(&held.bundle));
-            #[cfg(not(test))]
+            #[cfg(not(any(test, browser_fixtures)))]
             let fixture = None;
             let reading = match fixture {
                 Some(reading) => reading,
@@ -173,7 +173,7 @@ fn require_generation(generation: ProcessGeneration) -> Result<(), ()> {
     .ok_or(())
 }
 
-#[cfg(test)]
+#[cfg(any(test, browser_fixtures))]
 pub(in super::super) fn fixture(
     path: &Path,
     budget: ResolutionBudget,

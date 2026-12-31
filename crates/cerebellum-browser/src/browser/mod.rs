@@ -5,37 +5,52 @@
 //! Browser-specific state is kept behind a per-context lane so CDP operations
 //! and final verification cannot interleave across invocations.
 
-pub(crate) mod ability_reach;
+#[doc(hidden)]
+pub mod ability_reach;
 mod action_readback;
-pub(crate) mod activity;
-pub(crate) mod budgets;
+#[doc(hidden)]
+pub mod activity;
+#[doc(hidden)]
+pub mod budgets;
 mod click;
 pub mod document_network;
-pub(crate) mod dom_layout;
+#[doc(hidden)]
+pub mod dom_layout;
 mod dom_values;
 pub mod extraction;
 pub mod fill;
-pub(crate) mod filtered_wait;
-pub(crate) mod functions;
+#[doc(hidden)]
+pub mod filtered_wait;
+#[doc(hidden)]
+pub mod functions;
 pub mod geometry;
-pub(crate) mod keys;
-pub(crate) mod login_press;
+#[doc(hidden)]
+pub mod keys;
+#[doc(hidden)]
+pub mod login_press;
 pub(crate) mod navigate_request;
 pub mod navigation;
-pub(crate) mod operations;
+#[doc(hidden)]
+pub mod operations;
 mod refs;
-pub(crate) mod result_schemas;
+#[doc(hidden)]
+pub mod result_schemas;
 mod screenshot;
-pub(crate) mod screenshot_attempts;
-pub(crate) mod screenshot_frame;
+#[doc(hidden)]
+pub mod screenshot_attempts;
+#[doc(hidden)]
+pub mod screenshot_frame;
 mod scroll;
 mod session_admission;
-pub(crate) mod shared_reply;
+#[doc(hidden)]
+pub mod shared_reply;
 mod snapshot_capture;
 pub mod state_text;
 mod user_result;
-pub(crate) use user_result::validate_user_browser_result;
-pub(crate) mod zoom;
+#[doc(hidden)]
+pub use user_result::validate_user_browser_result;
+#[doc(hidden)]
+pub mod zoom;
 use cerebellum_core::refusal_text;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
@@ -210,7 +225,8 @@ fn grant_can_name_origin(origin: &str) -> bool {
 
 use cerebellum_permissions::website_grants::browser_grant_minted_severity;
 mod grant_replies;
-pub(crate) use grant_replies::with_grant_reply_store;
+#[doc(hidden)]
+pub use grant_replies::with_grant_reply_store;
 
 /// The remedy for a refusal a new grant could cure. It must agree with
 /// whether `grant_request` below produced arguments, because the remedy
@@ -947,7 +963,8 @@ impl Default for BrowserPlane {
 }
 
 impl BrowserPlane {
-    pub(crate) async fn register_existing_profile(&self, identity: &RouteIdentity, uuid: &str) {
+    #[doc(hidden)]
+    pub async fn register_existing_profile(&self, identity: &RouteIdentity, uuid: &str) {
         let signed_in = self.grants.lock().await.signed_in_domains().cloned();
         if let Some(signed_in) = signed_in {
             let _ = signed_in.initialize_profile(
@@ -983,10 +1000,8 @@ impl BrowserPlane {
         }
     }
 
-    pub(crate) fn with_result_schemas(
-        mut self,
-        schemas: &'static result_schemas::ResultSchemas,
-    ) -> Self {
+    #[doc(hidden)]
+    pub fn with_result_schemas(mut self, schemas: &'static result_schemas::ResultSchemas) -> Self {
         self.result_schemas = schemas;
         self
     }
@@ -1042,7 +1057,8 @@ impl BrowserPlane {
         self
     }
 
-    pub(crate) fn with_shared_grants(mut self, grants: Arc<Mutex<GrantStore>>) -> Self {
+    #[doc(hidden)]
+    pub fn with_shared_grants(mut self, grants: Arc<Mutex<GrantStore>>) -> Self {
         self.grants = grants;
         self
     }
@@ -1058,8 +1074,8 @@ impl BrowserPlane {
         self.activity.lines()
     }
 
-    #[cfg(test)]
-    pub async fn grant_count_for_test(&self) -> usize {
+    #[cfg(any(test, browser_fixtures))]
+    pub(crate) async fn grant_count_for_test(&self) -> usize {
         self.grants.lock().await.current_grants().count()
     }
 
@@ -1200,7 +1216,8 @@ impl BrowserPlane {
         self.serve_with_flow(identity, None, capability, args).await
     }
 
-    pub(crate) async fn serve_with_flow(
+    #[doc(hidden)]
+    pub async fn serve_with_flow(
         &self,
         identity: &RouteIdentity,
         flow: Option<&str>,
@@ -1213,7 +1230,8 @@ impl BrowserPlane {
         self.finish_reply(capability.name(), reply)
     }
 
-    pub(crate) fn finish_reply(
+    #[doc(hidden)]
+    pub fn finish_reply(
         &self,
         capability_id: &str,
         reply: Value,
@@ -2480,11 +2498,16 @@ fn severity_schema() -> Value {
     json!({"type":"object","properties":{"tier":{"type":"integer","minimum":1,"maximum":5},"credential":{"type":"boolean"},"financial":{"type":"boolean"}},"required":["tier","credential","financial"],"additionalProperties":false})
 }
 
-pub(crate) struct BrowserToolDefinition {
-    pub(crate) name: &'static str,
-    pub(crate) description: &'static str,
-    pub(crate) request_schema: Value,
-    pub(crate) result_schema: Value,
+#[doc(hidden)]
+pub struct BrowserToolDefinition {
+    #[doc(hidden)]
+    pub name: &'static str,
+    #[doc(hidden)]
+    pub description: &'static str,
+    #[doc(hidden)]
+    pub request_schema: Value,
+    #[doc(hidden)]
+    pub result_schema: Value,
 }
 
 mod page_context;
@@ -2766,7 +2789,8 @@ fn refusal_detail_schema() -> Value {
     )
 }
 
-pub(crate) fn bounded_call_reply_schema() -> Value {
+#[doc(hidden)]
+pub fn bounded_call_reply_schema() -> Value {
     closed_object(
         json!({
             "outcome":enum_schema(&[
@@ -2834,7 +2858,8 @@ fn screenshot_properties() -> Value {
     })
 }
 
-pub(crate) fn browser_result_outcome_schema() -> Value {
+#[doc(hidden)]
+pub fn browser_result_outcome_schema() -> Value {
     json!({"type":"string","enum":[
         "ok",
         "javascript_dialog_dismissed",
@@ -3583,7 +3608,8 @@ pub fn validate_browser_result(
     result_schemas::BROWSER_SCHEMAS.validate(capability_id, result)
 }
 
-pub(crate) fn user_browser_result_schema(action: &str) -> Value {
+#[doc(hidden)]
+pub fn user_browser_result_schema(action: &str) -> Value {
     let mut schema = if matches!(action, "revoke_access" | operations::REVOKE_ACCESS) {
         let mut schema = revoke_access_result_schema();
         schema["properties"]["browser"] = enum_schema(&["user"]);
@@ -4778,15 +4804,9 @@ mod tests {
         assert!(validate_browser_result(CLICK, &reply).is_ok());
     }
 
-    fn identity() -> RouteIdentity {
-        let mut identity = RouteIdentity::from_accepted_bind(
-            &subc_protocol::BindIdentity::new("test", "conversation"),
-            &Some(subc_protocol::Principal::Direct),
-            Some(&json!({"agentProjectId": "test-project", "sessionKind": "primary"})),
-        );
-        identity.witness = crate::fixture_dispatch_witness();
-        identity
-    }
+    use super::fixtures::refusals::{
+        browser_error_variant, every_browser_error, identity, BROWSER_ERROR_VARIANTS,
+    };
 
     fn severity() -> Value {
         json!({"tier":1,"credential":false,"financial":false})
@@ -4946,7 +4966,7 @@ mod tests {
             .await;
         assert_eq!(
             refused["detail"]["grant_request"]["severity_tier"],
-            crate::website_grants::NO_HAZARD_GRANT_TIER,
+            cerebellum_permissions::website_grants::NO_HAZARD_GRANT_TIER,
             "{refused}"
         );
         assert_eq!(refused["detail"]["required"]["tier"], 1, "{refused}");
@@ -5359,408 +5379,6 @@ mod tests {
         }
     }
 
-    /// One name per `BrowserError` variant. The match has no catch-all, so a
-    /// new variant does not compile until it is named here, and the guard
-    /// below then refuses to pass until `every_browser_error` samples it.
-    fn browser_error_variant(error: &BrowserError) -> &'static str {
-        match error {
-            BrowserError::InvalidRequest { .. } => "InvalidRequest",
-            BrowserError::TypeField { .. } => "TypeField",
-            BrowserError::NoSession => "NoSession",
-            BrowserError::WindowClosed => "WindowClosed",
-            BrowserError::BrowserLaunchPending => "BrowserLaunchPending",
-            BrowserError::HumanInControl { .. } => "HumanInControl",
-            BrowserError::StaleSnapshot { .. } => "StaleSnapshot",
-            BrowserError::PageChangedSinceSnapshot { .. } => "PageChangedSinceSnapshot",
-            BrowserError::RefNotFound { .. } => "RefNotFound",
-            BrowserError::RefAmbiguous { .. } => "RefAmbiguous",
-            BrowserError::ElementIntercepted => "ElementIntercepted",
-            BrowserError::Intercepted(_) => "Intercepted",
-            BrowserError::ClassificationUnavailable(_) => "ClassificationUnavailable",
-            BrowserError::OutsideViewportAfterScroll { .. } => "OutsideViewportAfterScroll",
-            BrowserError::PointOutsideViewport { .. } => "PointOutsideViewport",
-            BrowserError::InvalidCoordinates { .. } => "InvalidCoordinates",
-            BrowserError::ImageTooLarge { .. } => "ImageTooLarge",
-            BrowserError::AuthorizationDenied { .. } => "AuthorizationDenied",
-            BrowserError::AuthorizationOriginScope { .. } => "AuthorizationOriginScope",
-            BrowserError::AuthorizationNoGrantForAction { .. } => "AuthorizationNoGrantForAction",
-            BrowserError::EmbeddedLocalPage { .. } => "EmbeddedLocalPage",
-            BrowserError::AuthorizationSeverityInsufficient { .. } => {
-                "AuthorizationSeverityInsufficient"
-            }
-            BrowserError::HazardNotDisclosed { .. } => "HazardNotDisclosed",
-            BrowserError::SeverityBelowFloor { .. } => "SeverityBelowFloor",
-            BrowserError::NavigationPolicyRejected { .. } => "NavigationPolicyRejected",
-            BrowserError::NavigationFailed { .. } => "NavigationFailed",
-            BrowserError::PageNavigatedDuringRead { .. } => "PageNavigatedDuringRead",
-            BrowserError::NotSettled { .. } => "NotSettled",
-            BrowserError::PageKeptChanging => "PageKeptChanging",
-            BrowserError::NavigateNotReady { .. } => "NavigateNotReady",
-            BrowserError::TypeNotReady(..) => "TypeNotReady",
-            BrowserError::CommandTimeout { .. } => "CommandTimeout",
-            BrowserError::CdpStepFailure { .. } => "CdpStepFailure",
-            BrowserError::ZoomStepFailure { .. } => "ZoomStepFailure",
-            BrowserError::BrowserCrashed => "BrowserCrashed",
-            BrowserError::Internal { .. } => "Internal",
-            BrowserError::SessionStateUnavailable => "SessionStateUnavailable",
-            BrowserError::FillRefused(_) => "FillRefused",
-            BrowserError::TargetMoved => "TargetMoved",
-            BrowserError::TargetChanged { .. } => "TargetChanged",
-            BrowserError::ClickUnconfirmed => "ClickUnconfirmed",
-            BrowserError::ClosedDuringNavigation => "ClosedDuringNavigation",
-        }
-    }
-
-    const BROWSER_ERROR_VARIANTS: usize = 38;
-
-    /// A sample of every `BrowserError` variant, with one more sample for
-    /// each case `remedy` words differently (a reason code, a sent flag, a
-    /// classification cause or a severity a grant cannot reach).
-    fn every_browser_error() -> Vec<BrowserError> {
-        use crate::classification::ClassificationUnavailable as Cause;
-        let refusal = crate::browser_session::ViewportRefusal {
-            position: crate::browser_session::BrowserClickPosition {
-                x_css: 10.0,
-                y_css: 20.0,
-            },
-            viewport: crate::coordinate::InputRect {
-                x_input_css: 0.0,
-                y_input_css: 0.0,
-                width_input_css: 5.0,
-                height_input_css: 5.0,
-            },
-        };
-        let origin = || "https://example.test".to_string();
-        let mut errors = vec![
-            BrowserError::TargetChanged {
-                remedy: "Nothing was pressed: this control says \"Following\" now, not \"Follow\". Read the page and choose again.".into(),
-                focused: false,
-            },
-            BrowserError::InvalidRequest {
-                field: "url".into(),
-                reason_code: "wrong_type",
-            },
-            BrowserError::InvalidRequest {
-                field: "path".into(),
-                reason_code: "path_abandons_custody",
-            },
-            BrowserError::InvalidRequest {
-                field: "text".into(),
-                reason_code: "credential_input_unsupported",
-            },
-            BrowserError::NoSession,
-            BrowserError::WindowClosed,
-            BrowserError::BrowserLaunchPending,
-            BrowserError::HumanInControl {
-                origin: origin(),
-                expires_in_ms: 1_000,
-            },
-            BrowserError::StaleSnapshot {
-                reason_code: "document_epoch_changed",
-            },
-            BrowserError::StaleSnapshot {
-                reason_code: "ref_from_older_snapshot",
-            },
-            BrowserError::PageChangedSinceSnapshot {
-                snapshot_origin: origin(),
-                live_origin: "https://elsewhere.test".into(),
-            },
-            BrowserError::RefNotFound {
-                reference: "e1".into(),
-            },
-            BrowserError::RefAmbiguous { candidate_count: 2 },
-            BrowserError::ElementIntercepted,
-            BrowserError::Intercepted(json!({"hit_role":"button","hit_name":null})),
-            BrowserError::OutsideViewportAfterScroll { refusal },
-            BrowserError::PointOutsideViewport { refusal },
-            BrowserError::ImageTooLarge {
-                bytes: 20,
-                bound_bytes: 10,
-            },
-            BrowserError::AuthorizationDenied { reason: "no_grant" },
-            BrowserError::AuthorizationOriginScope {
-                attempted_origin: origin(),
-                granted_origins: vec!["https://other.test".into()],
-                required: Severity::new(1, false, false),
-                required_hazards: Default::default(),
-            },
-            BrowserError::AuthorizationNoGrantForAction {
-                attempted_origin: origin(),
-                required: Severity::new(4, true, false),
-            },
-            BrowserError::EmbeddedLocalPage {
-                attempted_origin: origin(),
-                required: Severity::new(1, false, false),
-            },
-            BrowserError::AuthorizationSeverityInsufficient {
-                attempted_origin: origin(),
-                required: Severity::new(4, false, true),
-                granted_ceilings: vec![Severity::new(2, false, false)],
-            },
-            BrowserError::AuthorizationSeverityInsufficient {
-                attempted_origin: origin(),
-                required: Severity::new(5, false, false),
-                granted_ceilings: vec![Severity::new(4, false, false)],
-            },
-            BrowserError::HazardNotDisclosed {
-                missing: HazardClass::CredentialFormSubmit,
-                classification_unavailable: Some(Cause::NotCaptured),
-                attempted_origin: origin(),
-                required: Severity::new(4, true, false),
-                required_hazards: [HazardClass::CredentialFormSubmit].into(),
-            },
-            BrowserError::SeverityBelowFloor {
-                required: Severity::new(2, false, false),
-                classification_unavailable: None,
-            },
-            BrowserError::SeverityBelowFloor {
-                required: Severity::new(3, true, true),
-                classification_unavailable: Some(Cause::DomReadFailed),
-            },
-            BrowserError::NavigationPolicyRejected {
-                reason_code: "scheme_not_allowed",
-            },
-            BrowserError::NavigationFailed {
-                error_text: "net::ERR_NAME_NOT_RESOLVED".into(),
-            },
-            BrowserError::PageNavigatedDuringRead {
-                authorized_origin: origin(),
-                live_origin: "https://elsewhere.test".into(),
-            },
-            BrowserError::NotSettled {
-                url_final: Some("https://example.test/".into()),
-                lifecycle: vec!["load".into()],
-                inflight_count: 1,
-                deadline_ms: 1_000,
-            },
-            BrowserError::PageKeptChanging,
-            BrowserError::NavigateNotReady {
-                reason_code: "page_enable",
-                navigation_sent: false,
-            },
-            BrowserError::NavigateNotReady {
-                reason_code: "navigate_response",
-                navigation_sent: true,
-            },
-            BrowserError::TypeNotReady("focus_unconfirmed", None),
-            BrowserError::CommandTimeout {
-                step: "DOM.getOuterHTML".into(),
-                command_sent: true,
-            },
-            BrowserError::CdpStepFailure {
-                step: "DOM.querySelector".into(),
-            },
-            BrowserError::BrowserCrashed,
-            BrowserError::Internal {
-                reason_code: FailureCode::InternalFailure,
-            },
-            BrowserError::SessionStateUnavailable,
-        ];
-        for (reason_code, input_type) in [
-            ("credential_field", "number"),
-            ("payment_field", "number"),
-            ("unsupported_field_type", "date"),
-            ("unsupported_field_type", "checkbox"),
-            ("unsupported_field_type", "file"),
-        ] {
-            errors.push(BrowserError::TypeField {
-                reason_code,
-                input_type: input_type.into(),
-            });
-        }
-        for refusal in [
-            fill::FillRefusal::Origin {
-                field: "password_ref",
-                reason_code: "origin_not_https",
-            },
-            fill::FillRefusal::LoginUnavailable { reason: None },
-            fill::FillRefusal::LoginUnavailable {
-                reason: Some(fill::SecretUseRefusalReason::OtherDestination),
-            },
-            fill::FillRefusal::VaultUnavailable,
-            fill::FillRefusal::Aborted {
-                reason_code: "document_changed",
-                insertion_attempted: true,
-            },
-            fill::FillRefusal::Aborted {
-                reason_code: "owner_frame_changed",
-                insertion_attempted: false,
-            },
-            fill::FillRefusal::FilledPasswordOnPage,
-            fill::FillRefusal::WindowExpired,
-            fill::FillRefusal::PageCameBack,
-            fill::FillRefusal::ApprovalNotGiven {
-                decision: "declined",
-                asked: true,
-            },
-            fill::FillRefusal::ApprovalNotGiven {
-                decision: "no_agent_session",
-                asked: false,
-            },
-        ] {
-            errors.push(BrowserError::FillRefused(refusal));
-        }
-        for cause in [
-            Cause::NotCaptured,
-            Cause::TargetNotInDocument { backend_node_id: 7 },
-            Cause::DomReadFailed,
-        ] {
-            errors.push(BrowserError::ClassificationUnavailable(cause));
-        }
-        for reason in [
-            InvalidCoordinatesReason::PointOutOfBounds,
-            InvalidCoordinatesReason::NonFiniteMetadata,
-            InvalidCoordinatesReason::NonPositiveDimensions,
-            InvalidCoordinatesReason::ConversionFailure,
-            InvalidCoordinatesReason::ImageSizeMismatch,
-        ] {
-            errors.push(BrowserError::InvalidCoordinates { reason });
-        }
-        errors
-    }
-
-    /// The plain text the model reads for `reply`: every text part of its
-    /// tool-result/v1 projection.
-    fn model_text(reply: &Value) -> String {
-        let encoded: Value =
-            serde_json::from_slice(&crate::tool_result::encode(reply.clone()).unwrap()).unwrap();
-        encoded["content"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|part| part["text"].as_str())
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-
-    /// Whether `text` shows `value`, the reply's `detail.<name>`: on a
-    /// `detail.<name>:` line carrying every scalar inside it, or, for a
-    /// string, anywhere as written or as the words of a code
-    /// (`wrong_type` reads `wrong type`).
-    fn shows_detail(text: &str, name: &str, value: &Value) -> bool {
-        fn leaves(value: &Value, out: &mut Vec<Value>) {
-            match value {
-                Value::Object(members) => members.values().for_each(|v| leaves(v, out)),
-                Value::Array(items) => items.iter().for_each(|v| leaves(v, out)),
-                Value::Null => {}
-                scalar => out.push(scalar.clone()),
-            }
-        }
-        let prefix = format!("detail.{name}:");
-        if let Some(line) = text.lines().find(|line| line.starts_with(&prefix)) {
-            let mut scalars = Vec::new();
-            leaves(value, &mut scalars);
-            return scalars.iter().all(|scalar| match scalar {
-                Value::String(text) => line.contains(text.as_str()),
-                Value::Bool(flag) => {
-                    line.contains(&flag.to_string())
-                        || line.contains(if *flag { "yes" } else { "no" })
-                }
-                other => line.contains(&other.to_string()),
-            });
-        }
-        match value {
-            Value::String(shown) => {
-                text.contains(shown.as_str()) || text.contains(&shown.replace('_', " "))
-            }
-            _ => false,
-        }
-    }
-
-    /// A remedy that tells the model to use `detail.<name>` is only
-    /// followable if the plain text it reads carries that value: the
-    /// structured copy does not reach the model. This renders every browser
-    /// refusal and every computer refusal that carries a remedy as the
-    /// tool-result/v1 text and checks each `detail.<name>` the text mentions.
-    #[tokio::test]
-    async fn every_detail_a_remedy_names_is_printed_with_its_value() {
-        let plane = BrowserPlane::new();
-        let identity = identity();
-        let errors = every_browser_error();
-        let sampled: std::collections::BTreeSet<_> =
-            errors.iter().map(browser_error_variant).collect();
-        assert_eq!(
-            sampled.len(),
-            BROWSER_ERROR_VARIANTS,
-            "sample every BrowserError variant: {sampled:?}"
-        );
-        let mut replies = Vec::new();
-        for error in errors {
-            let name = format!("{error:?}");
-            replies.push((name, plane.result(&identity, Err(error)).await));
-        }
-        use crate::computer_grants::ConsentRefusal;
-        for refusal in [
-            ConsentRefusal::Pending {
-                ask_id: "ask-1".into(),
-            },
-            ConsentRefusal::Denied {
-                grant_kind: "app",
-                remembered: true,
-            },
-            ConsentRefusal::Denied {
-                grant_kind: "takeover",
-                remembered: false,
-            },
-            ConsentRefusal::GrantedNotExecuted,
-            ConsentRefusal::Unavailable {
-                reason: "agent_run",
-                remedy: "an agent run cannot ask a person",
-            },
-            ConsentRefusal::MissingFlowGrant {
-                detail: json!({"reason":"missing_flow_grant","grant":{"bundle_identity":"com.example.Editor"},"grant_label":"Editor"}),
-            },
-            ConsentRefusal::Draining,
-            ConsentRefusal::RouteClosed,
-            ConsentRefusal::Cancelled,
-            ConsentRefusal::QueueWaitExpired,
-        ] {
-            replies.push((
-                format!("{refusal:?}"),
-                refusal.reply(Some("com.example.Editor")),
-            ));
-        }
-        for reason in cerebellum_computer::dispatch::NotFrontedReason::ALL {
-            // The reply `not_fronted_reply` builds for this reason.
-            replies.push((
-                format!("{reason:?}"),
-                json!({
-                    "outcome": "not_fronted",
-                    "remedy": format!("Nothing was done: {}.", reason.remedy()),
-                    "fronting": {"mode": "foreground", "fronted": false,
-                        "not_fronted_reason": reason.as_str()},
-                }),
-            ));
-        }
-        let mut checked = 0;
-        for (name, reply) in replies {
-            if reply.get("remedy").is_none() {
-                continue;
-            }
-            let text = model_text(&reply);
-            let mut rest = text.as_str();
-            while let Some(at) = rest.find("detail.") {
-                rest = &rest[at + "detail.".len()..];
-                let field: String = rest
-                    .chars()
-                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                    .collect();
-                let value = &reply["detail"][&field];
-                assert!(
-                    !value.is_null(),
-                    "{name}: the text names detail.{field}, which the reply does not carry: {reply}"
-                );
-                assert!(
-                    shows_detail(&text, &field, value),
-                    "{name}: the text names detail.{field} without its value {value}:\n{text}"
-                );
-                checked += 1;
-            }
-        }
-        // The guard is vacuous if no remedy names a detail.
-        assert!(checked > 10, "only {checked} detail references checked");
-    }
-
     /// The dashboard fixture as a dom_full capture reads it: the body markup,
     /// and the page's landmarks with refs, backend identities and their own
     /// markup.
@@ -6034,181 +5652,6 @@ mod tests {
     }
 
     #[test]
-    fn browser_handoff_schemas_accept_the_window_closed_replies() {
-        assert!(validate_browser_result(
-            crate::management::PRESENT,
-            &json!({"outcome":"no_session","detail":{"reason_code":"window_closed"}}),
-        )
-        .is_ok());
-        assert!(validate_browser_result(
-            crate::management::RESUME,
-            &json!({"outcome":"resumed","handoff":"window_closed","origin":"https://login.example"}),
-        ).is_ok());
-    }
-
-    #[test]
-    fn every_browser_vocabulary_accepts_bounded_call_shapes() {
-        let plane = BrowserPlane::new()
-            .with_result_schemas(&crate::browser_startup::MODULE_RESULT_SCHEMAS)
-            .with_result_schema_enforcement(ResultSchemaEnforcement::Withhold);
-        for definition in
-            browser_tool_definitions_with(crate::browser_startup::additional_result_schemas())
-        {
-            for step in [
-                "admission",
-                "queue",
-                "consent",
-                "preflight",
-                "dispatch",
-                "release",
-            ] {
-                let mut replies = vec![
-                    json!({"outcome":"action_deadline_exceeded","detail":{"dispatched":false,"step":step}}),
-                    json!({"outcome":"target_busy","detail":{"reason":"held_input_unconfirmed","dispatched":false,"step":step,"call":"browser.type","held_state":"unknown"},"remedy":"retry release before input"}),
-                    json!({"outcome":"blocking_capacity_exhausted","detail":{"dispatched":false,"step":step,"call":"session operation"}}),
-                ];
-                for reason in [
-                    "action_deadline_exceeded",
-                    "cancelled",
-                    "route_closed",
-                    "module_draining",
-                ] {
-                    for held_state in ["none_held", "released", "unknown"] {
-                        replies.push(json!({
-                            "outcome":"dispatch_outcome_unknown",
-                            "effect_status":"effect_indeterminate",
-                            "detail":{"reason":reason,"dispatched":true,"step":step,"call":"Page.navigate","held_state":held_state},
-                            "remedy":"read the state before retrying",
-                        }));
-                    }
-                }
-                for reply in replies {
-                    assert_eq!(
-                        plane
-                            .finish_reply(definition.name, reply.clone())
-                            .unwrap_or_else(|error| panic!(
-                                "{} was withheld: {error}",
-                                definition.name
-                            )),
-                        reply
-                    );
-                }
-            }
-            let reason =
-                json!({"outcome":"target_busy","detail":{"reason":"legacy_free_form_reason"}});
-            assert_eq!(
-                plane.finish_reply(definition.name, reason.clone()).unwrap(),
-                reason
-            );
-        }
-        assert!(plane.result_schema_findings().is_empty());
-    }
-
-    #[test]
-    fn bounded_browser_vocabulary_is_closed_and_preserves_legacy_contracts() {
-        let plane = BrowserPlane::new()
-            .with_result_schemas(&crate::browser_startup::MODULE_RESULT_SCHEMAS)
-            .with_result_schema_enforcement(ResultSchemaEnforcement::Withhold);
-        for definition in
-            browser_tool_definitions_with(crate::browser_startup::additional_result_schemas())
-        {
-            for (field, value) in [
-                ("dispatched", json!("false")),
-                ("step", json!("settle")),
-                ("step", json!("egress")),
-                ("call", json!(true)),
-                ("held_state", json!("held")),
-                ("reason", json!(false)),
-                ("misspelled_field", json!(true)),
-            ] {
-                let mut reply = json!({"outcome":"dispatch_outcome_unknown", "effect_status":"effect_indeterminate", "detail":{}});
-                reply["detail"][field] = value;
-                assert!(
-                    plane.finish_reply(definition.name, reply).is_err(),
-                    "{} accepted invalid {field}",
-                    definition.name
-                );
-            }
-            let reply = json!({"outcome":"target_busy","detail":{},"misspelled_field":true});
-            assert!(plane.finish_reply(definition.name, reply).is_err());
-        }
-        let mut legacy = declared_navigate_reply();
-        legacy["misspelled_field"] = json!(true);
-        assert!(plane.finish_reply(NAVIGATE, legacy).is_err());
-        assert!(plane
-            .finish_reply(NAVIGATE, json!({"outcome":"ok"}))
-            .is_err());
-        let context = declared_navigate_reply()["context"].clone();
-        for (outcome, detail) in [
-            (
-                "command_timeout",
-                json!({"step":"Input.dispatchKeyEvent","command_sent":true,"reason_code":"command_deadline_expired"}),
-            ),
-            (
-                "internal_error",
-                json!({"step":"Runtime.callFunctionOn","reason_code":"cdp_failure"}),
-            ),
-            (
-                "authorization_denied",
-                json!({"reason":"legacy_free_form_reason"}),
-            ),
-        ] {
-            let legacy = json!({"outcome":outcome,"context":context,"detail":detail});
-            assert_eq!(
-                plane.finish_reply(NAVIGATE, legacy.clone()).unwrap(),
-                legacy
-            );
-        }
-    }
-
-    #[test]
-    fn browser_bounded_call_vocabulary_is_frozen() {
-        let definitions =
-            browser_tool_definitions_with(crate::browser_startup::additional_result_schemas());
-        assert_eq!(definitions.len(), 17);
-        for definition in definitions {
-            let terminal = &definition.result_schema["anyOf"][1];
-            assert_eq!(terminal["additionalProperties"], false);
-            assert_eq!(
-                terminal["properties"]["outcome"]["enum"],
-                json!([
-                    "action_deadline_exceeded",
-                    "dispatch_outcome_unknown",
-                    "target_busy",
-                    "blocking_capacity_exhausted",
-                ])
-            );
-            let detail = &terminal["properties"]["detail"];
-            assert_eq!(detail["additionalProperties"], false);
-            assert_eq!(
-                detail["properties"]["step"]["enum"],
-                json!([
-                    "admission",
-                    "queue",
-                    "consent",
-                    "preflight",
-                    "dispatch",
-                    "release",
-                ])
-            );
-            assert_eq!(
-                detail["properties"]["held_state"]["enum"],
-                json!(["none_held", "released", "unknown"])
-            );
-            assert_eq!(detail["properties"]["reason"]["type"], "string");
-            assert!(detail["properties"]["reason"].get("enum").is_none());
-            assert_eq!(
-                terminal["properties"]["effect_status"]["enum"],
-                json!([
-                    "effect_observed",
-                    "no_effect_observed",
-                    "effect_indeterminate"
-                ])
-            );
-        }
-    }
-
-    #[test]
     fn browser_control_stage_enums_include_custody_held() {
         let plane =
             BrowserPlane::new().with_result_schema_enforcement(ResultSchemaEnforcement::Withhold);
@@ -6235,26 +5678,6 @@ mod tests {
             let reply = json!({"outcome":"cleanup_failure","stage":"custody_held"});
             assert_eq!(plane.finish_reply(name, reply.clone()).unwrap(), reply);
         }
-    }
-
-    #[test]
-    fn advertised_browser_use_bytes_match_the_reviewed_definition() {
-        let names = crate::tool_provider::browser_tools()
-            .into_iter()
-            .map(|tool| tool.name)
-            .collect::<Vec<_>>();
-        let tool = crate::flat_tools::browser_tool(&names).unwrap();
-        assert!(tool.schema.get("anyOf").is_none());
-        let bytes = serde_json::to_vec(
-            &json!({"name":tool.name,"description":tool.description,"input_schema":tool.schema}),
-        )
-        .unwrap();
-        // Same frozen digest as tool_provider's definition pin: the result-schema
-        // branches must never change the bytes agents are shown.
-        assert_eq!(
-            crate::manifest::sha256_hex(&bytes),
-            crate::flat_tools::REVIEWED_BROWSER_DEFINITION_SHA256
-        );
     }
 
     /// A composite keyword on the WRONG composite type is refused, not ignored.
@@ -6379,7 +5802,8 @@ mod tests {
 
 /// Schema for a shared resource-busy refusal; resource names and future holder
 /// kinds are open strings.
-pub(crate) fn resource_busy_detail_schema() -> Value {
+#[doc(hidden)]
+pub fn resource_busy_detail_schema() -> Value {
     json!({
         "type":"object",
         "properties":{
@@ -6446,8 +5870,6 @@ mod resource_busy_schema_tests {
 }
 
 #[cfg(test)]
-mod agent_enforcement_tests;
-#[cfg(test)]
 mod click_point_tests;
-#[cfg(test)]
-mod codemode_tests;
+#[cfg(any(test, browser_fixtures))]
+pub(crate) mod fixtures;

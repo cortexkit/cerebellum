@@ -46,14 +46,15 @@ mod cleanup;
 mod drive;
 #[cfg(unix)]
 mod host_fs;
-mod launch_refusal;
+pub(crate) mod launch_refusal;
 mod navigate;
 mod profile_directory;
 mod scratch;
 pub use drive::CaptureDriveError;
 use drive::Trouble;
 #[cfg(unix)]
-pub(crate) use host_fs::remove_everything_in;
+#[doc(hidden)]
+pub use host_fs::remove_everything_in;
 pub use launch_refusal::CaptureLaunchRefusal;
 pub use navigate::{CaptureNavigateError, NetError};
 use profile_directory::ProfileDirectoryProblem;
@@ -768,7 +769,8 @@ pub enum SignInWindow {
 }
 
 /// What the caller is told about a sign-in window the person can't see yet.
-pub(crate) const WINDOW_BEHIND_NOTICE: &str = "The sign-in window is open but behind other windows. Ask the person to click its flashing button in the taskbar.";
+#[doc(hidden)]
+pub const WINDOW_BEHIND_NOTICE: &str = "The sign-in window is open but behind other windows. Ask the person to click its flashing button in the taskbar.";
 
 /// Where a verification load of `fetch_url` ended. Carries no cookie, header
 /// or page text: only the URL the tab settled on, the HTTP status of the main
@@ -1270,7 +1272,7 @@ fn set_private_dir_permissions(_path: &Path) -> io::Result<()> {
 // ---------------------------------------------------------------------------
 
 /// Host facts and seams a capture runs against.
-#[cfg_attr(test, derive(Clone))]
+#[cfg_attr(any(test, browser_fixtures), derive(Clone))]
 pub struct CaptureEnv {
     /// Whether the platform can verify the temporary sign-in folder.
     /// Windows supplies its own check in `windows_launch::capture`.
@@ -1342,12 +1344,12 @@ pub struct CaptureModule {
     /// one, to dispose of it (a capture that stopped before its launch intent
     /// was written has no other); to any cleanup it is only a veto.
     created_profiles: Arc<Mutex<BTreeMap<PathBuf, ProfileIdentity>>>,
-    #[cfg(test)]
+    #[cfg(any(test, browser_fixtures))]
     detached: std::sync::atomic::AtomicBool,
-    #[cfg(test)]
+    #[cfg(any(test, browser_fixtures))]
     detached_settlement: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     /// Told each time the capture slot is released.
-    #[cfg(any(test, target_os = "macos"))]
+    #[cfg(any(test, browser_fixtures, target_os = "macos"))]
     slot_released: Arc<tokio::sync::Notify>,
 }
 
@@ -1383,7 +1385,8 @@ impl cerebellum_computer::dispatch::MutationGate for DepositGate {
 #[derive(Debug)]
 pub struct CaptureOutcome {
     pub reply: Value,
-    pub(crate) deposit_unknown: bool,
+    #[doc(hidden)]
+    pub deposit_unknown: bool,
 }
 
 impl crate::browser::activity::ReplyOutcome for CaptureOutcome {
@@ -1394,7 +1397,8 @@ impl crate::browser::activity::ReplyOutcome for CaptureOutcome {
 
 /// The window is ready, but observation waits until the caller has durably
 /// recorded who must receive its settlement. A failed write aborts the capture.
-pub(crate) struct CaptureHandoff {
+#[doc(hidden)]
+pub struct CaptureHandoff {
     pub origin: String,
     pub expires_in_ms: u64,
     pub window: SignInWindow,
@@ -1448,7 +1452,7 @@ struct InProgress {
 
 struct SlotHold {
     busy: Arc<Mutex<bool>>,
-    #[cfg(any(test, target_os = "macos"))]
+    #[cfg(any(test, browser_fixtures, target_os = "macos"))]
     released: Arc<tokio::sync::Notify>,
 }
 
@@ -1458,7 +1462,7 @@ impl Drop for SlotHold {
             .busy
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
-        #[cfg(any(test, target_os = "macos"))]
+        #[cfg(any(test, browser_fixtures, target_os = "macos"))]
         self.released.notify_waiters();
         // Capture tests can also look for a release that already happened.
         #[cfg(test)]
@@ -1477,11 +1481,11 @@ impl CaptureModule {
             failed_deletions: Mutex::new(BTreeMap::new()),
             scratch_evidence: Mutex::new(None),
             created_profiles: Arc::new(Mutex::new(BTreeMap::new())),
-            #[cfg(test)]
+            #[cfg(any(test, browser_fixtures))]
             detached: std::sync::atomic::AtomicBool::new(false),
-            #[cfg(test)]
+            #[cfg(any(test, browser_fixtures))]
             detached_settlement: Mutex::new(None),
-            #[cfg(any(test, target_os = "macos"))]
+            #[cfg(any(test, browser_fixtures, target_os = "macos"))]
             slot_released: Arc::new(tokio::sync::Notify::new()),
         }
     }
@@ -1491,13 +1495,13 @@ impl CaptureModule {
         self
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, browser_fixtures))]
     pub(crate) fn note_detached(&self) {
         self.detached
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, browser_fixtures))]
     pub(crate) fn is_detached(&self) -> bool {
         self.detached.load(std::sync::atomic::Ordering::Acquire)
     }
@@ -1513,20 +1517,22 @@ impl CaptureModule {
         self.slot_released.notified().await;
     }
 
-    #[cfg(any(test, target_os = "macos"))]
-    pub(crate) fn in_progress(&self) -> bool {
+    #[cfg(any(test, browser_fixtures, target_os = "macos"))]
+    #[doc(hidden)]
+    pub fn in_progress(&self) -> bool {
         *self
             .in_progress
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    #[cfg(any(test, target_os = "macos"))]
-    pub(crate) fn capture_ended(&self) -> tokio::sync::futures::Notified<'_> {
+    #[cfg(any(test, browser_fixtures, target_os = "macos"))]
+    #[doc(hidden)]
+    pub fn capture_ended(&self) -> tokio::sync::futures::Notified<'_> {
         self.slot_released.notified()
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, browser_fixtures))]
     pub(crate) fn expect_detached_settlement(&self) -> tokio::sync::oneshot::Receiver<()> {
         let (send, receive) = tokio::sync::oneshot::channel();
         assert!(self
@@ -1538,14 +1544,14 @@ impl CaptureModule {
         receive
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, browser_fixtures))]
     pub(crate) fn note_detached_settlement(&self) {
         if let Some(send) = self.detached_settlement.lock().unwrap().take() {
             let _ = send.send(());
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, browser_fixtures))]
     pub(crate) fn hold_slot_for_test(&self) -> impl FnOnce() + use<> {
         let slot = self.try_begin().expect("capture slot should be free");
         move || drop(slot)
@@ -1602,7 +1608,7 @@ impl CaptureModule {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(launcher);
     }
 
-    fn launcher(&self) -> Option<Arc<dyn CaptureLauncher>> {
+    pub(crate) fn launcher(&self) -> Option<Arc<dyn CaptureLauncher>> {
         self.launcher
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1638,7 +1644,7 @@ impl CaptureModule {
         Some(InProgress {
             _hold: Arc::new(SlotHold {
                 busy: Arc::clone(&self.in_progress),
-                #[cfg(any(test, target_os = "macos"))]
+                #[cfg(any(test, browser_fixtures, target_os = "macos"))]
                 released: Arc::clone(&self.slot_released),
             }),
         })
@@ -1689,7 +1695,8 @@ impl CaptureModule {
         self.run_notifying(request, call, None, None).await
     }
 
-    pub(crate) async fn run_notifying<Cancelled>(
+    #[doc(hidden)]
+    pub async fn run_notifying<Cancelled>(
         &self,
         request: &CaptureRequest,
         call: CaptureCall<'_, Cancelled>,
@@ -2955,13 +2962,13 @@ impl Record {
     }
 }
 
-#[cfg(test)]
-pub mod test_support;
+#[cfg(any(test, browser_fixtures))]
+pub(crate) mod cases;
+#[cfg(any(test, browser_fixtures))]
+pub(crate) mod test_support;
 
 #[cfg(test)]
 mod tests;
 
-#[cfg(all(test, windows, windows_agent_browser_reviewed))]
-pub(crate) use tests::real_browser_tests;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
-pub(crate) use tests::run_approved_for_launch_test;
+pub(crate) use cases::run_approved_for_launch_test;

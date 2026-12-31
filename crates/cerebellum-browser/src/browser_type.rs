@@ -15,7 +15,8 @@ use sha2::{Digest, Sha256};
 /// The capability whose registration is protected by this slice's evidence.
 pub const BROWSER_TYPE_TOOL: &str = "browser.type";
 
-pub(crate) const CLEAR_NOT_SENT_REMEDY: &str = "The clear did not change any text; if a fresh read shows the field is empty, type without clear_first.";
+#[doc(hidden)]
+pub const CLEAR_NOT_SENT_REMEDY: &str = "The clear did not change any text; if a fresh read shows the field is empty, type without clear_first.";
 
 /// SHA-256 of the immutable eligibility artifact, populated from the checked-in
 /// artifact and repeated in the capability manifest and source lock.
@@ -23,9 +24,9 @@ pub const BROWSER_EVIDENCE_ELIGIBILITY_SHA256: &str =
     "b2dc267d5b4753339686b8546a701959f6b1535cdbbc6cf262018ee73333f40e";
 
 const ELIGIBILITY_ARTIFACT: &[u8] =
-    include_bytes!("../resources/browser_evidence_eligibility-v1.json");
+    include_bytes!("../../cerebellum/resources/browser_evidence_eligibility-v1.json");
 const IMPLEMENTATION_SOURCE_LOCK: &[u8] =
-    include_bytes!("../resources/implementation-source-lock.json");
+    include_bytes!("../../cerebellum/resources/implementation-source-lock.json");
 
 /// The fields that decide whether a type target can receive text.
 ///

@@ -1,11 +1,13 @@
 //! Production browser launch composition from accepted route facts.
 
-mod automatic;
+pub(crate) mod automatic;
 mod capture;
 mod control_launch;
 #[cfg(target_os = "linux")]
 mod screen;
-#[cfg(test)]
+#[cfg(any(test, browser_fixtures))]
+pub(crate) mod startup_fixtures;
+#[cfg(any(test, browser_fixtures))]
 pub(crate) use automatic::Hooks as AutomaticHooks;
 pub(crate) use control_launch::ChosenLaunchService;
 #[cfg(target_os = "linux")]
@@ -284,7 +286,7 @@ impl ProductionLaunchService {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, browser_fixtures))]
     pub(crate) fn open_publishing_with_test_journal(
         config: BrowserConfig,
         persistence: JournalPersistence,
@@ -382,7 +384,7 @@ impl ProductionLaunchService {
             ),
             clearing: Mutex::new(()),
             process_table: Arc::new(crate::launch_recovery::SystemProcessTable),
-            #[cfg(test)]
+            #[cfg(any(test, browser_fixtures))]
             stage_hook: Mutex::new(None),
         });
         Self {
@@ -429,7 +431,7 @@ impl ProductionLaunchService {
             accepted,
             browser_session_id,
             || Ok(()),
-            #[cfg(test)]
+            #[cfg(any(test, browser_fixtures))]
             |_, _, _, _| {},
         )
     }
@@ -439,7 +441,7 @@ impl ProductionLaunchService {
         accepted: &AcceptedBindFacts,
         browser_session_id: &str,
         before_custody: impl FnOnce() -> Result<(), Value>,
-        #[cfg(test)] acquired: impl FnOnce(bool, &Path, &Path, &str),
+        #[cfg(any(test, browser_fixtures))] acquired: impl FnOnce(bool, &Path, &Path, &str),
     ) -> Result<HeldLaunchProfile, Value> {
         // A head not acting for its agent has no durable profile authority.
         if accepted.agent_project_id_attested
@@ -543,7 +545,7 @@ impl ProductionLaunchService {
             .map_err(|outcome| outcome.as_json())?;
         let profile_directory = opened.profile_directory().to_path_buf();
         let holder_id = opened.holder_id().as_str().to_string();
-        #[cfg(test)]
+        #[cfg(any(test, browser_fixtures))]
         acquired(freshly_created, &root, &profile_directory, &holder_id);
         let Some(profile_uuid) = lifecycle_guard
             .current_open(&accepted.identity.conversation_key)
@@ -1061,7 +1063,7 @@ fn release_orphan_profile_custody_at<P: SupervisorLivenessProbe>(
 
 /// [`retake_orphan_profile_custody_at`] for tests that only need to know it
 /// succeeded.
-#[cfg(test)]
+#[cfg(any(test, browser_fixtures))]
 fn retain_orphan_profile_custody_at<P: SupervisorLivenessProbe>(
     root: &Path,
     intent: &crate::browser_launch::AuthorizedLaunchIntent,
@@ -1183,12 +1185,12 @@ struct RecoveryClearState {
     /// One clear at a time, so two answers cannot both act on one record.
     clearing: Mutex<()>,
     process_table: Arc<dyn crate::launch_recovery::ProcessTable + Send + Sync>,
-    #[cfg(test)]
+    #[cfg(any(test, browser_fixtures))]
     stage_hook: Mutex<Option<ClearStageHook>>,
 }
 
 /// Called at each [`ClearStage`]; returning `false` stops the clear there.
-#[cfg(test)]
+#[cfg(any(test, browser_fixtures))]
 type ClearStageHook = Box<dyn FnMut(ClearStage) -> bool + Send>;
 
 impl RecoveryClearState {
@@ -1254,7 +1256,7 @@ impl RecoveryClearState {
 
     /// Test seam: whether to go on past `stage`. Production always goes on.
     fn continue_after(&self, stage: ClearStage) -> bool {
-        #[cfg(test)]
+        #[cfg(any(test, browser_fixtures))]
         if let Ok(mut hook) = self.stage_hook.lock() {
             if let Some(hook) = hook.as_mut() {
                 return hook(stage);
@@ -2225,9 +2227,10 @@ mod executable_identity_launch_tests {
 
     #[test]
     fn flow_profile_holder_names_flow_and_head_in_both_directions() {
-        let vector: cortexkit_resource_busy::ResourceBusy =
-            serde_json::from_str(include_str!("../tests/vectors/flow-browser-profile.json"))
-                .unwrap();
+        let vector: cortexkit_resource_busy::ResourceBusy = serde_json::from_str(include_str!(
+            "../../cerebellum/tests/vectors/flow-browser-profile.json"
+        ))
+        .unwrap();
         vector.validate().unwrap();
         for flow_holds in [true, false] {
             let service = ProductionLaunchService::open(
@@ -2999,6 +3002,10 @@ mod profile_persistence_tests {
 
 #[cfg(test)]
 mod orphan_recovery_tests {
+    use super::startup_fixtures::{
+        dispatched_launch_journal, installed_durable_claim, lock_count, NoLiveSupervisor, TestRoot,
+        ORPHAN_START_TIME,
+    };
     use super::*;
     use crate::browser_launch::{
         AuthorizedLaunchIntent, LaunchProfileIdentity, LaunchRouteIdentity, VerifiedLaunchVector,
@@ -3007,91 +3014,6 @@ mod orphan_recovery_tests {
         SupervisorGeneration, SupervisorLiveness, SupervisorLivenessProbe,
     };
     use crate::test_support::HANG_GUARD;
-
-    struct TestRoot(PathBuf);
-
-    impl TestRoot {
-        fn new(label: &str) -> Self {
-            // The counter keeps two roots made in the same clock tick apart:
-            // tests run in parallel, and one removing the other's shared
-            // directory on drop fails it with a missing path.
-            static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-            let path = std::env::temp_dir().join(format!(
-                "cerebellum-orphan-recovery-{label}-{}-{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .expect("clock")
-                    .as_nanos(),
-                SEQUENCE.fetch_add(1, Ordering::Relaxed)
-            ));
-            std::fs::create_dir_all(&path).expect("create test root");
-            Self(path)
-        }
-    }
-
-    impl Drop for TestRoot {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    #[derive(Clone, Copy)]
-    struct NoLiveSupervisor;
-
-    impl SupervisorLivenessProbe for NoLiveSupervisor {
-        fn observe(&self, _generation: SupervisorGeneration) -> SupervisorLiveness {
-            SupervisorLiveness::NotLive
-        }
-    }
-
-    fn installed_durable_claim(root: &Path) -> AuthorizedLaunchIntent {
-        let old_supervisor = SupervisorGeneration {
-            pid: u32::MAX,
-            start_time: 17,
-            boot_id: None,
-        };
-        let journal = FilesystemProfileCustodyJournal::open(root.join(PROFILE_CUSTODY_DIRECTORY))
-            .expect("open custody journal");
-        let mut locks = ProfileCustodyLocks::open(root, old_supervisor, journal, NoLiveSupervisor)
-            .expect("open old custody locks");
-        let holder = locks.mint_holder().expect("mint holder");
-        let claim = match locks
-            .acquire(ProfileCustodyKey::durable("project-1"), holder)
-            .expect("acquire old claim")
-        {
-            ProfileCustodyAcquisition::Acquired(claim) => claim,
-            ProfileCustodyAcquisition::ProfileBusy { .. } => panic!("empty root was busy"),
-        };
-        AuthorizedLaunchIntent {
-            format_version: "ck-browser-launch-attestation/v2".to_string(),
-            launch_attempt_id: "attempt-1".to_string(),
-            holder_id: claim.holder_id().as_str().to_string(),
-            route: LaunchRouteIdentity {
-                principal: "direct:agent".to_string(),
-                conversation_key: "conversation-1".to_string(),
-                agent_project_id: "project-1".to_string(),
-                session_kind: cerebellum_core::identity::SessionKind::Primary,
-            },
-            profile: LaunchProfileIdentity {
-                profile_uuid: "profile-1".to_string(),
-                canonical_profile_path: path_bytes(&root.join("profiles/profile-1")),
-                disposition: crate::browser_launch::LaunchProfile::Registry(
-                    ProfileDisposition::Durable,
-                ),
-            },
-            verified_executable_identity:
-                crate::browser_launch::VerifiedExecutableIdentity::CodeSignedFile {
-                    signing_identifier: "com.example.browser".to_string(),
-                    slice_code_hashes: std::collections::BTreeSet::from(["abc123".to_string()]),
-                },
-            launch_vector: VerifiedLaunchVector {
-                executable: b"/Applications/Browser".to_vec(),
-                arguments: Vec::new(),
-                environment: Vec::new(),
-            },
-        }
-    }
 
     fn test_config() -> BrowserConfig {
         BrowserConfig {
@@ -3103,19 +3025,6 @@ mod orphan_recovery_tests {
             browser_exit_observation_deadline_ms: 100,
             navigation_settle_deadline_ms: 100,
         }
-    }
-
-    fn lock_count(root: &Path) -> usize {
-        std::fs::read_dir(root.join(PROFILE_CUSTODY_DIRECTORY))
-            .expect("read custody directory")
-            .filter_map(Result::ok)
-            .filter(|entry| {
-                entry
-                    .file_name()
-                    .to_str()
-                    .is_some_and(|name| name.len() == 69 && name.ends_with(".lock"))
-            })
-            .count()
     }
 
     #[test]
@@ -3308,57 +3217,8 @@ mod orphan_recovery_tests {
         }
     }
 
-    const ORPHAN_START_TIME: u64 = 7;
-
     /// Journal `intent` as a launch that reached release, with an attestation
     /// recovery trusts.
-    fn dispatched_launch_journal(
-        intent: &AuthorizedLaunchIntent,
-    ) -> cerebellum_core::journal::InMemoryJournalStorage {
-        use crate::browser_launch::{
-            ExecutableIdentityChain, ExecutableIdentityCheckpoints, ExecutableIdentityClaim,
-            ExecutableIdentityRecord, LaunchGenerationRecord, LaunchJournalPort,
-        };
-        let storage = cerebellum_core::journal::InMemoryJournalStorage::new();
-        let mut journal = DurableLaunchJournal::open(launch_journal_config(), storage.clone())
-            .expect("open launch journal");
-        let mut handle = journal.record_intent(intent).expect("record intent");
-        let generation = LaunchGenerationRecord {
-            intent: intent.clone(),
-            process_generation: BrowserProcessGeneration {
-                pid: 4242,
-                start_time_micros: ORPHAN_START_TIME,
-                boot_id: None,
-            },
-        };
-        journal
-            .record_generation(&mut handle, &generation)
-            .expect("record generation");
-        let claim = ExecutableIdentityClaim::CodeSigned {
-            signing_identifier: "com.example.browser".to_string(),
-            unique_code_hash: "abc123".to_string(),
-        };
-        journal
-            .commit_attestation(
-                &mut handle,
-                &LaunchAttestationRecord {
-                    generation,
-                    observed_executable_identity: claim.clone(),
-                    executable_identity_chain: ExecutableIdentityChain::NoWalkPerformed {
-                        attestation: ExecutableIdentityRecord { claim, path: None },
-                    },
-                    executable_identity_checkpoints:
-                        ExecutableIdentityCheckpoints::BeforeSpawnAndAfterExec,
-                },
-            )
-            .expect("commit attestation");
-        storage
-    }
-
-    /// The whole cycle through `recover_browser_launches` and production
-    /// custody: a browser whose kill fails keeps its profile refused to the
-    /// real launch path's acquisition, and the next start, whose kill works,
-    /// releases it so a launch succeeds again.
     #[test]
     fn a_browser_recovery_could_not_stop_keeps_its_profile_refused_until_a_later_start() {
         let root = TestRoot::new("recovery-cycle");
@@ -3507,141 +3367,6 @@ mod orphan_recovery_tests {
         );
     }
 
-    #[test]
-    fn off_start_publishes_the_same_journal_open_failure_as_automatic() {
-        use crate::browser_startup::publish_startup_with;
-        use crate::browser_tests::startup::{startup, startup_planes};
-        use crate::launch_recovery::{ClearRefusal, LaunchRecoveryRegistry};
-        use cerebellum_core::journal::FilesystemJournalStorage;
-
-        let invalid_journal = TestRoot::new("journal-is-a-directory");
-        let open = |config, registry: &LaunchRecoveryRegistry| {
-            let service = ProductionLaunchService::open_publishing_with_journal(
-                config,
-                JournalPersistence::Isolated,
-                registry,
-                || {
-                    DurableLaunchJournal::open(
-                        launch_journal_config(),
-                        PlaneJournalStorage::Filesystem(FilesystemJournalStorage::new(
-                            &invalid_journal.0,
-                        )),
-                    )
-                },
-            );
-            assert_eq!(
-                service.startup_failure,
-                Some(BrowserLaunchRecoveryFailure::JournalOpen)
-            );
-            service.require_recovered_startup()
-        };
-        let automatic = startup(Some("automatic"), 700);
-        let automatic_failure = open(
-            automatic.timing.into_pathless_config(),
-            &LaunchRecoveryRegistry::new(),
-        );
-        let disabled = startup(None, 700);
-        let planes = startup_planes(disabled.clone(), true);
-        publish_startup_with(
-            &planes,
-            disabled.timing,
-            true,
-            |config, persistence, registry| {
-                assert!(persistence.is_durable());
-                assert_eq!(open(config, registry), automatic_failure);
-            },
-        );
-        assert_eq!(
-            planes
-                .management
-                .profiles
-                .launch_recovery_registry()
-                .preview("project-1", None),
-            Err(ClearRefusal::NotRetained)
-        );
-        assert!(planes.launch_service.is_none());
-    }
-
-    #[tokio::test]
-    async fn off_start_reaps_a_recorded_orphan_and_publishes_clear_state() {
-        use crate::browser_startup::publish_startup_with;
-        use crate::browser_tests::startup::{startup, startup_planes};
-        use crate::launch_recovery::ClearRefusal;
-
-        let disabled = startup(None, 700);
-        let planes = startup_planes(disabled.clone(), true);
-        assert_eq!(
-            planes
-                .management
-                .profiles
-                .launch_recovery_registry()
-                .preview("project-1", None),
-            Err(ClearRefusal::NotReady)
-        );
-        let mut reaped = false;
-        struct TrackReap<'a>(&'a mut bool);
-        impl OrphanBrowserProcessControl for TrackReap<'_> {
-            fn observed_start_time_micros(
-                &mut self,
-                pid: u32,
-            ) -> Result<Option<u64>, OrphanProcessControlFailure> {
-                assert_eq!(pid, 4242);
-                Ok(Some(ORPHAN_START_TIME))
-            }
-            fn terminate_and_reap(
-                &mut self,
-                generation: BrowserProcessGeneration,
-            ) -> Result<(), OrphanProcessControlFailure> {
-                assert_eq!(
-                    (generation.pid, generation.start_time_micros),
-                    (4242, ORPHAN_START_TIME)
-                );
-                *self.0 = true;
-                Ok(())
-            }
-        }
-        publish_startup_with(
-            &planes,
-            disabled.timing,
-            true,
-            |config, persistence, registry| {
-                assert!(persistence.is_durable());
-                assert!(config.executable_path.is_none() && config.expected_identity.is_none());
-                let service = ProductionLaunchService::open_with_recovery(
-                    config,
-                    ProfileStateRoot::for_persistence(JournalPersistence::Isolated),
-                    |_, root| {
-                        let path = root.resolve().unwrap();
-                        let intent = installed_durable_claim(&path);
-                        let storage = dispatched_launch_journal(&intent);
-                        let mut journal = DurableLaunchJournal::open(
-                            launch_journal_config(),
-                            PlaneJournalStorage::InMemory(storage),
-                        )
-                        .unwrap();
-                        let (failure, retained) =
-                            recover_and_retain(&mut journal, &mut TrackReap(&mut reaped), root);
-                        assert_eq!(failure, None);
-                        assert!(retained.is_empty());
-                        assert!(journal.active_launch_record(1).unwrap().is_none());
-                        assert_eq!(lock_count(&path), 0);
-                        (Some(journal), failure, retained)
-                    },
-                );
-                assert!(registry.publish(service.recovery.clone()));
-            },
-        );
-        assert!(reaped);
-        assert!(planes.launch_service.is_none());
-        let (reply, question) = planes
-            .management
-            .profiles
-            .open_launch_recovery_clear("project-1", None, true)
-            .await;
-        assert!(question.is_none());
-        assert_eq!(reply["reason"], "not_retained");
-    }
-
     /// An operator's clear of a launch record startup recovery kept, driven
     /// through the launch service's own recovery, launch path and custody, and
     /// the management plane's question and answer.
@@ -3655,26 +3380,25 @@ mod orphan_recovery_tests {
             RecoveredBrowserProcess, RecoveryPendingReason,
         };
         use crate::cingulate_client::desk::Ending;
-        use crate::computer_capability::apps::TargetResolver;
         use crate::launch_recovery::{
             ClearFailure, ClearRefusal, ProcessFact, ProcessTable, ProcessUsers,
             SystemProcessTable, Unreadable,
         };
-        use crate::management::ManagementPlane;
-        use crate::profile::managed::ClearSettlement;
+        use crate::profile::managed::{ClearSettlement, Profiles};
         use crate::test_support::HANG_GUARD;
         use cerebellum_core::identity::{AcceptedBindFacts, RouteIdentity, SessionKind};
         use cerebellum_core::journal::InMemoryJournalStorage;
         use std::collections::{HashMap, HashSet};
 
-        struct NoTargets;
+        struct RecoveryPlane {
+            profiles: Profiles,
+        }
 
-        impl TargetResolver for NoTargets {
-            fn resolve(
-                &self,
-                _bundle_identity: &str,
-            ) -> cerebellum_computer::platform::TargetResolution {
-                cerebellum_computer::platform::TargetResolution::NotRunning
+        impl RecoveryPlane {
+            fn new() -> Self {
+                Self {
+                    profiles: Profiles::new(),
+                }
             }
         }
 
@@ -3870,7 +3594,7 @@ mod orphan_recovery_tests {
 
         struct Fixture {
             service: Arc<ProductionLaunchService>,
-            plane: ManagementPlane,
+            plane: RecoveryPlane,
             storage: InMemoryJournalStorage,
             root: PathBuf,
             profile_directory: TestRoot,
@@ -3907,13 +3631,12 @@ mod orphan_recovery_tests {
                     .profiles
                     .open_launch_recovery_clear(PROJECT, None, true)
                     .await;
-                let question = crate::management::Question::from(
-                    question.unwrap_or_else(|| panic!("no question: {reply}")),
-                );
+                let question = question.unwrap_or_else(|| panic!("no question: {reply}"));
                 self.plane
-                    .record_prepared_consent(&question, &question.ask_id);
+                    .profiles
+                    .record_recovery_clear(&question.card.ask_id, &question.pending);
                 assert_eq!(reply["outcome"], "consent_pending", "{reply}");
-                (question.body, question.ask_id)
+                (question.card.body, question.card.ask_id)
             }
 
             async fn refusal(&self) -> Value {
@@ -4058,7 +3781,7 @@ mod orphan_recovery_tests {
             Arc::get_mut(&mut service.recovery)
                 .expect("sole recovery owner")
                 .process_table = Arc::new(ScopedTable::system());
-            let plane = ManagementPlane::new(Arc::new(NoTargets));
+            let plane = RecoveryPlane::new();
             assert!(plane
                 .profiles
                 .launch_recovery_registry()
@@ -4257,7 +3980,7 @@ mod orphan_recovery_tests {
             let fixture = retained(RecoveryPendingReason::AttestationUntrusted);
             // A plane whose launch service has not finished recovery: its
             // registry is empty, which means "not looked yet".
-            let unpublished = ManagementPlane::new(Arc::new(NoTargets));
+            let unpublished = RecoveryPlane::new();
             let (reply, question) = unpublished
                 .profiles
                 .open_launch_recovery_clear(PROJECT, None, true)
@@ -4384,7 +4107,7 @@ mod orphan_recovery_tests {
             let mut fixture = retained(RecoveryPendingReason::AttestationUntrusted);
             // The plane holds the only other reference; swap the table in a
             // fresh plane so the service's state can be changed first.
-            fixture.plane = ManagementPlane::new(Arc::new(NoTargets));
+            fixture.plane = RecoveryPlane::new();
             let service = Arc::get_mut(&mut fixture.service).expect("sole service owner");
             let state = Arc::get_mut(&mut service.recovery).expect("sole recovery owner");
             state.process_table = Arc::new(table);
@@ -4568,7 +4291,7 @@ mod orphan_recovery_tests {
             // receives an answer to the old question.
             let fixture = retained(RecoveryPendingReason::AttestationUntrusted);
             let (_, ask_id) = fixture.ask().await;
-            let restarted = ManagementPlane::new(Arc::new(NoTargets));
+            let restarted = RecoveryPlane::new();
             restarted
                 .profiles
                 .launch_recovery_registry()

@@ -26,20 +26,21 @@ const TEARDOWN_LIMIT: Duration = Duration::from_secs(20);
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 static UNSEEN_JOB_PROCESSES: AtomicU64 = AtomicU64::new(0);
 
-pub(crate) fn unseen_job_processes() -> u64 {
+#[doc(hidden)]
+pub fn unseen_job_processes() -> u64 {
     UNSEEN_JOB_PROCESSES.load(Ordering::Relaxed)
 }
 
 #[derive(Clone, Copy)]
 struct DrainPolicy {
     budget: Duration,
-    #[cfg(test)]
+    #[cfg(any(test, browser_fixtures))]
     suppress_accounting: bool,
 }
 
 impl DrainPolicy {
     fn current() -> Self {
-        #[cfg(test)]
+        #[cfg(any(test, browser_fixtures))]
         if test_hooks::SUPPRESS_ACCOUNTING.get() {
             return Self {
                 budget: Duration::from_millis(40),
@@ -48,7 +49,7 @@ impl DrainPolicy {
         }
         Self {
             budget: TEARDOWN_LIMIT,
-            #[cfg(test)]
+            #[cfg(any(test, browser_fixtures))]
             suppress_accounting: false,
         }
     }
@@ -146,9 +147,9 @@ impl JobDrain {
     fn terminate(&self, process: &DevToolsProcess, deadline: Instant) {
         let _ = self.sample(process, deadline);
         let _result = process.terminate(1);
-        #[cfg(test)]
+        #[cfg(any(test, browser_fixtures))]
         if let Err(error) = _result {
-            super::real_browser_tests::report_failure("TerminateJobObject", error);
+            super::launch_trace::report_failure("TerminateJobObject", error);
         }
     }
 
@@ -168,9 +169,9 @@ impl JobDrain {
         loop {
             prove_zero_active(self, process, deadline, policy)?;
             let result = self.finish_pass(process, deadline);
-            #[cfg(test)]
+            #[cfg(any(test, browser_fixtures))]
             if let Err(error) = &result {
-                super::real_browser_tests::report_failure("job member exit unproven", error);
+                super::launch_trace::report_failure("job member exit unproven", error);
             }
             if result.map_err(|_| PlatformLaunchError::WindowsDrainUnproven)? {
                 return Ok(());
@@ -208,9 +209,9 @@ impl JobDrain {
             if let Some(unseen) = accounting.unseen.filter(|&count| count != 0) {
                 UNSEEN_JOB_PROCESSES.fetch_add(u64::from(unseen), Ordering::Relaxed);
             }
-            #[cfg(test)]
+            #[cfg(any(test, browser_fixtures))]
             if accounting.unseen != Some(0) {
-                super::real_browser_tests::report_failure(
+                super::launch_trace::report_failure(
                     "job member teardown accounting (advisory)",
                     accounting.diagnostic,
                 );
@@ -233,22 +234,22 @@ fn prove_zero_active(
     deadline: Instant,
     _policy: DrainPolicy,
 ) -> Result<(), PlatformLaunchError> {
-    #[cfg(test)]
+    #[cfg(any(test, browser_fixtures))]
     let mut reported_accounting_error = false;
-    #[cfg(test)]
+    #[cfg(any(test, browser_fixtures))]
     let mut reported_completion_error = false;
     let result = wait_for_zero(
         deadline,
         || {
-            #[cfg(test)]
+            #[cfg(any(test, browser_fixtures))]
             if _policy.suppress_accounting {
                 return None;
             }
             let active = drain.sample(process, deadline).map(|counts| counts.active);
-            #[cfg(test)]
+            #[cfg(any(test, browser_fixtures))]
             if let Err(error) = &active {
                 if !std::mem::replace(&mut reported_accounting_error, true) {
-                    super::real_browser_tests::report_failure(
+                    super::launch_trace::report_failure(
                         "QueryInformationJobObject active count",
                         error,
                     );
@@ -258,18 +259,18 @@ fn prove_zero_active(
         },
         |timeout| {
             let notification = process.wait_for_job_zero_notification(wait_ms(timeout));
-            #[cfg(test)]
+            #[cfg(any(test, browser_fixtures))]
             if let Err(error) = &notification {
                 if !std::mem::replace(&mut reported_completion_error, true) {
-                    super::real_browser_tests::report_failure("job completion-port wait", error);
+                    super::launch_trace::report_failure("job completion-port wait", error);
                 }
             }
             matches!(notification, Ok(true))
         },
     );
-    #[cfg(test)]
+    #[cfg(any(test, browser_fixtures))]
     if result.is_err() {
-        super::real_browser_tests::report_failure("job drain unproven", process.active_processes());
+        super::launch_trace::report_failure("job drain unproven", process.active_processes());
     }
     result
 }
@@ -315,15 +316,15 @@ impl HandshakeProcess for Released {
     }
 
     fn wait_and_reap(self) -> Result<(), PlatformLaunchError> {
-        #[cfg(test)]
-        super::real_browser_tests::observe_startup_exit(&self.process);
+        #[cfg(any(test, browser_fixtures))]
+        super::launch_trace::observe_startup_exit(&self.process);
         // The root may have exited while its descendants still use the profile.
         drain_job(&self.process)
     }
 
     fn terminate_and_reap(self) -> Result<(), PlatformLaunchError> {
-        #[cfg(test)]
-        super::real_browser_tests::observe_startup_exit(&self.process);
+        #[cfg(any(test, browser_fixtures))]
+        super::launch_trace::observe_startup_exit(&self.process);
         drain_job(&self.process)
     }
 }
@@ -338,9 +339,9 @@ pub(crate) struct LiveProcess {
     policy: DrainPolicy,
     teardown_until: Option<Instant>,
     terminate_requested: bool,
-    #[cfg(test)]
+    #[cfg(any(test, browser_fixtures))]
     trace: test_hooks::TraceOnDrop,
-    #[cfg(test)]
+    #[cfg(any(test, browser_fixtures))]
     timeout_fixture: Option<Arc<test_hooks::LiveTimeoutFixture>>,
 }
 
@@ -349,9 +350,9 @@ impl LiveProcess {
         let readiness = ready.pipe.readiness();
         let process = Arc::new(ready.process.process);
         let job_drain = Arc::new(JobDrain::default());
-        #[cfg(test)]
-        super::real_browser_tests::observe_live_process(&process);
-        #[cfg(test)]
+        #[cfg(any(test, browser_fixtures))]
+        super::launch_trace::observe_live_process(&process);
+        #[cfg(any(test, browser_fixtures))]
         let timeout_fixture = test_hooks::LIVE_TIMEOUT_FIXTURE.take().inspect(|fixture| {
             fixture.retain_job(Arc::clone(&process), Arc::clone(&job_drain));
         });
@@ -363,11 +364,11 @@ impl LiveProcess {
             policy: DrainPolicy::current(),
             teardown_until: None,
             terminate_requested: false,
-            #[cfg(test)]
+            #[cfg(any(test, browser_fixtures))]
             trace: test_hooks::TraceOnDrop(test_hooks::LIVE_TRACE.take().or_else(|| {
-                super::real_browser_tests::current_trace().map(|trace| Arc::clone(&trace.events))
+                super::launch_trace::current_trace().map(|trace| Arc::clone(&trace.events))
             })),
-            #[cfg(test)]
+            #[cfg(any(test, browser_fixtures))]
             timeout_fixture,
         }
     }
@@ -407,8 +408,8 @@ struct JobShutdownKiller(Arc<DevToolsProcess>, Arc<JobDrain>);
 
 impl BrowserKiller for JobShutdownKiller {
     fn kill_exact_generation(&self) -> KillOutcome {
-        #[cfg(test)]
-        super::real_browser_tests::report_failure(
+        #[cfg(any(test, browser_fixtures))]
+        super::launch_trace::report_failure(
             "root at shutdown backstop before job termination (None means still running)",
             (self.0.pid(), self.0.wait(0), self.0.active_processes()),
         );
@@ -474,12 +475,12 @@ impl OwnedBrowserProcess for LiveProcess {
         let deadline = self.teardown_deadline().min(Instant::now() + grace);
         let _ = self.job_drain.sample(&self.process, deadline);
         let close = self.driver.request_browser_close(deadline);
-        #[cfg(test)]
+        #[cfg(any(test, browser_fixtures))]
         if let Err(error) = &close {
-            super::real_browser_tests::report_failure("Browser.close request", error);
+            super::launch_trace::report_failure("Browser.close request", error);
         }
         close.map_err(|_| ProcessControlFailure::new(ProcessControlStep::GracefulCloseRequest))?;
-        #[cfg(test)]
+        #[cfg(any(test, browser_fixtures))]
         self.trace.mark("Browser.close");
         Ok(deadline.saturating_duration_since(Instant::now()))
     }
@@ -494,14 +495,14 @@ impl OwnedBrowserProcess for LiveProcess {
                 break result;
             }
         };
-        #[cfg(test)]
+        #[cfg(any(test, browser_fixtures))]
         if let Err(error) = &wait {
-            super::real_browser_tests::report_failure("root process wait", error);
+            super::launch_trace::report_failure("root process wait", error);
         }
         let result = wait.map(|code| code.is_some()).map_err(|error| {
             ProcessControlFailure::from_io(ProcessControlStep::WaitForExit, &error)
         });
-        #[cfg(test)]
+        #[cfg(any(test, browser_fixtures))]
         self.trace.mark("root wait");
         result
     }
@@ -512,7 +513,7 @@ impl OwnedBrowserProcess for LiveProcess {
         // TerminateJobObject can race with normal exit. The drain proof in
         // wait_until_reaped decides whether cleanup can proceed.
         self.job_drain.terminate(&self.process, deadline);
-        #[cfg(test)]
+        #[cfg(any(test, browser_fixtures))]
         self.trace.mark("job terminate");
         Ok(())
     }
@@ -525,7 +526,7 @@ impl OwnedBrowserProcess for LiveProcess {
         }
         let deadline = self.teardown_deadline();
         let policy = self.policy;
-        #[cfg(test)]
+        #[cfg(any(test, browser_fixtures))]
         let (deadline, policy) = if self
             .timeout_fixture
             .as_ref()
@@ -540,13 +541,13 @@ impl OwnedBrowserProcess for LiveProcess {
         self.job_drain
             .prove_drained(&self.process, deadline, policy)
             .map_err(|_| ProcessControlFailure::new(ProcessControlStep::ReapWait))?;
-        #[cfg(test)]
+        #[cfg(any(test, browser_fixtures))]
         self.trace.mark("job zero active");
         Ok(())
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, browser_fixtures))]
 pub(super) mod test_hooks {
     use super::{DevToolsProcess, JobDrain, PlatformLaunchError};
     use std::cell::Cell;
@@ -624,37 +625,22 @@ pub(super) mod test_hooks {
     }
 }
 
+#[cfg(any(test, browser_fixtures))]
+pub fn record_unseen_job_processes() {
+    let mut tracker = MemberTracker::at_entry(1, 1);
+    tracker.observe([1], |_| Ok(()));
+    tracker.record_total(3);
+    let members = tracker.snapshot();
+    members
+        .prove_exit_after_zero(Instant::now() + Duration::from_secs(5), |_, _| Ok(true))
+        .unwrap();
+    JobDrain::default().record_accounting(tracker.completion_after_wait(0, &members).unwrap());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::cell::Cell;
-
-    #[test]
-    fn windows_job_teardown_unseen_processes_reach_health() {
-        let count = || {
-            let subc_protocol::session::ModuleControlResponse::HealthCheck {
-                metrics: Some(metrics),
-                ..
-            } = crate::with_process_gauges(crate::HealthState::new().report())
-            else {
-                panic!("health reports metrics");
-            };
-            metrics["browserTeardownUnseenJobProcesses"]
-                .as_u64()
-                .expect("health reports a cumulative count")
-        };
-        let mut tracker = MemberTracker::at_entry(1, 1);
-        tracker.observe([1], |_| Ok(()));
-        tracker.record_total(3);
-        let members = tracker.snapshot();
-        members
-            .prove_exit_after_zero(Instant::now() + Duration::from_secs(5), |_, _| Ok(true))
-            .unwrap();
-        let before = count();
-        JobDrain::default().record_accounting(tracker.completion_after_wait(0, &members).unwrap());
-        // Other tests may also complete drains in this process.
-        assert!(count() >= before + 2);
-    }
 
     #[test]
     fn windows_job_teardown_polls_when_the_packet_is_missing_or_foreign() {

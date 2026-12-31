@@ -139,7 +139,7 @@ def declared_slots(tokens, words, start):
             yield i + 1
 
 
-def desktop_fixture_uses(root, paths):
+def fixture_uses(root, paths):
     files = [path for path in paths if path.relative_to(root).is_relative_to(MODULE)]
     scans = {path.resolve(): RUST.scan_structure(path, strict_test=True) for path in files}
     # A test module gives its descendants the same cfg restriction. If a file
@@ -164,7 +164,7 @@ def desktop_fixture_uses(root, paths):
         scan = scans[path]
         for i, (kind, word, line) in enumerate(scan.tokens):
             if kind == "ident" and word == "for_tests" and not RUST.scan_in_regions(scan, i):
-                yield f"{scan.path.relative_to(root)}:{line}: desktop for_tests requires cfg(test)"
+                yield f"{scan.path.relative_to(root)}:{line}: for_tests requires cfg(test)"
 
 
 def scan(root):
@@ -174,7 +174,7 @@ def scan(root):
         return 1
     declarations = {name: [] for name in SLOTS}
     mode_scopes = {path: 0 for path in MODE_INSTALLERS}
-    errors = list(desktop_fixture_uses(root, paths))
+    errors = list(fixture_uses(root, paths))
     for path in paths:
         relative = path.relative_to(root)
         try:

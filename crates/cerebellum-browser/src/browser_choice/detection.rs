@@ -11,22 +11,26 @@ use tokio::{sync::oneshot, time};
 const MAX_DETECTION_BUDGET: Duration =
     Duration::from_millis(crate::browser::budgets::BROWSER_DETECT_MS);
 
-pub(crate) enum DetectionChoice {
+#[doc(hidden)]
+pub enum DetectionChoice {
     Disabled,
     Automatic { product: BrowserProduct },
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct DetectedName(&'static str);
+#[doc(hidden)]
+pub struct DetectedName(&'static str);
 
 impl DetectedName {
-    pub(crate) fn as_str(&self) -> &'static str {
+    #[doc(hidden)]
+    pub fn as_str(&self) -> &'static str {
         self.0
     }
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Detection {
+#[doc(hidden)]
+pub enum Detection {
     Detected { name: DetectedName },
     NotInstalled,
     Unverified,
@@ -34,15 +38,16 @@ pub(crate) enum Detection {
     Unsupported,
 }
 
-#[cfg(test)]
+#[cfg(any(test, browser_fixtures))]
 #[derive(Clone, Copy)]
-pub(crate) struct DetectionHooks {
-    pub(crate) supported: bool,
-    pub(crate) workers: &'static ResolutionWorkers,
+pub struct DetectionHooks {
+    pub supported: bool,
+    pub workers: &'static ResolutionWorkers,
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) async fn detect_linux(choice: DetectionChoice, config: &BrowserConfig) -> Detection {
+#[doc(hidden)]
+pub async fn detect_linux(choice: DetectionChoice, config: &BrowserConfig) -> Detection {
     detect(
         choice,
         config,
@@ -51,26 +56,28 @@ pub(crate) async fn detect_linux(choice: DetectionChoice, config: &BrowserConfig
                 .map_err(|_| ResolutionFailure::Unverified)?;
             super::linux::resolve(&reader, product, budget)
         },
-        #[cfg(test)]
+        #[cfg(any(test, browser_fixtures))]
         None,
     )
     .await
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) async fn detect_macos(choice: DetectionChoice, config: &BrowserConfig) -> Detection {
+#[doc(hidden)]
+pub async fn detect_macos(choice: DetectionChoice, config: &BrowserConfig) -> Detection {
     detect(
         choice,
         config,
         super::macos::resolve,
-        #[cfg(test)]
+        #[cfg(any(test, browser_fixtures))]
         None,
     )
     .await
 }
 
 #[cfg(windows)]
-pub(crate) async fn detect_windows(choice: DetectionChoice, config: &BrowserConfig) -> Detection {
+#[doc(hidden)]
+pub async fn detect_windows(choice: DetectionChoice, config: &BrowserConfig) -> Detection {
     #[cfg(windows_agent_browser_reviewed)]
     {
         detect(
@@ -80,7 +87,7 @@ pub(crate) async fn detect_windows(choice: DetectionChoice, config: &BrowserConf
                 let roots = crate::windows_launch::discovery::DiscoveryRoots::from_known_folders();
                 super::windows::resolve(&roots, product)
             },
-            #[cfg(test)]
+            #[cfg(any(test, browser_fixtures))]
             None,
         )
         .await
@@ -104,13 +111,13 @@ pub(crate) async fn detect_windows(choice: DetectionChoice, config: &BrowserConf
     )),
     expect(dead_code, reason = "this build has no native Chrome resolver")
 )]
-pub(crate) async fn detect<T: Send + 'static>(
+pub async fn detect<T: Send + 'static>(
     choice: DetectionChoice,
     config: &BrowserConfig,
     resolve: impl FnOnce(BrowserProduct, ResolutionBudget) -> Result<T, ResolutionFailure>
         + Send
         + 'static,
-    #[cfg(test)] hooks: Option<DetectionHooks>,
+    #[cfg(any(test, browser_fixtures))] hooks: Option<DetectionHooks>,
 ) -> Detection {
     let DetectionChoice::Automatic { product } = choice else {
         return Detection::Off;
@@ -118,7 +125,7 @@ pub(crate) async fn detect<T: Send + 'static>(
 
     let supported = crate::browser_config::browser_build_admits();
     let workers = ResolutionWorkers::shared();
-    #[cfg(test)]
+    #[cfg(any(test, browser_fixtures))]
     let (supported, workers) = hooks.map_or((supported, workers), |hooks| {
         (hooks.supported, hooks.workers)
     });

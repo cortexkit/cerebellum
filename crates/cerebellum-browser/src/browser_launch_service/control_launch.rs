@@ -7,7 +7,7 @@ use crate::{
 pub(crate) struct ChosenLaunchService {
     pub(crate) service: Arc<ProductionLaunchService>,
     pub(crate) choice: BrowserChoice,
-    #[cfg(test)]
+    #[cfg(any(test, browser_fixtures))]
     pub(crate) hooks: Option<automatic::Hooks>,
 }
 
@@ -32,7 +32,7 @@ impl BrowserSessionLauncher for ChosenLaunchService {
                 accepted,
                 browser_session_id,
                 cancelled,
-                #[cfg(test)]
+                #[cfg(any(test, browser_fixtures))]
                 self.hooks.as_ref(),
             )
             .map(ReadyProductionBrowser::into_parts)
@@ -46,7 +46,7 @@ impl ProductionLaunchService {
         accepted: &AcceptedBindFacts,
         browser_session_id: &str,
         cancelled: &dyn Fn() -> bool,
-        #[cfg(test)] hooks: Option<&automatic::Hooks>,
+        #[cfg(any(test, browser_fixtures))] hooks: Option<&automatic::Hooks>,
     ) -> Result<ReadyProductionBrowser, Value> {
         match choice {
             BrowserChoice::Explicit(_) => {
@@ -60,7 +60,7 @@ impl ProductionLaunchService {
                 let attempt = automatic::Attempt::new(
                     &self.config,
                     cancelled,
-                    #[cfg(test)]
+                    #[cfg(any(test, browser_fixtures))]
                     hooks,
                 );
                 self.require_recovered_startup()?;
@@ -131,7 +131,7 @@ impl ProductionLaunchService {
                 Executable::Explicit { .. } => Ok(()),
                 Executable::Automatic { attempt, .. } => attempt.check(),
             },
-            #[cfg(test)]
+            #[cfg(any(test, browser_fixtures))]
             |fresh, root, profile, holder| {
                 if let Executable::Automatic { attempt, .. } = &executable {
                     attempt.acquired(fresh, root, profile, holder);

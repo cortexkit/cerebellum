@@ -14,7 +14,8 @@ tokio::task_local! {
     static ACTIVITY: Weak<Call>;
 }
 
-pub(crate) struct Call {
+#[doc(hidden)]
+pub struct Call {
     records: Mutex<Option<Records>>,
     witness: DispatchWitness,
 }
@@ -25,7 +26,8 @@ struct Records {
     details: Vec<Detail>,
 }
 
-pub(crate) trait ReplyOutcome {
+#[doc(hidden)]
+pub trait ReplyOutcome {
     fn outcome(&self) -> Code;
 }
 
@@ -42,7 +44,8 @@ impl<E> ReplyOutcome for Result<Value, E> {
     }
 }
 
-pub(crate) async fn record<T: ReplyOutcome>(
+#[doc(hidden)]
+pub async fn record<T: ReplyOutcome>(
     log: &ActivityLog,
     identity: &RouteIdentity,
     flow: Option<&str>,
@@ -91,14 +94,16 @@ pub(crate) async fn record<T: ReplyOutcome>(
     reply
 }
 
-pub(crate) fn action_label(capability: super::BrowserCapability) -> (&'static str, Option<Detail>) {
+#[doc(hidden)]
+pub fn action_label(capability: super::BrowserCapability) -> (&'static str, Option<Detail>) {
     match super::keys::PRESS_KEY.try_with(|key| key.name()) {
         Ok(key) => ("browser.press_key", Some(Detail::Key(key))),
         Err(_) => (capability.name(), None),
     }
 }
 
-pub(crate) fn at(site: &str) {
+#[doc(hidden)]
+pub fn at(site: &str) {
     if let Some(scope) = current().upgrade() {
         if let Some(records) = scope
             .records
@@ -113,20 +118,24 @@ pub(crate) fn at(site: &str) {
 
 /// A blocking driver or detached extension task does not own its call's log.
 /// On cancellation, dropping the call closes its outstanding effect records.
-pub(crate) fn current() -> Weak<Call> {
+#[doc(hidden)]
+pub fn current() -> Weak<Call> {
     ACTIVITY.try_with(Weak::clone).unwrap_or_default()
 }
 
-pub(crate) fn current_witness() -> Option<DispatchWitness> {
+#[doc(hidden)]
+pub fn current_witness() -> Option<DispatchWitness> {
     current().upgrade().map(|call| call.witness.clone())
 }
 
-pub(crate) fn inherit_blocking<T>(work: impl FnOnce() -> T) -> impl FnOnce() -> T {
+#[doc(hidden)]
+pub fn inherit_blocking<T>(work: impl FnOnce() -> T) -> impl FnOnce() -> T {
     let scope = current();
     move || ACTIVITY.sync_scope(scope, work)
 }
 
-pub(crate) fn begin(call: &Weak<Call>) {
+#[doc(hidden)]
+pub fn begin(call: &Weak<Call>) {
     if let Some(call) = call.upgrade() {
         if let Some(records) = call
             .records
@@ -143,7 +152,8 @@ pub(crate) fn begin(call: &Weak<Call>) {
     }
 }
 
-pub(crate) fn detail(detail: Detail) {
+#[doc(hidden)]
+pub fn detail(detail: Detail) {
     if let Some(call) = current().upgrade() {
         if let Some(records) = call
             .records
@@ -186,7 +196,8 @@ impl MutationGate for TakenBackGate<'_> {
     }
 }
 
-pub(crate) fn admit(
+#[doc(hidden)]
+pub fn admit(
     terminal: Option<&dyn InFlightCall>,
     grants: Option<&CallGrants>,
     witness: &DispatchWitness,
@@ -199,7 +210,7 @@ pub(crate) fn admit(
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, browser_fixtures))]
 pub(crate) fn admit_current(identity: &RouteIdentity) -> Result<MayAct, MayNotAct> {
     admit(
         CURRENT_CALL.try_with(Arc::clone).ok().as_deref(),
@@ -210,7 +221,8 @@ pub(crate) fn admit_current(identity: &RouteIdentity) -> Result<MayAct, MayNotAc
 }
 
 #[derive(Clone)]
-pub(crate) struct EffectContext {
+#[doc(hidden)]
+pub struct EffectContext {
     terminal: Option<Arc<dyn InFlightCall>>,
     grants: Option<Arc<CallGrants>>,
     witness: DispatchWitness,
@@ -219,7 +231,8 @@ pub(crate) struct EffectContext {
 }
 
 impl EffectContext {
-    pub(crate) fn capture(identity: &RouteIdentity) -> Self {
+    #[doc(hidden)]
+    pub fn capture(identity: &RouteIdentity) -> Self {
         Self {
             terminal: CURRENT_CALL.try_with(Arc::clone).ok(),
             grants: grant_enforcement::current_grants(),
@@ -236,7 +249,8 @@ impl EffectContext {
         self
     }
 
-    pub(crate) fn admit(&self) -> Result<MayAct, MayNotAct> {
+    #[doc(hidden)]
+    pub fn admit(&self) -> Result<MayAct, MayNotAct> {
         if self.taken_back {
             let permitted = || self.grants.as_deref().is_none_or(CallGrants::is_live);
             let nothing_stays = DispatchWitness::outside_tool_calls();
@@ -253,7 +267,8 @@ impl EffectContext {
         )
     }
 
-    pub(crate) fn perform<T>(&self, _admission: MayAct, effect: impl FnOnce() -> T) -> T {
+    #[doc(hidden)]
+    pub fn perform<T>(&self, _admission: MayAct, effect: impl FnOnce() -> T) -> T {
         begin(&self.activity);
         effect()
     }

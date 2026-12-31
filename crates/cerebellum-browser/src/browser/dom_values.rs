@@ -258,7 +258,8 @@ fn next_tag<'a>(markup: &'a str, at: &mut usize) -> Option<(usize, Tag<'a>)> {
 /// A parent's HTML can carry a child's inline document in `srcdoc` or a data
 /// URL. When a child was withheld, show only the separately authorized child
 /// captures and omission markers, not inline frame declarations.
-pub(crate) fn strip_frame_owners(markup: &str, strip: bool) -> Cow<'_, str> {
+#[doc(hidden)]
+pub fn strip_frame_owners(markup: &str, strip: bool) -> Cow<'_, str> {
     if !strip {
         return Cow::Borrowed(markup);
     }

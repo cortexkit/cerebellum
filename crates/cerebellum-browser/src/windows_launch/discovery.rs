@@ -66,7 +66,7 @@ pub struct VerifiedSignature {
 #[derive(Clone, Debug)]
 pub struct DiscoveryRoots {
     roots: [(RootKind, Option<PathBuf>); 3],
-    #[cfg(test)]
+    #[cfg(any(test, browser_fixtures))]
     signature_reading: Option<fn(&HeldExecutable) -> SignatureStatus>,
 }
 
@@ -148,15 +148,15 @@ impl PreparedExecutable {
     /// A hard link or a redirected name maps the same file from another
     /// directory, where the loader would look for different DLLs.
     /// Keep `held` alive through the subsequent ResumeThread call.
-    pub fn compare_spawn_image(
+    pub(crate) fn compare_spawn_image(
         &self,
         process: BorrowedHandle<'_>,
-        #[cfg(test)] map_observed_id: impl FnOnce(FileIdentity) -> FileIdentity,
+        #[cfg(any(test, browser_fixtures))] map_observed_id: impl FnOnce(FileIdentity) -> FileIdentity,
     ) -> Result<FileIdentity, IdentityCheck> {
         let expected_parent = self.held.read_parent_identity();
         let expected_path = self.held.read_native_image_path();
         let actual = self.held.read_spawned_image(process);
-        #[cfg(test)]
+        #[cfg(any(test, browser_fixtures))]
         let actual = actual.map(|mut reading| {
             reading.identity = map_observed_id(reading.identity);
             reading
@@ -211,12 +211,12 @@ impl DiscoveryRoots {
                 (RootKind::ProgramFilesX86, program_files_x86),
                 (RootKind::LocalAppData, local_app_data),
             ],
-            #[cfg(test)]
+            #[cfg(any(test, browser_fixtures))]
             signature_reading: None,
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, browser_fixtures))]
     pub(crate) fn with_signature_reading(
         mut self,
         read: fn(&HeldExecutable) -> SignatureStatus,
@@ -264,11 +264,11 @@ impl DiscoveryRoots {
     ) -> Result<PreparedExecutable, DiscoveryError> {
         let native = native_pe_machine().map_err(|_| DiscoveryError::NativeMachineUnavailable)?;
         let (candidate, skipped) = self.select(explicit, native, |held| {
-            #[cfg(test)]
+            #[cfg(any(test, browser_fixtures))]
             let reading = self
                 .signature_reading
                 .map_or_else(|| held.read_signature_status(), |read| read(&held));
-            #[cfg(not(test))]
+            #[cfg(not(any(test, browser_fixtures)))]
             let reading = held.read_signature_status();
             let signature = check_signature(reading, publisher)?;
             let image_id = file_identity(held.image()).map_err(|_| IdentityCheck::PathUnstable)?;
@@ -295,7 +295,8 @@ impl DiscoveryRoots {
     }
 
     /// Select the same candidate as launch would inspect, but just read its ACLs.
-    pub(crate) fn inspect_writability(
+    #[doc(hidden)]
+    pub fn inspect_writability(
         &self,
         explicit: Option<&Path>,
     ) -> Result<InstallInspection, DiscoveryError> {

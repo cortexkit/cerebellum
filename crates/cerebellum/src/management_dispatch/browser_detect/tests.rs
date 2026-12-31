@@ -1,11 +1,10 @@
 use super::*;
 use crate::{
-    browser_choice::{
-        detection::DetectionHooks,
-        resolution::{ResolutionBudget, ResolutionFailure, ResolutionWorkers, TEST_LOCK},
-        BrowserProduct, BrowserSettings, PlaneInputs,
-    },
+    browser_choice::{BrowserProduct, BrowserSettings, PlaneInputs},
     HealthState, JournalPersistence,
+};
+use cerebellum_browser::for_tests::resolution::{
+    DetectionHooks, ResolutionBudget, ResolutionFailure, ResolutionWorkers, TEST_LOCK,
 };
 use std::{
     sync::{

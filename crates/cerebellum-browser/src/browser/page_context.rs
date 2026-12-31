@@ -101,7 +101,8 @@ impl BrowserPlane {
             .await;
     }
 
-    pub(crate) async fn end_session_context(&self, key: &str, session_id: &str) {
+    #[doc(hidden)]
+    pub async fn end_session_context(&self, key: &str, session_id: &str) {
         self.end_context_inner(key, Some(session_id)).await;
     }
 
@@ -144,7 +145,8 @@ impl BrowserPlane {
     }
 
     /// Sweep for as long as a browser is active, and sleep without a timer when none is.
-    pub(crate) async fn keep_sweeping<C: MonotonicClock + Send + Sync + 'static>(
+    #[doc(hidden)]
+    pub async fn keep_sweeping<C: MonotonicClock + Send + Sync + 'static>(
         self: Arc<Self>,
         sessions: BrowserSessions,
         clock: Arc<C>,
@@ -164,7 +166,8 @@ impl BrowserPlane {
         }
     }
 
-    pub(crate) async fn sweep_owned_contexts<C: MonotonicClock + Send + Sync + 'static>(
+    #[doc(hidden)]
+    pub async fn sweep_owned_contexts<C: MonotonicClock + Send + Sync + 'static>(
         &self,
         sessions: BrowserSessions,
         clock: Arc<C>,

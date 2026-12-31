@@ -72,8 +72,7 @@ impl OwnedBrowserProcess for Browser {
                 .forget();
         }
         // As the real driver does before its command goes out.
-        let context = crate::browser_session::drive_context().unwrap();
-        let _may_act = context.admit().unwrap();
+        assert!(crate::browser_session::pass_effect_gate_for_test());
         self.0.navigations.fetch_add(1, Ordering::SeqCst);
         *self.0.url.lock().unwrap() = url.into();
         tracker.url_final = Some(url.into());
@@ -175,9 +174,7 @@ impl OwnedBrowserProcess for Browser {
         self.0.inputs.fetch_add(1, Ordering::SeqCst);
         input(BrowserInputEvent::KeyPress);
         input(BrowserInputEvent::KeyRelease);
-        let submits = target.expected.activation_invokes_form_submit
-            || matches!(target.expected.implicit_submit, Some(Ok(_)));
-        let navigation = if target.key == crate::browser::keys::Key::Enter && submits {
+        let navigation = if cerebellum_browser::for_tests::enter_submits_form(target) {
             self.0.submits.fetch_add(1, Ordering::SeqCst);
             let mut url = self.0.url.lock().unwrap();
             let origin = crate::classification::canonical_origin_from_url(&url).unwrap();

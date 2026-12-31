@@ -381,7 +381,8 @@ async fn login_import_card_decodes_in_core() {
         ),
         ("nothing copyable", vec![presence("unsupported")], None),
     ] {
-        let body = crate::login_import::import_question("https://x.com", "x.com", &presence);
+        let body =
+            cerebellum_browser::for_tests::import_question("https://x.com", "x.com", &presence);
         let request = as_sent(CardKind::LoginImport, body, LOGIN_CARD_LIFETIME);
         let params = &request.params;
         assert_card(case, params, "high", json!({"origin": "https://x.com"}));
@@ -589,7 +590,7 @@ async fn profile_root_rebind_card_decodes_in_core() {
             generation_after: 8,
             record_count: 3,
         };
-        let body = crate::profile::managed::profile_root_rebind_question(root_path, &preview);
+        let body = cerebellum_browser::for_tests::rebind_question(root_path, &preview);
         let params = as_sent(
             CardKind::ProfileReidentification,
             body,

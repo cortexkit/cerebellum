@@ -6,7 +6,8 @@ use cerebellum_permissions::{
 
 impl BrowserPlane {
     /// Observe the tab without reserving a journal entry or marking dispatch.
-    pub(crate) async fn check_live_site(
+    #[doc(hidden)]
+    pub async fn check_live_site(
         &self,
         identity: &RouteIdentity,
         guard: &InvocationGuard,

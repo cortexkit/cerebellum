@@ -157,10 +157,6 @@ fn a_closed_window_ends_the_next_handoff_poll_and_frees_the_tools_before_resume(
         };
         assert_eq!(closed.outcome, HandoffOutcome::WindowClosed);
         assert_eq!(
-            crate::handoff_ending(closed.outcome),
-            crate::journal::call_records::HandoffEnding::HandoffInterrupted
-        );
-        assert_eq!(
             sessions
                 .signed_in
                 .is_signed_in("route", "default", OTHER_SITE),

@@ -37,7 +37,7 @@ impl CaptureLauncher for ChosenLaunchService {
                 launch_attempt_id,
                 placement,
                 cancelled,
-                #[cfg(test)]
+                #[cfg(any(test, browser_fixtures))]
                 self.hooks.as_ref(),
             )
             .map_err(|refusal| capture_launch_refusal(&refusal))
@@ -111,6 +111,11 @@ impl crate::login_capture::ScratchEvidence for CaptureScratchEvidence {
 }
 
 impl ProductionLaunchService {
+    #[doc(hidden)]
+    pub fn install_capture_scratch_reader(&self, capture: &crate::login_capture::CaptureModule) {
+        capture.set_scratch_evidence(self.capture_scratch_evidence());
+    }
+
     /// The checked cleanup's evidence, read from this service's journal and
     /// recovery readers. Published whether or not a launcher is.
     pub(crate) fn capture_scratch_evidence(
@@ -132,7 +137,7 @@ impl ProductionLaunchService {
         launch_attempt_id: &str,
         placement: &CapturePlacement,
         cancelled: &dyn Fn() -> bool,
-        #[cfg(test)] hooks: Option<&automatic::Hooks>,
+        #[cfg(any(test, browser_fixtures))] hooks: Option<&automatic::Hooks>,
     ) -> Result<Box<dyn CaptureBrowser>, Value> {
         let executable = match choice {
             BrowserChoice::Disabled => return Err(not_configured()),
@@ -144,7 +149,7 @@ impl ProductionLaunchService {
                 let attempt = automatic::Attempt::new(
                     &self.config,
                     cancelled,
-                    #[cfg(test)]
+                    #[cfg(any(test, browser_fixtures))]
                     hooks,
                 );
                 self.require_recovered_startup()?;
@@ -721,7 +726,7 @@ mod scratch_evidence_tests {
     fn journal(storage: InMemoryJournalStorage) -> ProductionLaunchJournal {
         DurableLaunchJournal::open(
             launch_journal_config(),
-            crate::PlaneJournalStorage::InMemory(storage),
+            cerebellum_core::journal::PlaneJournalStorage::InMemory(storage),
         )
         .unwrap()
     }

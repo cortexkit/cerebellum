@@ -3,7 +3,8 @@
 
 use super::*;
 
-pub(crate) fn target_from_capture(
+#[doc(hidden)]
+pub fn target_from_capture(
     capture: &Map<String, Value>,
     identity: &BackendNodeIdentity,
     classification: &NonTypeClassificationRecord,
@@ -60,13 +61,15 @@ pub(super) fn target(
     Ok(true)
 }
 
-pub(crate) enum SelectionResult {
+#[doc(hidden)]
+pub enum SelectionResult {
     Confirmed(String, i64),
     Unconfirmed,
     LabelChanged(String),
 }
 
-pub(crate) fn selection_result(result: &Value) -> Option<SelectionResult> {
+#[doc(hidden)]
+pub fn selection_result(result: &Value) -> Option<SelectionResult> {
     if result.get("exceptionDetails").is_some() {
         return None;
     }

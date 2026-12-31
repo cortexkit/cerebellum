@@ -438,16 +438,16 @@ mod macos {
     }
 
     /// Stand-ins for `tmutil`, shared with the launch service's tests.
-    #[cfg(test)]
+    #[cfg(any(test, browser_fixtures))]
     pub(crate) mod test_support {
         use super::*;
         use std::sync::Mutex;
 
         /// Answers with a fixed shell script, which receives the queried path
         /// as `$0`, and remembers the last path it was asked about.
-        pub(crate) struct ScriptedQuery {
+        pub struct ScriptedQuery {
             script: &'static str,
-            pub(crate) asked: Mutex<Option<PathBuf>>,
+            pub asked: Mutex<Option<PathBuf>>,
         }
 
         impl ScriptedQuery {
@@ -459,16 +459,17 @@ mod macos {
             }
 
             /// What `tmutil isexcluded` prints for an excluded path.
-            pub(crate) fn excluded() -> Self {
+            pub fn excluded() -> Self {
                 Self::new(r#"printf '[Excluded]    %s\n' "$0""#)
             }
 
             /// What `tmutil isexcluded` prints for a path that is backed up.
-            pub(crate) fn included() -> Self {
+            pub fn included() -> Self {
                 Self::new(r#"printf '[Included]    %s\n' "$0""#)
             }
 
             /// A query that never answers.
+            #[cfg(test)]
             pub(crate) fn silent() -> Self {
                 Self::new("exec /bin/sleep 600")
             }
@@ -485,6 +486,7 @@ mod macos {
 
         /// A directory created the way a launch creates one, with the backup
         /// check answered "excluded" whatever this machine's configuration.
+        #[cfg(test)]
         pub(crate) fn excluded_directory() -> CrashReportDirectory {
             CrashReportDirectory::create_with(&ScriptedQuery::excluded(), EXCLUSION_CHECK_DEADLINE)
                 .expect("create a crash-report directory")

@@ -25,7 +25,8 @@ impl ProfileRegistry {
 
     /// Preview the exact rebind transition from an already bounded registry read.
     /// No registry lock or store is opened for writing, and no journal entry is created.
-    pub(crate) fn rebind_preview_from_snapshot(
+    #[doc(hidden)]
+    pub fn rebind_preview_from_snapshot(
         &self,
         bytes: &[u8],
     ) -> Result<Option<ActiveRebindReport>, RebindRefusal> {

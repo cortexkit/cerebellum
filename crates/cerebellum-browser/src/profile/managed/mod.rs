@@ -1,7 +1,8 @@
 //! Management of browser profiles, profile-root questions, and launch recovery.
 
 #[cfg(any(target_os = "macos", all(test, unix)))]
-pub(crate) mod backup;
+#[doc(hidden)]
+pub mod backup;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -10,7 +11,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
-#[cfg(any(not(windows), test))]
+#[cfg(any(not(windows), test, browser_fixtures))]
 use super::RebindReport;
 use super::{ActiveRebindReport, ProfileLifecycle, RebindProvenance, RebindRefusal};
 use crate::launch_recovery::{ClearFailure, ClearPreview, LaunchRecoveryRegistry};
@@ -39,7 +40,7 @@ pub struct Profiles {
     unreached_profile_root_rebinds: SyncMutex<BTreeMap<String, String>>,
     #[cfg(windows)]
     refused_profile_root_rebinds: SyncMutex<windows_rebind_pending::Refusals>,
-    #[cfg(all(windows, test))]
+    #[cfg(all(windows, any(test, browser_fixtures)))]
     test_windows_rebind_store: Option<std::path::PathBuf>,
 }
 
@@ -49,13 +50,15 @@ pub struct Profiles {
     derive(serde::Serialize, serde::Deserialize),
     serde(deny_unknown_fields)
 )]
-pub(crate) struct PendingProfileRootRebind {
+#[doc(hidden)]
+pub struct PendingProfileRootRebind {
     conversation_key: String,
     preview: ActiveRebindReport,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PendingLaunchRecoveryClear {
+#[doc(hidden)]
+pub struct PendingLaunchRecoveryClear {
     pub(crate) preview: ClearPreview,
     /// The module startup that asked. An answer is acted on only by the same
     /// one: after a restart, recovery has run again and the question no
@@ -65,27 +68,83 @@ pub(crate) struct PendingLaunchRecoveryClear {
 
 pub struct RebindQuestion {
     pub card: PreparedQuestion,
-    pub(crate) pending: PendingProfileRootRebind,
+    #[doc(hidden)]
+    pub pending: PendingProfileRootRebind,
 }
 
 pub struct ClearQuestion {
     pub card: PreparedQuestion,
-    pub(crate) pending: PendingLaunchRecoveryClear,
+    #[doc(hidden)]
+    pub pending: PendingLaunchRecoveryClear,
 }
 
 impl Profiles {
-    pub(crate) fn record_rebind(&self, id: &str, pending: &PendingProfileRootRebind) {
+    #[doc(hidden)]
+    pub fn set_profile_lifecycle(&mut self, lifecycle: Arc<ProfileLifecycle>) {
+        self.profile_lifecycle = Some(lifecycle);
+    }
+
+    #[doc(hidden)]
+    pub fn rekey_rebind(&self, old: &str, new: Option<&str>) {
+        rekey(&self.pending_profile_root_rebinds, old, new);
+    }
+
+    #[doc(hidden)]
+    pub fn rekey_recovery_clear(&self, old: &str, new: Option<&str>) {
+        rekey(&self.pending_launch_recovery_clears, old, new);
+    }
+
+    #[doc(hidden)]
+    pub fn pending_rebind_subject(&self, ask_id: &str) -> Option<String> {
+        self.pending_profile_root_rebinds
+            .lock()
+            .unwrap()
+            .get(ask_id)
+            .map(PendingProfileRootRebind::subject)
+    }
+
+    #[doc(hidden)]
+    pub fn pending_recovery_clear_subject(&self, ask_id: &str) -> Option<String> {
+        self.pending_launch_recovery_clears
+            .lock()
+            .unwrap()
+            .get(ask_id)
+            .map(PendingLaunchRecoveryClear::subject)
+    }
+
+    #[doc(hidden)]
+    pub fn record_rebind(&self, id: &str, pending: &PendingProfileRootRebind) {
         self.pending_profile_root_rebinds
             .lock()
             .unwrap()
             .insert(id.into(), pending.clone());
     }
 
-    pub(crate) fn record_recovery_clear(&self, id: &str, pending: &PendingLaunchRecoveryClear) {
+    #[doc(hidden)]
+    pub fn record_recovery_clear(&self, id: &str, pending: &PendingLaunchRecoveryClear) {
         self.pending_launch_recovery_clears
             .lock()
             .unwrap()
             .insert(id.into(), pending.clone());
+    }
+}
+
+fn rekey<T>(map: &SyncMutex<BTreeMap<String, T>>, old: &str, new: Option<&str>) {
+    let mut map = map.lock().unwrap();
+    if let Some(pending) = map.remove(old) {
+        if let Some(new) = new {
+            map.insert(new.to_string(), pending);
+        }
+    }
+}
+
+impl PendingLaunchRecoveryClear {
+    #[doc(hidden)]
+    pub fn subject(&self) -> String {
+        cerebellum_permissions::cingulate_client::subject::stuck_profile_clearance(
+            &self.preview.agent_project_id,
+            self.preview.sequence,
+        )
     }
 }
 
@@ -174,7 +233,8 @@ impl ClearSettlement {
 }
 
 impl Profiles {
-    pub(crate) fn new() -> Self {
+    #[doc(hidden)]
+    pub fn new() -> Self {
         Self {
             profile_lifecycle: None,
             // Only `Planes` opens the real profiles of this computer. A plane made
@@ -187,12 +247,13 @@ impl Profiles {
             unreached_profile_root_rebinds: SyncMutex::new(BTreeMap::new()),
             #[cfg(windows)]
             refused_profile_root_rebinds: SyncMutex::default(),
-            #[cfg(all(windows, test))]
+            #[cfg(all(windows, any(test, browser_fixtures)))]
             test_windows_rebind_store: None,
         }
     }
 
-    pub(crate) fn with_isolated_storage(mut self, isolated: bool) -> Self {
+    #[doc(hidden)]
+    pub fn with_isolated_storage(mut self, isolated: bool) -> Self {
         self.isolated_storage = isolated;
         self
     }
@@ -238,7 +299,8 @@ impl Profiles {
             .map(|value| value.map(|(location, _)| location))
     }
 
-    pub(crate) fn durable_login_profile_identity(
+    #[doc(hidden)]
+    pub fn durable_login_profile_identity(
         &self,
         project_id: &str,
     ) -> Result<Option<(crate::login_import::DurableProfileLocation, String)>, &'static str> {
@@ -386,11 +448,8 @@ impl Profiles {
         self.settle_profile_root_rebind_sync(ask_id, ending)
     }
 
-    pub(crate) fn settle_profile_root_rebind_sync(
-        &self,
-        ask_id: &str,
-        ending: Option<&Ending>,
-    ) -> bool {
+    #[doc(hidden)]
+    pub fn settle_profile_root_rebind_sync(&self, ask_id: &str, ending: Option<&Ending>) -> bool {
         let Some(pending) = self
             .pending_profile_root_rebinds
             .lock()
@@ -571,7 +630,8 @@ impl Profiles {
         self.settle_launch_recovery_clear_sync(ask_id, ending, answered_at)
     }
 
-    pub(crate) fn settle_launch_recovery_clear_sync(
+    #[doc(hidden)]
+    pub fn settle_launch_recovery_clear_sync(
         &self,
         ask_id: &str,
         ending: &Ending,
@@ -625,7 +685,7 @@ impl Profiles {
         settlement
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, browser_fixtures))]
     pub(crate) fn copy_pending_clear_for_test(
         &self,
         source: &Self,
@@ -688,7 +748,7 @@ fn profile_root_rebind_card(
 }
 
 /// The question on the Windows card, which has a second line.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, test, browser_fixtures))]
 fn windows_rebind_prompt(record_count: usize) -> cerebellum_permissions::consent_card::Said {
     use cerebellum_permissions::consent_card::{Phrase, Said};
     let count = record_count as u64;
@@ -699,22 +759,24 @@ fn windows_rebind_prompt(record_count: usize) -> cerebellum_permissions::consent
 }
 
 /// The card about moved profiles as either system makes it, for tests of cards.
-#[cfg(test)]
-pub(crate) fn sample_rebind_question(root_path: &str, record_count: usize, windows: bool) -> Value {
+#[cfg(any(test, browser_fixtures))]
+#[doc(hidden)]
+pub fn sample_rebind_question(root_path: &str, record_count: usize, windows: bool) -> Value {
     let prompt = if windows {
         windows_rebind_prompt(record_count)
     } else {
-        crate::consent_card::Phrase::AskToUseProfilesHere.into()
+        cerebellum_permissions::consent_card::Phrase::AskToUseProfilesHere.into()
     };
-    let scope = crate::consent_card::Scope::new()
+    let scope = cerebellum_permissions::consent_card::Scope::new()
         .with("old_identity", json!({"digest": "a1b2c3"}))
         .with("new_identity", json!({"formula": 2, "inode": 42}))
         .with("generation", 7);
     profile_root_rebind_card(root_path, record_count, prompt, scope)
 }
 
-#[cfg(any(not(windows), test))]
-pub(crate) fn profile_root_rebind_question(root_path: &str, preview: &RebindReport) -> Value {
+#[cfg(any(not(windows), test, browser_fixtures))]
+#[doc(hidden)]
+pub fn profile_root_rebind_question(root_path: &str, preview: &RebindReport) -> Value {
     profile_root_rebind_card(
         root_path,
         preview.record_count,
@@ -742,7 +804,7 @@ fn windows_profile_root_rebind_question(root_path: &str, preview: &ActiveRebindR
 /// the stored identity, the identity recorded in its place, and the registry
 /// generation. The root's path is left out of both identities; the rest of
 /// each is what the registry compares, and the reply already discloses them.
-#[cfg(any(not(windows), test))]
+#[cfg(any(not(windows), test, browser_fixtures))]
 fn profile_root_rebind_scope(
     preview: &RebindReport,
 ) -> cerebellum_permissions::consent_card::Scope {
@@ -764,7 +826,8 @@ fn profile_root_rebind_scope(
 }
 
 /// Evidence is checked again before clearing; consent is not proof the browser exited.
-pub(crate) fn launch_recovery_clear_question(preview: &ClearPreview) -> Value {
+#[doc(hidden)]
+pub fn launch_recovery_clear_question(preview: &ClearPreview) -> Value {
     use cerebellum_permissions::consent_card::*;
     ConsentCard {
         title: Phrase::FixTheFonsoBrowser.into(),
@@ -890,7 +953,8 @@ fn rebind_refusal_reply(refusal: RebindRefusal) -> Value {
 }
 
 impl PendingProfileRootRebind {
-    pub(crate) fn subject(&self) -> String {
+    #[doc(hidden)]
+    pub fn subject(&self) -> String {
         #[cfg(not(windows))]
         return cerebellum_permissions::cingulate_client::subject::profile_reidentification(
             &self.conversation_key,
@@ -921,11 +985,13 @@ fn new_launch_recovery_clear_ask_id() -> String {
 }
 
 mod existing_profiles;
-#[cfg(any(test, windows))]
-pub(crate) const WINDOWS_REBIND_PENDING_FORMAT: cerebellum_core::format_floor::DurableFormat =
+#[cfg(any(test, browser_fixtures, windows))]
+#[doc(hidden)]
+pub const WINDOWS_REBIND_PENDING_FORMAT: cerebellum_core::format_floor::DurableFormat =
     cerebellum_core::format_floor::DurableFormat::new("windows-profile-root-rebind-pending", 1);
 #[cfg(windows)]
-pub(crate) mod windows_rebind_pending;
+#[doc(hidden)]
+pub mod windows_rebind_pending;
 
 #[cfg(test)]
 mod tests {

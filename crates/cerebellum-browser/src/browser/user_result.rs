@@ -3,7 +3,8 @@ use super::*;
 /// Replies from the extension describe a tab in the person's Chrome, not a
 /// browser the agent launched. Validate their fields and outcomes separately
 /// so adding a user-browser reply does not change `browser:own` replies.
-pub(crate) fn validate_user_browser_result(
+#[doc(hidden)]
+pub fn validate_user_browser_result(
     action: &str,
     result: &Value,
 ) -> Result<(), CapabilityResultValidationError> {

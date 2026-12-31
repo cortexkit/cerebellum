@@ -13,15 +13,18 @@ use std::sync::Arc;
 const REPLACEMENT: &str = "State replaced:\n";
 const CURRENT: &str = "Current state:\n";
 const TRUNCATED: &str = "… more changes not shown: the diff stops at 4 KB";
-pub(crate) const NO_CHANGE: &str = "No change seen since the last read.\n";
-pub(crate) const SETTLEMENT_UNCONFIRMED: &str =
+#[doc(hidden)]
+pub const NO_CHANGE: &str = "No change seen since the last read.\n";
+#[doc(hidden)]
+pub const SETTLEMENT_UNCONFIRMED: &str =
     "Settlement was not confirmed; the page may still be changing.";
 
 /// Every element of one read, folded ones included, reduced to what a later
 /// comparison needs. Each retained snapshot keeps one of these, so it holds a
 /// few numbers per element and never the page's text.
 #[derive(Debug, Clone)]
-pub(crate) struct Outline {
+#[doc(hidden)]
+pub struct Outline {
     loader: String,
     marks: Box<[Mark]>,
     incomplete: bool,
@@ -86,7 +89,8 @@ fn rows(tree: &Tree<'_>) -> Vec<Row> {
 }
 
 impl Outline {
-    pub(crate) fn capture(
+    #[doc(hidden)]
+    pub fn capture(
         records: &[AxRecord],
         facts: &HashMap<String, NodeFacts>,
         loader: &str,
@@ -126,20 +130,27 @@ impl Outline {
     }
 }
 
-pub(crate) struct Readback {
-    pub(crate) before: Option<Arc<Outline>>,
-    pub(crate) navigated: bool,
-    pub(crate) input_sent: bool,
+#[doc(hidden)]
+pub struct Readback {
+    #[doc(hidden)]
+    pub before: Option<Arc<Outline>>,
+    #[doc(hidden)]
+    pub navigated: bool,
+    #[doc(hidden)]
+    pub input_sent: bool,
     /// The ref of the element the input went to, when it had one. Changes
     /// near it are reported first.
-    pub(crate) acted: Option<String>,
+    #[doc(hidden)]
+    pub acted: Option<String>,
 }
 
 tokio::task_local! {
-    pub(crate) static READBACK: Readback;
+    #[doc(hidden)]
+    pub static READBACK: Readback;
 }
 
-pub(crate) fn render(
+#[doc(hidden)]
+pub fn render(
     input: &RenderInput<'_>,
     loader: &str,
     incomplete: bool,
@@ -697,12 +708,8 @@ fn consume(lines: &mut HashMap<Option<NonZeroU64>, usize>, mark: &Mark) -> bool 
     }
 }
 
-pub(crate) fn add_to_reply(
-    reply: &mut Value,
-    page: Option<&Value>,
-    settled: bool,
-    input_sent: bool,
-) {
+#[doc(hidden)]
+pub fn add_to_reply(reply: &mut Value, page: Option<&Value>, settled: bool, input_sent: bool) {
     mark_settlement(reply, settled);
     let Some(page) = page else {
         reply["state_text"] =
@@ -742,7 +749,8 @@ pub(crate) fn add_to_reply(
     }
 }
 
-pub(crate) fn mark_settlement(reply: &mut Value, settled: bool) {
+#[doc(hidden)]
+pub fn mark_settlement(reply: &mut Value, settled: bool) {
     reply["settled"] = json!(settled);
     if settled {
         if let Some(fields) = reply.as_object_mut() {

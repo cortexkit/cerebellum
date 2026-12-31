@@ -11,7 +11,8 @@ tokio::task_local! {
 
 /// Use the dispatcher's grant store when formatting typed refusals. The
 /// ordinary finalizer only sees JSON, after the refusal's type has been erased.
-pub(crate) fn with_grant_reply_store<F: Future>(
+#[doc(hidden)]
+pub fn with_grant_reply_store<F: Future>(
     store: Option<Arc<AgentGrants>>,
     dispatch: F,
 ) -> impl Future<Output = F::Output> {

@@ -31,7 +31,7 @@ fn open(
 
 fn request(holder: SupervisorGeneration) -> AttestedLaunchRequest {
     let legacy: AuthorizedLaunchIntent = serde_json::from_str(include_str!(
-        "../../../tests/fixtures/launch-intent-v4.json"
+        "../../../../cerebellum/tests/fixtures/launch-intent-v4.json"
     ))
     .unwrap();
     let executable = PathBuf::from(r"C:\Program Files\Échantillon\chrome.exe");

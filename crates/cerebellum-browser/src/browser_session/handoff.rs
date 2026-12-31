@@ -61,21 +61,25 @@ fn opening_evidence_deadline(now: Instant, present_deadline: Instant) -> Instant
         .min(Duration::from_millis(HANDOFF_OPEN_EVIDENCE_MS))
 }
 
-pub(crate) fn handoff_present_deadline(configured_ms: u64) -> Instant {
+#[doc(hidden)]
+pub fn handoff_present_deadline(configured_ms: u64) -> Instant {
     Instant::now() + Duration::from_millis(configured_ms.min(HANDOFF_PRESENT_MS))
 }
 
-pub(crate) fn handoff_close_deadline() -> Instant {
+#[doc(hidden)]
+pub fn handoff_close_deadline() -> Instant {
     Instant::now() + Duration::from_millis(HANDOFF_CLOSE_MS)
 }
 
-pub(crate) struct PreparedResume {
+#[doc(hidden)]
+pub struct PreparedResume {
     cell: Arc<SessionCell>,
     generation: u64,
 }
 
 impl PreparedResume {
-    pub(crate) fn consume(self) -> Result<HandoffClose, ResumeRefusal> {
+    #[doc(hidden)]
+    pub fn consume(self) -> Result<HandoffClose, ResumeRefusal> {
         let mut meta = self.cell.meta().map_err(|_| ResumeRefusal::NoHandoff)?;
         let Some(HandoffState::Closed(closed)) = meta.handoff.as_ref() else {
             return Err(ResumeRefusal::NoHandoff);
@@ -141,7 +145,8 @@ impl BrowserSessions {
         )
     }
 
-    pub(crate) fn present_for_profile_until<C: MonotonicClock>(
+    #[doc(hidden)]
+    pub fn present_for_profile_until<C: MonotonicClock>(
         &self,
         route_key: &str,
         profile: &str,
@@ -291,7 +296,8 @@ impl BrowserSessions {
 
     /// Do the bounded Chrome reads before taking the call-record lock. Only
     /// consuming the resulting ending needs to share that lock with the poller.
-    pub(crate) fn prepare_resume<C: MonotonicClock>(
+    #[doc(hidden)]
+    pub fn prepare_resume<C: MonotonicClock>(
         &self,
         route_key: &str,
         clock: &C,

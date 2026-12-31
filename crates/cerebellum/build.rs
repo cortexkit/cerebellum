@@ -26,6 +26,8 @@ mod readers_review_paths;
 #[path = "../release-cargo-config.rs"]
 mod release_cargo_config;
 mod review_keys;
+#[path = "../windows-agent-browser-review.rs"]
+mod windows_agent_browser_review;
 #[path = "../windows-program-linking.rs"]
 mod windows_program_linking;
 
@@ -152,12 +154,14 @@ fn bind_permission_notice_review() {
 }
 
 fn bind_windows_agent_browser_review() {
-    use review_keys::WINDOWS_AGENT_BROWSER_KEY as KEY;
+    use windows_agent_browser_review::{
+        windows_agent_browser_reviewed, WINDOWS_AGENT_BROWSER_KEY as KEY,
+    };
 
     println!("cargo:rerun-if-env-changed={KEY}");
     println!("cargo:rustc-check-cfg=cfg(windows_agent_browser_reviewed)");
     let revision = std::env::var(KEY).unwrap_or_default();
-    if review_keys::windows_agent_browser_reviewed(&revision) {
+    if windows_agent_browser_reviewed(&revision) {
         println!("cargo:rustc-cfg=windows_agent_browser_reviewed");
     }
 }

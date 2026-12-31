@@ -30,7 +30,8 @@ use cerebellum_permissions::classification::{
 };
 
 /// What the reply of the fill says while the press is allowed.
-pub(crate) const COVERS_ONE_PRESS: &str =
+#[doc(hidden)]
+pub const COVERS_ONE_PRESS: &str =
     "The person's approval of this login also covers pressing this form's sign-in button once.";
 
 tokio::task_local! {
@@ -41,7 +42,8 @@ tokio::task_local! {
 
 /// Whether a Fonso makes this call in its own chat, itself or with a program that
 /// it runs there.
-pub(crate) fn in_own_chat(facts: &AcceptedBindFacts) -> bool {
+#[doc(hidden)]
+pub fn in_own_chat(facts: &AcceptedBindFacts) -> bool {
     facts.flow_id.is_none()
         && !cerebellum_core::call_context::legacy_run(facts)
         && cerebellum_core::call_context::admitted_head_scope(facts.head_context()).is_some()
@@ -52,7 +54,8 @@ pub(crate) fn in_own_chat(facts: &AcceptedBindFacts) -> bool {
 /// automation act without the person looking on, so the approval of a login
 /// covers no press of theirs. Whether it covers one of a worker's is for the
 /// vault to say.
-pub(crate) fn may_press(facts: &AcceptedBindFacts) -> bool {
+#[doc(hidden)]
+pub fn may_press(facts: &AcceptedBindFacts) -> bool {
     in_own_chat(facts)
         || (facts.flow_id.is_none()
             && !cerebellum_core::call_context::legacy_run(facts)
@@ -61,10 +64,8 @@ pub(crate) fn may_press(facts: &AcceptedBindFacts) -> bool {
             && cerebellum_permissions::grant_enforcement::current_invocation().is_none())
 }
 
-pub(crate) async fn with_login_press<F: std::future::Future>(
-    allowed: bool,
-    future: F,
-) -> F::Output {
+#[doc(hidden)]
+pub async fn with_login_press<F: std::future::Future>(allowed: bool, future: F) -> F::Output {
     MAY_PRESS.scope(allowed, future).await
 }
 
@@ -397,7 +398,8 @@ impl BrowserPlane {
     }
 
     /// The person gets the browser and can change what its page holds.
-    pub(crate) async fn forget_login_press(&self, identity: &RouteIdentity) {
+    #[doc(hidden)]
+    pub async fn forget_login_press(&self, identity: &RouteIdentity) {
         if let Some(context) = self
             .state
             .lock()

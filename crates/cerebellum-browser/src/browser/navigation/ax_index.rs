@@ -6,19 +6,19 @@
 
 use super::*;
 
-#[cfg(test)]
+#[cfg(any(test, browser_fixtures))]
 thread_local! { static NODE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
 /// Counted in tests, so that they notice a search through all nodes, not its time.
 #[inline(always)]
 fn read_node() {
-    #[cfg(test)]
+    #[cfg(any(test, browser_fixtures))]
     NODE_READS.with(|reads| reads.set(reads.get() + 1));
 }
 
 /// The nodes looked at on this thread since the last call.
-#[cfg(test)]
-pub(crate) fn take_node_reads() -> usize {
+#[cfg(any(test, browser_fixtures))]
+pub fn take_node_reads() -> usize {
     NODE_READS.with(std::cell::Cell::take)
 }
 
@@ -61,10 +61,12 @@ impl AxNodes {
 }
 
 /// The full role and name of the first accessible node of each DOM node.
-pub(crate) struct AxRoleNames<'a>(HashMap<u64, &'a Value>);
+#[doc(hidden)]
+pub struct AxRoleNames<'a>(HashMap<u64, &'a Value>);
 
 impl<'a> AxRoleNames<'a> {
-    pub(crate) fn new(nodes: &'a [Value]) -> Self {
+    #[doc(hidden)]
+    pub fn new(nodes: &'a [Value]) -> Self {
         let mut by_backend = HashMap::with_capacity(nodes.len());
         for node in nodes {
             read_node();
@@ -77,7 +79,8 @@ impl<'a> AxRoleNames<'a> {
         Self(by_backend)
     }
 
-    pub(crate) fn get(&self, backend: u64) -> Option<(String, String)> {
+    #[doc(hidden)]
+    pub fn get(&self, backend: u64) -> Option<(String, String)> {
         read_node();
         let node = self.0.get(&backend)?;
         Some((

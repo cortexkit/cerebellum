@@ -348,6 +348,7 @@ dependencies = [
  "cerebellum-ability-host",
  "cerebellum-ability-pim",
  "cerebellum-bridge-protocol",
+ "cerebellum-browser",
  "cerebellum-computer",
  "cerebellum-core",
  "cerebellum-desktop",
@@ -462,6 +463,36 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "zeroize",
+]
+
+[[package]]
+name = "cerebellum-browser"
+version = "0.4.0"
+dependencies = [
+ "base64 0.22.1",
+ "cerebellum-computer",
+ "cerebellum-core",
+ "cerebellum-linux",
+ "cerebellum-macos",
+ "cerebellum-permissions",
+ "cerebellum-windows",
+ "cortexkit-lease",
+ "cortexkit-paths",
+ "cortexkit-resource-busy",
+ "cortexkit-test-support",
+ "cortexkit-windows-program-info",
+ "getrandom 0.2.17",
+ "png",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subc-jsonc",
+ "subc-os",
+ "subc-protocol",
+ "subc-transport",
+ "tokio",
  "zeroize",
 ]
 

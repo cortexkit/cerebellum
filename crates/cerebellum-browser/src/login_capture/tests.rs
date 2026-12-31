@@ -3,272 +3,23 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use cerebellum_core::identity::AcceptedBindFacts;
 use serde_json::{json, Value};
-use subc_protocol::Principal;
 
 use crate::test_support::HANG_GUARD;
 
+use super::test_support::RegistryCaptureFs;
 use super::test_support::{
     contains_bytes, fixture, fixture_with, BlockingGate, BrowserScript, FakeEntry, FakeReply,
     Fixture, ScriptedVerification, PLANTED_VALUE, ROOT,
 };
 use super::vault::VaultReachError;
 use super::*;
-use crate::cingulate_client::desk::ConsentDesk;
-use crate::cingulate_client::live_call::{LiveCall, NotLive};
 use crate::cingulate_client::wire;
 use crate::cingulate_client::{Reply, ScriptedCingulate};
-use crate::computer_grants::{AlwaysOpenRoute, LoginCapability, QuestionCarrier};
 
 #[cfg(unix)]
 mod cleanup_tests;
-mod failure_tests;
-mod launch_refusal_tests;
-mod navigate_tests;
-#[cfg(any(target_os = "linux", all(windows, windows_agent_browser_reviewed)))]
-pub(crate) mod real_browser_tests;
-mod window_behind_tests;
-
-fn accepted() -> AcceptedBindFacts {
-    let mut facts = AcceptedBindFacts::from_bind(
-        &subc_protocol::BindIdentity::new("test", "test-session".to_string()),
-        Some(Principal::Direct),
-        None,
-        None,
-        &subc_protocol::RouteTarget::ManagementSurface {
-            module_id: "cerebellum".to_string(),
-        },
-    );
-    facts.identity.witness = cerebellum_core::dispatch_witness::DispatchWitness::armed();
-    facts
-}
-
-fn ollama() -> CaptureRequest {
-    CaptureRequest {
-        credential_domain: "ollama.com".to_string(),
-        account: "work".to_string(),
-        fetch_url: "https://ollama.com/settings".to_string(),
-        login_url: "https://ollama.com/signin".to_string(),
-    }
-}
-
-/// The Cingulate id the scripted capture card is raised under, which an
-/// approval names as the deposit's consent.
-const ELICITATION_ID: &str = "el_test_approval_1";
-
-/// How the scripted Cingulate ends the capture card.
-enum Answer {
-    /// The person chose this option on the card raised as [`ELICITATION_ID`].
-    Chose(&'static str),
-    /// The person chose this option on a card Cingulate raised under this id.
-    ChoseOn(String, &'static str),
-    /// The card expired unanswered.
-    Expired,
-    /// Cingulate refused to raise the card, with this refusal code.
-    Refused(&'static str),
-    /// The route to Cingulate failed while the card was being raised.
-    Transport,
-}
-
-fn allow() -> Answer {
-    Answer::Chose("allow")
-}
-
-impl Answer {
-    /// A scripted Cingulate whose replies end one capture card as `self`
-    /// says. For `Refused` and `Transport` the `consent.request` itself fails
-    /// and no card is raised; otherwise the card is raised and the capture
-    /// call's wait on it (`consent.await`) returns its ending at once.
-    fn script(self) -> Arc<ScriptedCingulate> {
-        let script = ScriptedCingulate::new().accept_execution_reports();
-        let (id, mut record) = match self {
-            Answer::Refused(code) => {
-                script.then(wire::CONSENT_REQUEST, Reply::Refused(code));
-                return script;
-            }
-            Answer::Transport => {
-                script.then(wire::CONSENT_REQUEST, Reply::Transport);
-                return script;
-            }
-            Answer::Chose(choice) => (
-                ELICITATION_ID.to_string(),
-                json!({"state":"answered","answered_choice_id":choice}),
-            ),
-            Answer::ChoseOn(id, choice) => {
-                (id, json!({"state":"answered","answered_choice_id":choice}))
-            }
-            Answer::Expired => (ELICITATION_ID.to_string(), json!({"state":"expired"})),
-        };
-        record["elicitation_id"] = json!(id);
-        script
-            .then(
-                wire::CONSENT_REQUEST,
-                Reply::Result(json!({"elicitation_id": id})),
-            )
-            .then(wire::CONSENT_AWAIT, Reply::Result(record));
-        script
-    }
-}
-
-/// The agent call the capture card is raised under: a live call from an
-/// admitted agent session, or, when `scoped` is false, a call that carries no
-/// agent session and so can raise no card.
-struct Carrier {
-    desk: Arc<ConsentDesk>,
-    guard: Arc<cerebellum_core::dispatch::InFlightGuard>,
-    scoped: bool,
-}
-
-impl QuestionCarrier for Carrier {
-    fn desk(&self) -> Arc<ConsentDesk> {
-        Arc::clone(&self.desk)
-    }
-    fn live(&self) -> Result<LiveCall, NotLive> {
-        let stamp = crate::computer_grants::tests::stamp("test-project");
-        LiveCall::from_inbound(
-            self.scoped.then_some(&stamp),
-            &self.guard,
-            Arc::new(AlwaysOpenRoute),
-        )
-    }
-}
-
-/// The consent request of one capture call: its card goes to `script`, and
-/// `scoped` says whether the call comes from an agent session (see
-/// [`Carrier`]).
-fn consent(
-    script: &Arc<ScriptedCingulate>,
-    request: &CaptureRequest,
-    scoped: bool,
-) -> LoginConsentRequest {
-    let clock = cerebellum_core::clock::FakeClock::new();
-    let timing = Arc::new(cerebellum_core::dispatch::DispatchTimingState::new(&clock));
-    let carrier = Arc::new(Carrier {
-        desk: Arc::new(ConsentDesk::new(Arc::new(Arc::clone(script)))),
-        guard: Arc::new(timing.enter(&clock)),
-        scoped,
-    });
-    // The module never drains during these tests. The sender is kept alive
-    // on purpose: a wait on a closed drain signal ends at once, which the
-    // consent wait would read as the module draining.
-    let (drain_signal, drain) = tokio::sync::watch::channel(false);
-    std::mem::forget(drain_signal);
-    LoginConsentRequest {
-        conversation_key: "conversation".into(),
-        capability: LoginCapability::CaptureLogin,
-        parameters: request.consent_parameters(),
-        carrier,
-        cancel: None,
-        drain,
-        route: Arc::new(AlwaysOpenRoute),
-        park_guard: None,
-    }
-}
-
-/// The header the fake browser's default cookies make.
-fn planted_header() -> String {
-    format!("session={PLANTED_VALUE}; csrf=t0k3n")
-}
-
-/// Run one capture, its card ending as `answer`. Returns the outcome and the
-/// card (`consent.request` params) that was raised, if one was.
-async fn capture(
-    fixture: &Fixture,
-    request: &CaptureRequest,
-    answer: Answer,
-) -> (CaptureOutcome, Option<Value>) {
-    capture_cancelling(fixture, request, answer, || false).await
-}
-
-async fn capture_cancelling(
-    fixture: &Fixture,
-    request: &CaptureRequest,
-    answer: Answer,
-    cancelled: impl Fn() -> bool,
-) -> (CaptureOutcome, Option<Value>) {
-    capture_with(fixture, request, &answer.script(), true, cancelled).await
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-pub(crate) async fn run_approved_for_launch_test(
-    module: &CaptureModule,
-    accepted: &AcceptedBindFacts,
-    cancelled: impl Fn() -> bool,
-) -> CaptureOutcome {
-    let request = CaptureRequest {
-        credential_domain: "example.test".into(),
-        account: "fixture".into(),
-        fetch_url: "https://example.test/fixture".into(),
-        login_url: "https://example.test/fixture".into(),
-    };
-    run_approved(module, accepted, &request, cancelled).await
-}
-
-/// Run one capture on `module` whose card the person approves.
-#[cfg(any(
-    target_os = "macos",
-    target_os = "linux",
-    all(windows, windows_agent_browser_reviewed)
-))]
-async fn run_approved(
-    module: &CaptureModule,
-    accepted: &AcceptedBindFacts,
-    request: &CaptureRequest,
-    cancelled: impl Fn() -> bool,
-) -> CaptureOutcome {
-    let grants = Arc::new(ComputerGrants::in_memory());
-    module
-        .run(
-            request,
-            CaptureCall {
-                accepted,
-                grants: &grants,
-                consent: consent(&allow().script(), request, true),
-                cancelled,
-            },
-        )
-        .await
-}
-
-async fn capture_with(
-    fixture: &Fixture,
-    request: &CaptureRequest,
-    script: &Arc<ScriptedCingulate>,
-    scoped: bool,
-    cancelled: impl Fn() -> bool,
-) -> (CaptureOutcome, Option<Value>) {
-    let grants = Arc::new(ComputerGrants::in_memory());
-    let facts = accepted();
-    let outcome = fixture
-        .module
-        .run(
-            request,
-            CaptureCall {
-                accepted: &facts,
-                grants: &grants,
-                consent: consent(script, request, scoped),
-                cancelled,
-            },
-        )
-        .await;
-    let question = script
-        .calls()
-        .into_iter()
-        .find(|(method, _)| method == wire::CONSENT_REQUEST)
-        .map(|(_, params)| params);
-    (outcome, question)
-}
-
-/// Nothing was written to disk and nothing was sent to the vault.
-fn nothing_captured(fixture: &Fixture) {
-    assert!(
-        fixture.fs.files().is_empty(),
-        "a file was written: {:?}",
-        fixture.fs.contents()
-    );
-    assert_eq!(fixture.vault.calls(), 0, "a deposit was made");
-}
+use super::cases::*;
 
 /// The reply's keys, sorted.
 fn keys(reply: &Value) -> Vec<String> {
@@ -886,29 +637,6 @@ fn capture_card_bytes_only_add_the_backup_limit_on_key_bound_windows() {
     );
 }
 
-struct RegistryCaptureFs(Arc<super::test_support::FakeFs>);
-
-impl CaptureFs for RegistryCaptureFs {
-    fn registry_manages_profile(&self) -> bool {
-        true
-    }
-    fn prepare_root(&self, path: &Path) -> io::Result<()> {
-        self.0.prepare_root(path)
-    }
-    fn residue(&self, path: &Path) -> io::Result<Vec<ResidueEntry>> {
-        self.0.residue(path)
-    }
-    fn create_profile_dir(&self, _: &Path) -> io::Result<()> {
-        panic!("only registry custody may create the profile")
-    }
-    fn remove_dir_all(&self, _: &Path) -> io::Result<()> {
-        panic!("the module may not delete a registry-owned profile")
-    }
-    fn remove_file(&self, _: &Path) -> io::Result<()> {
-        panic!("the module may not sweep a registry-owned root")
-    }
-}
-
 const WINDOWS_CLEANUP_REMEDY: &str = "Close the sign-in browser window if it is still open. The leftover folder is removed automatically the next time Browser and Computer Use starts; do not delete it while that browser may still be using it.";
 
 #[tokio::test]
@@ -1055,8 +783,11 @@ async fn a_call_without_consent_admission_is_refused_without_asking() {
             },
         })
     );
-    crate::browser::validate_browser_result(crate::management::CAPTURE_LOGIN, &outcome.reply)
-        .unwrap();
+    crate::browser::validate_browser_result(
+        crate::browser::operations::CAPTURE_LOGIN,
+        &outcome.reply,
+    )
+    .unwrap();
     assert!(question.is_none());
     assert_eq!(script.opens(), 0);
     assert!(fixture.fs.contents().is_empty());
@@ -1184,7 +915,7 @@ fn request_parameters_are_closed_and_the_account_is_required() {
 // --- the vault ------------------------------------------------------------
 
 fn validate(reply: &Value) {
-    crate::browser::validate_browser_result(crate::management::CAPTURE_LOGIN, reply)
+    crate::browser::validate_browser_result(crate::browser::operations::CAPTURE_LOGIN, reply)
         .unwrap_or_else(|error| panic!("{reply} does not match its schema: {error:?}"));
 }
 
@@ -1890,8 +1621,11 @@ async fn a_session_that_never_verifies_expires_as_not_verified_with_nothing_writ
     assert!(fixture.events.contains_prefix("profile_deleted"));
     // The journal record carries the plain outcome; the reason is reply-only.
 
-    crate::browser::validate_browser_result(crate::management::CAPTURE_LOGIN, &outcome.reply)
-        .expect("the not-verified reply matches its schema");
+    crate::browser::validate_browser_result(
+        crate::browser::operations::CAPTURE_LOGIN,
+        &outcome.reply,
+    )
+    .expect("the not-verified reply matches its schema");
 }
 
 #[tokio::test]
@@ -2223,31 +1957,6 @@ async fn a_refused_launch_deletes_the_profile_directory() {
         "{:?}",
         fixture.fs.contents()
     );
-}
-
-#[tokio::test]
-async fn an_unsupported_platform_refuses_before_touching_anything() {
-    let fixture = fixture_with(|env| env.platform_supported = false);
-    let (outcome, question) = capture(&fixture, &ollama(), allow()).await;
-    assert_eq!(
-        outcome.reply,
-        json!({
-            "outcome": "capture_unsupported_on_platform",
-            "remedy": "Save the sign-in on macOS or Windows.",
-        })
-    );
-    crate::browser::validate_browser_result(crate::management::CAPTURE_LOGIN, &outcome.reply)
-        .unwrap();
-    let encoded = crate::tool_result::encode(outcome.reply).unwrap();
-    let result: Value = serde_json::from_slice(&encoded).unwrap();
-    assert_eq!(result["errorCode"], "capture_unsupported_on_platform");
-    assert!(result["content"][0]["text"]
-        .as_str()
-        .unwrap()
-        .contains("Save the sign-in on macOS or Windows."));
-    assert!(question.is_none());
-    assert!(fixture.fs.contents().is_empty());
-    assert!(!fixture.events.contains_prefix("tmutil"));
 }
 
 /// The call is cancelled while the page is read, and that read finds a login. Checking

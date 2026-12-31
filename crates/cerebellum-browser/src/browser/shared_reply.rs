@@ -21,9 +21,11 @@ pub(crate) const CLASSIFICATION_FIELD_NAMES: &[&str] = &[
 ];
 
 /// For a call that ended before the reply about its sent action arrived.
-pub(crate) const UNKNOWN_DISPATCH_REMEDY: &str =
+#[doc(hidden)]
+pub const UNKNOWN_DISPATCH_REMEDY: &str =
     "The action may already have taken effect, so don't repeat it. Take a snapshot to see what happened.";
-pub(crate) const BROWSER_ENDED: &str = "The browser ended by itself before it was ready.";
+#[doc(hidden)]
+pub const BROWSER_ENDED: &str = "The browser ended by itself before it was ready.";
 
 pub fn invalid_request(field: &str, reason_code: &str) -> serde_json::Value {
     serde_json::json!({

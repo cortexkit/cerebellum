@@ -180,7 +180,7 @@ async fn capture_browser_login_inner(
         let _ = handoff.proceed.send(handed_over);
         #[cfg(test)]
         if handed_over {
-            module.note_detached();
+            cerebellum_browser::for_tests::note_capture_detached(&module);
         }
         // A capture stopped here ends as cancelled, which settles the saved
         // hold as interrupted. The call's own record ended with the handover, so
@@ -207,7 +207,7 @@ async fn capture_browser_login_inner(
         })
         .await;
         #[cfg(test)]
-        module.note_detached_settlement();
+        cerebellum_browser::for_tests::note_capture_settlement(&module);
     });
     let mut reply = json!({
         "outcome":"capture_pending", "origin":handoff.origin,

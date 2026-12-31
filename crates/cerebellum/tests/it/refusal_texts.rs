@@ -110,11 +110,12 @@ fn crate_root() -> &'static Path {
 }
 
 /// The sources of the crates that word replies to an agent.
-fn source_roots() -> [PathBuf; 3] {
+fn source_roots() -> [PathBuf; 4] {
     [
         "src",
         "../cerebellum-permissions/src",
         "../cerebellum-desktop/src",
+        "../cerebellum-browser/src",
     ]
     .map(|sources| {
         let root = crate_root().join(sources);

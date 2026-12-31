@@ -229,7 +229,7 @@ jobs:
                   $captureFixture = ./scripts/windows-capture-login-fixture.ps1 -Mode Start
                 }
                 # cerebellum-windows holds the installed-Chrome signature readings.
-                ./scripts/windows-cargo-test.ps1 -Ignored -ShowOutput:($phase -eq 'real') -CargoArgs @('--locked', '-p', 'cerebellum', '-p', 'cerebellum-windows', '--lib', $prefixes[$phase]) | Tee-Object $log
+                ./scripts/windows-cargo-test.ps1 -Ignored -ShowOutput:($phase -eq 'real') -CargoArgs @('--locked', '-p', 'cerebellum', '-p', 'cerebellum-browser', '-p', 'cerebellum-windows', '--lib', $prefixes[$phase]) | Tee-Object $log
                 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
               } finally {
                 if ($null -ne $captureFixture) { Remove-Job -Job $captureFixture -Force }
@@ -365,7 +365,7 @@ jobs:
         run: |
           $cases = @(
             'windows_withheld::tests::windows_user_browser_flat_admission_matches_build_reviews_and_key',
-            'browser_choice::tests::real_module_advertises_the_build_not_the_choice'
+            'browser_tests::browser_choice::real_module_advertises_the_build_not_the_choice'
           )
           function Test-Handoff([string]$expected) {
             $env:EXPECT_CHROME_TOOL_ADMISSION = $expected

@@ -92,7 +92,7 @@ fn open_checked_root(root: &Path, create_missing: bool) -> io::Result<HeldManage
 
 struct WindowsCaptureFs;
 
-#[cfg(test)]
+#[cfg(any(test, browser_fixtures))]
 pub(super) fn prepare_root_for_test(root: &Path) -> io::Result<()> {
     WindowsCaptureFs.prepare_root(root)
 }
@@ -374,8 +374,8 @@ impl ProductionLaunchService {
         placement: &CapturePlacement,
         automatic: Option<&AutomaticAttempt<'_>>,
     ) -> Result<Box<dyn CaptureBrowser>, Value> {
-        #[cfg(test)]
-        let _trace = crate::windows_launch::real_browser_tests::setup_trace(
+        #[cfg(any(test, browser_fixtures))]
+        let _trace = crate::windows_launch::launch_trace::setup_trace(
             self._test_trace.lock().unwrap().clone(),
         );
         let invalid = || internal_failure_reply("capture_profile_path");

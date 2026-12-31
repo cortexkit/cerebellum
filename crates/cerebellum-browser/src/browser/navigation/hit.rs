@@ -3,15 +3,14 @@ use super::*;
 #[cfg(test)]
 mod tests;
 
-pub(crate) const CLICK_ENTER_ALTERNATIVE: &str =
+#[doc(hidden)]
+pub const CLICK_ENTER_ALTERNATIVE: &str =
     " Try press_key with key enter on the element's ref to open it.";
 
 /// A native checkbox/radio can be visually hidden even though its backend
 /// node is live. Resolve its associated label in the control's own document.
-pub(crate) fn checkable_label_from_capture(
-    capture: &Map<String, Value>,
-    backend: u64,
-) -> Option<u64> {
+#[doc(hidden)]
+pub fn checkable_label_from_capture(capture: &Map<String, Value>, backend: u64) -> Option<u64> {
     let nodes = parse_flattened_dom_nodes(capture).ok()?;
     DomClassificationBatch::new(&nodes).checkable_label(backend)
 }
@@ -122,14 +121,16 @@ fn element_kind(role: Option<&str>, tag: &str) -> Option<Kind> {
         .or_else(|| known(KNOWN_TAGS, tag).map(Kind::Tag))
 }
 
-pub(crate) struct ClickHit {
+#[doc(hidden)]
+pub struct ClickHit {
     row_ancestors: Option<Vec<u64>>,
     /// The start of a sentence, such as "A dialog", without any page text.
     pub description: String,
     pub target_opens_with_enter: bool,
 }
 
-pub(crate) fn click_destination(
+#[doc(hidden)]
+pub fn click_destination(
     capture: &Map<String, Value>,
     record: &NonTypeClassificationRecord,
     url: &str,
@@ -140,11 +141,8 @@ pub(crate) fn click_destination(
 }
 
 impl ClickHit {
-    pub(crate) fn from_capture(
-        capture: &Map<String, Value>,
-        hit: u64,
-        requested: u64,
-    ) -> Option<Self> {
+    #[doc(hidden)]
+    pub fn from_capture(capture: &Map<String, Value>, hit: u64, requested: u64) -> Option<Self> {
         let nodes = parse_flattened_dom_nodes(capture).ok()?;
         let hit = nodes.iter().find(|node| node.backend_node_id == hit)?;
         let role = hit.attributes.get("role").map(String::as_str);
@@ -219,7 +217,8 @@ impl ClickHit {
         })
     }
 
-    pub(crate) fn within_single_control(
+    #[doc(hidden)]
+    pub fn within_single_control(
         capture: &Map<String, Value>,
         hit: &BackendNodeIdentity,
         expected: &NonTypeClassificationRecord,
@@ -230,7 +229,8 @@ impl ClickHit {
             .is_some()
     }
 
-    pub(crate) fn row_ancestors(
+    #[doc(hidden)]
+    pub fn row_ancestors(
         &self,
         capture: &Map<String, Value>,
         hit: &BackendNodeIdentity,

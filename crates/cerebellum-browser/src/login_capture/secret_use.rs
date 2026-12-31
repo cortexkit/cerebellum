@@ -23,13 +23,15 @@ use cerebellum_core::peer_route::CATALOG_DEADLINE;
 /// Includes connection, authentication, route opening, and the single reply.
 pub const SECRET_USE_DEADLINE: Duration = Duration::from_secs(15);
 
-pub(crate) enum CatalogQuery {
+#[doc(hidden)]
+pub enum CatalogQuery {
     VaultFeatures,
     AnnouncesAnswers,
 }
 
 /// Read a peer's declaration from the module's current daemon connection.
-pub(crate) trait VaultCatalog: Send + Sync {
+#[doc(hidden)]
+pub trait VaultCatalog: Send + Sync {
     fn query(&self, query: CatalogQuery) -> BoxFuture<'_, Option<[bool; 2]>>;
 }
 
@@ -50,7 +52,8 @@ impl VaultLoginSource {
         }
     }
 
-    pub(crate) fn with_catalog(mut self, catalog: Arc<dyn VaultCatalog>) -> Self {
+    #[doc(hidden)]
+    pub fn with_catalog(mut self, catalog: Arc<dyn VaultCatalog>) -> Self {
         self.catalog = Some(catalog);
         self
     }
@@ -520,16 +523,20 @@ mod tests {
     use super::*;
     use sha2::{Digest, Sha256};
 
-    const REQUEST: &[u8] =
-        include_bytes!("../../tests/vectors/secret-use-v1/use.request.site_login.json");
-    const EXPLICIT: &[u8] = include_bytes!(
-        "../../tests/vectors/secret-use-v1/use.request.site_login.explicit_scope.json"
+    const REQUEST: &[u8] = include_bytes!(
+        "../../../cerebellum/tests/vectors/secret-use-v1/use.request.site_login.json"
     );
-    const RELEASED: &[u8] =
-        include_bytes!("../../tests/vectors/secret-use-v1/use.result.released.site_login.json");
-    const APPROVAL: &[u8] =
-        include_bytes!("../../tests/vectors/secret-use-v1/use.result.approval_required.json");
-    const ERROR: &[u8] = include_bytes!("../../tests/vectors/secret-use-v1/error.result.json");
+    const EXPLICIT: &[u8] = include_bytes!(
+        "../../../cerebellum/tests/vectors/secret-use-v1/use.request.site_login.explicit_scope.json"
+    );
+    const RELEASED: &[u8] = include_bytes!(
+        "../../../cerebellum/tests/vectors/secret-use-v1/use.result.released.site_login.json"
+    );
+    const APPROVAL: &[u8] = include_bytes!(
+        "../../../cerebellum/tests/vectors/secret-use-v1/use.result.approval_required.json"
+    );
+    const ERROR: &[u8] =
+        include_bytes!("../../../cerebellum/tests/vectors/secret-use-v1/error.result.json");
 
     fn reply(result: &[u8]) -> SecretUseAnswer {
         let mut bytes = Zeroizing::new(b"{\"result\":".to_vec());
@@ -757,8 +764,9 @@ mod tests {
     #[test]
     fn published_reason_samples_decode_with_their_reason_and_another_caller_without_one() {
         const SAMPLES: &[u8] =
-            include_bytes!("../../tests/vectors/secret-use-v1/reason/samples.json");
-        const SUMS: &str = include_str!("../../tests/vectors/secret-use-v1/reason/SHA256SUMS");
+            include_bytes!("../../../cerebellum/tests/vectors/secret-use-v1/reason/samples.json");
+        const SUMS: &str =
+            include_str!("../../../cerebellum/tests/vectors/secret-use-v1/reason/SHA256SUMS");
 
         let listed = SUMS
             .lines()
@@ -808,7 +816,7 @@ mod tests {
     #[test]
     fn recorded_releases_cover_signing_in_only_where_the_person_allowed_it() {
         const SAMPLES: &[u8] =
-            include_bytes!("../../tests/vectors/secret-use-v1/sign-in/samples.json");
+            include_bytes!("../../../cerebellum/tests/vectors/secret-use-v1/sign-in/samples.json");
         assert_eq!(
             format!("{:x}", Sha256::digest(SAMPLES)),
             "4c4b014ddcdc9fba1fa35d9673a08a7fab0b7c0d1b76c412465dbb30b3537e87"

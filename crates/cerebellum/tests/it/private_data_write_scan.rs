@@ -10,7 +10,7 @@ const STORE_FILES: &[&str] = &[
     "crates/cerebellum-permissions/src/computer_grants.rs",
     "crates/cerebellum-permissions/src/browser_standing_grants.rs",
     "crates/cerebellum/src/journal/call_records.rs",
-    "crates/cerebellum/src/profile_custody/holder_lock.rs",
+    "crates/cerebellum-browser/src/profile_custody/holder_lock.rs",
     "crates/cerebellum-permissions/src/removal_reports/store.rs",
 ];
 

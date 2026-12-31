@@ -33,8 +33,10 @@ pub(super) fn check(
 const ENTRY_WORDS: usize = 64;
 const PREVIEW_CHARS: usize = 80;
 
-pub(crate) const ENTRY_TAGS: &[&str] = &["tr", "li", "article"];
-pub(crate) const ENTRY_ROLES: &[&str] = &["row", "listitem", "treeitem", "option", "article"];
+#[doc(hidden)]
+pub const ENTRY_TAGS: &[&str] = &["tr", "li", "article"];
+#[doc(hidden)]
+pub const ENTRY_ROLES: &[&str] = &["row", "listitem", "treeitem", "option", "article"];
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Shown {
@@ -42,7 +44,8 @@ pub struct Shown {
     custom_option: bool,
     preview: Box<str>,
     entry: Option<Arc<Entry>>,
-    pub(crate) option_label: Option<Box<str>>,
+    #[doc(hidden)]
+    pub option_label: Option<Box<str>>,
 }
 
 impl std::fmt::Debug for Shown {
@@ -59,24 +62,28 @@ struct Entry {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Changed(String);
+#[doc(hidden)]
+pub struct Changed(String);
 
 impl Changed {
-    pub(crate) fn remedy(&self) -> String {
+    #[doc(hidden)]
+    pub fn remedy(&self) -> String {
         format!(
             "Nothing was pressed: {}. Read the page and choose again.",
             self.0
         )
     }
 
-    pub(crate) fn after_focus(&self) -> String {
+    #[doc(hidden)]
+    pub fn after_focus(&self) -> String {
         format!(
             "The field was focused, but {}. Don't repeat the call. Read the page again before choosing what to do.",
             self.0
         )
     }
 
-    pub(crate) fn option(before: &str, now: &str) -> Self {
+    #[doc(hidden)]
+    pub fn option(before: &str, now: &str) -> Self {
         Self(format!(
             "this option says {} now, not {}",
             quote(&preview([now])),
@@ -86,7 +93,8 @@ impl Changed {
 }
 
 impl Shown {
-    pub(crate) fn compare(&self, now: &Self) -> Result<(), Changed> {
+    #[doc(hidden)]
+    pub fn compare(&self, now: &Self) -> Result<(), Changed> {
         if let (Some(before), Some(now)) = (&self.option_label, &now.option_label) {
             if before != now {
                 return Err(Changed::option(before, now));
@@ -500,7 +508,8 @@ impl<'a> Index<'a> {
     }
 }
 
-pub(crate) fn one_from_capture(
+#[doc(hidden)]
+pub fn one_from_capture(
     capture: &serde_json::Map<String, serde_json::Value>,
     backend: u64,
 ) -> Option<Shown> {

@@ -333,11 +333,12 @@ impl Store {
 }
 
 impl Profiles {
-    pub(crate) fn uses_saved_windows_rebind(&self, kind: CardKind) -> bool {
+    #[doc(hidden)]
+    pub fn uses_saved_windows_rebind(&self, kind: CardKind) -> bool {
         if kind != CardKind::ProfileReidentification {
             return false;
         }
-        #[cfg(test)]
+        #[cfg(any(test, browser_fixtures))]
         if self.test_windows_rebind_store.is_some() {
             return true;
         }
@@ -347,7 +348,7 @@ impl Profiles {
     }
 
     fn saved_windows_rebind_store(&self) -> io::Result<Store> {
-        #[cfg(test)]
+        #[cfg(any(test, browser_fixtures))]
         if let Some(path) = &self.test_windows_rebind_store {
             return Ok(Store(path.clone()));
         }
@@ -373,7 +374,8 @@ impl Profiles {
         Apply::RefusedAtDispatch
     }
 
-    pub(crate) fn has_windows_rebind_refusals(&self, session: &SessionKey) -> bool {
+    #[doc(hidden)]
+    pub fn has_windows_rebind_refusals(&self, session: &SessionKey) -> bool {
         self.refused_profile_root_rebinds
             .lock()
             .unwrap()
@@ -382,14 +384,16 @@ impl Profiles {
             .any(|scope| scope.session == *session)
     }
 
-    pub(crate) fn end_windows_rebind_sessions(&self, ended: impl Fn(&SessionKey) -> bool) {
+    #[doc(hidden)]
+    pub fn end_windows_rebind_sessions(&self, ended: impl Fn(&SessionKey) -> bool) {
         self.refused_profile_root_rebinds
             .lock()
             .unwrap()
             .end_sessions(ended);
     }
 
-    pub(crate) fn save_windows_rebind(
+    #[doc(hidden)]
+    pub fn save_windows_rebind(
         &self,
         card: &RaisedCard,
         pending: Option<&PendingProfileRootRebind>,
@@ -404,14 +408,16 @@ impl Profiles {
         )
     }
 
-    pub(crate) fn has_saved_windows_rebind(&self, card: &RaisedCard) -> bool {
+    #[doc(hidden)]
+    pub fn has_saved_windows_rebind(&self, card: &RaisedCard) -> bool {
         self.uses_saved_windows_rebind(card.kind)
             && self.saved_windows_rebind_store().is_ok_and(|store| {
                 store.has_live(card, cerebellum_core::runtime::clock::wall_clock_ms())
             })
     }
 
-    pub(crate) fn discard_saved_windows_rebind(&self, card: &RaisedCard) {
+    #[doc(hidden)]
+    pub fn discard_saved_windows_rebind(&self, card: &RaisedCard) {
         if self.uses_saved_windows_rebind(card.kind) {
             if let Ok(store) = self.saved_windows_rebind_store() {
                 let _ = store.take(card, cerebellum_core::runtime::clock::wall_clock_ms());
@@ -419,7 +425,13 @@ impl Profiles {
         }
     }
 
-    pub(crate) fn settle_saved_windows_rebind(&self, card: &RaisedCard, ending: &Ending) -> Apply {
+    /// `browser_consent::BrowserEffects::apply` calls this from the consent drain
+    /// with the saved profile-reidentification card and the operator's checked
+    /// answer for that card. The drain must check the card, answer and consent
+    /// deadline before using a grant; this operation also checks the stored
+    /// preview's deadline and rechecks registry evidence before applying it.
+    #[doc(hidden)]
+    pub fn settle_saved_windows_rebind(&self, card: &RaisedCard, ending: &Ending) -> Apply {
         match self.saved_windows_rebind_store() {
             Ok(store) => self.settle_windows_rebind_at(
                 &store,
@@ -489,7 +501,8 @@ impl Profiles {
     }
 }
 
-pub(crate) fn sweep_at_startup(cards: Option<&[RaisedCard]>) {
+#[doc(hidden)]
+pub fn sweep_at_startup(cards: Option<&[RaisedCard]>) {
     if let Ok(store) = Store::production() {
         store.sweep(cerebellum_core::runtime::clock::wall_clock_ms(), cards);
     }
@@ -527,10 +540,15 @@ fn save_question(
     )
 }
 
-#[cfg(test)]
+#[cfg(any(test, browser_fixtures))]
 pub(crate) mod fixture {
     use super::*;
-    use crate::cingulate_client::{
+    use crate::profile::managed::RebindQuestion;
+    use cerebellum_core::{
+        clock::FakeClock,
+        dispatch::{DispatchTimingState, InFlightGuard},
+    };
+    use cerebellum_permissions::cingulate_client::{
         card::CardRequest,
         desk::{
             ApplyFailed, CardLifecycle, ConsentDesk, DrainReport, FileRegistryStore, RegistryStore,
@@ -540,18 +558,23 @@ pub(crate) mod fixture {
         wire::{self, Record},
         Reply, ScriptedCingulate,
     };
-    use crate::consent_drain::{AppliedSettlement, ConsentDrain, ConsentEffects};
-    use crate::management::ManagementPlane;
-    use crate::profile::managed::RebindQuestion;
-    use crate::test_support::live_call::{inbound_call, InboundCallFixture};
+    use cerebellum_permissions::computer_grants::AlwaysOpenRoute;
+    use cerebellum_permissions::consent_drain::{AppliedSettlement, ConsentDrain, ConsentEffects};
     use serde_json::json;
     use std::{fs, path::Path, sync::Arc};
     use subc_protocol::scope::{ScopeAttributes, ScopeKind, ScopeStamp};
     use subc_protocol::Principal;
 
-    pub(crate) fn with_store(mut plane: ManagementPlane, directory: &Path) -> ManagementPlane {
-        plane.profiles.test_windows_rebind_store = Some(directory.join(DIRECTORY));
-        plane
+    pub(crate) struct ManagementPlane {
+        pub(crate) profiles: Profiles,
+    }
+
+    pub fn with_store(profiles: &mut Profiles, directory: &Path) {
+        profiles.test_windows_rebind_store = Some(directory.join(DIRECTORY));
+    }
+
+    pub fn preview_exists(directory: &Path) -> bool {
+        Store(directory.join(DIRECTORY)).path().exists()
     }
 
     pub(crate) fn block_store_with_file(directory: &Path) {
@@ -563,7 +586,7 @@ pub(crate) mod fixture {
         assert_ne!(error.kind(), io::ErrorKind::NotFound);
     }
 
-    pub(crate) fn stamp(epoch: u64, agent_id: &str) -> ScopeStamp {
+    pub fn stamp(epoch: u64, agent_id: &str) -> ScopeStamp {
         ScopeStamp::new(
             Principal::Reserved {
                 module_id: "prefrontal".into(),
@@ -575,15 +598,21 @@ pub(crate) mod fixture {
         .with_attributes(ScopeAttributes::new().with_agent_id(Some(agent_id.into())))
     }
 
-    pub(crate) fn live_for(stamp: &ScopeStamp) -> InboundCallFixture {
-        inbound_call(Some(stamp))
+    pub type InboundCallFixture = (LiveCall, Arc<InFlightGuard>);
+
+    pub fn live_for(stamp: &ScopeStamp) -> InboundCallFixture {
+        let clock = FakeClock::default();
+        let timing = Arc::new(DispatchTimingState::new(&clock));
+        let guard = Arc::new(timing.enter(&clock));
+        let live = LiveCall::from_inbound(Some(stamp), &guard, Arc::new(AlwaysOpenRoute)).unwrap();
+        (live, guard)
     }
 
-    pub(crate) fn live() -> InboundCallFixture {
+    pub fn live() -> InboundCallFixture {
         live_for(&stamp(1, "test-project"))
     }
 
-    pub(crate) fn save(directory: &Path, question: &RebindQuestion, now: u64) {
+    pub fn save(directory: &Path, question: &RebindQuestion, now: u64) {
         let expires = now + u64::try_from(question.card.deadline.as_millis()).unwrap();
         save_as(
             directory,
@@ -665,6 +694,41 @@ pub(crate) mod fixture {
             .find(|card| card.elicitation_id == ask_id)
             .unwrap();
         allow_raised(directory, plane, card, now)
+    }
+
+    pub async fn seed_deadline_refusal(
+        directory: &Path,
+        profiles: &Profiles,
+        conversation: &str,
+        live: &LiveCall,
+        ask_id: &str,
+    ) {
+        let (_, question) = profiles
+            .open_profile_root_rebind(conversation, true, Some(live))
+            .await;
+        save_for(
+            directory,
+            &question.unwrap(),
+            ask_id,
+            1000,
+            Some(2000),
+            live,
+        );
+        let cards = FileRegistryStore::new(directory.join(CINGULATE_RAISED_FILE))
+            .load()
+            .unwrap();
+        let card = cards
+            .iter()
+            .find(|card| card.elicitation_id == ask_id)
+            .unwrap();
+        let store = Store(directory.join(DIRECTORY));
+        let ending = Ending::Granted {
+            choice_id: "allow".into(),
+        };
+        assert_eq!(
+            profiles.settle_windows_rebind_at(&store, card, &ending, || 2000),
+            Apply::RefusedAtDispatch
+        );
     }
 
     pub(crate) async fn raise_at(
@@ -837,44 +901,6 @@ pub(crate) mod fixture {
         );
     }
 
-    pub(crate) async fn assert_remote_cleanup(
-        directory: &Path,
-        plane: ManagementPlane,
-        reply: Reply,
-        keep_preview: bool,
-        keep_card: bool,
-    ) {
-        let registry = Arc::new(FileRegistryStore::new(
-            directory.join(CINGULATE_RAISED_FILE),
-        ));
-        let peer = ScriptedCingulate::new();
-        peer.report_features(Some(crate::cingulate_client::features::CingulateFeatures {
-            no_expiry: true,
-            ..Default::default()
-        }));
-        peer.then(wire::CONSENT_GET, reply)
-            .then(
-                wire::CONSENT_ANSWERS,
-                Reply::Result(json!({"cursor": 1, "records": []})),
-            )
-            .then(wire::CONSENT_ACK, Reply::Result(json!({})));
-        let desk = ConsentDesk::with_store(Arc::new(peer.clone()), registry);
-        let drain = ConsentDrain::default();
-        let plane = Arc::new(plane);
-        crate::browser_consent::register_rebind_fixture(&drain, &plane);
-        let (live, _guard) = live();
-        assert_eq!(drain.run(&desk, &live).await.unwrap().acked, Some(1));
-        assert_eq!(
-            peer.methods(),
-            [wire::CONSENT_GET, wire::CONSENT_ANSWERS, wire::CONSENT_ACK]
-        );
-        assert_eq!(
-            Store(directory.join(DIRECTORY)).path().exists(),
-            keep_preview
-        );
-        assert_eq!(desk.raised("assigned-by-cingulate").is_some(), keep_card);
-    }
-
     pub(crate) async fn drain(
         directory: &Path,
         plane: Arc<ManagementPlane>,
@@ -892,10 +918,12 @@ pub(crate) mod fixture {
         });
         registry.save(&cards).unwrap();
         let peer = ScriptedCingulate::new().accept_execution_reports();
-        peer.report_features(Some(crate::cingulate_client::features::CingulateFeatures {
-            no_expiry: true,
-            ..Default::default()
-        }));
+        peer.report_features(Some(
+            cerebellum_permissions::cingulate_client::features::CingulateFeatures {
+                no_expiry: true,
+                ..Default::default()
+            },
+        ));
         peer.then(wire::CONSENT_ANSWERS, Reply::Result(json!({"cursor": 1, "records": [
             {"elicitation_id":"assigned-by-cingulate", "state":"answered", "answered_choice_id":"allow"},
             {"elicitation_id":"next-answer", "state":"answered", "answered_choice_id":"allow"}

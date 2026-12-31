@@ -24,7 +24,8 @@ enum Encoding {
 
 /// The current attempt, and the limits that decide about the next one.
 #[derive(Debug)]
-pub(crate) struct CaptureAttempts {
+#[doc(hidden)]
+pub struct CaptureAttempts {
     encoding: Encoding,
     step: usize,
     lossless_limit: usize,
@@ -33,7 +34,8 @@ pub(crate) struct CaptureAttempts {
 
 impl CaptureAttempts {
     /// `default_limit` is this browser's limit for a call without `max_bytes`.
-    pub(crate) fn new(max_bytes: Option<usize>, default_limit: usize) -> Self {
+    #[doc(hidden)]
+    pub fn new(max_bytes: Option<usize>, default_limit: usize) -> Self {
         Self {
             encoding: Encoding::WebpLossless,
             step: 0,
@@ -45,7 +47,8 @@ impl CaptureAttempts {
     /// The attempts for a picture that is painted over before it leaves. They
     /// are PNG throughout: a lossy one would carry colours of the covered part
     /// over its edge.
-    pub(crate) fn to_paint_over(max_bytes: Option<usize>, default_limit: usize) -> Self {
+    #[doc(hidden)]
+    pub fn to_paint_over(max_bytes: Option<usize>, default_limit: usize) -> Self {
         Self {
             encoding: Encoding::Png,
             ..Self::new(max_bytes, default_limit)
@@ -53,12 +56,14 @@ impl CaptureAttempts {
     }
 
     /// The size to ask for, as a part of the first one.
-    pub(crate) fn scale(&self) -> f64 {
+    #[doc(hidden)]
+    pub fn scale(&self) -> f64 {
         SCALE_STEPS[self.step]
     }
 
     /// The parameters of `Page.captureScreenshot`, without a clip.
-    pub(crate) fn params(&self) -> Value {
+    #[doc(hidden)]
+    pub fn params(&self) -> Value {
         let mut params = json!({"fromSurface":true,"captureBeyondViewport":false});
         let (format, quality) = match self.encoding {
             Encoding::WebpLossless => ("webp", Some(100)),
@@ -73,7 +78,8 @@ impl CaptureAttempts {
     }
 
     /// Whether a picture of this attempt with `base64_bytes` may leave.
-    pub(crate) fn accepts(&self, base64_bytes: usize) -> bool {
+    #[doc(hidden)]
+    pub fn accepts(&self, base64_bytes: usize) -> bool {
         base64_bytes
             <= match self.encoding {
                 Encoding::WebpLossless => self.lossless_limit,
@@ -83,7 +89,8 @@ impl CaptureAttempts {
 
     /// Moves on after a picture that weighed too much. False when this was the
     /// last attempt.
-    pub(crate) fn after_too_heavy(&mut self) -> bool {
+    #[doc(hidden)]
+    pub fn after_too_heavy(&mut self) -> bool {
         if self.encoding == Encoding::WebpLossless {
             self.encoding = Encoding::WebpLossy;
             return true;
@@ -94,7 +101,8 @@ impl CaptureAttempts {
     /// Moves on to the next smaller size after a picture with too many pixels.
     /// That says nothing about its weight, so the quality stays. False when
     /// this was the smallest size.
-    pub(crate) fn scale_down(&mut self) -> bool {
+    #[doc(hidden)]
+    pub fn scale_down(&mut self) -> bool {
         let smaller = self.step + 1 < SCALE_STEPS.len();
         self.step += usize::from(smaller);
         smaller

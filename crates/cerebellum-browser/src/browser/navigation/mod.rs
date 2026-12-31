@@ -1,6 +1,7 @@
 mod actuation;
 mod attachment;
-pub(crate) mod ax_index;
+#[doc(hidden)]
+pub mod ax_index;
 mod ax_tree;
 mod capture;
 #[cfg(test)]
@@ -24,16 +25,20 @@ mod handoff;
 mod form_press;
 mod frames;
 mod hit;
-pub(crate) use hit::{
-    checkable_label_from_capture, click_destination, ClickHit, CLICK_ENTER_ALTERNATIVE,
-};
+#[cfg(all(target_os = "macos", any(test, browser_fixtures)))]
+#[path = "fixtures/native_select.rs"]
+pub(crate) mod native_select_fixture;
+#[doc(hidden)]
+pub use hit::{checkable_label_from_capture, click_destination, ClickHit, CLICK_ENTER_ALTERNATIVE};
 mod implicit_submit;
 mod input_focus;
-pub(crate) mod native_select;
+#[doc(hidden)]
+pub mod native_select;
 mod raw_dom;
 mod snapshot_facts;
 use snapshot_facts::collect_dom_facts;
-pub(crate) mod shown;
+#[doc(hidden)]
+pub mod shown;
 #[cfg(test)]
 mod snapshot_field_tests;
 use raw_dom::{parse_flattened_dom_nodes, RawDomNode};
@@ -44,7 +49,8 @@ mod scroll;
 mod service;
 #[cfg(test)]
 mod service_tests;
-pub(crate) use point_view::page_moved_since_picture;
+#[doc(hidden)]
+pub use point_view::page_moved_since_picture;
 pub use service::ConnectionMetadata;
 mod typing;
 #[cfg(test)]
@@ -3350,7 +3356,8 @@ fn current_history_url(history: &Map<String, Value>) -> Option<String> {
 /// Project an extension's bounded CDP capture through the same AX traversal,
 /// DOM classification and field-value withholding used by the pipe driver.
 /// The caller must authorize the frame before passing its content here.
-pub(crate) fn snapshot_from_capture(
+#[doc(hidden)]
+pub fn snapshot_from_capture(
     ax_nodes: &[Value],
     dom: &Map<String, Value>,
     target: &str,
@@ -3408,7 +3415,8 @@ pub(crate) fn snapshot_from_capture(
 }
 
 /// Reuse the typing eligibility projection for extension-captured DOM nodes.
-pub(crate) fn type_target_from_capture(
+#[doc(hidden)]
+pub fn type_target_from_capture(
     dom: &Map<String, Value>,
     identity: &BackendNodeIdentity,
     record: &NonTypeClassificationRecord,
@@ -3460,7 +3468,8 @@ pub(crate) fn type_target_from_capture(
 
 /// Identify an explicit new-tab link without activating it. Opening that URL
 /// through the extension avoids Chrome's foreground new-target disposition.
-pub(crate) fn new_tab_link_from_capture(
+#[doc(hidden)]
+pub fn new_tab_link_from_capture(
     dom: &Map<String, Value>,
     identity: &BackendNodeIdentity,
     url: &str,
@@ -4084,8 +4093,6 @@ mod evidence_tests;
 mod input_focus_tests;
 #[cfg(test)]
 mod large_page_tests;
-#[cfg(all(test, target_os = "macos"))]
-mod native_select_tests;
 #[cfg(test)]
 mod read_loop_tests;
 #[cfg(test)]
@@ -5260,7 +5267,7 @@ mod tests {
 
     #[test]
     fn a_screenshot_is_lossless_then_quality_90_and_only_then_smaller() {
-        use crate::webp::tests::{heavy, LOSSLESS, LOSSY};
+        use crate::webp::fixtures::{heavy, LOSSLESS, LOSSY};
         const LOSSLESS_LIMIT: usize = 256 * 1024;
         let photos = heavy(300_000);
         let photos = photos.as_str();
@@ -5287,9 +5294,9 @@ mod tests {
 
     #[test]
     fn a_screenshot_with_too_many_pixels_is_scaled_but_stays_lossless() {
-        let large = crate::webp::tests::claiming(2000, 1000);
+        let large = crate::webp::fixtures::claiming(2000, 1000);
         let large = large.as_str();
-        let picture = crate::webp::tests::LOSSLESS;
+        let picture = crate::webp::fixtures::LOSSLESS;
         let (taken, asked) = attempts_until_taken(&[large, picture], false, None);
         assert_eq!(asked, [(100, 1.0), (100, 0.5)]);
         assert_eq!(taken, picture);
@@ -7885,7 +7892,9 @@ mod tests {
 
     #[test]
     fn dom_full_text_zoom_reads_the_key_value_line_without_an_element_selector() {
-        let markup = include_str!("../../../tests/fixtures/browser-zoom-key-value.html").trim();
+        let markup =
+            include_str!("../../../../cerebellum/tests/fixtures/browser-zoom-key-value.html")
+                .trim();
         let reference = RefRecord {
             captured: SnapshotRef::new("e2640", "StaticText", "event", 0).unwrap(),
             frame_path: vec!["frame-own".into()],
@@ -8607,18 +8616,8 @@ mod tests {
     use crate::browser_session::{DriveScope, DriverWatch};
     use std::sync::Arc;
 
-    fn call_terminal() -> Arc<crate::TerminalArbiter> {
-        let request = subc_protocol::Frame::build_with_version(
-            subc_protocol::PROTOCOL_VERSION,
-            subc_protocol::FrameType::Request,
-            crate::wire::control_flags(),
-            9,
-            3,
-            1,
-            serde_json::to_vec(&json!({"name": crate::browser::TYPE})).unwrap(),
-        )
-        .unwrap();
-        Arc::new(crate::TerminalArbiter::new(request))
+    fn call_terminal() -> Arc<crate::test_call::TestCall> {
+        crate::test_call::TestCall::new()
     }
 
     /// Every `functionDeclaration` the typing path sends, read from its source
@@ -8642,9 +8641,9 @@ mod tests {
         json!({"objectId": "object-1", "functionDeclaration": function, "returnByValue": true})
     }
 
-    fn possibly_dispatched(terminal: &crate::TerminalArbiter) -> bool {
+    fn possibly_dispatched(terminal: &crate::test_call::TestCall) -> bool {
         terminal.stop(crate::TerminalCause::Deadline);
-        terminal.state.lock().unwrap().possibly_dispatched
+        terminal.possibly_dispatched()
     }
 
     #[test]
@@ -8728,7 +8727,7 @@ mod tests {
         assert!(watch.held().is_empty());
         assert!(!terminal.witness.committed());
         assert!(
-            !terminal.state.lock().unwrap().possibly_dispatched,
+            !terminal.possibly_dispatched(),
             "nothing was dispatched, so the call may be retried"
         );
     }

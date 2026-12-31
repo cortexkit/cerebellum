@@ -205,7 +205,7 @@ struct Firehose {
     reads: usize,
     now: Arc<Mutex<Instant>>,
     per_read: Duration,
-    cancel: Option<(usize, Arc<crate::TerminalArbiter>)>,
+    cancel: Option<(usize, Arc<crate::test_call::TestCall>)>,
     respond: bool,
     replies: VecDeque<Vec<u8>>,
 }
@@ -329,17 +329,7 @@ fn a_continuously_readable_pipe_checks_settlement_and_click_deadlines_each_turn(
 
 #[test]
 fn cancellation_stops_a_continuously_readable_command_and_retires_its_reply() {
-    let request = subc_protocol::Frame::build_with_version(
-        subc_protocol::PROTOCOL_VERSION,
-        subc_protocol::FrameType::Request,
-        crate::wire::control_flags(),
-        9,
-        3,
-        1,
-        serde_json::to_vec(&json!({"name":crate::browser::TYPE})).unwrap(),
-    )
-    .unwrap();
-    let terminal = Arc::new(crate::TerminalArbiter::new(request));
+    let terminal = crate::test_call::TestCall::new();
     let watch = Arc::new(DriverWatch::default());
     let _scope = DriveScope::enter(Some(terminal.clone()), &watch);
     let (mut driver, mut clock) = firehose(Duration::ZERO);

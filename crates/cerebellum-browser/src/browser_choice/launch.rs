@@ -5,13 +5,17 @@ use serde_json::{json, Value};
 use super::BrowserChoice;
 use crate::browser_config::{BrowserConfig, BrowserSurface};
 
-pub(crate) const OFF_MESSAGE: &str = "Fonso browser is off. To turn it on, set Fonso browser to Automatic in Settings, then restart Browser and Computer Use with `ck module restart cerebellum`.";
-pub(crate) const STABLE_ABSENT_MESSAGE: &str = "The stable version of Google Chrome wasn’t found on this computer. Install it, then try again.";
-pub(crate) const UNVERIFIED_MESSAGE: &str = "Couldn’t verify Google Chrome on this computer. Check the Chrome installation before trying again.";
+#[doc(hidden)]
+pub const OFF_MESSAGE: &str = "Fonso browser is off. To turn it on, set Fonso browser to Automatic in Settings, then restart Browser and Computer Use with `ck module restart cerebellum`.";
+#[doc(hidden)]
+pub const STABLE_ABSENT_MESSAGE: &str = "The stable version of Google Chrome wasn’t found on this computer. Install it, then try again.";
+#[doc(hidden)]
+pub const UNVERIFIED_MESSAGE: &str = "Couldn’t verify Google Chrome on this computer. Check the Chrome installation before trying again.";
 
 /// Report the configured executable's state only when starting a browser.
 /// Attached sessions and the Chrome extension do not use this check.
-pub(crate) fn browser_launch_prerequisite(
+#[doc(hidden)]
+pub fn browser_launch_prerequisite(
     choice: &BrowserChoice,
     surface: Option<&BrowserSurface>,
 ) -> Option<Value> {
@@ -37,7 +41,8 @@ pub(crate) fn browser_launch_prerequisite(
     }
 }
 
-pub(crate) fn not_configured() -> Value {
+#[doc(hidden)]
+pub fn not_configured() -> Value {
     json!({
         "outcome":"executable_missing",
         "reason":OFF_MESSAGE,
@@ -45,7 +50,8 @@ pub(crate) fn not_configured() -> Value {
 }
 
 /// Explain launch refusals on the wire without changing the engine's result vocabulary.
-pub(crate) fn explain_refusal(mut reply: Value, choice: &BrowserChoice) -> Value {
+#[doc(hidden)]
+pub fn explain_refusal(mut reply: Value, choice: &BrowserChoice) -> Value {
     if reply["reason_code"] == "deadline_expired" {
         return reply;
     }
@@ -64,7 +70,8 @@ pub(crate) fn explain_refusal(mut reply: Value, choice: &BrowserChoice) -> Value
     reply
 }
 
-pub(crate) fn no_launch_service_refusal(choice: &BrowserChoice, config: &BrowserConfig) -> Value {
+#[doc(hidden)]
+pub fn no_launch_service_refusal(choice: &BrowserChoice, config: &BrowserConfig) -> Value {
     if !matches!(choice, BrowserChoice::Automatic { .. }) {
         match config.executable_path.as_deref() {
             None => return json!({"outcome": "executable_missing"}),
