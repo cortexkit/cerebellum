@@ -11,8 +11,8 @@ use crate::{
     codemode::REQUEST_CANCEL,
 };
 
-/// Filing owns cleanup even if the request future stops waiting. Carry the
-/// original card and cancellation context into that task, not new stop flags.
+/// Filing owns cleanup even if the request future stops waiting. The task
+/// inherits the approval-card records and the request's cancellation context.
 pub(super) fn spawn(task: BoxFuture<'static, ()>) {
     let task = inherit(&CALL_RECORDS, Arc::clone, task);
     let task = inherit(&PROGRAM_WAIT, Arc::clone, task);

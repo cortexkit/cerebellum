@@ -13,7 +13,7 @@ pub(crate) mod turns;
 mod worker;
 
 #[cfg(all(notes_reviewed, organizer_changes_reviewed, feature = "desk-probe"))]
-pub use native::change_for_probe;
+pub(crate) use native::change_for_probe;
 #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
 pub(crate) use native::change_turns;
 #[cfg(notes_reviewed)]

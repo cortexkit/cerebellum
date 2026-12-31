@@ -62,6 +62,7 @@ impl Planes {
             cancel_for: Box::new(|address| self.cancellations.get(address)),
             consent: &self.consent,
             consent_drain: &self.consent_drain,
+            spawn_filing: super::filing_scope::spawn,
             #[cfg(any(mail_command_worker, test, organizer_changes_reviewed))]
             agent_grants: self.management.agent_grants(),
             observe: Box::new(|feature, reply| {
@@ -115,7 +116,7 @@ pub(crate) async fn handle(
     .await
 }
 
-fn build_reply(
+pub(super) fn build_reply(
     (ver, channel, epoch, corr): release::ReplyAddress,
     reply: Value,
 ) -> Result<Frame, ModuleError> {

@@ -10,7 +10,6 @@ use std::{
 use cerebellum_ability::{mime, tokens::ScopeCheck, Platform, Token};
 use cerebellum_core::identity::{ProfileDisposition, RouteIdentity, RouteSurface, SessionKind};
 use serde_json::{json, Value};
-use subc_protocol::{Frame, FrameType};
 use tokio::time::Instant;
 
 use super::{AbilityPlane, ScopeChoice, StoreCall};
@@ -98,6 +97,7 @@ fn short_name(token: Token) -> &'static str {
 
 struct Driver {
     ability: AbilityPlane,
+    gate: DeskGate,
     activity: cerebellum_core::activity::ActivityLog,
     grants: Arc<AbilityGrants>,
     facts: AcceptedBindFacts,
@@ -648,9 +648,10 @@ impl std::fmt::Display for WhyTotals {
 }
 
 impl Driver {
-    fn new(ability: AbilityPlane) -> Self {
+    fn new(ability: AbilityPlane, gate: DeskGate) -> Self {
         Self {
             ability,
+            gate,
             activity: cerebellum_core::activity::ActivityLog::off(),
             grants: Arc::new(AbilityGrants::in_memory()),
             stopped: AtomicBool::new(false),
@@ -713,7 +714,7 @@ impl Driver {
         let tokens = token
             .as_ref()
             .map_or(&changes::TOKENS[..], std::slice::from_ref);
-        changes::run(helpers, tokens, now_ms, &self.stopped, out).await
+        changes::run(helpers, self.gate, tokens, now_ms, &self.stopped, out).await
     }
 
     #[cfg(not(any(test, organizer_changes_reviewed)))]
@@ -732,7 +733,7 @@ impl Driver {
                 .copied()
                 .filter(|&token| !self.ability.os_unsupported(token))
                 .collect();
-            let replies = raw_status(&helpers.for_unit(unit), &tokens).await;
+            let replies = raw_status(self.gate, &helpers.for_unit(unit), &tokens).await;
             for &token in unit.tokens() {
                 let state = match &replies {
                     _ if self.ability.os_unsupported(token) => Err("os_unsupported"),
@@ -771,7 +772,7 @@ impl Driver {
             .offer_choices(
                 &self.activity,
                 &self.facts,
-                gate(),
+                (self.gate)(),
                 token,
                 request,
                 Vec::new(),
@@ -836,7 +837,7 @@ impl Driver {
     ) -> Verdict<Value> {
         let call = StoreCall::prepare(token, op, &args, None).map_err(|(code, _)| code)?;
         self.ability
-            .read_guarded(gate(), call, guard, || ())
+            .read_guarded((self.gate)(), call, guard, || ())
             .await
             .map_err(|(code, _)| code)?
             .ok_or("stopped")
@@ -1207,7 +1208,8 @@ impl Driver {
         let manager = helpers.for_unit(UnitKind::Fda);
         let mut scope = serde_json::Map::new();
         scope.insert(token.info().scope_key.into(), json!([id]));
-        let value = helper_value(&manager, token, op, args, Value::Object(scope)).await?;
+        let value =
+            helper_value(self.gate, &manager, token, op, args, Value::Object(scope)).await?;
         guard.check().map_err(|error| error.code())?;
         Ok(value)
     }
@@ -1248,22 +1250,11 @@ fn matches_listed(token: Token, listed: &Value, fetched: &Value) -> bool {
     })
 }
 
-fn gate() -> Arc<dyn AbilityCall> {
-    crate::terminal_arbiter::ability_call::unowned_ability_call(
-        Frame::build(
-            FrameType::Request,
-            crate::control_flags(),
-            1,
-            1,
-            1,
-            b"{}".to_vec(),
-        )
-        .expect("fixed desk request frame"),
-    )
-}
+type DeskGate = fn() -> Arc<dyn AbilityCall>;
 
 /// Send one operation straight to a helper and return the value it answers.
 async fn helper_value(
+    gate: DeskGate,
     manager: &Manager,
     token: Token,
     op: &str,
@@ -1296,7 +1287,11 @@ async fn helper_value(
     }
 }
 
-async fn raw_status(manager: &Manager, tokens: &[Token]) -> Verdict<Vec<TokenStatus>> {
+async fn raw_status(
+    gate: DeskGate,
+    manager: &Manager,
+    tokens: &[Token],
+) -> Verdict<Vec<TokenStatus>> {
     let response = manager
         .request(
             Request::Status {
@@ -1368,7 +1363,7 @@ fn person_confirms(mut answer: impl BufRead, question: &mut impl Write) -> Verdi
 /// Exercise the signed macOS personal-information and Full Disk Access helpers.
 /// Failures never carry input or item data.
 #[cfg(target_os = "macos")]
-pub fn run() -> std::process::ExitCode {
+pub(crate) fn run(gate: DeskGate) -> std::process::ExitCode {
     use std::{
         io::{self, IsTerminal},
         process::ExitCode,
@@ -1411,7 +1406,7 @@ pub fn run() -> std::process::ExitCode {
             .enable_all()
             .build()
             .map_err(|_| "runtime unavailable")?;
-        let driver = Driver::new(AbilityPlane::default());
+        let driver = Driver::new(AbilityPlane::default(), gate);
         let mut out = io::stdout().lock();
         let result = runtime.block_on(async {
             let run = driver.execute(arm, &mut out, now_ms);
@@ -1538,7 +1533,7 @@ mod tests {
             COMMIT.into(),
             Arc::new(FakeLauncher(Arc::clone(&fake))),
         ));
-        (Driver::new(plane), fake)
+        (Driver::new(plane, crate::macos_abilities_desk::gate), fake)
     }
 
     struct FakeLauncher(Arc<Fake>);
@@ -1913,11 +1908,13 @@ mod tests {
                 rows[0].picks.stores,
                 [(token.as_str().into(), vec![BOUND.into()])].into()
             );
-            assert!(Driver::new(AbilityPlane::default())
-                .grants
-                .rows_for_agent(PROBE_ID)
-                .unwrap()
-                .is_empty());
+            assert!(
+                Driver::new(AbilityPlane::default(), crate::macos_abilities_desk::gate)
+                    .grants
+                    .rows_for_agent(PROBE_ID)
+                    .unwrap()
+                    .is_empty()
+            );
         }
     }
 

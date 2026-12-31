@@ -35,6 +35,8 @@ pub(crate) enum DeliveryCheck {
         fallback: Frame,
     },
     Mail(Box<mail::Delivery>),
+    #[cfg(any(test, mail_source_reviewed))]
+    AssignedMail(Box<crate::mail_address::source::tool::Delivery>),
 }
 
 #[derive(Clone)]

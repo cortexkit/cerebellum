@@ -16,7 +16,7 @@ use crate::ability_catalog::{
 };
 
 const LIST: &str = "agent.list";
-pub(crate) const RESOLVE: &str = "agent.resolve";
+pub(crate) use crate::ability_catalog::route::AGENT_RESOLVE as RESOLVE;
 /// The most that one page may have.
 const PAGE: u32 = 200;
 

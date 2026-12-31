@@ -1,4 +1,5 @@
-use cerebellum_core::activity::{ActivityLog, Code, Detail, Place, Who};
+use cerebellum_core::activity::{Code, Detail, Place, Who};
+use subc_protocol::Frame;
 
 use super::*;
 
@@ -80,34 +81,33 @@ impl Drop for Activity {
     }
 }
 
-fn response(frame: &Frame, result: ToolResult) -> Result<Frame, ModuleError> {
-    let h = &frame.header;
-    crate::tool_response_frame(
-        h.ver,
-        h.channel,
-        h.epoch,
-        h.corr,
+fn response(
+    services: &Services<'_>,
+    address: ReplyAddress,
+    result: ToolResult,
+) -> Result<Frame, ModuleError> {
+    (services.build_reply)(
+        address,
         serde_json::to_value(result).map_err(ModuleError::Json)?,
     )
 }
 
-pub(super) async fn refuse(
-    frame: &Frame,
-    writer: &mpsc::Sender<Frame>,
+pub(crate) async fn refuse(
+    services: &Services<'_>,
+    address: ReplyAddress,
     reason: Refusal,
 ) -> Result<(), ModuleError> {
-    crate::send(writer, response(frame, reason.reply())?).await
+    (services.send_frame)(response(services, address, reason.reply())?).await
 }
 
-pub(super) async fn deliver(
-    planes: &Planes,
-    frame: &Frame,
-    writer: &mpsc::Sender<Frame>,
+pub(crate) async fn deliver(
+    services: &Services<'_>,
+    address: ReplyAddress,
     owner: &str,
     act: &'static str,
     answer: Answer,
 ) -> Result<(), ModuleError> {
-    let reply = response(frame, answer.result)?;
+    let reply = response(services, address, answer.result)?;
     let delivery = Delivery {
         store: answer.store,
         before: answer.before,
@@ -115,9 +115,9 @@ pub(super) async fn deliver(
         assignment: answer.assignment,
         owner: owner.to_owned(),
         end: answer.end,
-        fallback: response(frame, Refusal::SourceUnavailable.reply())?,
+        fallback: response(services, address, Refusal::SourceUnavailable.reply())?,
         activity: Activity {
-            log: planes.activity.clone(),
+            log: services.activity.clone(),
             owner: owner.to_owned(),
             action: act,
             count: answer.count,
@@ -125,16 +125,15 @@ pub(super) async fn deliver(
         },
         references: Some(answer.references),
     };
-    crate::egress::StoredReply {
+    (services.send_stored)(StoredDelivery {
         frame: reply,
-        check: crate::egress::Disclosure::AssignedMail(Box::new(delivery)),
-    }
-    .send(writer, planes)
+        check: DeliveryCheck::AssignedMail(Box::new(delivery)),
+    })
     .await
 }
 
-pub(super) fn activity(planes: &Planes, owner: &str, action: &str, outcome: &str, count: usize) {
-    note(&planes.activity, owner, action, outcome, count);
+pub(crate) fn activity(log: &ActivityLog, owner: &str, action: &str, outcome: &str, count: usize) {
+    note(log, owner, action, outcome, count);
 }
 
 fn note(log: &ActivityLog, owner: &str, action: &str, outcome: &str, count: usize) {

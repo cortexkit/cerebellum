@@ -66,7 +66,7 @@ fn native_turns() -> Result<Arc<NotesTurns>, Refusal> {
 #[cfg(feature = "desk-probe")]
 mod probe;
 #[cfg(feature = "desk-probe")]
-pub use probe::change_for_probe;
+pub(crate) use probe::change_for_probe;
 
 fn authorized(
     job: &Job,

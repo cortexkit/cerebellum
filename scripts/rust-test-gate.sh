@@ -271,6 +271,8 @@ start_parallel_phase "only allowlisted .cortexkit paths are tracked" \
 start_parallel_phase "test and script ck-* executions use ckdev names" check_test_binaries_use_ckdev_names
 start_parallel_phase "only call-scope owners install call slots" \
   bash -c 'python3 scripts/lib/call-scope-scan.test.py && python3 scripts/lib/call-scope-scan.py .'
+start_parallel_phase "ability service does not depend on the dispatcher" \
+  bash -c 'python3 scripts/lib/ability-boundary-scan.test.py && python3 scripts/lib/ability-boundary-scan.py .'
 start_parallel_phase "scripts/module-wiring-gate.sh" ./scripts/module-wiring-gate.sh
 start_parallel_phase "scripts/watch-ci.test.sh" scripts/watch-ci.test.sh
 start_parallel_phase "scripts/install-extension.test.sh" scripts/install-extension.test.sh

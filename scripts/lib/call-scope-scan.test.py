@@ -18,7 +18,7 @@ MODE = "crates/cerebellum-core/src/call_context.rs"
 MODE_DISPATCH = "crates/cerebellum/src/lib.rs"
 MODE_BRIDGE = "crates/cerebellum/src/ability_runtime/bridge.rs"
 MODE_SCOPE = "fn install() { CALL_MODE.scope(facts.call_mode.clone(), work); }\n"
-FILING_OWNER = "crates/cerebellum/src/ability_use/filing_scope.rs"
+FILING_OWNER = "crates/cerebellum/src/tool_dispatch/filing_scope.rs"
 FILING_MODE = """\
 fn inherit_mode(task: BoxFuture<'static, ()>) -> BoxFuture<'static, ()> {
     match CALL_MODE.try_with(Clone::clone) {

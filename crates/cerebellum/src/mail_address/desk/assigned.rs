@@ -14,14 +14,14 @@ pub struct Preflight(());
     mail_source_reviewed,
     not(test)
 ))]
-mod served;
+mod host;
 #[cfg(all(
     feature = "desk-probe",
     target_os = "macos",
     mail_source_reviewed,
     not(test)
 ))]
-pub use served::measure_served;
+pub(crate) use host::{attended_worker, PositionFile};
 
 /// Do not ask the account question unless passive permission was confirmed.
 pub fn preflight(

@@ -23,7 +23,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
 use subc_protocol::{ErrorBody, Flags, Frame, FrameType, Principal, Priority};
-use tokio::{sync::mpsc, time::Instant};
+use tokio::time::Instant;
 
 use self::reader::{deadline_exceeded, open_route, remaining, unavailable};
 
@@ -185,13 +185,11 @@ pub(crate) fn handles(frame: &Frame, facts: &AcceptedBindFacts) -> bool {
     })
 }
 
-pub(crate) async fn handle(
+pub(crate) async fn reply(
     frame: &Frame,
-    writer: &mpsc::Sender<Frame>,
     facts: &AcceptedBindFacts,
     consumer: Option<&Consumer>,
-    egress_deadlines: &crate::ConnectionDeadlines,
-) -> Result<(), ModuleError> {
+) -> Result<(Frame, Option<Arc<marker_watch::Triggers>>), ModuleError> {
     let end = Instant::now() + reader::CHECK_READ_BUDGET;
     let deadline = CALL_DEADLINE
         .try_with(|inbound| end.min(*inbound))
@@ -222,10 +220,10 @@ pub(crate) async fn handle(
         serde_json::to_vec(&body).map_err(ModuleError::Json)?,
     )
     .map_err(|error| ModuleError::Message(error.to_string()))?;
-    if let Some(consumer) = consumer.filter(|_| prefetch_ready) {
-        egress_deadlines.track_ready_prefetch(&reply, Arc::clone(&consumer.triggers));
-    }
-    crate::send(writer, reply).await
+    let track = consumer
+        .filter(|_| prefetch_ready)
+        .map(|consumer| Arc::clone(&consumer.triggers));
+    Ok((reply, track))
 }
 
 async fn dispatch(

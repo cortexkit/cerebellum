@@ -35,6 +35,26 @@ impl AbilityCall for TerminalArbiter {
         TerminalArbiter::watch_reply(self)
     }
 
+    fn track_mail_command(
+        &self,
+        call: std::sync::Arc<cerebellum_permissions::ability_grants::mail_limit::AdmittedCall>,
+        sends: bool,
+    ) {
+        if let Some(terminal) = TerminalArbiter::current() {
+            terminal.track_mail_command(call, sends);
+        }
+    }
+
+    #[cfg(ability_package_host_reviewed)]
+    fn track_mail_package(
+        &self,
+        call: cerebellum_permissions::ability_grants::mail_limit::RecordedMail,
+    ) {
+        if let Some(terminal) = TerminalArbiter::current() {
+            terminal.track_mail_package(call);
+        }
+    }
+
     #[cfg(ability_package_host_reviewed)]
     fn register_packaged_invocation(&self) {
         TerminalArbiter::register_packaged_invocation(self);

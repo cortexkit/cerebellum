@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::mail_address::assigned_tool::{self, CAPABILITY, NAME};
-use crate::mail_address::source::tool::caller;
+use crate::tool_dispatch::assigned_mail::caller;
 use cerebellum_core::identity::{codemode_carrier_candidate, PairedDevice};
 use subc_protocol::scope::{ParentState, ScopeAttributes, ScopeKind, ScopeParent, ScopeStamp};
 use subc_protocol::{BindIdentity, Principal, RouteTarget};

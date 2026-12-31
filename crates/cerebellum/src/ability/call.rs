@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use cerebellum_core::call::Call;
+use cerebellum_permissions::ability_grants::mail_limit;
 
 tokio::task_local! {
     pub(crate) static ABILITY_CALL: Arc<dyn AbilityCall>;
@@ -76,6 +77,10 @@ pub(crate) trait AbilityCall: Call {
     fn has_chosen(&self) -> bool;
     fn note_host_command(&self);
     fn watch_reply(&self) -> tokio::sync::oneshot::Receiver<bool>;
+    fn track_mail_command(&self, call: Arc<mail_limit::AdmittedCall>, sends: bool);
+
+    #[cfg(ability_package_host_reviewed)]
+    fn track_mail_package(&self, call: mail_limit::RecordedMail);
 
     #[cfg(ability_package_host_reviewed)]
     fn register_packaged_invocation(&self);

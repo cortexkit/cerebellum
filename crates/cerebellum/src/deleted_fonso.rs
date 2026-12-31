@@ -37,7 +37,6 @@ use cerebellum_permissions::deleted_fonso::ended;
 pub(crate) use cerebellum_permissions::deleted_fonso::{
     Counts, EndedAgents, ENDED_FILE, ENDED_FORMAT,
 };
-pub(crate) use identity::RESOLVE;
 
 /// How long to wait before each new attempt while something is left to do. The
 /// last one repeats. An attempt that leaves nothing starts over.

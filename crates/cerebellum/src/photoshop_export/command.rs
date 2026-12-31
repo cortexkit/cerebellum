@@ -37,10 +37,7 @@ use super::{
     names::{picture_file_names, NameSource},
     texts,
 };
-use crate::{
-    ability_grants::GuardRefusal, ability_use::host_command::Context,
-    terminal_arbiter::MutationDenied,
-};
+use crate::{ability_grants::GuardRefusal, ability_use::host_command::Context};
 
 const MAX_LISTED: usize = 50;
 const MAX_NAME_CHARS: usize = 255;
@@ -1350,3 +1347,4 @@ mod tests {
         }
     }
 }
+use cerebellum_core::call::MutationDenied;

@@ -35,7 +35,7 @@ MODE_INSTALLERS = {
     MODULE / "lib.rs",
     MODULE / "ability_runtime/bridge.rs",
 }
-FILING_OWNER = MODULE / "ability_use/filing_scope.rs"
+FILING_OWNER = MODULE / "tool_dispatch/filing_scope.rs"
 MODE_SCOPE = [".", "scope", "(", "facts", ".", "call_mode", ".", "clone", "(", ")", ","]
 SLOTS = (*tuple(path.rsplit("::", 1)[-1] for path in SLOT_PATHS), "CALL_MODE")
 INSTALLERS = {"scope_call": "scope", "scope_call_sync": "sync_scope"}

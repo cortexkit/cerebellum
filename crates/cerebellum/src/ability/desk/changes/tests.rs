@@ -220,7 +220,7 @@ fn driver(launcher: Arc<dyn Launcher>) -> Arc<Driver> {
         true,
     );
     plane.helpers = Some(Helpers::new("build".into(), launcher).past_startup());
-    Arc::new(Driver::new(plane))
+    Arc::new(Driver::new(plane, crate::macos_abilities_desk::gate))
 }
 
 fn parse(args: &[&str]) -> Verdict<Arm> {

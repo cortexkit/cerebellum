@@ -211,9 +211,14 @@ fn checked_run() -> Outcome<()> {
             assigned::preflight(|| probe.process.permission().ok(), || true).map_err(|_| {
                 Stop::Refused("passive permission to control Mail was not confirmed".into())
             })?;
-        let result =
-            assigned::measure_served(probe.process, preflight, effective, expected, exhaust)
-                .map_err(|reason| Stop::Failed(reason.into()))?;
+        let result = cerebellum::desk_probe::measure_served(
+            probe.process,
+            preflight,
+            effective,
+            expected,
+            exhaust,
+        )
+        .map_err(|reason| Stop::Failed(reason.into()))?;
         return probe.line(result);
     }
     if let Step::Assigned = command {

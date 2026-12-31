@@ -28,7 +28,7 @@ use cerebellum_ability::{
 use serde_json::{json, Value};
 use tokio::time::Instant;
 
-use super::{gate, helper_value, line, raw_status, short_name, Verdict};
+use super::{helper_value, line, raw_status, short_name, DeskGate, Verdict};
 use crate::{
     ability::helper::Helpers,
     ability_helper::{
@@ -69,6 +69,7 @@ struct Place {
 
 struct Run<'a, W> {
     helpers: &'a Helpers,
+    gate: DeskGate,
     /// The name of everything this run creates.
     name: String,
     now_ms: i64,
@@ -80,6 +81,7 @@ struct Run<'a, W> {
 /// that is removed again. `stopped` ends the run after the current change.
 pub(super) async fn run(
     helpers: &Helpers,
+    gate: DeskGate,
     tokens: &[Token],
     now_ms: i64,
     stopped: &AtomicBool,
@@ -87,12 +89,13 @@ pub(super) async fn run(
 ) -> Verdict {
     let mut run = Run {
         helpers,
+        gate,
         name: format!("Cerebellum desk test {now_ms}"),
         now_ms,
         stopped,
         out,
     };
-    let statuses = raw_status(&helpers.for_unit(UnitKind::Pim), tokens).await?;
+    let statuses = raw_status(gate, &helpers.for_unit(UnitKind::Pim), tokens).await?;
     if statuses
         .iter()
         .any(|row| row.status != PermissionStatus::Granted)
@@ -142,7 +145,7 @@ impl<W: Write> Run<'_, W> {
     /// error here, with the framework's error code if there is one.
     async fn ask(&self, token: Token, op: &str, args: Value, scope: Value) -> Tried<Value> {
         let helper = self.helpers.for_unit(UnitKind::Pim);
-        let value = helper_value(&helper, token, op, args, scope).await?;
+        let value = helper_value(self.gate, &helper, token, op, args, scope).await?;
         match value["refused"].as_str() {
             None => Ok(value),
             Some(reason) => Err(match (value["id"].as_str(), value["error"].as_str()) {
@@ -315,7 +318,7 @@ impl<W: Write> Run<'_, W> {
             scope: scope.clone(),
         };
         let (change, bound) = inspect.decode().map_err(refusal)?;
-        let gate = gate();
+        let gate = (self.gate)();
         let deadline = ChangeDeadline::new(Instant::now() + CHANGE_LIMIT);
         let turn = self.helpers.change_turns().take(deadline, &*gate);
         let session = turn.await.map_err(debug)?.open_session(&*gate);

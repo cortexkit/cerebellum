@@ -22,6 +22,7 @@ use crate::mail_restrictions::{ACCESS, ACK, RESTRICTIONS};
 
 const AUTH_DEADLINE: Duration = Duration::from_secs(5);
 const OPEN_CORRELATION: u64 = 1;
+pub(crate) const AGENT_RESOLVE: &str = "agent.resolve";
 
 pub(crate) trait MailOpener: CatalogOpener {
     fn open_mail_ack<'a>(
@@ -278,7 +279,7 @@ pub(crate) fn decode_response(method: &str, body: &[u8]) -> Result<Value, CallEr
     if mail
         || matches!(
             method,
-            METHOD | cerebellum_permissions::deleted_fonso::RESOLVE | "catalog.install_generation"
+            METHOD | AGENT_RESOLVE | "catalog.install_generation"
         )
     {
         // Check before parsing into Value, which would let the last `waiting`,

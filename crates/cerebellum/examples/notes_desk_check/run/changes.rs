@@ -1,4 +1,4 @@
-use cerebellum::notes_port::change_for_probe;
+use cerebellum::desk_probe::notes_change_for_probe as change_for_probe;
 
 use super::*;
 

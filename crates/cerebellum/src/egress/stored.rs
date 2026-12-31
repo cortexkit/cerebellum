@@ -28,6 +28,8 @@ impl From<StoredDelivery> for StoredReply {
                 fallback: Some(fallback),
             },
             DeliveryCheck::Mail(mail) => Disclosure::Mail(mail),
+            #[cfg(any(test, mail_source_reviewed))]
+            DeliveryCheck::AssignedMail(mail) => Disclosure::AssignedMail(mail),
         };
         Self {
             frame: delivery.frame,

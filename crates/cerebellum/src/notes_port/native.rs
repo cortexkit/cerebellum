@@ -37,7 +37,7 @@ use super::{
 #[cfg(organizer_changes_reviewed)]
 mod changes;
 #[cfg(all(organizer_changes_reviewed, feature = "desk-probe"))]
-pub use changes::change_for_probe;
+pub(crate) use changes::change_for_probe;
 #[cfg(organizer_changes_reviewed)]
 pub(crate) use changes::turns as change_turns;
 

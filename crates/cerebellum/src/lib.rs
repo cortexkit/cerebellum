@@ -42,11 +42,11 @@ use tool_dispatch::*;
 use website_grants::standing_offer_agent;
 
 mod ability;
+#[cfg(all(feature = "desk-probe", any(target_os = "macos", all(test, unix))))]
+pub mod macos_abilities_desk;
 #[cfg(any(test, notes_reviewed, all(target_os = "macos", feature = "desk-probe")))]
 #[doc(hidden)]
 pub mod notes_port;
-#[cfg(all(feature = "desk-probe", target_os = "macos"))]
-pub use ability::desk as macos_abilities_desk;
 #[cfg(all(feature = "desk-probe", target_os = "macos"))]
 pub use ability_use::host_command::mail::desk as mail_desk;
 #[cfg(all(feature = "desk-probe", target_os = "macos"))]
@@ -182,6 +182,15 @@ pub use computer_capability::permission_probe::preflight_entry;
 #[doc(hidden)]
 pub use permission_setup::restart::screen_request_entry;
 mod permissions;
+#[cfg(any(
+    all(feature = "desk-probe", target_os = "macos"),
+    all(test, unix, photoshop_export_reviewed)
+))]
+#[cfg_attr(
+    not(all(feature = "desk-probe", target_os = "macos")),
+    allow(dead_code, reason = "only the attended check on a Mac uses all of it")
+)]
+mod photoshop_desk;
 mod photoshop_export;
 mod private_content;
 #[cfg(test)]
@@ -3511,7 +3520,7 @@ async fn handle_route_request(
         .await;
     }
     if ability_catalog::handles(&frame, &facts) {
-        return Box::pin(ability_catalog::handle(
+        return Box::pin(module_runtime::ability_catalog_route::handle(
             &frame,
             writer,
             &facts,
@@ -3889,7 +3898,7 @@ async fn dispatch_bound_route(
             Box::pin(agent_data::handle(&frame, writer, facts, planes)).await
         }
         RouteSurface::CatalogConsumer => {
-            Box::pin(ability_catalog::handle(
+            Box::pin(module_runtime::ability_catalog_route::handle(
                 &frame,
                 writer,
                 facts,

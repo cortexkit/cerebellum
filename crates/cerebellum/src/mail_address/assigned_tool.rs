@@ -35,13 +35,13 @@ pub(crate) fn definition() -> Tool {
     }
 }
 
-pub(super) struct Request<'a> {
+pub(crate) struct Request<'a> {
     pub assignment_id: &'a str,
     pub revision: u64,
     pub action: Action<'a>,
 }
 
-pub(super) enum Action<'a> {
+pub(crate) enum Action<'a> {
     List {
         batch_ref: Option<&'a str>,
         cursor: Option<&'a str>,
@@ -60,7 +60,7 @@ fn optional<'a>(fields: &'a Map<String, Value>, key: &str) -> Option<Option<&'a 
     }
 }
 
-pub(super) fn parse(value: &Value) -> Result<Request<'_>, Refusal> {
+pub(crate) fn parse(value: &Value) -> Result<Request<'_>, Refusal> {
     arguments(value).ok_or(Refusal::InvalidRequest)
 }
 
@@ -91,7 +91,7 @@ fn arguments(value: &Value) -> Option<Request<'_>> {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum Refusal {
+pub(crate) enum Refusal {
     InvalidRequest,
     MessageUnavailable,
     AssignmentNotCurrent,
@@ -111,7 +111,7 @@ impl Refusal {
     }
 
     #[cfg(any(test, mail_source_reviewed))]
-    pub(super) fn code(self) -> &'static str {
+    pub(crate) fn code(self) -> &'static str {
         self.wording().0
     }
 

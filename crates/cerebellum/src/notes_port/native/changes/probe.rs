@@ -12,9 +12,9 @@ use serde_json::Value;
 
 use super::*;
 use crate::{
+    ability::call::AbilityCall,
     ability_helper::change_turn::{ChangeDeadline, Handoff, HandoffEnd, NotSent},
     ability_use::organizer::{replies, source::ChangeRequest},
-    TerminalArbiter,
 };
 
 struct ProbeHandoff;
@@ -26,7 +26,12 @@ impl Handoff for ProbeHandoff {
 /// Send one synthetic request through the two inspections, the worker and
 /// the same reply writer. Only available in an attended desk-probe build.
 #[doc(hidden)]
-pub fn change_for_probe(op: &str, input: Value, folder: &str) -> Result<Value, String> {
+pub(crate) fn change_for_probe(
+    op: &str,
+    input: Value,
+    folder: &str,
+    new_call: fn(subc_protocol::Frame) -> Arc<dyn AbilityCall>,
+) -> Result<Value, String> {
     let scratch = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .ok_or("no scratch home")?;
@@ -66,8 +71,7 @@ pub fn change_for_probe(op: &str, input: Value, folder: &str) -> Result<Value, S
             b"{}".to_vec(),
         )
         .map_err(|_| "no request frame")?;
-        let gate: Arc<dyn crate::ability::call::AbilityCall> =
-            Arc::new(TerminalArbiter::new(frame));
+        let gate = new_call(frame);
         let deadline = ChangeDeadline::new(tokio::time::Instant::now() + Duration::from_secs(30));
         let turns = native_turns().map_err(|_| "no Notes worker")?;
         let InspectReply::Inspected { inspection } = turns

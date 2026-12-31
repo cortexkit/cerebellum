@@ -18,22 +18,16 @@ use crate::{
     },
     ability_grants::AbilityGrants,
     mail_address::{
-        apple::{AppleMail, Native},
-        assigned::accounts::Loopback,
-        progress_directory::Directory,
+        desk::assigned::{attended_worker, PositionFile, Preflight},
         source::{service::Service, tool::Config},
-        MailWorker,
     },
     mail_restrictions, AcceptedBindFacts, HealthState, JournalPersistence, Planes,
 };
-
-use super::Preflight;
 
 const MACHINE: &str = "01010101010101010101010101010101";
 const ADDRESSES: [&str; 2] = ["billing@example.com", "orders@example.com"];
 const ASSIGNMENTS: [&str; 2] = ["desk-billing", "desk-orders"];
 const OWNERS: [&str; 2] = ["agent_0123456789abcdef", "agent_2123456789abcdef"];
-const POSITIONS: &str = "desk-positions.json";
 
 pub fn measure_served(
     process: MailProcess,
@@ -135,19 +129,7 @@ async fn run(
     if current != process {
         return None;
     }
-    let source = AppleMail::new(Arc::new(Native), Arc::default()).for_attended_pair(current);
-    let mail = Arc::new(MailWorker::start(source).ok()?);
-    // The registry needs a real picker ID to assign an account. The same
-    // worker must prove the whole fixture before any of the routes can read.
-    let inventory = mail
-        .assigned_picker(
-            Loopback::Refuse,
-            std::time::Instant::now() + Duration::from_secs(10),
-        )
-        .await
-        .ok()?
-        .ok()?;
-    let picker = serde_json::to_value(inventory.picker(&machine)?).ok()?;
+    let (mail, picker) = attended_worker(current, &machine).await?;
     let registry = Arc::new(Registry::new(
         picker["addresses"].as_array()?,
         effective_ms,
@@ -221,8 +203,8 @@ async fn run(
         return None;
     }
     let mut opened = 0;
-    let scratch = Directory::open(home).ok()??;
-    let mut positions = match scratch.read(POSITIONS, 2_048).ok()? {
+    let scratch = PositionFile::open(home)?;
+    let mut positions = match scratch.read().ok()? {
         Some(bytes) => serde_json::from_slice::<[Value; 2]>(&bytes).ok()?,
         None => [Value::Null, Value::Null],
     };
@@ -279,7 +261,7 @@ async fn run(
         }
     }
     scratch
-        .replace(POSITIONS, &serde_json::to_vec(&positions).ok()?)
+        .replace(&serde_json::to_vec(&positions).ok()?)
         .ok()?;
     if exhaust {
         check_reads_at_the_limit(&mut rig, process, &positions[0]).await?;

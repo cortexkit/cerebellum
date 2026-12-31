@@ -402,6 +402,18 @@ module_sources.update({
 })
 if "browser_tests/launch_nonce.rs" in module_sources:
     module_sources.add("launch_nonce.rs")
+ability_boundary_origins = {
+    "ability/managed.rs": ("ability_access/managed.rs",),
+    "bus_health.rs": ("event_publish.rs", "event_publish/health.rs"),
+    "shared_bus.rs": ("module_runtime/shared_bus.rs",),
+    "tool_dispatch/assigned_mail.rs": ("mail_address/source/tool.rs",),
+    "tool_dispatch/filing_scope.rs": ("ability_use/filing_scope.rs",),
+    "module_runtime/ability_catalog_route.rs": ("ability_catalog/route.rs",),
+    "photoshop_desk.rs": ("photoshop_export/desk.rs",),
+    "desk_probe/assigned_mail.rs": ("mail_address/desk/assigned/served.rs",),
+}
+for path in module_sources & ability_boundary_origins.keys():
+    module_sources.update(ability_boundary_origins[path])
 # A change at an extracted path must still exercise the suites of its former
 # module sources. Keep each origin here so their ordinary rules stay in force.
 core_source_origins = {

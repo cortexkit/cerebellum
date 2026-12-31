@@ -2,7 +2,6 @@
 
 #[cfg(any(test, organizer_changes_reviewed))]
 pub(super) mod change_replay;
-mod filing_scope;
 pub(crate) mod host_command;
 #[cfg(any(test, organizer_changes_reviewed))]
 pub(crate) mod organizer;
@@ -70,7 +69,9 @@ pub(crate) struct Services<'a> {
     pub(crate) calls: Arc<dyn CallNotes>,
     pub(crate) cancel_for: Box<CancelFor<'a>>,
     pub(crate) consent: &'a Arc<crate::cingulate_client::desk::ConsentDesk>,
-    pub(crate) consent_drain: &'a Arc<crate::consent_drain::ConsentDrain>,
+    pub(crate) consent_drain: &'a Arc<cerebellum_permissions::consent_drain::ConsentDrain>,
+    pub(crate) spawn_filing:
+        fn(cerebellum_permissions::cingulate_client::route::BoxFuture<'static, ()>),
     #[cfg(any(mail_command_worker, test, organizer_changes_reviewed))]
     pub(crate) agent_grants: &'a Arc<crate::agent_grants::AgentGrants>,
     pub(crate) observe: Box<Observe<'a>>,
@@ -744,18 +745,13 @@ impl Call<'_, '_> {
                     mail.recorded(),
                 );
             }
-            if let Some((command, terminal)) = audit
-                .command
-                .filter(|_| self.arbitrated)
-                .zip(crate::TerminalArbiter::current())
-            {
-                terminal.track_mail_command(Arc::clone(&mail), command != "create_draft");
+            if let Some(command) = audit.command.filter(|_| self.arbitrated) {
+                self.gate
+                    .track_mail_command(Arc::clone(&mail), command != "create_draft");
             }
             #[cfg(ability_package_host_reviewed)]
             if self.arbitrated && audit.command.is_none() && selected.is_some() {
-                if let Some(terminal) = crate::TerminalArbiter::current() {
-                    terminal.track_mail_package(mail.recorded());
-                }
+                self.gate.track_mail_package(mail.recorded());
             }
             audit.mail = Some(mail);
         }
@@ -1065,7 +1061,7 @@ impl Call<'_, '_> {
                 _ = self.gate.watch_reply() => return Err(Failure::Stopped),
                 filing = store.file_mail_turn_on(
                     (self.planes.consent, self.planes.consent_drain, live), package, picks, name.as_deref(), identity,
-                    (mail.clone(), filing_scope::spawn),
+                    (mail.clone(), self.planes.spawn_filing),
                 ) => filing,
             }
         } else {
@@ -1085,7 +1081,7 @@ impl Call<'_, '_> {
             .park_guard
             .as_ref()
             .map(|guard| guard.park_on_consent());
-        let _park_clock = crate::runtime::clock::park_clock();
+        let _park_clock = cerebellum_core::runtime::clock::park_clock();
         let mut drain = context.drain.clone();
         let cancelled = async {
             tokio::select! {

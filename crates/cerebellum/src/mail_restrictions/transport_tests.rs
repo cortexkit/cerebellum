@@ -5,6 +5,7 @@ use subc_transport::{authenticate_server, ConnectionInfo, Endpoint};
 use tokio::net::TcpListener;
 
 use super::*;
+use crate::module_runtime::ability_catalog_route::supervised_open_body;
 
 const MODULE: &str = "cerebellum";
 const STAMP: &str = "reserved:cerebellum";

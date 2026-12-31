@@ -15,10 +15,26 @@ use tokio::sync::mpsc;
 
 use crate::{CancelHandle, HealthState, JournalPersistence, Planes, TerminalArbiter};
 
+#[cfg(all(target_os = "macos", mail_source_reviewed, not(test)))]
+mod assigned_mail;
+#[cfg(all(target_os = "macos", mail_source_reviewed, not(test)))]
+pub use assigned_mail::measure_served;
 #[cfg(target_os = "linux")]
 mod linux_abilities;
 #[cfg(target_os = "macos")]
-pub use crate::photoshop_export::desk as photoshop_desk;
+pub mod photoshop_desk {
+    pub use crate::photoshop_desk::{commands_in_this_build, save_pictures_in, Host};
+}
+#[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+#[doc(hidden)]
+pub fn notes_change_for_probe(op: &str, input: Value, folder: &str) -> Result<Value, String> {
+    crate::notes_port::change_for_probe(
+        op,
+        input,
+        folder,
+        crate::terminal_arbiter::ability_call::unowned_ability_call,
+    )
+}
 #[cfg(target_os = "linux")]
 pub use linux_abilities::linux_ability_scope_refusal;
 

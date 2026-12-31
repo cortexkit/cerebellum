@@ -1,4 +1,4 @@
-use std::{collections::HashSet, sync::Mutex};
+use std::{collections::HashSet, sync::Mutex, time::Duration};
 
 use cerebellum_ability::items::Address;
 use sha2::{Digest, Sha256};
@@ -62,31 +62,21 @@ pub(crate) enum Reading {
     AuthorityChanged,
 }
 
-pub(super) struct Call<'a> {
-    pub(super) planes: &'a Planes,
-    pub(super) config: &'a Config,
-    pub(super) owner: &'a str,
-    pub(super) gate: &'a Arc<TerminalArbiter>,
-    pub(super) end: Instant,
+pub(crate) struct Call<'a> {
+    pub(crate) services: &'a Services<'a>,
+    pub(crate) config: &'a Config,
+    pub(crate) owner: &'a str,
+    pub(crate) gate: &'a Arc<dyn AbilityCall>,
+    pub(crate) end: Instant,
 }
 
 impl Call<'_> {
-    pub(super) async fn read(
+    pub(crate) async fn read(
         &self,
         request: assigned_tool::Request<'_>,
     ) -> Result<Answer, Refusal> {
-        let store = self
-            .planes
-            .management
-            .abilities
-            .ability_grants
-            .as_ref()
-            .ok_or(Refusal::SourceUnavailable)?;
-        let worker = self
-            .planes
-            .mail_address
-            .as_ref()
-            .ok_or(Refusal::SourceUnavailable)?;
+        let store = self.services.store.ok_or(Refusal::SourceUnavailable)?;
+        let worker = self.services.worker.ok_or(Refusal::SourceUnavailable)?;
         let assignment = request.assignment_id;
         let before = Arc::new(
             store
@@ -127,7 +117,7 @@ impl Call<'_> {
                 address: row.address().to_owned(),
                 revision: row.revision(),
                 rules: Arc::clone(&rules),
-                open: Arc::new(move || !gate.gate.stopped() && Instant::now() < cutoff),
+                open: Arc::new(move || !gate.stopped() && Instant::now() < cutoff),
                 authorize: Box::new(move || authority.check(&store, || ()).is_ok()),
                 query,
             }
@@ -199,7 +189,7 @@ impl Call<'_> {
                     let mut seen = Arc::new(HashSet::new());
                     let mut full_slice = false;
                     loop {
-                        if self.gate.gate.stopped() || Instant::now() >= self.end {
+                        if self.gate.stopped() || Instant::now() >= self.end {
                             return Err(Refusal::SourceUnavailable);
                         }
                         let input = Query::List {
