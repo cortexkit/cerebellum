@@ -1109,6 +1109,7 @@ async fn refused_private_landing_after_navigation_is_not_misreported_as_not_star
         reply["entries"][0]["result"]["structuredContent"]["outcome"], "authorization_denied",
         "{reply}"
     );
+    assert!(reply["entries"][0]["result"].get("refused").is_none());
     assert_eq!(page.navigations.load(Ordering::SeqCst), 1);
     assert_eq!(
         consent.cards().len(),
@@ -1556,6 +1557,88 @@ async fn direct_navigation_already_runs_when_approval_arrives_in_call() {
     assert_eq!(reply["outcome"], "ok", "{reply}");
     assert_eq!(page.navigations.load(Ordering::SeqCst), 1);
     assert_eq!(planes.calls.browser_request_count(), 0);
+}
+
+#[tokio::test]
+async fn direct_navigation_marks_a_declined_or_unanswered_card() {
+    for (state, choice, decision, by) in [
+        ("answered", Some("deny"), "declined", "person"),
+        ("expired", None, "no_answer", "no_answer"),
+    ] {
+        let (planes, consent, page, _) = fixture().await;
+        let mut reader = planes.routes.get(8, 3).unwrap();
+        reader.consumer_capabilities = vec![TOOL_RESULT_V1_CAPABILITY.into()];
+        planes.routes.insert(8, 3, reader);
+        let mut answer = json!({"elicitation_id":"browser-card", "state":state});
+        if let Some(choice) = choice {
+            answer["answered_choice_id"] = json!(choice);
+        }
+        consent.script.then(
+            cingulate_client::wire::CONSENT_AWAIT,
+            cingulate_client::Reply::Result(answer),
+        );
+        let mut request = navigate_request();
+        request.as_object_mut().unwrap().remove("call_key");
+        let reply = decode(exchange(&planes, 8, 3, request).await);
+        assert_eq!(reply["isError"], true, "{reply}");
+        assert_eq!(reply["errorCode"], "authorization_denied", "{reply}");
+        assert_eq!(reply["structuredContent"]["detail"]["decision"], decision);
+        assert_eq!(reply["refused"], json!({"by":by}), "{reply}");
+        assert!(reply.get("held").is_none());
+        assert_eq!(page.navigation_attempts.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test]
+async fn replay_keeps_a_refusal_recorded_before_the_marker_byte_for_byte() {
+    use journal::call_records::{self, Begin, CallScope, ReplayAction, ReplayTool, Settlement};
+
+    let (planes, consent, page, _) = fixture().await;
+    let facts = planes.routes.get(9, 3).unwrap();
+    let request = navigate_request();
+    let key = request["call_key"].as_str().unwrap();
+    let scope = facts
+        .scope
+        .as_ref()
+        .map(call_records::ScopeIdentity::from_stamp);
+    let scope = if facts.is_runner_head_route() {
+        CallScope::RunnerHead(scope.unwrap())
+    } else {
+        CallScope::Recorded(scope)
+    };
+    let Begin::Execute(ticket) = planes.calls.begin_tool(
+        &call_records::principal_label(facts.principal.as_ref()),
+        key,
+        &facts.identity.conversation_key,
+        scope,
+        cerebellum_core::journal::CallOriginRecord::from_request_member(None),
+        wall_clock_ms(),
+        Some(ReplayTool {
+            name: Some("browser_use".into()),
+            agent: Some(facts.identity.agent_project_id.clone()),
+            action: ReplayAction::Plane(browser::NAVIGATE.into()),
+        }),
+    ) else {
+        panic!("the call key is new");
+    };
+    let old = br#"{ "content":[{"type":"text","text":"Authorization denied."}],"structuredContent":{"outcome":"authorization_denied","detail":{"decision":"declined"}},"isError":true,"errorCode":"authorization_denied" }"#;
+    let frame = Frame::build(FrameType::Response, control_flags(), 9, 3, 3, old.to_vec()).unwrap();
+    planes.calls.settle(
+        ticket,
+        Settlement::from_reply(
+            &frame,
+            call_records::DispatchEvidence {
+                refused_before_dispatch: true,
+                ..Default::default()
+            },
+        ),
+        wall_clock_ms(),
+    );
+    let replay = exchange(&planes, 9, 4, request).await;
+    assert_eq!(replay.header.ty, FrameType::Response);
+    assert_eq!(replay.body, old);
+    assert!(consent.cards().is_empty());
+    assert_eq!(page.navigation_attempts.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test(start_paused = true)]
