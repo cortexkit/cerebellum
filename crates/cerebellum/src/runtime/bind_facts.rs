@@ -62,6 +62,23 @@ impl RouteBindings {
             .copied()
     }
 
+    /// Keep a ready reply enqueue on the same side of an unbind as its
+    /// checked route. Contention is not proof that the route has ended.
+    #[cfg(any(test, mail_source_reviewed))]
+    pub(crate) fn try_at_bind<T>(
+        &self,
+        key: (u16, u32),
+        sequence: u64,
+        f: impl FnOnce(&AcceptedBindFacts) -> T,
+    ) -> Result<Option<T>, ()> {
+        let routes = self.inner.try_read().map_err(|_| ())?;
+        let order = self.bind_order.try_lock().map_err(|_| ())?;
+        if order.sequence.get(&key) != Some(&sequence) {
+            return Ok(None);
+        }
+        Ok(routes.get(&key).map(f))
+    }
+
     pub(crate) fn get(&self, channel: u16, epoch: u32) -> Option<AcceptedBindFacts> {
         self.inner
             .read()

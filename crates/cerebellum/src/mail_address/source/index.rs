@@ -113,7 +113,22 @@ impl Index {
         self.current().then_some((&self.routes, self.complete))
     }
 
-    fn current(&self) -> bool {
+    pub(super) fn route(&self, id: &str, revision: u64) -> Result<Route, super::task::NotChecked> {
+        use super::task::{
+            NotChecked::{NotCurrent, Unavailable},
+            State,
+        };
+        let unknown = Unavailable(State::Unknown);
+        let (routes, complete) = self.routes().ok_or(unknown)?;
+        match routes.get(id) {
+            Some(route) if route.revision == revision => Ok(route.clone()),
+            Some(_) => Err(NotCurrent),
+            None if complete => Err(NotCurrent),
+            None => Err(unknown),
+        }
+    }
+
+    pub(super) fn current(&self) -> bool {
         self.store
             .upgrade()
             .zip(self.inventory.upgrade())

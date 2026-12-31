@@ -18,7 +18,7 @@ pub(crate) mod apple;
 mod assigned;
 #[cfg(any(test, mail_source_reviewed))]
 mod assigned_fields;
-#[cfg(test)]
+#[cfg(any(test, mail_source_reviewed))]
 mod assigned_notice;
 #[cfg(any(test, mail_source_reviewed))]
 mod assigned_rules;
@@ -298,6 +298,24 @@ pub(crate) trait MailSource: Send + 'static {
         _query: source::checks::Question,
         _deadline: Instant,
     ) -> assigned::Result<source::checks::Piece> {
+        Err(assigned::Failure::Inventory)
+    }
+
+    #[cfg(any(test, mail_source_reviewed))]
+    fn source_reread(
+        &mut self,
+        _query: source::checks::Reread,
+        _deadline: Instant,
+    ) -> assigned::Result<Vec<batches::Item>> {
+        Err(assigned::Failure::Inventory)
+    }
+
+    #[cfg(any(test, mail_source_reviewed))]
+    fn source_inventory(
+        &mut self,
+        _open: source::checks::Gate,
+        _deadline: Instant,
+    ) -> assigned::Result<assigned::accounts::Inventory> {
         Err(assigned::Failure::Inventory)
     }
 

@@ -34,6 +34,7 @@ pub(in crate::mail_address) enum Fault {
     Damaged,
     Newer,
     Foreign,
+    Closed,
     Write,
     State(Refusal),
 }
@@ -118,6 +119,16 @@ impl ProgressFile {
         })
     }
 
+    /// An earlier replacement whose directory flush failed can already be
+    /// readable. Confirm it before reusing a result that needs no new write.
+    pub(in crate::mail_address) fn confirm(&self) -> Result<(), Fault> {
+        Directory::open(&self.tree)
+            .map_err(|_| Fault::Write)?
+            .ok_or(Fault::Write)?
+            .sync()
+            .map_err(|_| Fault::Write)
+    }
+
     fn read_image(&self, tree: &Directory) -> Result<Option<Progress>, Fault> {
         let bytes = tree
             .read(&self.name, MAX_IMAGE_BYTES)
@@ -141,9 +152,16 @@ impl ProgressFile {
     }
 
     // Called by Proposal::commit, after checking the proposal belongs to this file.
-    pub(in crate::mail_address) fn save(&self, next: &Progress) -> Result<(), Fault> {
+    pub(in crate::mail_address) fn save_if(
+        &self,
+        next: &Progress,
+        mut open: impl FnMut() -> bool,
+    ) -> Result<(), Fault> {
         let bytes = next.encode().map_err(Fault::State)?;
         let _writer = WRITER.lock().map_err(|_| Fault::Write)?;
+        if !open() {
+            return Err(Fault::Closed);
+        }
         let tree = Directory::ensure(&self.tree).map_err(|_| Fault::Write)?;
         let _lock = tree.lock().map_err(|_| Fault::Write)?;
         let new_floor = floor(&tree)?;
@@ -153,6 +171,9 @@ impl ProgressFile {
             .is_some_and(|current| current.revision() > next.revision())
         {
             return Err(Fault::State(Refusal::StaleRevision));
+        }
+        if !open() {
+            return Err(Fault::Closed);
         }
         if let Some(new_floor) = new_floor {
             tree.replace(FORMAT_FLOOR_FILE, &new_floor)

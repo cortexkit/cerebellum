@@ -3,14 +3,41 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::{AppleMail, Bound, Decision, Failure, Loopback, RawMail, Result, Session, INBOX_LEAST};
+use super::{
+    AppleMail, Bound, Decision, Failure, Inventory, Loopback, RawMail, Result, Session, INBOX_LEAST,
+};
 use crate::mail_address::{
     apple::QuestionMode,
-    source::checks::{Piece, Question},
+    batches::Item,
+    source::checks::{self, Gate, Piece, Question, Reread},
     LAST_MAIL_MS,
 };
 
 impl<R: RawMail> AppleMail<R> {
+    pub(in crate::mail_address) fn source_picker(
+        &mut self,
+        open: Gate,
+        deadline: Instant,
+    ) -> Result<Inventory> {
+        self.assigned_question_in_mode(
+            deadline,
+            QuestionMode::Source(open),
+            Result::is_ok,
+            |session| session.inventory(Loopback::Refuse),
+        )
+    }
+
+    pub(in crate::mail_address) fn reread_members(
+        &mut self,
+        query: Reread,
+        deadline: Instant,
+    ) -> Result<Vec<Item>> {
+        let mode = QuestionMode::Source(Arc::clone(&query.open));
+        self.assigned_question_in_mode(deadline, mode, Result::is_ok, |session| {
+            session.members(query)
+        })
+    }
+
     pub(in crate::mail_address) fn check_piece(
         &mut self,
         query: Question,
@@ -24,6 +51,64 @@ impl<R: RawMail> AppleMail<R> {
 }
 
 impl<R: RawMail> Session<'_, R> {
+    fn members(&self, query: Reread) -> Result<Vec<Item>> {
+        let inventory = self.inventory(Loopback::Refuse)?;
+        let binding = inventory
+            .checked_address(&query.machine, &query.address_id, &query.address)
+            .map_err(Failure::Selection)?;
+        let bound = Bound {
+            session: self,
+            binding: &binding,
+            loopback: Loopback::Refuse,
+        };
+        let listing = bound.listing()?;
+        let address = binding.address().to_owned();
+        let decide = move |facts: &_, second| {
+            if query.rules.admits(&address, facts, second) {
+                Decision::Match
+            } else {
+                Decision::NoMatch
+            }
+        };
+        let mut reread = Vec::new();
+        let selected: std::collections::HashSet<_> =
+            query.members.iter().map(|member| member.identity).collect();
+        for (&number, &second) in &listing.dates {
+            let Some(second) =
+                second.filter(|second| (0..=(LAST_MAIL_MS / 1_000) as i64).contains(second))
+            else {
+                continue;
+            };
+            let identity = checks::identity(binding.account_id(), (number, second as u64));
+            if selected.contains(&identity) {
+                let evidence = bound
+                    .read_at(&listing.inbox, number, second, &decide)?
+                    .map(|mail| mail.source_evidence());
+                reread.push((number, second, identity, evidence));
+            }
+        }
+        // Mail can still read a message by number after it left the Inbox.
+        // Prove account and membership again in the same question as its facts.
+        let after = bound.full_check([], &decide)?;
+        if listing.inbox != after.inbox
+            || reread
+                .iter()
+                .any(|&(number, second, _, _)| after.dates.get(&number) != Some(&Some(second)))
+        {
+            return Err(Failure::MessageChanged);
+        }
+        Ok(reread
+            .into_iter()
+            .filter_map(|(_, second, identity, evidence)| {
+                Some(Item {
+                    identity,
+                    evidence: evidence?,
+                    received_at_ms: second as u64 * 1_000,
+                })
+            })
+            .collect())
+    }
+
     fn piece(&self, query: Question) -> Result<Piece> {
         let started = self.scan_now();
         let inventory = self.inventory(Loopback::Refuse)?;

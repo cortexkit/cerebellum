@@ -30,12 +30,14 @@ pub(super) struct Scope {
     pub(super) revision: u64,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct Item {
     pub(super) identity: Fingerprint,
     pub(super) evidence: Fingerprint,
     pub(super) received_at_ms: u64,
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct Scan<'a> {
     pub(super) checked_at_ms: u64,
     pub(super) eligible: &'a [Item],
@@ -52,6 +54,13 @@ pub(super) enum Observation<'a> {
     Reconciled(Scan<'a>),
 }
 
+pub(super) enum Selection {
+    None,
+    Frozen(Vec<Item>),
+    Fresh(Vec<Item>),
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct Request<'a> {
     pub(super) revision: u64,
     pub(super) accepted_position: Option<&'a str>,
@@ -59,6 +68,7 @@ pub(super) struct Request<'a> {
     pub(super) settle_previous: Option<SettlementRequest<'a>>,
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct SettlementRequest<'a> {
     pub(super) revision: u64,
     pub(super) position: &'a str,
@@ -128,11 +138,22 @@ pub(super) struct Proposal<T> {
 }
 
 impl<T> Proposal<T> {
+    #[cfg(test)]
     pub(super) fn commit(self, file: &ProgressFile) -> Result<(Progress, T), Fault> {
+        self.commit_if(file, || true).map_err(|(fault, _)| fault)
+    }
+
+    pub(super) fn commit_if(
+        self,
+        file: &ProgressFile,
+        open: impl FnMut() -> bool,
+    ) -> Result<(Progress, T), (Fault, Box<Self>)> {
         if self.next.0.binding != file.scope(self.next.0.revision).binding {
-            return Err(Fault::Foreign);
+            return Err((Fault::Foreign, Box::new(self)));
         }
-        file.save(&self.next)?;
+        if let Err(fault) = file.save_if(&self.next, open) {
+            return Err((fault, Box::new(self)));
+        }
         Ok((self.next, self.reply))
     }
 

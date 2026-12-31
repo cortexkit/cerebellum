@@ -10,6 +10,8 @@ use tokio::{
 };
 
 use super::*;
+
+mod management;
 use crate::mail_address::source::task::State as PageState;
 use crate::{
     mail_address::{

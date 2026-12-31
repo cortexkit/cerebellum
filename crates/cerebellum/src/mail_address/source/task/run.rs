@@ -20,7 +20,8 @@ use super::{
     *,
 };
 
-pub(super) const UNKNOWN: NotChecked = NotChecked::Unavailable(State::Unknown);
+pub(in crate::mail_address::source) const UNKNOWN: NotChecked =
+    NotChecked::Unavailable(State::Unknown);
 
 #[derive(Clone, Default)]
 pub(super) struct Memory {
@@ -116,7 +117,7 @@ async fn observe(
             return Err(NotChecked::Unavailable(State::ClockWrong));
         }
 
-        let (file, progress, rules, activation) = match &prepared {
+        let (_file, progress, rules, activation) = match &prepared {
             Some(data) => data,
             None => {
                 let (rules, activation) = Rules::for_check(row).ok_or(UNKNOWN)?;
@@ -225,7 +226,8 @@ async fn observe(
                     new,
                     authority: after,
                     complete: Arc::new(Complete {
-                        file: Arc::clone(file),
+                        #[cfg(test)]
+                        file: Arc::clone(_file),
                         checked_at_ms: moment,
                         proof_lost,
                         eligible,
@@ -238,7 +240,7 @@ async fn observe(
     }
 }
 
-pub(super) fn warning(
+pub(in crate::mail_address::source) fn warning(
     file: &ProgressFile,
     progress: &batches::Progress,
 ) -> Result<Option<Gap>, batches::Refusal> {
@@ -279,8 +281,15 @@ pub(super) async fn unchanged(
     before: &AssignedMail,
 ) -> Result<Arc<AssignedMail>, NotChecked> {
     let end = cap(deadline, CHECK_READ_BUDGET);
-    loop {
-        let after = fresh(services, owner, Some(end)).await?;
+    while Instant::now() < end {
+        let after = match services.grants.assigned_mail(owner, end).await {
+            Ok(after) => Arc::new(after),
+            Err(AssignedRefusal::Unknown { retryable: true }) => {
+                tokio::task::yield_now().await;
+                continue;
+            }
+            Err(reason) => return Err(refusal(reason)),
+        };
         if !before.unchanged(&after, assignment) {
             return Err(UNKNOWN);
         }
@@ -289,9 +298,10 @@ pub(super) async fn unchanged(
         }
         tokio::task::yield_now().await;
     }
+    Err(UNKNOWN)
 }
 
-fn refusal(reason: AssignedRefusal) -> NotChecked {
+pub(in crate::mail_address::source) fn refusal(reason: AssignedRefusal) -> NotChecked {
     match reason {
         AssignedRefusal::NotCurrent => NotChecked::NotCurrent,
         AssignedRefusal::Elsewhere => NotChecked::Unavailable(State::FonsoElsewhere),
@@ -300,9 +310,9 @@ fn refusal(reason: AssignedRefusal) -> NotChecked {
     }
 }
 
-fn mail_state(failure: Failure) -> State {
+pub(in crate::mail_address::source) fn mail_state(failure: Failure) -> State {
     match failure {
-        Failure::NotRunning => State::MailClosed,
+        Failure::NotRunning | Failure::ProcessChanged => State::MailClosed,
         Failure::NotPermitted => State::PermissionMissing,
         Failure::Selection(
             SelectionError::Stale

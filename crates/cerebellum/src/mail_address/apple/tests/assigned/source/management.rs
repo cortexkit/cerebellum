@@ -1,0 +1,828 @@
+use super::*;
+use crate::{
+    mail_address::source::service::{Service, TestPause},
+    planes::isolated_test_planes,
+    AcceptedBindFacts, HealthState, Planes,
+};
+use subc_protocol::{peer::OperatorApp, BindIdentity, Frame, FrameType, Principal, RouteTarget};
+use tokio::sync::mpsc;
+
+const DESKTOP: u16 = 3;
+const BASAL: u16 = 4;
+const REGISTRY: u16 = 5;
+const REQUEST: &str = "mail.next_batch";
+
+fn facts(principal: Option<Principal>) -> AcceptedBindFacts {
+    AcceptedBindFacts::from_bind(
+        &BindIdentity::new("", ""),
+        principal,
+        None,
+        None,
+        &RouteTarget::ManagementSurface {
+            module_id: "cerebellum".into(),
+        },
+    )
+}
+
+fn reserved(module: &str) -> Principal {
+    Principal::Reserved {
+        module_id: module.into(),
+    }
+}
+
+struct Rig {
+    planes: Planes,
+    trial: TrialHandle,
+    now: Arc<AtomicU64>,
+    after_save: TestPause,
+}
+
+struct TrialHandle(Arc<Fake>);
+
+impl TrialHandle {
+    fn hold_on(
+        &self,
+        mut condition: impl FnMut(&Event) -> bool + Send + 'static,
+    ) -> (oneshot::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (entered, wait) = oneshot::channel();
+        let (release, proceed) = std::sync::mpsc::channel();
+        let mut entered = Some(entered);
+        self.change(|mail| {
+            mail.hook = Some(Box::new(move |event, _| {
+                if condition(event) {
+                    if let Some(entered) = entered.take() {
+                        let _ = entered.send(());
+                        let _ = proceed.recv_timeout(crate::test_support::HANG_GUARD);
+                    }
+                }
+                None
+            }))
+        });
+        (wait, release)
+    }
+
+    fn change(&self, change: impl FnOnce(&mut Mail)) {
+        change(&mut self.0.mail.lock().unwrap());
+    }
+
+    fn events(&self) -> Vec<Event> {
+        std::mem::take(&mut self.0.mail.lock().unwrap().events)
+    }
+}
+
+#[tokio::test]
+async fn unstamped_and_non_service_callers_fail_before_arguments_and_reads() {
+    use cerebellum_core::identity::PairedDevice;
+    let registry = Registry::new(&[], &[]).await;
+    let rig = served(&registry, vec![], 12_000);
+    let before = registry.calls();
+    let direct = facts(Some(Principal::Direct));
+    let callers = [
+        direct.clone(),
+        facts(None),
+        facts(Some(reserved("cingulate"))),
+        AcceptedBindFacts {
+            paired_device: Some(PairedDevice::ProductionPhone),
+            ..facts(Some(reserved("callosum")))
+        },
+        AcceptedBindFacts {
+            flow_id: Some("not-the-service".into()),
+            ..facts(Some(reserved("basal")))
+        },
+        AcceptedBindFacts {
+            codemode_head: Some(Box::new(direct.clone())),
+            ..facts(Some(reserved("basal")))
+        },
+        AcceptedBindFacts {
+            acts_as_agent: true,
+            agent_project_id_attested: true,
+            ..direct
+        },
+    ];
+    for (n, caller) in callers.into_iter().enumerate() {
+        let channel = 20 + n as u16;
+        rig.planes.routes.insert(channel, 1, caller);
+        for operation in [
+            "mail.source_addresses",
+            "mail.source_state",
+            "mail.source_state_watch",
+            "mail.gap_seen",
+            REQUEST,
+        ] {
+            let reply = rig
+                .call(channel, operation, json!({"rule":"planted private rule"}))
+                .await;
+            assert_eq!(decoded(reply)["error"]["code"], "principal_denied");
+        }
+    }
+    assert_eq!(registry.calls(), before);
+    assert!(rig.trial.events().is_empty());
+    assert_eq!(decoded(rig.call(BASAL, REQUEST, json!({"assignment_id":ONE,"revision":"2","accepted_position":null,"rule":"private"})).await)["error"]["code"], "invalid_request");
+    assert_eq!(registry.calls(), before);
+}
+
+#[tokio::test]
+async fn picker_coalesces_in_flight_inventory_and_never_uses_an_old_result() {
+    let registry = Registry::new(&[], &[]).await;
+    let rig = served(&registry, vec![], 12_000);
+    let (waiting, continue_mail) = rig
+        .trial
+        .hold_on(|event| matches!(event, Event::AccountIds));
+    let (writer, mut reader) = mpsc::channel(2);
+    rig.dispatch(
+        frame(DESKTOP, 1, "mail.source_addresses", json!({})),
+        &writer,
+    )
+    .await;
+    timeout(crate::test_support::HANG_GUARD, waiting)
+        .await
+        .unwrap()
+        .unwrap();
+    rig.dispatch(
+        frame(REGISTRY, 2, "mail.source_addresses", json!({})),
+        &writer,
+    )
+    .await;
+    timeout(crate::test_support::HANG_GUARD, async {
+        while rig.planes.mail_source.picker_waiters() != 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    continue_mail.send(()).unwrap();
+    let (one, two) = (recv(&mut reader).await, recv(&mut reader).await);
+    assert_eq!(one.body, two.body);
+    let choices = decoded(one);
+    assert_eq!(choices["result"]["addresses"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        rig.trial
+            .events()
+            .iter()
+            .filter(|event| matches!(event, Event::AccountIds))
+            .count(),
+        2
+    );
+    rig.trial.change(|mail| mail.process = 0);
+    let closed = rig.call(DESKTOP, "mail.source_addresses", json!({})).await;
+    assert_eq!(closed.body, br#"{"error":{"code":"source_unavailable","message":"Apple Mail can't be read right now. Try again in a few minutes.","detail":{"retryable":true,"reason":"mail_closed"}}}"#);
+    assert!(rig.trial.events().is_empty());
+}
+
+#[tokio::test]
+async fn filed_away_is_not_a_gap_but_renumbering_is_acknowledgeable_elsewhere() {
+    let registry = first().await;
+    let rig = served(
+        &registry,
+        vec![sample("a", 1, 10), sample("a", 2, 11)],
+        12_000,
+    );
+    assert_eq!(rig.batch(Json::Null).await["result"]["count"], 2);
+    rig.trial.change(|mail| mail.letters.clear());
+    assert_eq!(
+        rig.batch(Json::Null).await["result"]["state"]["code"],
+        "batch_changed"
+    );
+    assert!(rig.state().await["result"].get("gap").is_none());
+    rig.trial
+        .change(|mail| mail.letters = vec![sample("a", 11, 10), sample("a", 12, 11)]);
+    assert_eq!(
+        rig.batch(Json::Null).await["result"]["state"]["code"],
+        "position_reset"
+    );
+    let gap = rig.wait_gap().await;
+
+    registry.replace(
+        2,
+        &[(A, 1, true)],
+        &[(
+            A,
+            Registry::reply(2, 1, "elsewhere", 1, vec![row(A, ONE, "a", ADDRESS, 2)]),
+        )],
+    );
+    let stale = rig
+        .call(
+            DESKTOP,
+            "mail.gap_seen",
+            json!({"assignment_id":ONE,"expected_revision":"2","gap_id":"gap-old"}),
+        )
+        .await;
+    assert_eq!(stale.body, br#"{"error":{"code":"changed_since_review","message":"The warning changed. Read the current warning before confirming it."}}"#);
+    for _ in 0..2 {
+        let ack = rig
+            .call(
+                DESKTOP,
+                "mail.gap_seen",
+                json!({"assignment_id":ONE,"expected_revision":"2","gap_id":gap}),
+            )
+            .await;
+        assert_eq!(ack.body, br#"{"result":{"acknowledged":true}}"#);
+    }
+    let state = rig.wait_state("fonso_elsewhere").await;
+    assert!(state["result"].get("gap").is_none());
+}
+
+fn served(registry: &Registry, letters: Vec<Letter>, now: u64) -> Rig {
+    let Trial { raw, worker, .. } = trial_with(letters);
+    let now = Arc::new(AtomicU64::new(now));
+    let wall = Arc::clone(&now);
+    let service = Service::simulated(registry, Arc::new(worker), move || {
+        Some(wall.load(Ordering::Acquire))
+    });
+    let after_save = service.pause_after_save();
+    let planes = isolated_test_planes(&Arc::new(HealthState::default()));
+    let mut desktop = facts(Some(Principal::Direct));
+    desktop.operator_app = Some(OperatorApp::new("alfonso-desktop", 42));
+    planes.routes.insert(DESKTOP, 1, desktop);
+    planes
+        .routes
+        .insert(BASAL, 1, facts(Some(reserved("basal"))));
+    planes
+        .routes
+        .insert(REGISTRY, 1, facts(Some(reserved("entorhinal"))));
+    planes.mail_source.install(service);
+    Rig {
+        planes,
+        trial: TrialHandle(raw),
+        now,
+        after_save,
+    }
+}
+
+fn frame(channel: u16, corr: u64, method: &str, params: Json) -> Frame {
+    Frame::build(
+        FrameType::Request,
+        crate::control_flags(),
+        channel,
+        1,
+        corr,
+        serde_json::to_vec(&json!({"method":method,"params":params})).unwrap(),
+    )
+    .unwrap()
+}
+
+async fn recv(reader: &mut mpsc::Receiver<Frame>) -> Frame {
+    timeout(crate::test_support::HANG_GUARD, reader.recv())
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+fn decoded(answer: Frame) -> Json {
+    assert_eq!(answer.header.ty, FrameType::Response);
+    serde_json::from_slice(&answer.body).unwrap()
+}
+
+fn draw(id: &str, revision: u64, position: Json) -> Json {
+    json!({"assignment_id":id,"revision":revision.to_string(),"accepted_position":position})
+}
+
+impl Rig {
+    async fn dispatch(&self, request: Frame, writer: &mpsc::Sender<Frame>) {
+        assert!(crate::handle_frame_for_test(request, writer, &self.planes)
+            .await
+            .unwrap());
+    }
+
+    async fn start(&self, request: Frame) -> (mpsc::Sender<Frame>, mpsc::Receiver<Frame>) {
+        let (writer, reader) = mpsc::channel(1);
+        self.dispatch(request, &writer).await;
+        (writer, reader)
+    }
+
+    async fn call(&self, channel: u16, method: &str, params: Json) -> Frame {
+        let (_writer, mut reader) = self.start(frame(channel, 1, method, params)).await;
+        recv(&mut reader).await
+    }
+
+    async fn batch(&self, position: Json) -> Json {
+        decoded(self.call(BASAL, REQUEST, draw(ONE, 2, position)).await)
+    }
+
+    async fn state(&self) -> Json {
+        decoded(
+            self.call(
+                DESKTOP,
+                "mail.source_state",
+                json!({"assignment_id":ONE,"revision":"2"}),
+            )
+            .await,
+        )
+    }
+
+    async fn wait_ready(&self) {
+        let _ = self.wait_state("ok").await;
+    }
+
+    async fn wait_gap(&self) -> Json {
+        timeout(crate::test_support::HANG_GUARD, async {
+            loop {
+                let page = self.state().await;
+                let gap = &page["result"]["gap"]["gap_id"];
+                if gap.is_string() {
+                    return gap.clone();
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    async fn wait_state(&self, code: &str) -> Json {
+        timeout(crate::test_support::HANG_GUARD, async {
+            loop {
+                let state = self.state().await;
+                if state["result"]["state"]["code"] == code {
+                    return state;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn concurrent_calls_and_a_lost_reply_keep_one_frozen_batch() {
+    let registry = first().await;
+    let rig = served(
+        &registry,
+        vec![sample("a", 1, 10), sample("a", 2, 11)],
+        12_000,
+    );
+    rig.wait_ready().await;
+    let (writer, mut reader) = mpsc::channel(2);
+    let (saved, continue_reply) = rig.after_save.hold();
+    let params = draw(ONE, 2, Json::Null);
+    rig.dispatch(frame(BASAL, 1, REQUEST, params.clone()), &writer)
+        .await;
+    timeout(crate::test_support::HANG_GUARD, saved)
+        .await
+        .unwrap()
+        .unwrap();
+    rig.dispatch(frame(BASAL, 2, REQUEST, params), &writer)
+        .await;
+    assert!(reader.try_recv().is_err());
+    continue_reply.send(()).unwrap();
+    let first = recv(&mut reader).await;
+    let second = recv(&mut reader).await;
+    assert_eq!(first.header.corr, 1);
+    assert_eq!(second.header.corr, 2);
+    assert_eq!(first.body, second.body);
+    let batch = decoded(first);
+    let result = &batch["result"];
+    assert_eq!(result["count"], 2);
+    assert_eq!(result["checked_at_ms"], 12_000);
+    assert_eq!(rig.batch(Json::Null).await, batch);
+    let next = rig.batch(result["position"].clone()).await;
+    assert_eq!(
+        next["result"],
+        json!({"outcome":"nothing","position":result["position"],"more":false})
+    );
+}
+
+#[tokio::test]
+async fn a_year_of_clock_skew_reconciles_but_ten_minutes_only_pauses() {
+    let registry = first().await;
+    let ahead = 365 * 24 * 3_600_000_u64;
+    let rig = served(
+        &registry,
+        vec![sample("a", 1, (ahead / 1_000 - 1) as i64)],
+        ahead,
+    );
+    assert_eq!(rig.batch(Json::Null).await["result"]["count"], 1);
+    rig.now.store(ahead - 600_000, Ordering::Release);
+    assert_eq!(
+        rig.batch(Json::Null).await["result"]["state"],
+        json!({"code":"clock_wrong"})
+    );
+    assert!(rig.state().await["result"].get("gap").is_none());
+
+    rig.now.store(12_000, Ordering::Release);
+    assert_eq!(
+        rig.batch(Json::Null).await["result"]["state"],
+        json!({"code":"position_reset"})
+    );
+    let gap = rig.wait_gap().await;
+    assert_eq!(rig.batch(Json::Null).await["result"]["outcome"], "nothing");
+    rig.trial
+        .change(|mail| mail.letters.push(sample("a", 2, 13)));
+    rig.now.store(14_000, Ordering::Release);
+    assert_eq!(rig.batch(Json::Null).await["result"]["count"], 1);
+    assert_eq!(rig.wait_gap().await, gap);
+}
+
+#[tokio::test]
+async fn a_slow_watch_gets_the_latest_counter_and_route_close_ends_it() {
+    let registry = Registry::new(&[], &[]).await;
+    let rig = served(&registry, vec![], 12_000);
+    // Let the checker publish its initial empty index before counting just
+    // the changes produced by the ten inventories below.
+    timeout(crate::test_support::HANG_GUARD, async {
+        while rig.state().await["error"]["code"] != "assignment_not_current" {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let method = "mail.source_state_watch";
+    let (slow, mut lagging) = rig.start(frame(DESKTOP, 1, method, json!({}))).await;
+    let (_fast, mut prompt) = rig.start(frame(DESKTOP, 2, method, json!({}))).await;
+    let counter = |frame: Frame| -> u64 {
+        assert_eq!(frame.header.ty, FrameType::StreamData);
+        serde_json::from_slice::<Json>(&frame.body).unwrap()["digest"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    let start = counter(recv(&mut prompt).await);
+    timeout(crate::test_support::HANG_GUARD, async {
+        while lagging.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    for n in 1..=10 {
+        rig.trial.change(|mail| {
+            mail.assigned_accounts[0].name = Property::Value(format!("account {n}"))
+        });
+        let answer = decoded(rig.call(REGISTRY, "mail.source_addresses", json!({})).await);
+        assert!(answer.get("result").is_some());
+        assert_eq!(counter(recv(&mut prompt).await), start.wrapping_add(n));
+    }
+    assert_eq!(counter(recv(&mut lagging).await), start);
+    assert_eq!(counter(recv(&mut lagging).await), start.wrapping_add(10));
+    rig.planes.routes.remove(DESKTOP, 1);
+    drop(slow);
+    assert!(timeout(crate::test_support::HANG_GUARD, lagging.recv())
+        .await
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn automations_can_confirm_while_another_draw_is_rechecking_mail() {
+    let registry = first().await;
+    let rig = served(&registry, vec![sample("a", 1, 10)], 12_000);
+    let original = rig.batch(Json::Null).await;
+    assert_eq!(original["result"]["count"], 1);
+    let (reading, finish_read) = rig
+        .trial
+        .hold_on(|event| matches!(event, Event::Fact(_, _)));
+    let (writer, mut reader) = mpsc::channel(2);
+    rig.dispatch(frame(BASAL, 11, REQUEST, draw(ONE, 2, Json::Null)), &writer)
+        .await;
+    timeout(crate::test_support::HANG_GUARD, reading)
+        .await
+        .unwrap()
+        .unwrap();
+    let position = original["result"]["position"].clone();
+    rig.dispatch(
+        frame(BASAL, 12, REQUEST, draw(ONE, 2, position.clone())),
+        &writer,
+    )
+    .await;
+    assert!(reader.try_recv().is_err());
+    finish_read.send(()).unwrap();
+    let retry = recv(&mut reader).await;
+    assert_eq!(retry.header.corr, 11);
+    assert_eq!(decoded(retry), original);
+    let confirmation = recv(&mut reader).await;
+    assert_eq!(confirmation.header.corr, 12);
+    assert_eq!(
+        decoded(confirmation)["result"],
+        json!({"outcome":"nothing", "position":position,"more":false})
+    );
+}
+
+fn progress_path(registry: &Registry, assignment: &str) -> std::path::PathBuf {
+    use sha2::{Digest, Sha256};
+    cerebellum_core::format_floor::module_directory(registry.home())
+        .join("mail-source")
+        .join(format!("{:x}.json", Sha256::digest(assignment.as_bytes())))
+}
+
+#[tokio::test]
+async fn a_closed_connection_drops_the_queued_answer_after_saving() {
+    let registry = first().await;
+    let rig = served(&registry, vec![sample("a", 1, 10)], 12_000);
+    rig.wait_ready().await;
+    let (saved, continue_reply) = rig.after_save.hold();
+    let (writer, mut reader) = rig
+        .start(frame(BASAL, 1, REQUEST, draw(ONE, 2, Json::Null)))
+        .await;
+    timeout(crate::test_support::HANG_GUARD, saved)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(progress_path(&registry, ONE).exists());
+    rig.planes.mail_source.close();
+    let _ = continue_reply.send(());
+    drop(writer);
+    assert!(timeout(crate::test_support::HANG_GUARD, reader.recv())
+        .await
+        .unwrap()
+        .is_none());
+
+    let next = served(
+        &registry,
+        vec![sample("a", 1, 10), sample("a", 2, 13)],
+        14_000,
+    );
+    let replay = next.batch(Json::Null).await;
+    assert_eq!(replay["result"]["count"], 1);
+    assert_eq!(replay["result"]["checked_at_ms"], 12_000);
+}
+
+#[tokio::test]
+async fn fresh_evidence_that_changes_in_the_final_question_is_not_counted() {
+    let registry = first().await;
+    let rig = served(&registry, vec![sample("a", 1, 10)], 12_000);
+    rig.wait_ready().await;
+    rig.trial.change(|mail| {
+        mail.hook = Some(Box::new(|event, mail| {
+            if matches!(event, Event::Fact(1, Fact::Headers)) {
+                mail.letters[0].headers = "To: receipts@example.com\r\nSubject: Private evidence";
+                mail.letters[0].to = vec![(OTHER, None)];
+            }
+            None
+        }));
+    });
+    let reply = rig.batch(Json::Null).await;
+    assert_eq!(
+        reply["result"],
+        json!({"outcome":"not_now","state":{"code":"unknown"}})
+    );
+    assert!(!progress_path(&registry, ONE).exists());
+    assert_eq!(
+        rig.wait_state("ok").await["result"]["last_checked_ms"],
+        12_000
+    );
+    assert_eq!(rig.batch(Json::Null).await["result"]["outcome"], "nothing");
+}
+
+#[tokio::test]
+async fn a_cancelled_draw_cannot_write_after_mail_answers() {
+    let registry = first().await;
+    let rig = served(&registry, vec![sample("a", 1, 10)], 12_000);
+    rig.wait_ready().await;
+    let (reading, finish_read) = rig
+        .trial
+        .hold_on(|event| matches!(event, Event::Fact(_, _)));
+    // The checker already learned the header, so this is the foreground
+    // reread rather than the scheduled initial check.
+    let (writer, mut reader) = rig
+        .start(frame(BASAL, 1, REQUEST, draw(ONE, 2, Json::Null)))
+        .await;
+    timeout(crate::test_support::HANG_GUARD, reading)
+        .await
+        .unwrap()
+        .unwrap();
+    rig.dispatch(
+        Frame::build(
+            FrameType::Cancel,
+            crate::control_flags(),
+            BASAL,
+            1,
+            1,
+            vec![],
+        )
+        .unwrap(),
+        &writer,
+    )
+    .await;
+    assert_eq!(
+        decoded(recv(&mut reader).await)["result"]["state"]["code"],
+        "unknown"
+    );
+    finish_read.send(()).unwrap();
+    assert!(!progress_path(&registry, ONE).exists());
+}
+
+#[tokio::test]
+async fn the_real_writer_rechecks_authority_after_the_last_async_read() {
+    for unrelated in [false, true] {
+        let registry = first().await;
+        let rig = served(&registry, vec![sample("a", 1, 10)], 12_000);
+        rig.wait_ready().await;
+        let (ready, enqueue) = rig.planes.mail_source.before_queue.hold();
+        let (_writer, mut reader) = rig
+            .start(frame(BASAL, 1, REQUEST, draw(ONE, 2, Json::Null)))
+            .await;
+        timeout(crate::test_support::HANG_GUARD, ready)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(progress_path(&registry, ONE).exists());
+        if unrelated {
+            registry.replace(
+                2,
+                &[(A, 1, true), (B, 1, true)],
+                &[
+                    (A, reply(2, row(A, ONE, "a", ADDRESS, 2))),
+                    (B, reply(2, row(B, TWO, "b", OTHER, 2))),
+                ],
+            );
+        } else {
+            registry.close();
+        }
+        enqueue.send(()).unwrap();
+        let output = decoded(recv(&mut reader).await);
+        if unrelated {
+            assert_eq!(output["result"]["count"], 1);
+        } else {
+            assert_eq!(
+                output["result"],
+                json!({"outcome":"not_now","state":{"code":"unknown"}})
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn future_and_foreign_positions_do_not_consume_a_group() {
+    let registry = Registry::new(
+        &[(A, 1, true), (B, 1, true)],
+        &[
+            (A, reply(1, row(A, ONE, "a", ADDRESS, 2))),
+            (B, reply(1, row(B, TWO, "b", OTHER, 2))),
+        ],
+    )
+    .await;
+    let rig = served(
+        &registry,
+        vec![
+            sample("a", 1, 10),
+            Letter {
+                headers: "To: receipts@example.com\r\nSubject: Receipt",
+                to: vec![(OTHER, None)],
+                ..sample("b", 2, 11)
+            },
+        ],
+        12_000,
+    );
+    let own = rig.batch(Json::Null).await;
+    let other = decoded(rig.call(BASAL, REQUEST, draw(TWO, 2, Json::Null)).await);
+    assert_eq!(other["result"]["count"], 1);
+    for position in [json!("not-yet-issued"), other["result"]["position"].clone()] {
+        let reset = rig.batch(position).await;
+        assert_eq!(reset["result"]["state"]["code"], "position_reset");
+        assert_eq!(rig.batch(Json::Null).await, own);
+    }
+}
+
+#[tokio::test]
+async fn settlement_retries_the_current_result_but_lost_history_wins() {
+    let registry = first().await;
+    let rig = served(
+        &registry,
+        vec![sample("a", 1, 10), sample("a", 2, 13)],
+        12_000,
+    );
+    let batch = rig.batch(Json::Null).await;
+    let old = &batch["result"];
+    assert_eq!(old["count"], 1);
+    let mut edited = row(A, ONE, "a", ADDRESS, 3);
+    edited["effective_ms"] = json!(12_500);
+    edited["history"] =
+        json!([{"revision":"2","effective_ms":1700,"until_ms":12_500,"rule":{"all_new":true}}]);
+    rig.now.store(14_000, Ordering::Release);
+    registry.replace(2, &[(A, 1, true)], &[(A, reply(2, edited))]);
+    let mut request = draw(ONE, 3, Json::Null);
+    let unsettled = decoded(rig.call(BASAL, REQUEST, request.clone()).await);
+    assert_eq!(
+        unsettled["result"]["state"],
+        json!({"code":"batch_changed","revision":"2"})
+    );
+    request["settle_previous"] = json!({"revision":"2","batch_ref":old["batch_ref"],"position":old["position"],"disposition":"accepted"});
+    let settled = decoded(rig.call(BASAL, REQUEST, request.clone()).await);
+    assert_eq!(settled["result"]["count"], 1);
+    assert_ne!(settled["result"]["batch_ref"], old["batch_ref"]);
+    assert_eq!(
+        decoded(rig.call(BASAL, REQUEST, request.clone()).await),
+        settled
+    );
+    request["settle_previous"]["position"] = json!("some-other-position");
+    let bytes = std::fs::read(progress_path(&registry, ONE)).unwrap();
+    assert_eq!(
+        decoded(rig.call(BASAL, REQUEST, request.clone()).await)["error"]["code"],
+        "settlement_refused"
+    );
+    assert_eq!(std::fs::read(progress_path(&registry, ONE)).unwrap(), bytes);
+    std::fs::remove_file(progress_path(&registry, ONE)).unwrap();
+    assert_eq!(
+        decoded(rig.call(BASAL, REQUEST, request.clone()).await)["result"]["state"]["code"],
+        "position_reset"
+    );
+    rig.trial.change(|mail| mail.process = 0);
+    assert_eq!(
+        decoded(rig.call(BASAL, REQUEST, request).await)["result"]["state"]["code"],
+        "position_reset"
+    );
+}
+
+#[tokio::test]
+async fn damaged_newer_foreign_and_unwritable_progress_never_yield_a_count() {
+    let registry = first().await;
+    let rig = served(&registry, vec![sample("a", 1, 10)], 12_000);
+    let path = progress_path(&registry, ONE);
+    let tree = path.parent().unwrap();
+    cerebellum_core::private_fs::create_dir(tree).unwrap();
+    let bad_lock = tree.join(".progress.lock");
+    std::fs::create_dir(&bad_lock).unwrap();
+    assert_eq!(
+        rig.batch(Json::Null).await["result"]["state"]["code"],
+        "unknown"
+    );
+    assert!(!path.exists());
+    std::fs::remove_dir(&bad_lock).unwrap();
+    assert_eq!(rig.batch(Json::Null).await["result"]["count"], 1);
+    let original = std::fs::read(&path).unwrap();
+    let mut newer = serde_json::from_slice::<Json>(&original).unwrap();
+    newer["version"] = json!(99);
+    let mut foreign = serde_json::from_slice::<Json>(&original).unwrap();
+    foreign["binding"] = json!(vec![0; 32]);
+    for bad in [
+        original[..17].to_vec(),
+        serde_json::to_vec(&newer).unwrap(),
+        serde_json::to_vec(&foreign).unwrap(),
+    ] {
+        std::fs::write(&path, &bad).unwrap();
+        assert_eq!(
+            rig.batch(Json::Null).await["result"]["state"]["code"],
+            "unknown"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bad);
+    }
+    let bytes = String::from_utf8(original).unwrap();
+    assert!(!bytes.contains(ADDRESS));
+    assert!(!bytes.contains("ada@example.com"));
+    assert!(!bytes.contains("Hello"));
+    assert!(!bytes.contains("all_new"));
+}
+
+#[tokio::test]
+async fn unsupported_authority_never_asks_mail_and_unavailable_mail_is_not_empty() {
+    for (residence, persist, machine, state) in [
+        (
+            "elsewhere",
+            true,
+            Some(Registry::MACHINE),
+            "fonso_elsewhere",
+        ),
+        ("here", false, Some(Registry::MACHINE), "pending"),
+        ("here", true, None, "unknown"),
+    ] {
+        let registry = Registry::with_authority(
+            &[(A, 1, true)],
+            &[(
+                A,
+                Registry::reply(1, 1, residence, 1, vec![row(A, ONE, "a", ADDRESS, 2)]),
+            )],
+            persist,
+            machine,
+        )
+        .await;
+        let rig = served(&registry, vec![sample("a", 1, 10)], 12_000);
+        assert_eq!(
+            rig.batch(Json::Null).await["result"]["state"]["code"],
+            state
+        );
+        assert!(rig.trial.events().is_empty());
+        assert!(!progress_path(&registry, ONE).exists());
+    }
+    let registry = first().await;
+    let rig = served(&registry, vec![sample("a", 1, 10)], 12_000);
+    rig.wait_ready().await;
+    rig.trial.events();
+    rig.trial
+        .change(|mail| mail.permission = Some(State::NotAskedYet));
+    let denied = rig.batch(Json::Null).await;
+    assert_eq!(
+        denied["result"]["state"],
+        json!({"code":"permission_missing","permission":"automation"})
+    );
+    assert!(rig.trial.events().is_empty());
+    assert!(!progress_path(&registry, ONE).exists());
+    rig.trial.change(|mail| {
+        mail.permission = Some(State::Ready);
+        mail.assigned_accounts[0].enabled = Property::Value(false);
+    });
+    assert_eq!(
+        rig.batch(Json::Null).await["result"]["state"]["code"],
+        "sign_in_needed"
+    );
+    rig.trial.change(|mail| {
+        mail.assigned_accounts[0].enabled = Property::Value(true);
+        mail.assigned_accounts[1].addresses = Property::Value(vec![Some(ADDRESS.into())]);
+        mail.assigned_accounts[1].name = mail.assigned_accounts[0].name.clone();
+    });
+    assert_eq!(
+        rig.batch(Json::Null).await["result"]["state"]["code"],
+        "sign_in_needed"
+    );
+}

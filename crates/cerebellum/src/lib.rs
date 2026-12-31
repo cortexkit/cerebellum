@@ -2226,7 +2226,7 @@ fn prepare_module(
             planes.management.abilities.ability_grants.as_ref(),
             &planes.calls,
         )));
-        #[cfg(all(target_os = "macos", mail_address_reviewed))]
+        #[cfg(all(target_os = "macos", any(mail_address_reviewed, mail_source_reviewed)))]
         {
             planes.mail_address = mail_address::MailWorker::for_apple_mail()
                 .ok()
@@ -3298,6 +3298,12 @@ async fn handle_frame(
                 return Ok(true);
             }
             let arrived = tokio::time::Instant::now();
+            #[cfg(any(test, mail_source_reviewed))]
+            if !planes.draining.load(std::sync::atomic::Ordering::Acquire)
+                && management_dispatch::mail_source::dispatch(&frame, writer, planes, arrived)
+            {
+                return Ok(true);
+            }
             let display = match wire::preflight_request(&frame, writer, planes).await? {
                 std::ops::ControlFlow::Continue(display) => display,
                 std::ops::ControlFlow::Break(()) => return Ok(true),

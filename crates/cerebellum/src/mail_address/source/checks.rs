@@ -1,9 +1,9 @@
 //! Evidence from one assignment's checked Inbox, without mail text.
 
+use std::time::{SystemTime, UNIX_EPOCH};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 use sha2::{Digest, Sha256};
@@ -28,6 +28,15 @@ pub(crate) struct Question {
     pub(in crate::mail_address) known: Arc<Known>,
     pub(super) wall: Clock,
     pub(super) not_before_ms: Option<u64>,
+    pub(in crate::mail_address) open: Gate,
+}
+
+pub(crate) struct Reread {
+    pub(in crate::mail_address) machine: Arc<MachineId>,
+    pub(in crate::mail_address) address_id: String,
+    pub(in crate::mail_address) address: String,
+    pub(in crate::mail_address) rules: Rules,
+    pub(in crate::mail_address) members: Vec<batches::Item>,
     pub(in crate::mail_address) open: Gate,
 }
 

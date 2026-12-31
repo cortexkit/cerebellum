@@ -2,6 +2,8 @@ use super::*;
 
 pub(crate) mod ability_access;
 pub(crate) mod browser_detect;
+#[cfg(any(test, mail_source_reviewed))]
+pub(super) mod mail_source;
 pub(crate) mod operator_confirmation;
 pub(super) mod permission_request;
 mod permission_status;
