@@ -115,7 +115,7 @@ pub fn no_intent_basis<S: JournalStorage>(
     holder_id: &HolderId,
     holder: SupervisorGeneration,
 ) -> Result<Option<Basis>, Failure> {
-    if !crate::browser_build_admits() || !holder_is_gone(holder) {
+    if !crate::browser_config::browser_build_admits() || !holder_is_gone(holder) {
         return Ok(None);
     }
     let journal = open_journal().map_err(|_| Failure::JournalOpen)?;

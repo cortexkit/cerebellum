@@ -14,7 +14,7 @@ fn windows_capture_startup_retains_records_from_a_different_root() {
     let scratch = cortexkit_test_support::ScratchDir::new("windows-capture-relocated");
     let previous_root = scratch.join("previous-capture");
     let current_root = scratch.join("current-capture");
-    let config = crate::Planes::short_test_browser_config();
+    let config = crate::browser_config::short_test_browser_config();
     let live = current_supervisor_generation().unwrap();
     let gone = SupervisorGeneration::from_windows_filetime(live.pid, live.start_time + 1);
     let old = super::super::writer::LaunchState::durable(&scratch, &config, None).unwrap();

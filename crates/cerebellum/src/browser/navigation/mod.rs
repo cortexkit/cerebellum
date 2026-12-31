@@ -73,14 +73,14 @@ use crate::browser_session::{
     NavigationDriveError, NavigationWait, ViewportRefusal,
 };
 use crate::cdp::{Attachment, CdpEvent, CdpFrameDecoder, CdpResponse, CdpTransport, IdentityMap};
-use crate::classification::{
-    self, AssociatedFormControlInput, ClassificationUnavailable, ElementClassificationInput,
-    NodeIdentityInput, NonTypeClassificationInput, NonTypeClassificationRecord, TargetKind,
-};
 use crate::coordinate::{InputRect, TransformInputs, ViewportObservation};
 use crate::snapshot_store::{
     truncate_ax_field, AxRecord, BackendNodeIdentity, RefRecord, SnapshotKind, SnapshotRef,
     MAX_NAME_BYTES, MAX_REFS, MAX_ROLE_BYTES, MAX_VALUE_BYTES,
+};
+use cerebellum_permissions::classification::{
+    self, AssociatedFormControlInput, ClassificationUnavailable, ElementClassificationInput,
+    NodeIdentityInput, NonTypeClassificationInput, NonTypeClassificationRecord, TargetKind,
 };
 
 const READ_CHUNK_BYTES: usize = 64 * 1024;
@@ -1625,16 +1625,16 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
         self.last_snapshot_timings = None;
         let mut timings = SnapshotTimings::default();
         let ax_started = Instant::now();
-        let ax_phase = crate::budgets::PhaseDeadline::new(
+        let ax_phase = cerebellum_core::budgets::PhaseDeadline::new(
             clock.now(),
-            crate::budgets::AX_CHILDREN_PHASE_MS,
+            crate::browser::budgets::AX_CHILDREN_PHASE_MS,
             deadline,
         );
         self.command(
             "Accessibility.enable",
             None,
             Some(attachment.session_id.clone()),
-            ax_phase.step_deadline(clock.now(), crate::budgets::CDP_STEP_MS),
+            ax_phase.step_deadline(clock.now(), crate::browser::budgets::CDP_STEP_MS),
             None,
             clock,
         )?;
@@ -1670,7 +1670,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
                     .clone(),
                 ),
                 Some(attachment.session_id.clone()),
-                ax_phase.step_deadline(clock.now(), crate::budgets::CDP_STEP_MS),
+                ax_phase.step_deadline(clock.now(), crate::browser::budgets::CDP_STEP_MS),
                 None,
                 clock,
             );
@@ -1719,7 +1719,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
                         .clone()
                 }),
                 Some(attachment.session_id.clone()),
-                ax_phase.step_deadline(clock.now(), crate::budgets::CDP_STEP_MS),
+                ax_phase.step_deadline(clock.now(), crate::browser::budgets::CDP_STEP_MS),
                 None,
                 clock,
             )?;
@@ -1757,7 +1757,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
                 &attachment,
                 &root,
                 subtree,
-                ax_phase.step_deadline(clock.now(), crate::budgets::CDP_STEP_MS),
+                ax_phase.step_deadline(clock.now(), crate::browser::budgets::CDP_STEP_MS),
                 clock,
             )
         } else {
@@ -1783,7 +1783,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
                         "Accessibility.getChildAXNodes",
                         Some(params),
                         Some(session_id.clone()),
-                        ax_phase.step_deadline(clock.now(), crate::budgets::CDP_STEP_MS),
+                        ax_phase.step_deadline(clock.now(), crate::browser::budgets::CDP_STEP_MS),
                         None,
                         clock,
                     );
@@ -3424,7 +3424,7 @@ pub(crate) fn type_target_from_capture(
         .map(|value| value.to_ascii_lowercase())
         .unwrap_or_else(|| "text".into());
     let writable = node.local_name == "textarea"
-        || (node.local_name == "input" && crate::classification::type_input_supported(&input_type));
+        || (node.local_name == "input" && classification::type_input_supported(&input_type));
     let mut inert = attrs.contains_key("inert");
     let mut editable = attrs.get("contenteditable").map(|value| value != "false");
     let mut parent_id = node.parent_id;
@@ -3958,7 +3958,7 @@ fn dom_landmark_nodes(observation: &BrowserSnapshotObservation) -> Vec<(String, 
 
 fn snapshot_step_deadline(deadline: Instant, subtree: bool, now: Instant) -> Instant {
     if subtree {
-        deadline.min(now + Duration::from_millis(crate::budgets::CDP_STEP_MS))
+        deadline.min(now + Duration::from_millis(crate::browser::budgets::CDP_STEP_MS))
     } else {
         deadline
     }
@@ -5563,7 +5563,7 @@ mod tests {
             )]);
         let plane = crate::browser::BrowserPlane::with_grants(grants)
             .with_result_schema_enforcement(
-                crate::computer_capability::ResultSchemaEnforcement::Withhold,
+                cerebellum_core::runtime::result_schema::ResultSchemaEnforcement::Withhold,
             );
         plane.open_context(route.clone()).await.unwrap();
         plane
@@ -6003,7 +6003,7 @@ mod tests {
             Some(&json!({"agentProjectId": "test-project", "sessionKind": "primary"})),
         );
         let plane = crate::browser::BrowserPlane::new().with_result_schema_enforcement(
-            crate::computer_capability::ResultSchemaEnforcement::Withhold,
+            cerebellum_core::runtime::result_schema::ResultSchemaEnforcement::Withhold,
         );
         plane.open_context(route.clone()).await.unwrap();
         let view = ViewportObservation::new(

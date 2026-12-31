@@ -306,7 +306,12 @@ pub fn render_with_capture_status(
     input: &RenderInput<'_>,
     capture_incomplete: bool,
 ) -> RenderedState {
-    render_with_presentation(input, capture_incomplete, crate::codemode::program(), true)
+    render_with_presentation(
+        input,
+        capture_incomplete,
+        cerebellum_core::call_context::program(),
+        true,
+    )
 }
 
 fn render_with_presentation(

@@ -7,6 +7,7 @@ use crate::browser_choice::{
     resolution::{ResolutionBudget, ResolutionFailure, ResolutionWorkers},
     BrowserProduct,
 };
+use crate::browser_config::BrowserConfig;
 #[cfg(all(test, target_os = "macos"))]
 use crate::browser_crash_reports::test_support::ScriptedQuery;
 use crate::browser_launch::diagnostics::Stage;
@@ -20,7 +21,6 @@ use crate::browser_launch_readiness::{
     LaunchReadinessError, ReadinessCleanupStage, ReadyAttestedBrowser, UnixCdpPipe,
 };
 use crate::browser_session::{BrowserSessionTerminalOutcome, CleanupStage};
-use crate::BrowserConfig;
 use serde_json::{json, Value};
 use std::cell::Cell;
 use std::os::fd::RawFd;

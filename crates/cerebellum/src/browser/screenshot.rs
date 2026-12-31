@@ -1,6 +1,6 @@
 use super::screenshot_frame::{fits_model, CaptureRegion, PixelRegion};
 use super::*;
-use crate::agent_grants::RefusedAddress;
+use cerebellum_permissions::agent_grants::RefusedAddress;
 
 /// Whether the page embeds one that is known to come from this computer or its
 /// network.
@@ -35,7 +35,7 @@ impl BrowserPlane {
         );
         Ok(BrowserError::EmbeddedLocalPage {
             attempted_origin: origin,
-            required: Severity::new(crate::authorization::OBSERVE, false, false),
+            required: Severity::new(cerebellum_permissions::authorization::OBSERVE, false, false),
         })
     }
 

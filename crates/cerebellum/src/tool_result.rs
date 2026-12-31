@@ -37,7 +37,7 @@ pub(crate) use cerebellum_core::refusal_text;
 #[path = "tool_result/refusal_text/tests.rs"]
 mod refusal_text_tests;
 
-pub(crate) const BROWSER_ENDED: &str = "The browser ended by itself before it was ready.";
+use crate::browser::shared_reply::BROWSER_ENDED;
 const GENERIC_SUCCESS_FALLBACK: &str = "Done.";
 const UNDESCRIBABLE_REPLY_FALLBACK: &str = "The tool returned a reply this module cannot describe.";
 // A fixed body is the last resort: using it cannot repeat a serialization or

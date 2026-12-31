@@ -104,6 +104,7 @@ pub mod windows_launch {
 }
 mod browser_queue;
 pub mod browser_session;
+mod browser_startup;
 #[cfg(test)]
 mod browser_tests;
 pub mod browser_type;
@@ -303,7 +304,10 @@ use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
 pub use browser::{BrowserCapability, BrowserPlane};
-pub use browser_config::{BrowserConfig, BrowserConfigError};
+use browser_config::browser_build_admits;
+#[cfg(all(test, windows))]
+use browser_config::WINDOWS_AGENT_BROWSER_REVIEW;
+pub use browser_config::{BrowserConfig, BrowserConfigError, BrowserSurface};
 pub use browser_type::{
     browser_type_dispatch_eligible, browser_type_eligibility, browser_type_geometry_eligible,
     browser_type_revalidation_eligible, BrowserTypeAuthorizer, BrowserTypeDriver,
@@ -316,7 +320,7 @@ pub use cancel_handle::{CancelHandle, CancelSignal};
 pub use capability::{handle_browser_status, handle_browser_status_for_identity};
 pub use cerebellum_core::config::{parse_config, Config, ConfigError, HealthConfig};
 pub use cerebellum_core::health::HealthState;
-use cerebellum_core::{blocking_permits, call_context, call_queue, thread_entry};
+use cerebellum_core::{blocking_permits, call_context, call_queue};
 // The observer lives behind a feature (not `cfg(test)`) because it now resides
 // in the cerebellum-core dependency: a `test` build of this crate does not
 // enable code in that dependency, so only the forwarded feature gates the seam.
@@ -326,12 +330,6 @@ pub use cerebellum_core::identity::{
     LogicalProfileKey, ProfileDisposition, ProfileResolution, RouteIdentity, SessionKind,
 };
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BrowserSurface {
-    NotConfigured,
-    Refused(BrowserConfigError),
-    Available(BrowserConfig),
-}
 use cerebellum_core::principal::{
     principal_label, SESSION_CALLER_NOT_ADMITTED, SESSION_CALLER_NOT_ADMITTED_REMEDY,
 };
@@ -1145,15 +1143,6 @@ fn compose_hello_manifest(
     }
     value
 }
-
-fn browser_build_admits() -> bool {
-    cfg!(any(target_os = "macos", target_os = "linux"))
-        || (cfg!(all(windows, windows_agent_browser_reviewed))
-            && WINDOWS_AGENT_BROWSER_REVIEW.is_some_and(|revision| !revision.trim().is_empty()))
-}
-
-const WINDOWS_AGENT_BROWSER_REVIEW: Option<&str> =
-    option_env!("CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION");
 
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -2323,7 +2312,7 @@ fn prepare_module(
         )));
         cursor.enable(config.agent_cursor);
     }
-    browser_choice::publish_startup(&planes, config.browser.timing, real_module);
+    browser_startup::publish_startup(&planes, config.browser.timing, real_module);
     // After launch recovery has terminated any capture browser a previous
     // module process left running, remove the profiles it left that no
     // browser uses. The cleanup reads the process table, so it runs on the

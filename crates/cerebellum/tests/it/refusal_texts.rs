@@ -110,15 +110,13 @@ fn crate_root() -> &'static Path {
 }
 
 /// The sources of the crates that word replies to an agent.
-fn source_roots() -> [PathBuf; 3] {
+fn source_roots() -> [PathBuf; 2] {
     let rules = crate_root().join("../cerebellum-permissions/src");
     assert!(
         rules.is_dir(),
         "the permission rules are gone; update source_roots"
     );
-    let desktop = crate_root().join("../cerebellum-desktop/src");
-    assert!(desktop.is_dir(), "desktop reply sources are missing");
-    [crate_root().join("src"), rules, desktop]
+    [crate_root().join("src"), rules]
 }
 
 fn rust_files(directory: &Path, files: &mut Vec<PathBuf>) {

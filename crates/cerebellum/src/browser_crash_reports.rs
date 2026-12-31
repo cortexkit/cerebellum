@@ -296,7 +296,7 @@ mod macos {
             return Err(CrashReportRefusal::ExclusionCheckTimedOut);
         }
         let mut command = query.command(path);
-        crate::launch_nonce::without_launch_nonce(&mut command)
+        cerebellum_core::launch_nonce::without_launch_nonce(&mut command)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());

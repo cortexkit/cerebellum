@@ -7,7 +7,7 @@ pub(super) mod order_tests;
 const PRESS_OBJECTS: &str = "cerebellum-press-guard";
 
 fn press_call(object: &str, arguments: Vec<Value>) -> Value {
-    serde_json::json!({"objectId":object,"arguments":arguments,"functionDeclaration":crate::user_browser::functions::PRESS_GUARD,"returnByValue":true})
+    serde_json::json!({"objectId":object,"arguments":arguments,"functionDeclaration":crate::browser::functions::PRESS_GUARD,"returnByValue":true})
 }
 
 fn press_world_gone(error: &Map<String, Value>) -> bool {

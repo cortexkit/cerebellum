@@ -62,8 +62,10 @@ use scratch::{capture_cleanup_remedy, ResidueCause, RETAINED_SCRATCH_REMEDY};
 use cerebellum_core::identity::AcceptedBindFacts;
 use serde_json::{json, Map, Value};
 
-use crate::cingulate_client::desk::{Ending, NoCard};
-use crate::computer_grants::{ComputerGrants, LoginAnswer, LoginConsent, LoginConsentRequest};
+use cerebellum_permissions::cingulate_client::desk::{Ending, NoCard};
+use cerebellum_permissions::computer_grants::{
+    ComputerGrants, LoginAnswer, LoginConsent, LoginConsentRequest,
+};
 
 pub mod secret_use;
 pub mod vault;
@@ -274,7 +276,7 @@ pub fn parse_request(params: &Map<String, Value>) -> Result<CaptureRequest, Inva
             remedy: None,
         });
     }
-    if crate::public_suffix::registrable_domain(&credential_domain).is_none() {
+    if cerebellum_permissions::public_suffix::registrable_domain(&credential_domain).is_none() {
         return Err(InvalidCaptureRequest {
             field: "credential_domain".to_string(),
             reason: "unsupported_value",
@@ -335,8 +337,9 @@ impl CaptureRequest {
     /// keyed. Not the fetch URL's origin: the two can sit on different
     /// subdomains (factory.ai logs in at app. and fetches from api.).
     fn login_origin(&self) -> Option<String> {
-        host_within_domain(&self.login_url, &self.credential_domain)
-            .and_then(|host| crate::classification::canonical_origin(&format!("https://{host}")))
+        host_within_domain(&self.login_url, &self.credential_domain).and_then(|host| {
+            cerebellum_permissions::classification::canonical_origin(&format!("https://{host}"))
+        })
     }
 }
 
@@ -1096,7 +1099,7 @@ pub fn run_bounded(
     const POLL: Duration = Duration::from_millis(10);
     let started = Instant::now();
     let mut command = std::process::Command::new(program);
-    crate::launch_nonce::without_launch_nonce(&mut command)
+    cerebellum_core::launch_nonce::without_launch_nonce(&mut command)
         .args(arguments)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -1702,7 +1705,7 @@ impl CaptureModule {
             .run_consented(request, call, &mut taken, handoff, begin_deposit)
             .await;
         if let Some(answer) = taken {
-            crate::computer_grants::report_login_execution(
+            cerebellum_permissions::computer_grants::report_login_execution(
                 &carrier,
                 &answer,
                 &outcome.reply,
@@ -1846,7 +1849,7 @@ impl CaptureModule {
             let mut consent = call.consent;
             let cancel = consent
                 .cancel
-                .get_or_insert_with(crate::CancelHandle::pending)
+                .get_or_insert_with(cerebellum_permissions::cancel_handle::CancelHandle::pending)
                 .clone();
             let asked = call.grants.require_login(consent, move || question.clone());
             tokio::pin!(asked);
@@ -1895,15 +1898,13 @@ impl CaptureModule {
             // Nothing was launched: the capture runs only on a call made
             // while the person is at hand, so a later approval is kept for
             // the retry rather than acted on.
-            LoginConsent::Pending { ask_id } => {
-                return record.refused(
-                    "consent_pending",
-                    json!({
-                        "ask_id": ask_id,
-                        "remedy": crate::computer_grants::LOGIN_CONSENT_PENDING_REMEDY,
-                    }),
-                )
-            }
+            LoginConsent::Pending { ask_id } => return record.refused(
+                "consent_pending",
+                json!({
+                    "ask_id": ask_id,
+                    "remedy": cerebellum_permissions::computer_grants::LOGIN_CONSENT_PENDING_REMEDY,
+                }),
+            ),
         };
         if (call.cancelled)() {
             return record.ended("cancelled", None);
@@ -2039,7 +2040,7 @@ impl CaptureModule {
                 .await;
             return record.refused("consent_unavailable", json!({"reason":"grant_store_unavailable", "remedy":"The consent registry could not be saved; retry when storage is available."}));
         }
-        let invocation = crate::grant_enforcement::current_invocation();
+        let invocation = cerebellum_permissions::grant_enforcement::current_invocation();
         let effect = crate::browser::activity::EffectContext::capture(&call.accepted.identity)
             .taken_back_by_the_call();
         let slot = custody.clone();
@@ -2349,7 +2350,9 @@ impl CaptureModule {
             }
         }
 
-        let guard = crate::call_context::ROUTE_GUARD.try_with(Arc::clone).ok();
+        let guard = cerebellum_core::call_context::ROUTE_GUARD
+            .try_with(Arc::clone)
+            .ok();
         let _parked = guard.as_ref().map(|guard| guard.park_on_consent());
         // The runtime's clock, so tests can run a full-length handoff in
         // paused time; in production it is the same monotonic clock.
@@ -2689,11 +2692,12 @@ fn answered_elicitation_id(answer: &LoginAnswer) -> Option<String> {
 /// the `browser.capture_login` call open on the answer for up to
 /// `computer_grants::CONSENT_PARK_LIMIT`: the agent is blocked until the
 /// person decides or that wait ends.
-const CAPTURE_CONSENT_URGENCY: crate::consent_card::Urgency = crate::consent_card::Urgency::High;
+const CAPTURE_CONSENT_URGENCY: cerebellum_permissions::consent_card::Urgency =
+    cerebellum_permissions::consent_card::Urgency::High;
 
 /// Built before a browser exists so no captured cookie can enter the question.
 pub fn consent_question(request: &CaptureRequest) -> Value {
-    use crate::consent_card::*;
+    use cerebellum_permissions::consent_card::*;
     let site = &request.credential_domain;
     let system = if cfg!(all(windows, windows_agent_browser_reviewed)) {
         words::CaptureSystem::Windows
@@ -2728,7 +2732,7 @@ pub fn consent_question(request: &CaptureRequest) -> Value {
         facts,
         grants: vec![ConsentOption::grant(ALLOW_DECISION, Phrase::Allow)],
         decline: ConsentOption::decline(DENY_DECISION, Phrase::DontAllow),
-        expires_in: crate::consent_card::LOGIN_CARD_LIFETIME,
+        expires_in: cerebellum_permissions::consent_card::LOGIN_CARD_LIFETIME,
         material_damage: true,
         late_execution: LateExecution::Execute,
         urgency: CAPTURE_CONSENT_URGENCY,

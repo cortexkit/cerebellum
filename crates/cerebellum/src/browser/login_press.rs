@@ -18,14 +18,16 @@ use std::time::{Instant, SystemTime};
 
 use super::fill::{FillTarget, LoginField};
 use super::{BrowserCapability, BrowserPlane};
-use crate::authorization::{self, Action, AuthorizationError, HazardClass, Severity};
-use crate::classification::{
+use crate::snapshot_store::{CommittedDocument, FrameDocument};
+use cerebellum_core::identity::AcceptedBindFacts;
+use cerebellum_core::identity::RouteIdentity;
+use cerebellum_permissions::authorization::{
+    self, Action, AuthorizationError, HazardClass, Severity,
+};
+use cerebellum_permissions::classification::{
     credential_token, financial_token, AssociatedFormControl, FormMethod, FormPress,
     NonTypeClassificationRecord,
 };
-use crate::snapshot_store::{CommittedDocument, FrameDocument};
-use crate::AcceptedBindFacts;
-use cerebellum_core::identity::RouteIdentity;
 
 /// What the reply of the fill says while the press is allowed.
 pub(crate) const COVERS_ONE_PRESS: &str =
@@ -41,9 +43,9 @@ tokio::task_local! {
 /// it runs there.
 pub(crate) fn in_own_chat(facts: &AcceptedBindFacts) -> bool {
     facts.flow_id.is_none()
-        && !crate::codemode::legacy_run(facts)
-        && crate::codemode::admitted_head_scope(facts.head_context()).is_some()
-        && crate::grant_enforcement::current_invocation().is_none()
+        && !cerebellum_core::call_context::legacy_run(facts)
+        && cerebellum_core::call_context::admitted_head_scope(facts.head_context()).is_some()
+        && cerebellum_permissions::grant_enforcement::current_invocation().is_none()
 }
 
 /// Whether a Fonso or one of its workers makes this call. An ability and an
@@ -53,9 +55,10 @@ pub(crate) fn in_own_chat(facts: &AcceptedBindFacts) -> bool {
 pub(crate) fn may_press(facts: &AcceptedBindFacts) -> bool {
     in_own_chat(facts)
         || (facts.flow_id.is_none()
-            && !crate::codemode::legacy_run(facts)
-            && crate::permission_scope::worker_parent(facts.head_context()).is_some()
-            && crate::grant_enforcement::current_invocation().is_none())
+            && !cerebellum_core::call_context::legacy_run(facts)
+            && cerebellum_permissions::permission_scope::worker_parent(facts.head_context())
+                .is_some()
+            && cerebellum_permissions::grant_enforcement::current_invocation().is_none())
 }
 
 pub(crate) async fn with_login_press<F: std::future::Future>(
@@ -328,7 +331,7 @@ impl BrowserPlane {
     ) -> Option<LoginPress> {
         if !refusal.is_missing_approval()
             || !MAY_PRESS.try_with(|allowed| *allowed).unwrap_or(false)
-            || crate::grant_enforcement::current_invocation().is_some()
+            || cerebellum_permissions::grant_enforcement::current_invocation().is_some()
         {
             return None;
         }

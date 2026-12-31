@@ -3,7 +3,7 @@ use std::{future::Future, sync::Arc};
 use serde_json::{json, Map, Value};
 
 use super::{BrowserError, LateEvent};
-use crate::agent_grants::AgentGrants;
+use cerebellum_permissions::agent_grants::AgentGrants;
 
 tokio::task_local! {
     static GRANT_REPLY_STORE: Option<Arc<AgentGrants>>;
@@ -80,7 +80,7 @@ pub(super) fn late_event_reply(event: LateEvent) -> Value {
 fn finalize_grant_advice(reply: &mut Value) {
     let _ = GRANT_REPLY_STORE.try_with(|store| {
         if let Some(store) = store {
-            crate::permission_cards::finalize_known_grant_reply(reply, store);
+            cerebellum_permissions::permission_cards::finalize_known_grant_reply(reply, store);
         }
     });
 }

@@ -365,15 +365,7 @@ impl Planes {
     }
 
     pub(super) fn short_test_browser_config() -> BrowserConfig {
-        BrowserConfig {
-            executable_path: None,
-            expected_identity: None,
-            launch_handshake_deadline_ms: 100,
-            termination_grace_period_ms: 100,
-            browser_idle_timeout_ms: 30_000,
-            browser_exit_observation_deadline_ms: 100,
-            navigation_settle_deadline_ms: 100,
-        }
+        crate::browser_config::short_test_browser_config()
     }
 
     /// Build explicitly configured fixture planes with a durable journal.
@@ -576,6 +568,7 @@ impl Planes {
                 .with_result_schema_enforcement(
                     computer_capability::ResultSchemaEnforcement::Withhold,
                 )
+                .with_result_schemas(&crate::browser_startup::MODULE_RESULT_SCHEMAS)
                 .with_shared_grants(browser_grants)
                 .with_activity(activity.clone()),
             )
@@ -586,6 +579,7 @@ impl Planes {
                     .with_result_schema_enforcement(
                         computer_capability::ResultSchemaEnforcement::Withhold,
                     )
+                    .with_result_schemas(&crate::browser_startup::MODULE_RESULT_SCHEMAS)
                     .with_shared_grants(browser_grants)
                     .with_activity(activity.clone()),
             )

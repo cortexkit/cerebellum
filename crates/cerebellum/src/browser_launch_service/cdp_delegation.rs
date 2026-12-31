@@ -283,8 +283,8 @@ macro_rules! delegate_cdp_operations {
             deadline_ms: u64,
         ) -> Result<
             Result<
-                crate::classification::NonTypeClassificationRecord,
-                crate::classification::ClassificationUnavailable,
+                cerebellum_permissions::classification::NonTypeClassificationRecord,
+                cerebellum_permissions::classification::ClassificationUnavailable,
             >,
             crate::browser_session::NavigationDriveError,
         > {
@@ -305,7 +305,7 @@ macro_rules! delegate_cdp_operations {
             position: crate::browser_session::BrowserClickPosition,
             document_epoch: u64,
             document_url: &str,
-            expected: &crate::classification::NonTypeClassificationRecord,
+            expected: &cerebellum_permissions::classification::NonTypeClassificationRecord,
             deadline_ms: u64,
             input_dispatched: &mut dyn FnMut(crate::browser_session::BrowserInputEvent),
         ) -> Result<crate::browser_session::BrowserClickOutcome, crate::browser_session::ClickDriveError> {

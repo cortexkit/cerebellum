@@ -16,26 +16,30 @@ mod dom_values;
 pub mod extraction;
 pub mod fill;
 pub(crate) mod filtered_wait;
+pub(crate) mod functions;
 pub mod geometry;
 pub(crate) mod keys;
 pub(crate) mod login_press;
 pub(crate) mod navigate_request;
 pub mod navigation;
+pub(crate) mod operations;
 mod refs;
+pub(crate) mod result_schemas;
 mod screenshot;
 pub(crate) mod screenshot_attempts;
 pub(crate) mod screenshot_frame;
 mod scroll;
 mod session_admission;
+pub(crate) mod shared_reply;
 mod snapshot_capture;
 pub mod state_text;
 mod user_result;
 pub(crate) use user_result::validate_user_browser_result;
 pub(crate) mod zoom;
-use crate::tool_result::refusal_text;
+use cerebellum_core::refusal_text;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
-use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use zoom::zoom_target;
 
@@ -43,14 +47,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
-use crate::authorization::{AuthorizationRequest, GrantStore, HazardClass, Severity};
-use crate::classification::ClassificationUnavailable;
 use crate::coordinate::{
     capture_screenshot, map_pixel_to_css, validate_image_base64_dimensions, CoordinateError,
     InvalidCoordinatesReason, ScreenshotPayload, TransformInputs, ViewportObservation,
     MAX_ENCODED_IMAGE_BYTES,
 };
-use crate::runtime::result_schema::ResultSchemaEnforcement;
+use cerebellum_core::runtime::result_schema::{ResultSchemaEnforcement, ResultSchemaFinding};
+use cerebellum_permissions::{
+    authorization::{self, AuthorizationRequest, GrantStore, HazardClass, Severity},
+    browser_signed_in,
+    classification::{self, ClassificationUnavailable},
+};
 pub use failure_code::FailureCode;
 mod failure_code;
 use crate::snapshot_store::{
@@ -84,7 +91,7 @@ pub const ALL_TOOLS: [&str; 8] = [
 ];
 
 fn check_read_permission() -> Result<(), BrowserError> {
-    if crate::grant_enforcement::commit_current() {
+    if cerebellum_permissions::grant_enforcement::commit_current() {
         Ok(())
     } else {
         Err(BrowserError::AuthorizationDenied {
@@ -108,8 +115,8 @@ pub fn has_wire_dispatch_route(name: &str) -> bool {
             | SCREENSHOT
             | SCROLL
             | CLICK_POINT
-            | crate::management::PRESENT
-            | crate::management::RESUME
+            | operations::PRESENT
+            | operations::RESUME
     )
 }
 
@@ -176,7 +183,7 @@ pub enum SnapshotRefusalReason {
 mod error;
 pub use error::BrowserError;
 
-fn severity_value(severity: crate::authorization::Severity) -> Value {
+fn severity_value(severity: authorization::Severity) -> Value {
     json!({
         "tier":severity.tier,
         "credential":severity.credential,
@@ -187,8 +194,8 @@ fn severity_value(severity: crate::authorization::Severity) -> Value {
 /// Whether `browser.open_grant` can mint a ceiling that covers `required`.
 /// Its tier input stops at `MAX_GRANTABLE_TIER`, so a caller who declared a
 /// higher severity has to lower the declaration instead of asking a person.
-fn grant_can_reach(required: crate::authorization::Severity) -> bool {
-    required.tier <= crate::authorization::MAX_GRANTABLE_TIER
+fn grant_can_reach(required: authorization::Severity) -> bool {
+    required.tier <= authorization::MAX_GRANTABLE_TIER
 }
 
 /// Whether a grant can name `origin` at all. Refusals carry the origin as the
@@ -198,17 +205,17 @@ fn grant_can_reach(required: crate::authorization::Severity) -> bool {
 /// origin that is not already canonical by this same function, so offering
 /// either as grant arguments would send the caller to a certain refusal.
 fn grant_can_name_origin(origin: &str) -> bool {
-    crate::classification::canonical_grant_origin(origin).as_deref() == Some(origin)
+    classification::canonical_grant_origin(origin).as_deref() == Some(origin)
 }
 
-use crate::website_grants::browser_grant_minted_severity;
+use cerebellum_permissions::website_grants::browser_grant_minted_severity;
 mod grant_replies;
 pub(crate) use grant_replies::with_grant_reply_store;
 
 /// The remedy for a refusal a new grant could cure. It must agree with
 /// whether `grant_request` below produced arguments, because the remedy
 /// points at them.
-fn grant_remedy(attempted_origin: &str, required: crate::authorization::Severity) -> &'static str {
+fn grant_remedy(attempted_origin: &str, required: authorization::Severity) -> &'static str {
     if !grant_can_reach(required) {
         "no grant can be opened above tier 4; resubmit with a severity whose tier is at most 4"
     } else if !grant_can_name_origin(attempted_origin) {
@@ -232,7 +239,7 @@ fn grant_remedy(attempted_origin: &str, required: crate::authorization::Severity
 /// the person's consent question then contradict.
 fn grant_request(
     attempted_origin: &str,
-    required: crate::authorization::Severity,
+    required: authorization::Severity,
     target_hazards: &std::collections::BTreeSet<HazardClass>,
 ) -> Option<Value> {
     if !grant_can_reach(required) || !grant_can_name_origin(attempted_origin) {
@@ -260,7 +267,7 @@ fn grant_request(
 fn grant_requirement_detail(
     reason: &str,
     attempted_origin: &str,
-    required: crate::authorization::Severity,
+    required: authorization::Severity,
     target_hazards: &std::collections::BTreeSet<HazardClass>,
 ) -> Value {
     let mut detail = json!({
@@ -921,9 +928,10 @@ pub struct BrowserPlane {
         u64,
     )>,
     result_schema_enforcement: ResultSchemaEnforcement,
+    result_schemas: &'static result_schemas::ResultSchemas,
     result_schema_findings: StdMutex<BTreeMap<CapabilityResultValidationError, u64>>,
     /// Where `browser.fill_login` gets login material; `None` leaves it
-    /// unserved. See `fill::PRODUCTION_LOGIN_MATERIAL_SOURCE`.
+    /// unserved until the module installs its source.
     login_material: Option<Arc<dyn fill::LoginMaterialSource>>,
     /// How long a tab stays in its window after a login fill at most.
     fill_window_cap: Duration,
@@ -931,9 +939,10 @@ pub struct BrowserPlane {
 
 impl Default for BrowserPlane {
     fn default() -> Self {
-        Self::with_grants(GrantStore::default().with_public_web_baseline(Arc::new(
-            crate::browser_signed_in::SignedInDomains::default(),
-        )))
+        Self::with_grants(
+            GrantStore::default()
+                .with_public_web_baseline(Arc::new(browser_signed_in::SignedInDomains::default())),
+        )
     }
 }
 
@@ -943,7 +952,7 @@ impl BrowserPlane {
         if let Some(signed_in) = signed_in {
             let _ = signed_in.initialize_profile(
                 &identity.agent_project_id,
-                &crate::browser_signed_in::SignedInDomains::profile_name(identity),
+                &browser_signed_in::SignedInDomains::profile_name(identity),
                 uuid,
                 false,
             );
@@ -967,10 +976,19 @@ impl BrowserPlane {
             activity: cerebellum_core::activity::ActivityLog::off(),
             session_gate: None,
             result_schema_enforcement: ResultSchemaEnforcement::DetectOnly,
+            result_schemas: &result_schemas::BROWSER_SCHEMAS,
             result_schema_findings: StdMutex::new(BTreeMap::new()),
             login_material: None,
             fill_window_cap: fill::FILL_WINDOW,
         }
+    }
+
+    pub(crate) fn with_result_schemas(
+        mut self,
+        schemas: &'static result_schemas::ResultSchemas,
+    ) -> Self {
+        self.result_schemas = schemas;
+        self
     }
 
     /// Select whether the serving boundary only records or withholds a reply
@@ -984,19 +1002,17 @@ impl BrowserPlane {
     }
 
     /// Distinct result-schema violations detected so far, with occurrence counts.
-    pub fn result_schema_findings(&self) -> Vec<crate::computer_capability::ResultSchemaFinding> {
+    pub fn result_schema_findings(&self) -> Vec<ResultSchemaFinding> {
         let findings = self
             .result_schema_findings
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         findings
             .iter()
-            .map(
-                |(error, occurrences)| crate::computer_capability::ResultSchemaFinding {
-                    error: error.clone(),
-                    occurrences: *occurrences,
-                },
-            )
+            .map(|(error, occurrences)| ResultSchemaFinding {
+                error: error.clone(),
+                occurrences: *occurrences,
+            })
             .collect()
     }
 
@@ -1202,7 +1218,7 @@ impl BrowserPlane {
         capability_id: &str,
         reply: Value,
     ) -> Result<Value, CapabilityResultValidationError> {
-        match validate_browser_result(capability_id, &reply) {
+        match self.result_schemas.validate(capability_id, &reply) {
             Ok(()) => Ok(reply),
             Err(error) => {
                 let mut findings = self
@@ -1497,7 +1513,7 @@ impl BrowserPlane {
             }
         };
         let max_bytes = optional_integer(object, "max_bytes", 1, 262_144)?.unwrap_or(
-            if crate::codemode::program() {
+            if cerebellum_core::call_context::program() {
                 262_144
             } else {
                 65_536
@@ -2141,7 +2157,7 @@ impl BrowserPlane {
         };
         let authorization = {
             let grants = self.grants.lock().await;
-            let profile_name = crate::browser_signed_in::SignedInDomains::profile_name(identity);
+            let profile_name = browser_signed_in::SignedInDomains::profile_name(identity);
             let mut request = AuthorizationRequest::click_point(
                 &identity.conversation_key,
                 requested_severity,
@@ -2161,7 +2177,7 @@ impl BrowserPlane {
                 .and_then(|decision| {
                     grants
                         .commit(&decision)
-                        .map_err(|_| crate::authorization::AuthorizationError::NoGrant)?;
+                        .map_err(|_| authorization::AuthorizationError::NoGrant)?;
                     Ok(decision)
                 })
         };
@@ -2464,18 +2480,24 @@ fn severity_schema() -> Value {
     json!({"type":"object","properties":{"tier":{"type":"integer","minimum":1,"maximum":5},"credential":{"type":"boolean"},"financial":{"type":"boolean"}},"required":["tier","credential","financial"],"additionalProperties":false})
 }
 
-struct BrowserToolDefinition {
-    name: &'static str,
-    description: &'static str,
-    request_schema: Value,
-    result_schema: Value,
+pub(crate) struct BrowserToolDefinition {
+    pub(crate) name: &'static str,
+    pub(crate) description: &'static str,
+    pub(crate) request_schema: Value,
+    pub(crate) result_schema: Value,
 }
 
 mod page_context;
 mod typing;
 
 fn browser_tool_definitions() -> Vec<BrowserToolDefinition> {
-    vec![
+    browser_tool_definitions_with(Vec::new())
+}
+
+fn browser_tool_definitions_with(
+    additional: Vec<BrowserToolDefinition>,
+) -> Vec<BrowserToolDefinition> {
+    let mut definitions = vec![
         BrowserToolDefinition {
             name: NAVIGATE,
             description: "Navigate managed Chromium through the enforcing connector. Set read_page to return a bounded snapshot of the landing page.",
@@ -2551,13 +2573,13 @@ fn browser_tool_definitions() -> Vec<BrowserToolDefinition> {
         // Served on the management surface, never advertised as a tool: it is
         // listed here only so its reply passes the same closed-schema boundary.
         BrowserToolDefinition {
-            name: crate::management::IMPORT_LOGIN,
+            name: operations::IMPORT_LOGIN,
             description: "Import an existing login with consent, reopening an idle browser session.",
             request_schema: json!({"type":"object","properties":{"origin":{"type":"string"}},"required":["origin"],"additionalProperties":false}),
             result_schema: crate::login_import::reply_schema(browser_launch_result_schema()),
         },
         BrowserToolDefinition {
-            name: crate::management::PRESENT,
+            name: operations::PRESENT,
             description: "Hand the route-owned browser to the person for login.",
             request_schema: json!({"type":"object","properties":{"origin":{"type":"string"}},"required":["origin"],"additionalProperties":false}),
             result_schema: json!({"type":"object","required":["outcome"],"additionalProperties":false,"properties":{
@@ -2568,7 +2590,7 @@ fn browser_tool_definitions() -> Vec<BrowserToolDefinition> {
             }}),
         },
         BrowserToolDefinition {
-            name: crate::management::RESUME,
+            name: operations::RESUME,
             description: "Take back a login handoff and report its ending.",
             request_schema: json!({"type":"object","properties":{},"additionalProperties":false}),
             result_schema: json!({"type":"object","required":["outcome"],"additionalProperties":false,"properties":{
@@ -2580,19 +2602,13 @@ fn browser_tool_definitions() -> Vec<BrowserToolDefinition> {
         // Served on the management surface and reached as the flat tool's
         // revoke_access action; listed for the same closed-schema boundary.
         BrowserToolDefinition {
-            name: crate::management::REVOKE_ACCESS,
+            name: operations::REVOKE_ACCESS,
             description: "Remove this agent's own standing browser access: every standing grant, or the one for origin.",
             request_schema: json!({"type":"object","properties":{"origin":{"type":"string"}},"additionalProperties":false}),
             result_schema: revoke_access_result_schema(),
         },
         BrowserToolDefinition {
-            name: crate::management::WOULD_ASK,
-            description: "Check standing per-agent grants without elicitation.",
-            request_schema: json!({"type":"object"}),
-            result_schema: crate::management::would_ask_result_schema(),
-        },
-        BrowserToolDefinition {
-            name: crate::management::CAPTURE_LOGIN,
+            name: operations::CAPTURE_LOGIN,
             description: "Capture a fresh login in a throwaway browser for the operator to store.",
             request_schema: crate::login_capture::request_schema(),
             result_schema: crate::login_capture::reply_schema(),
@@ -2603,24 +2619,27 @@ fn browser_tool_definitions() -> Vec<BrowserToolDefinition> {
             request_schema: json!({"type":"object","properties":{"browser_session_id":{"type":"string","minLength":1}},"required":["browser_session_id"],"additionalProperties":false}),
             result_schema: browser_close_result_schema(),
         },
-    ]
-    .into_iter()
-    .map(|mut definition| {
-        definition.result_schema = with_bounded_call_results(definition.result_schema);
-        definition
-    })
-    .collect()
+    ];
+    // Keep service-wide management schemas in the same validation order, between
+    // the browser's grant and capture operations.
+    let capture = definitions
+        .iter()
+        .position(|row| row.name == operations::CAPTURE_LOGIN)
+        .expect("capture has a browser result schema");
+    definitions.splice(capture..capture, additional);
+    definitions
+        .into_iter()
+        .map(|mut definition| {
+            definition.result_schema = with_bounded_call_results(definition.result_schema);
+            definition
+        })
+        .collect()
 }
 
 pub fn tool_definitions() -> Vec<(&'static str, &'static str, Value)> {
     browser_tool_definitions()
         .into_iter()
-        .filter(|definition| {
-            !matches!(
-                definition.name,
-                crate::management::PRESENT | crate::management::RESUME
-            )
-        })
+        .filter(|definition| !matches!(definition.name, operations::PRESENT | operations::RESUME))
         .filter(|definition| BrowserCapability::parse(definition.name).is_some())
         .map(|definition| {
             (
@@ -3441,37 +3460,6 @@ fn validate_runtime_result_schema(
     Ok(())
 }
 
-fn parse_browser_result_schema_table(
-) -> Result<BTreeMap<String, Value>, CapabilityResultValidationError> {
-    let mut table = BTreeMap::new();
-    for definition in browser_tool_definitions() {
-        validate_runtime_result_schema(
-            &definition.result_schema,
-            &format!("{}.result_schema", definition.name),
-        )?;
-        if table
-            .insert(definition.name.to_string(), definition.result_schema)
-            .is_some()
-        {
-            return Err(CapabilityResultValidationError::MalformedArtifact(format!(
-                "duplicate result schema for {}",
-                definition.name
-            )));
-        }
-    }
-    Ok(table)
-}
-
-fn browser_result_schema_table(
-) -> Result<&'static BTreeMap<String, Value>, CapabilityResultValidationError> {
-    static TABLE: OnceLock<Result<BTreeMap<String, Value>, CapabilityResultValidationError>> =
-        OnceLock::new();
-    match TABLE.get_or_init(parse_browser_result_schema_table) {
-        Ok(table) => Ok(table),
-        Err(error) => Err(error.clone()),
-    }
-}
-
 fn collect_result_violations(
     schema: &Value,
     result: &Value,
@@ -3592,28 +3580,11 @@ pub fn validate_browser_result(
     capability_id: &str,
     result: &Value,
 ) -> Result<(), CapabilityResultValidationError> {
-    let table = browser_result_schema_table()?;
-    let schema = table.get(capability_id).ok_or_else(|| {
-        CapabilityResultValidationError::UnknownCapability(capability_id.to_string())
-    })?;
-    if result.get("browser") == Some(&json!("user")) {
-        return validate_user_browser_result(capability_id, result);
-    }
-    let mut violations = Vec::new();
-    collect_result_violations(schema, result, "$", &mut violations);
-    violations.sort();
-    if violations.is_empty() {
-        Ok(())
-    } else {
-        Err(CapabilityResultValidationError::ReplyViolations {
-            capability_id: capability_id.to_string(),
-            violations,
-        })
-    }
+    result_schemas::BROWSER_SCHEMAS.validate(capability_id, result)
 }
 
 pub(crate) fn user_browser_result_schema(action: &str) -> Value {
-    let mut schema = if matches!(action, "revoke_access" | crate::management::REVOKE_ACCESS) {
+    let mut schema = if matches!(action, "revoke_access" | operations::REVOKE_ACCESS) {
         let mut schema = revoke_access_result_schema();
         schema["properties"]["browser"] = enum_schema(&["user"]);
         schema
@@ -3656,7 +3627,7 @@ pub(crate) fn user_browser_result_schema(action: &str) -> Value {
                     // never their previous or current DOM-derived values.
                     // The names are the compared record's own field names,
                     // so the item schema is closed over exactly that set.
-                    closed_object(json!({"check":enum_schema(&["pre-dispatch","post-focus","pre-insertion"]),"changed_fields":{"type":"array","items":enum_schema(crate::user_browser::CLASSIFICATION_FIELD_NAMES)}}), &["check","changed_fields"]),
+                    closed_object(json!({"check":enum_schema(&["pre-dispatch","post-focus","pre-insertion"]),"changed_fields":{"type":"array","items":enum_schema(shared_reply::CLASSIFICATION_FIELD_NAMES)}}), &["check","changed_fields"]),
                     // Why no consent card could be raised, on `consent_unavailable`.
                     closed_object(json!({"reason":string_schema()}), &["reason"]),
                     // A cdp_error refusal names the rejected plan command and
@@ -3866,19 +3837,19 @@ fn required_signed_integer(object: &Map<String, Value>, field: &str) -> Result<i
     }
     Ok(value as i128)
 }
-fn map_authorization_error(error: crate::authorization::AuthorizationError) -> BrowserError {
+fn map_authorization_error(error: authorization::AuthorizationError) -> BrowserError {
     match error {
-        crate::authorization::AuthorizationError::NoGrant => {
+        authorization::AuthorizationError::NoGrant => {
             BrowserError::AuthorizationDenied { reason: "no_grant" }
         }
-        crate::authorization::AuthorizationError::NoGrantForAction {
+        authorization::AuthorizationError::NoGrantForAction {
             attempted_origin,
             required,
         } => BrowserError::AuthorizationNoGrantForAction {
             attempted_origin,
             required,
         },
-        crate::authorization::AuthorizationError::GrantSeverityInsufficient {
+        authorization::AuthorizationError::GrantSeverityInsufficient {
             attempted_origin,
             required,
             granted_ceilings,
@@ -3887,7 +3858,7 @@ fn map_authorization_error(error: crate::authorization::AuthorizationError) -> B
             required,
             granted_ceilings,
         },
-        crate::authorization::AuthorizationError::OriginScope {
+        authorization::AuthorizationError::OriginScope {
             attempted_origin,
             granted_origins,
             required,
@@ -3898,7 +3869,7 @@ fn map_authorization_error(error: crate::authorization::AuthorizationError) -> B
             required,
             required_hazards,
         },
-        crate::authorization::AuthorizationError::HazardNotDisclosed {
+        authorization::AuthorizationError::HazardNotDisclosed {
             missing,
             attempted_origin,
             required,
@@ -3910,18 +3881,16 @@ fn map_authorization_error(error: crate::authorization::AuthorizationError) -> B
             required,
             required_hazards,
         },
-        crate::authorization::AuthorizationError::SeverityBelowFloor { required } => {
+        authorization::AuthorizationError::SeverityBelowFloor { required } => {
             BrowserError::SeverityBelowFloor {
                 required,
                 classification_unavailable: None,
             }
         }
-        crate::authorization::AuthorizationError::SeverityUnclassifiable => {
-            BrowserError::InvalidRequest {
-                field: "severity".into(),
-                reason_code: "severity_unclassifiable",
-            }
-        }
+        authorization::AuthorizationError::SeverityUnclassifiable => BrowserError::InvalidRequest {
+            field: "severity".into(),
+            reason_code: "severity_unclassifiable",
+        },
         _ => BrowserError::Internal {
             reason_code: FailureCode::InternalFailure,
         },
@@ -6079,9 +6048,12 @@ mod tests {
 
     #[test]
     fn every_browser_vocabulary_accepts_bounded_call_shapes() {
-        let plane =
-            BrowserPlane::new().with_result_schema_enforcement(ResultSchemaEnforcement::Withhold);
-        for definition in browser_tool_definitions() {
+        let plane = BrowserPlane::new()
+            .with_result_schemas(&crate::browser_startup::MODULE_RESULT_SCHEMAS)
+            .with_result_schema_enforcement(ResultSchemaEnforcement::Withhold);
+        for definition in
+            browser_tool_definitions_with(crate::browser_startup::additional_result_schemas())
+        {
             for step in [
                 "admission",
                 "queue",
@@ -6134,9 +6106,12 @@ mod tests {
 
     #[test]
     fn bounded_browser_vocabulary_is_closed_and_preserves_legacy_contracts() {
-        let plane =
-            BrowserPlane::new().with_result_schema_enforcement(ResultSchemaEnforcement::Withhold);
-        for definition in browser_tool_definitions() {
+        let plane = BrowserPlane::new()
+            .with_result_schemas(&crate::browser_startup::MODULE_RESULT_SCHEMAS)
+            .with_result_schema_enforcement(ResultSchemaEnforcement::Withhold);
+        for definition in
+            browser_tool_definitions_with(crate::browser_startup::additional_result_schemas())
+        {
             for (field, value) in [
                 ("dispatched", json!("false")),
                 ("step", json!("settle")),
@@ -6188,7 +6163,8 @@ mod tests {
 
     #[test]
     fn browser_bounded_call_vocabulary_is_frozen() {
-        let definitions = browser_tool_definitions();
+        let definitions =
+            browser_tool_definitions_with(crate::browser_startup::additional_result_schemas());
         assert_eq!(definitions.len(), 17);
         for definition in definitions {
             let terminal = &definition.result_schema["anyOf"][1];

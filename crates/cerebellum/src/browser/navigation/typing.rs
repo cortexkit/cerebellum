@@ -274,8 +274,8 @@ impl<IO: CdpPipeIo> BrowserTypeDriver for TypeAdapter<'_, IO> {
         // Recheck their typing verdict so a focus handler cannot turn an
         // ordinary field into a sensitive one between observations.
         if &actual != expected
-            || crate::classification::type_field_reason(&actual)
-                != crate::classification::type_field_reason(expected)
+            || cerebellum_permissions::classification::type_field_reason(&actual)
+                != cerebellum_permissions::classification::type_field_reason(expected)
         {
             return Err(TypeDriverError::new("classification_changed"));
         }
@@ -298,7 +298,7 @@ impl<IO: CdpPipeIo> BrowserTypeDriver for TypeAdapter<'_, IO> {
             .unwrap_or_else(|| "text".into());
         let writable = node.local_name == "textarea"
             || (node.local_name == "input"
-                && crate::classification::type_input_supported(&input_type));
+                && cerebellum_permissions::classification::type_input_supported(&input_type));
         let mut inert = attrs.contains_key("inert");
         let mut editable = attrs.get("contenteditable").map(|value| value != "false");
         let mut parent_id = node.parent_id;

@@ -173,8 +173,8 @@ pub struct RefRecord {
     /// An error is an unknown classification with its named cause, not an
     /// assertion that no hazard exists.
     pub classification: Result<
-        Box<crate::classification::NonTypeClassificationRecord>,
-        crate::classification::ClassificationUnavailable,
+        Box<cerebellum_permissions::classification::NonTypeClassificationRecord>,
+        cerebellum_permissions::classification::ClassificationUnavailable,
     >,
 }
 

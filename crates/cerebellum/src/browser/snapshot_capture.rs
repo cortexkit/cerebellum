@@ -1,6 +1,6 @@
 use super::*;
-use crate::agent_grants::RefusedAddress;
 use cerebellum_permissions::ability_grants::invocation::{commit, CommitRefused};
+use cerebellum_permissions::agent_grants::RefusedAddress;
 
 impl BrowserPlane {
     pub(super) async fn capture_snapshot(
@@ -31,7 +31,7 @@ impl BrowserPlane {
         else {
             return Err(BrowserError::NoSession);
         };
-        let invocation = crate::grant_enforcement::current_invocation();
+        let invocation = cerebellum_permissions::grant_enforcement::current_invocation();
         let refusals = commit::current();
         let read = self
             .read_live_document(identity, session_operation, deadline_ms)

@@ -331,11 +331,9 @@ async fn windows_revisionless_automatic_startup_reconciles_old_records() {
 }
 
 async fn assert_windows_recovery_without_a_launcher(mode: Option<&str>) {
-    use crate::browser_choice::{
-        publish_startup_with,
-        startup_tests::{startup, startup_planes},
-    };
     use crate::browser_launch_service::{DISCOVERY_ATTEMPTS, STARTUP_RECOVERIES};
+    use crate::browser_startup::publish_startup_with;
+    use crate::browser_tests::startup::{startup, startup_planes};
     use crate::windows_launch::discovery::DiscoveryRoots;
 
     let home = cortexkit_test_support::ScratchDir::new("windows-startup-recovery");
@@ -429,11 +427,9 @@ async fn assert_windows_recovery_without_a_launcher(mode: Option<&str>) {
 
 #[test]
 fn windows_off_start_publishes_the_automatic_equivalent_journal_failure() {
-    use crate::browser_choice::{
-        publish_startup_with,
-        startup_tests::{startup, startup_planes},
-    };
     use crate::browser_launch::BrowserLaunchRecoveryFailure;
+    use crate::browser_startup::publish_startup_with;
+    use crate::browser_tests::startup::{startup, startup_planes};
     use crate::launch_recovery::{ClearRefusal, LaunchRecoveryRegistry};
     use crate::windows_launch::discovery::DiscoveryRoots;
 

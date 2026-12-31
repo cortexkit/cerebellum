@@ -961,28 +961,6 @@ impl InputCheck {
     }
 }
 
-/// Every name `classification_changed` can report in `detail.changed_fields`.
-/// The result schema closes the field over this set, so a renamed or added
-/// record field that isn't listed here is withheld rather than sent.
-pub(crate) const CLASSIFICATION_FIELD_NAMES: &[&str] = &[
-    "schema",
-    "node_identity",
-    "activation_target_identity",
-    "document_epoch",
-    "target_kind",
-    "effective_input_type",
-    "activation_invokes_form_submit",
-    "form_owner",
-    "current_top_level_origin",
-    "activation_destination_origin",
-    "target_autocomplete_tokens",
-    "target_password",
-    "associated_form_controls",
-    "required_tier",
-    "credential",
-    "financial",
-];
-
 fn classification_changed(
     expected: &NonTypeClassificationRecord,
     observed: &NonTypeClassificationRecord,
@@ -4753,9 +4731,7 @@ fn prior_input(mut reply: Value, dispatched: bool) -> Value {
     reply
 }
 
-/// For a call that ended before the reply about its sent action arrived.
-pub(crate) const UNKNOWN_DISPATCH_REMEDY: &str =
-    "The action may already have taken effect, so don't repeat it. Take a snapshot to see what happened.";
+pub(crate) use crate::browser::shared_reply::UNKNOWN_DISPATCH_REMEDY;
 
 fn dispatched_outcome(mut reply: Value) -> Value {
     let dispatched = reply.get("input_dispatched");

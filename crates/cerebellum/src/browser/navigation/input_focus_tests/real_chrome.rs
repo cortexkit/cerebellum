@@ -277,7 +277,7 @@ impl Pipe {
                 && command["params"]["type"] == "mousePressed")
             || (command["method"] == "Runtime.callFunctionOn"
                 && command["params"]["functionDeclaration"]
-                    == crate::user_browser::functions::LABELLED_CHOOSE_OPTION);
+                    == crate::browser::functions::LABELLED_CHOOSE_OPTION);
         if input {
             if let Some(step) = self.before_input.lock().unwrap().take() {
                 step();

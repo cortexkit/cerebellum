@@ -16,10 +16,10 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use crate::cingulate_client::desk::Ending;
 use crate::profile_custody::{
     ProfileCustodyAcquisition, ProfileCustodyKey, ProfileCustodyLocks, ProfileCustodyRelease,
 };
+use cerebellum_permissions::cingulate_client::desk::Ending;
 
 const COOKIES_RELATIVE_PATH: &str = "Default/Cookies";
 const SQLITE_PROGRAM: &str = "/usr/bin/sqlite3";
@@ -302,7 +302,7 @@ impl LoginImportPlan {
             "consent_pending",
             None,
             0,
-            Some(crate::computer_grants::LOGIN_CONSENT_PENDING_REMEDY),
+            Some(cerebellum_permissions::computer_grants::LOGIN_CONSENT_PENDING_REMEDY),
         );
         result.ask_id = Some(ask_id);
         result
@@ -517,7 +517,7 @@ const IMPORT_DECLINE: &str = "deny";
 /// hand; `presence` says which browsers hold a login and why the others can't
 /// give one.
 pub(crate) fn import_question(origin: &str, host: &str, presence: &[BrowserPresence]) -> Value {
-    use crate::consent_card::{words::BrowserLogin, *};
+    use cerebellum_permissions::consent_card::{words::BrowserLogin, *};
     let mut grants: Vec<_> = presence
         .iter()
         .filter(|b| b.transfer == "available")
@@ -566,7 +566,7 @@ pub(crate) fn import_question(origin: &str, host: &str, presence: &[BrowserPrese
         facts,
         grants,
         decline: ConsentOption::decline(IMPORT_DECLINE, Phrase::DontAllow),
-        expires_in: crate::consent_card::LOGIN_CARD_LIFETIME,
+        expires_in: cerebellum_permissions::consent_card::LOGIN_CARD_LIFETIME,
         material_damage: true,
         late_execution: LateExecution::Execute,
         // The import call waits on the answer (up to
@@ -933,7 +933,7 @@ fn sqlite(
     deadline: Instant,
 ) -> io::Result<String> {
     let mut command = Command::new(program);
-    crate::launch_nonce::without_launch_nonce(&mut command);
+    cerebellum_core::launch_nonce::without_launch_nonce(&mut command);
     command.arg("-batch");
     if let Some(mode) = mode {
         command.arg(mode);
@@ -1112,7 +1112,8 @@ fn same_executable(left: &Path, right: &Path) -> bool {
 }
 
 fn valid_import_origin(origin: &str) -> bool {
-    crate::classification::canonical_grant_origin(origin).as_deref() == Some(origin)
+    cerebellum_permissions::classification::canonical_grant_origin(origin).as_deref()
+        == Some(origin)
 }
 
 pub(crate) fn origin_host(origin: &str) -> Option<String> {

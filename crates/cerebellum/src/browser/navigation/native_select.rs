@@ -192,7 +192,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             .ok_or(ClickDriveError::ClassificationChanged)?;
         let mut dialogs = Vec::new();
         let mut sent = false;
-        let response = self.command_response_handling_javascript_dialogs("Runtime.callFunctionOn", Some(serde_json::json!({"objectId":object,"arguments":[{"objectId":select},{"value":label}],"functionDeclaration":crate::user_browser::functions::LABELLED_CHOOSE_OPTION,"returnByValue":true}).as_object().unwrap().clone()), session, deadline, Some(&mut || sent = true), &mut dialogs, (context_key, &mut tracker), clock)
+        let response = self.command_response_handling_javascript_dialogs("Runtime.callFunctionOn", Some(serde_json::json!({"objectId":object,"arguments":[{"objectId":select},{"value":label}],"functionDeclaration":crate::browser::functions::LABELLED_CHOOSE_OPTION,"returnByValue":true}).as_object().unwrap().clone()), session, deadline, Some(&mut || sent = true), &mut dialogs, (context_key, &mut tracker), clock)
             .map_err(|error| ClickDriveError::Navigation(if error == NavigationDriveError::WindowClosed && sent {
                 NavigationDriveError::ClickUnconfirmed
             } else {
@@ -386,7 +386,7 @@ mod tests {
         );
         assert_eq!(
             writes.last().unwrap()["params"]["functionDeclaration"],
-            crate::user_browser::functions::LABELLED_CHOOSE_OPTION
+            crate::browser::functions::LABELLED_CHOOSE_OPTION
         );
         assert_eq!(
             writes.last().unwrap()["params"]["arguments"],
@@ -438,7 +438,7 @@ mod tests {
     #[test]
     fn native_option_runtime_is_a_mutation_at_the_terminal_dispatch_gate() {
         let params =
-            json!({"functionDeclaration":crate::user_browser::functions::LABELLED_CHOOSE_OPTION});
+            json!({"functionDeclaration":crate::browser::functions::LABELLED_CHOOSE_OPTION});
         assert_eq!(
             command_effect(
                 "Runtime.callFunctionOn",

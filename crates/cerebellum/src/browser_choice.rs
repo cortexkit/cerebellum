@@ -18,72 +18,20 @@ pub(crate) mod macos;
 ))]
 mod native_tests;
 pub(crate) mod resolution;
-#[cfg(all(
-    test,
-    any(
-        target_os = "macos",
-        target_os = "linux",
-        all(windows, windows_agent_browser_reviewed)
-    )
-))]
-pub(crate) mod startup_tests;
 #[cfg(all(windows, windows_agent_browser_reviewed))]
 pub(crate) mod windows;
 
 use std::sync::Arc;
 
+use cerebellum_core::journal::JournalPersistence;
+use cerebellum_permissions::browser_signed_in::SignedInDomains;
+
 use crate::{
-    browser_session::BrowserSessionLauncher, browser_signed_in::SignedInDomains,
-    launch_recovery::LaunchRecoveryRegistry, login_capture, BrowserConfig, BrowserSurface,
-    JournalPersistence, Planes,
+    browser_config::{BrowserConfig, BrowserSurface},
+    browser_session::BrowserSessionLauncher,
+    launch_recovery::LaunchRecoveryRegistry,
+    login_capture,
 };
-
-pub(super) fn publish_startup(planes: &Planes, timing: BrowserTiming, real_module: bool) {
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "linux",
-        all(windows, windows_agent_browser_reviewed)
-    ))]
-    publish_startup_with(planes, timing, real_module, |config, journal, registry| {
-        let service = ProductionLaunchService::open_publishing(config, journal, registry);
-        // With the agent browser off there is no launcher, but the capture
-        // directory's cleanup still reads this recovery's journal and
-        // path-free process evidence.
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        planes
-            .capture
-            .set_scratch_evidence(service.capture_scratch_evidence());
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        drop(service);
-    });
-    #[cfg(not(any(
-        target_os = "macos",
-        target_os = "linux",
-        all(windows, windows_agent_browser_reviewed)
-    )))]
-    let _ = (planes, timing, real_module);
-}
-
-#[cfg(any(
-    target_os = "macos",
-    target_os = "linux",
-    all(windows, windows_agent_browser_reviewed)
-))]
-pub(crate) fn publish_startup_with(
-    planes: &Planes,
-    timing: BrowserTiming,
-    real_module: bool,
-    open: impl FnOnce(BrowserConfig, JournalPersistence, &LaunchRecoveryRegistry),
-) {
-    if real_module && planes.launch_service.is_none() {
-        // Publish the launch recovery handler even when there is no launcher.
-        open(
-            timing.into_pathless_config(),
-            JournalPersistence::Durable,
-            &planes.management.profiles.launch_recovery_registry(),
-        );
-    }
-}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) enum BrowserProduct {
@@ -290,7 +238,7 @@ pub(crate) fn construct(
     ))]
     let service = config.as_ref().and_then(|config| {
         let open = match &choice {
-            BrowserChoice::Automatic { .. } => crate::browser_build_admits(),
+            BrowserChoice::Automatic { .. } => crate::browser_config::browser_build_admits(),
             BrowserChoice::Explicit(_) => {
                 #[cfg(any(target_os = "macos", target_os = "linux"))]
                 {
@@ -363,6 +311,18 @@ pub(crate) fn construct(
 }
 
 impl BrowserConstruction {
+    #[cfg(all(
+        test,
+        any(
+            target_os = "macos",
+            target_os = "linux",
+            all(windows, windows_agent_browser_reviewed)
+        )
+    ))]
+    pub(crate) fn has_launch_service_for_test(&self) -> bool {
+        self.service.is_some()
+    }
+
     pub(crate) fn capture(&self) -> Arc<login_capture::CaptureModule> {
         let capture = |env| {
             Arc::new(
@@ -455,6 +415,7 @@ impl PlaneInputs {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Planes;
     use crate::{
         browser_session::BROWSER_LAUNCH, control_flags, flat_tools,
         handle_tool_request_for_test_with_planes, manifest, send_hello, settings,

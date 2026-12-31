@@ -4,6 +4,34 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BrowserSurface {
+    NotConfigured,
+    Refused(BrowserConfigError),
+    Available(BrowserConfig),
+}
+
+pub(crate) fn short_test_browser_config() -> BrowserConfig {
+    BrowserConfig {
+        executable_path: None,
+        expected_identity: None,
+        launch_handshake_deadline_ms: 100,
+        termination_grace_period_ms: 100,
+        browser_idle_timeout_ms: 30_000,
+        browser_exit_observation_deadline_ms: 100,
+        navigation_settle_deadline_ms: 100,
+    }
+}
+
+pub(crate) fn browser_build_admits() -> bool {
+    cfg!(any(target_os = "macos", target_os = "linux"))
+        || (cfg!(all(windows, windows_agent_browser_reviewed))
+            && WINDOWS_AGENT_BROWSER_REVIEW.is_some_and(|revision| !revision.trim().is_empty()))
+}
+
+pub(crate) const WINDOWS_AGENT_BROWSER_REVIEW: Option<&str> =
+    option_env!("CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION");
+
 // Each renderer step gets at most the 30s budget already used by computer.wait.
 // Launch may use the same budget to reach its pipe handshake. Teardown gets
 // two 5s windows (grace and exit observation), matching the shipped defaults:

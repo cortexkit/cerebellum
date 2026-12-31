@@ -27,6 +27,8 @@ use crate::browser_config::BrowserConfig;
 use crate::browser_crash_reports::CrashReportDirectory;
 use crate::browser_executable_identity::verify_configured_executable;
 use cerebellum_core::identity::{AcceptedBindFacts, ProfileDisposition};
+use cerebellum_core::journal::{JournalPersistence, PlaneJournalStorage};
+use cerebellum_permissions::browser_signed_in::SignedInDomains;
 use serde_json::{json, Value};
 
 #[cfg(target_os = "linux")]
@@ -66,7 +68,7 @@ use crate::profile_custody::{
     ProfileCustodyRelease, SupervisorGeneration, SupervisorLivenessProbe,
 };
 
-type ProductionLaunchJournal = DurableLaunchJournal<crate::PlaneJournalStorage>;
+type ProductionLaunchJournal = DurableLaunchJournal<PlaneJournalStorage>;
 
 type SharedLaunchJournal = Arc<Mutex<Option<ProductionLaunchJournal>>>;
 
@@ -155,7 +157,7 @@ pub struct ProductionLaunchService {
     /// them. Built before this service exists, so a launch never sees a
     /// partial set.
     recovery: Arc<RecoveryClearState>,
-    signed_in: Option<Arc<crate::browser_signed_in::SignedInDomains>>,
+    signed_in: Option<Arc<SignedInDomains>>,
 }
 
 /// Where a launch service keeps profile state: the profile registry, the
@@ -178,10 +180,10 @@ enum ProfileStateRoot {
 }
 
 impl ProfileStateRoot {
-    fn for_persistence(persistence: crate::JournalPersistence) -> Self {
+    fn for_persistence(persistence: JournalPersistence) -> Self {
         match persistence {
-            crate::JournalPersistence::Durable => Self::DataHome,
-            crate::JournalPersistence::Isolated => match ScratchProfileRoot::create() {
+            JournalPersistence::Durable => Self::DataHome,
+            JournalPersistence::Isolated => match ScratchProfileRoot::create() {
                 Ok(scratch) => Self::Scratch(scratch),
                 Err(_) => Self::ScratchUnavailable,
             },
@@ -244,10 +246,7 @@ struct HeldLaunchProfile {
 }
 
 impl ProductionLaunchService {
-    pub fn with_signed_in_domains(
-        mut self,
-        signed_in: Arc<crate::browser_signed_in::SignedInDomains>,
-    ) -> Self {
+    pub fn with_signed_in_domains(mut self, signed_in: Arc<SignedInDomains>) -> Self {
         self.signed_in = Some(signed_in);
         self
     }
@@ -263,7 +262,7 @@ impl ProductionLaunchService {
     /// nothing to act on.
     ///
     /// Profile state follows `persistence` too; see [`ProfileStateRoot`].
-    pub fn open(config: BrowserConfig, persistence: crate::JournalPersistence) -> Self {
+    pub fn open(config: BrowserConfig, persistence: JournalPersistence) -> Self {
         Self::open_publishing(
             config,
             persistence,
@@ -277,7 +276,7 @@ impl ProductionLaunchService {
     /// refuses `not_ready`.
     pub fn open_publishing(
         config: BrowserConfig,
-        persistence: crate::JournalPersistence,
+        persistence: JournalPersistence,
         registry: &crate::launch_recovery::LaunchRecoveryRegistry,
     ) -> Self {
         Self::open_publishing_with_journal(config, persistence, registry, || {
@@ -288,22 +287,22 @@ impl ProductionLaunchService {
     #[cfg(test)]
     pub(crate) fn open_publishing_with_test_journal(
         config: BrowserConfig,
-        persistence: crate::JournalPersistence,
+        persistence: JournalPersistence,
         registry: &crate::launch_recovery::LaunchRecoveryRegistry,
         storage: cerebellum_core::journal::InMemoryJournalStorage,
     ) -> Self {
-        assert!(persistence == crate::JournalPersistence::Isolated);
+        assert!(persistence == JournalPersistence::Isolated);
         Self::open_publishing_with_journal(config, persistence, registry, || {
             DurableLaunchJournal::open(
                 launch_journal_config(),
-                crate::PlaneJournalStorage::InMemory(storage),
+                PlaneJournalStorage::InMemory(storage),
             )
         })
     }
 
     fn open_publishing_with_journal(
         config: BrowserConfig,
-        persistence: crate::JournalPersistence,
+        persistence: JournalPersistence,
         registry: &crate::launch_recovery::LaunchRecoveryRegistry,
         open_journal: impl FnOnce() -> Result<
             ProductionLaunchJournal,
@@ -324,7 +323,7 @@ impl ProductionLaunchService {
                     // the durable service: an isolated one (a test) must not act
                     // on state that other processes on this machine share.
                     #[cfg(target_os = "macos")]
-                    if persistence == crate::JournalPersistence::Durable {
+                    if persistence == JournalPersistence::Durable {
                         crate::browser_crash_reports::remove_leftover_directories();
                     }
                     (Some(journal), startup_failure, retained)
@@ -663,22 +662,22 @@ pub use crate::browser_launch_shared::{browser_launch_arguments, launch_journal_
 /// The durable arm is `DurableLaunchJournal::open_filesystem` with the storage
 /// wrapped, so production opens the same file with the same writability check.
 fn open_launch_journal(
-    persistence: crate::JournalPersistence,
+    persistence: JournalPersistence,
 ) -> Result<ProductionLaunchJournal, cerebellum_core::journal::BindingError> {
     let storage = match persistence {
-        crate::JournalPersistence::Durable => {
+        JournalPersistence::Durable => {
             let path = cerebellum_core::journal::journal_data_path(
                 crate::browser_launch::LAUNCH_JOURNAL_FILE_NAME,
             )
             .map_err(cerebellum_core::journal::BindingError::Storage)?;
-            crate::PlaneJournalStorage::Filesystem(
+            PlaneJournalStorage::Filesystem(
                 cerebellum_core::journal::FilesystemJournalStorage::prepare(path)
                     .map_err(cerebellum_core::journal::BindingError::Storage)?,
             )
         }
-        crate::JournalPersistence::Isolated => crate::PlaneJournalStorage::InMemory(
-            cerebellum_core::journal::InMemoryJournalStorage::new(),
-        ),
+        JournalPersistence::Isolated => {
+            PlaneJournalStorage::InMemory(cerebellum_core::journal::InMemoryJournalStorage::new())
+        }
     };
     DurableLaunchJournal::open(launch_journal_config(), storage)
 }
@@ -1552,7 +1551,7 @@ impl OwnedBrowserProcess for ProductionProcess {
 
     fn request_graceful_termination(&mut self) -> Result<(), ProcessControlFailure> {
         self.request_graceful_termination_with_budget(Duration::from_millis(
-            crate::budgets::TERMINATION_GRACE_MS,
+            crate::browser::budgets::TERMINATION_GRACE_MS,
         ))
         .map(|_| ())
     }
@@ -2232,8 +2231,8 @@ mod executable_identity_launch_tests {
         vector.validate().unwrap();
         for flow_holds in [true, false] {
             let service = ProductionLaunchService::open(
-                crate::Planes::short_test_browser_config(),
-                crate::JournalPersistence::Isolated,
+                crate::browser_config::short_test_browser_config(),
+                JournalPersistence::Isolated,
             );
             let mut head = accepted_facts(Path::new("/test/project"));
             head.identity.conversation_key = "head-holder".into();
@@ -2317,7 +2316,7 @@ mod executable_identity_launch_tests {
         };
         let service = ProductionLaunchService::open_with_recovery(
             config,
-            ProfileStateRoot::for_persistence(crate::JournalPersistence::Isolated),
+            ProfileStateRoot::for_persistence(JournalPersistence::Isolated),
             |_, _| (None, None, Vec::new()),
         );
         let mut accepted = accepted_facts(Path::new("/tmp"));
@@ -2349,7 +2348,7 @@ mod executable_identity_launch_tests {
         };
         let service = ProductionLaunchService::open_with_recovery(
             config,
-            ProfileStateRoot::for_persistence(crate::JournalPersistence::Isolated),
+            ProfileStateRoot::for_persistence(JournalPersistence::Isolated),
             |_, _| (None, None, Vec::new()),
         );
         let refusal = match service.launch_explicit(&accepted_facts(Path::new("/tmp")), "session-1")
@@ -2377,7 +2376,7 @@ mod executable_identity_launch_tests {
         };
         let service = ProductionLaunchService::open_with_recovery(
             config,
-            ProfileStateRoot::for_persistence(crate::JournalPersistence::Isolated),
+            ProfileStateRoot::for_persistence(JournalPersistence::Isolated),
             |_, _| (None, None, Vec::new()),
         );
         let refusal = match service.launch_explicit(&accepted_facts(Path::new("/tmp")), "session-1")
@@ -3454,7 +3453,7 @@ mod orphan_recovery_tests {
         let worker = std::thread::spawn(move || {
             let service = ProductionLaunchService::open_with_recovery(
                 test_config(),
-                ProfileStateRoot::for_persistence(crate::JournalPersistence::Isolated),
+                ProfileStateRoot::for_persistence(JournalPersistence::Isolated),
                 |_, _| {
                     entered_tx.send(()).expect("announce recovery start");
                     release_rx.recv().expect("finish recovery");
@@ -3488,7 +3487,7 @@ mod orphan_recovery_tests {
     fn failed_startup_recovery_has_an_exact_named_launch_refusal() {
         let service = ProductionLaunchService::open_with_recovery(
             test_config(),
-            ProfileStateRoot::for_persistence(crate::JournalPersistence::Isolated),
+            ProfileStateRoot::for_persistence(JournalPersistence::Isolated),
             |_, _| {
                 (
                     None,
@@ -3510,10 +3509,8 @@ mod orphan_recovery_tests {
 
     #[test]
     fn off_start_publishes_the_same_journal_open_failure_as_automatic() {
-        use crate::browser_choice::{
-            publish_startup_with,
-            startup_tests::{startup, startup_planes},
-        };
+        use crate::browser_startup::publish_startup_with;
+        use crate::browser_tests::startup::{startup, startup_planes};
         use crate::launch_recovery::{ClearRefusal, LaunchRecoveryRegistry};
         use cerebellum_core::journal::FilesystemJournalStorage;
 
@@ -3521,12 +3518,12 @@ mod orphan_recovery_tests {
         let open = |config, registry: &LaunchRecoveryRegistry| {
             let service = ProductionLaunchService::open_publishing_with_journal(
                 config,
-                crate::JournalPersistence::Isolated,
+                JournalPersistence::Isolated,
                 registry,
                 || {
                     DurableLaunchJournal::open(
                         launch_journal_config(),
-                        crate::PlaneJournalStorage::Filesystem(FilesystemJournalStorage::new(
+                        PlaneJournalStorage::Filesystem(FilesystemJournalStorage::new(
                             &invalid_journal.0,
                         )),
                     )
@@ -3567,10 +3564,8 @@ mod orphan_recovery_tests {
 
     #[tokio::test]
     async fn off_start_reaps_a_recorded_orphan_and_publishes_clear_state() {
-        use crate::browser_choice::{
-            publish_startup_with,
-            startup_tests::{startup, startup_planes},
-        };
+        use crate::browser_startup::publish_startup_with;
+        use crate::browser_tests::startup::{startup, startup_planes};
         use crate::launch_recovery::ClearRefusal;
 
         let disabled = startup(None, 700);
@@ -3614,14 +3609,14 @@ mod orphan_recovery_tests {
                 assert!(config.executable_path.is_none() && config.expected_identity.is_none());
                 let service = ProductionLaunchService::open_with_recovery(
                     config,
-                    ProfileStateRoot::for_persistence(crate::JournalPersistence::Isolated),
+                    ProfileStateRoot::for_persistence(JournalPersistence::Isolated),
                     |_, root| {
                         let path = root.resolve().unwrap();
                         let intent = installed_durable_claim(&path);
                         let storage = dispatched_launch_journal(&intent);
                         let mut journal = DurableLaunchJournal::open(
                             launch_journal_config(),
-                            crate::PlaneJournalStorage::InMemory(storage),
+                            PlaneJournalStorage::InMemory(storage),
                         )
                         .unwrap();
                         let (failure, retained) =
@@ -4021,7 +4016,7 @@ mod orphan_recovery_tests {
             let storage = InMemoryJournalStorage::new();
             let mut service = ProductionLaunchService::open_with_recovery(
                 test_config(),
-                ProfileStateRoot::for_persistence(crate::JournalPersistence::Isolated),
+                ProfileStateRoot::for_persistence(JournalPersistence::Isolated),
                 |_, profile_root| {
                     let root = profile_root.resolve().expect("scratch profile root");
                     let mut intent = installed_durable_claim(&root);
@@ -4029,7 +4024,7 @@ mod orphan_recovery_tests {
                     record_released_launch(&storage, &intent, reason);
                     let mut journal = DurableLaunchJournal::open(
                         launch_journal_config(),
-                        crate::PlaneJournalStorage::InMemory(storage.clone()),
+                        PlaneJournalStorage::InMemory(storage.clone()),
                     )
                     .expect("reopen launch journal");
                     let (failure, retained) = match reason {

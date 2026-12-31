@@ -245,8 +245,9 @@ impl ClickHit {
         }
         let nodes = parse_flattened_dom_nodes(capture).ok()?;
         let batch = DomClassificationBatch::new(&nodes);
-        let click = crate::authorization::Action::Click;
-        let granted_hazards = crate::authorization::target_hazards(click, Some(expected)).ok()?;
+        let click = cerebellum_permissions::authorization::Action::Click;
+        let granted_hazards =
+            cerebellum_permissions::authorization::target_hazards(click, Some(expected)).ok()?;
         for backend in std::iter::once(hit.backend_node_id).chain(path.iter().copied()) {
             let identity = BackendNodeIdentity::new(&hit.target_id, &hit.frame_id, backend).ok()?;
             let live = batch
@@ -270,14 +271,17 @@ impl ClickHit {
 fn within_click_permission(
     expected: &NonTypeClassificationRecord,
     live: &NonTypeClassificationRecord,
-    granted: &BTreeSet<crate::authorization::HazardClass>,
+    granted: &BTreeSet<cerebellum_permissions::authorization::HazardClass>,
 ) -> bool {
     live.required_tier <= expected.required_tier
         && (!live.credential || expected.credential)
         && (!live.financial || expected.financial)
         && live.activation_destination_origin == expected.activation_destination_origin
-        && crate::authorization::target_hazards(crate::authorization::Action::Click, Some(live))
-            .is_ok_and(|hazards| hazards.is_subset(granted))
+        && cerebellum_permissions::authorization::target_hazards(
+            cerebellum_permissions::authorization::Action::Click,
+            Some(live),
+        )
+        .is_ok_and(|hazards| hazards.is_subset(granted))
 }
 
 fn role(node: &RawDomNode) -> Option<&'static str> {
@@ -482,9 +486,11 @@ fn single_control_hit(
     // The permission already covers a plain click anywhere on this page, so
     // the field's box can use a listener to open the control. Every element on
     // the hit path still has to fit the original tier, hazards and destination.
-    let granted =
-        crate::authorization::target_hazards(crate::authorization::Action::Click, Some(expected))
-            .ok()?;
+    let granted = cerebellum_permissions::authorization::target_hazards(
+        cerebellum_permissions::authorization::Action::Click,
+        Some(expected),
+    )
+    .ok()?;
     for node in &hit_path[..=end] {
         let live = classify(node)?;
         if (live.activation_target_identity != live.node_identity
@@ -545,7 +551,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             "Runtime.evaluate",
             serde_json::json!({
                 "contextId":world.get("executionContextId"),
-                "expression":format!("({})({},{})", crate::user_browser::functions::ELEMENT_AT, point.x_css, point.y_css),
+                "expression":format!("({})({},{})", crate::browser::functions::ELEMENT_AT, point.x_css, point.y_css),
             }),
         )?;
         let Some(object) = element

@@ -2,8 +2,8 @@
 
 use std::net::{IpAddr, Ipv6Addr};
 
-pub(crate) use crate::authorization::address_policy::address_is_public;
-use crate::classification::{canonical_grant_origin, canonical_origin_from_url};
+pub(crate) use cerebellum_permissions::authorization::address_policy::address_is_public;
+use cerebellum_permissions::classification::{canonical_grant_origin, canonical_origin_from_url};
 
 /// Ephemeral evidence copied with committed document identities, never stored
 /// in a grant or exposed as a tool result.
@@ -15,7 +15,7 @@ pub struct DocumentNetwork {
 
 impl DocumentNetwork {
     pub fn is_public(self, origin: &str) -> bool {
-        crate::browser_standing_grants::origin_is_public(origin)
+        cerebellum_permissions::browser_standing_grants::origin_is_public(origin)
             && match self.remote_ip_address {
                 Some(address) => address_is_public(address),
                 // Chrome supplies no peer for synthetic service-worker documents.
@@ -43,7 +43,7 @@ impl DocumentNetwork {
             .map_or(self.private_origin_seen, |address| {
                 !address_is_public(address)
             })
-            || crate::browser_standing_grants::names_local_host(site)
+            || cerebellum_permissions::browser_standing_grants::names_local_host(site)
     }
 }
 

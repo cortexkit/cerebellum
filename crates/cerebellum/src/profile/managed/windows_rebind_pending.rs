@@ -341,7 +341,9 @@ impl Profiles {
         if self.test_windows_rebind_store.is_some() {
             return true;
         }
-        !self.isolated_storage && self.profile_lifecycle.is_none() && crate::browser_build_admits()
+        !self.isolated_storage
+            && self.profile_lifecycle.is_none()
+            && crate::browser_config::browser_build_admits()
     }
 
     fn saved_windows_rebind_store(&self) -> io::Result<Store> {

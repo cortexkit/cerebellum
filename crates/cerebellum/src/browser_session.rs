@@ -10,15 +10,16 @@ use std::time::{Duration, Instant, SystemTime};
 pub(crate) use cerebellum_core::wall_time::render_rfc3339_millis;
 
 use crate::browser::navigation::{BrowserScreenshotObservation, BrowserSnapshotObservation};
-use crate::browser::Tracker;
+use crate::browser::{shared_reply::invalid_request, Tracker};
 use crate::browser_config::BrowserConfig;
 use crate::browser_launch::ExecutableIdentityCheckpoints;
 use crate::coordinate::InputRect;
 use crate::snapshot_store::{BackendNodeIdentity, SnapshotKind};
 use cerebellum_core::clock::{MonoInstant, MonotonicClock};
-use serde_json::{json, Value};
-
 use cerebellum_core::identity::{AcceptedBindFacts, ProfileDisposition};
+use cerebellum_core::{blocking_permits, thread_entry};
+use cerebellum_permissions::{browser_signed_in, classification};
+use serde_json::{json, Value};
 
 mod drive_context;
 mod handoff;
@@ -181,7 +182,7 @@ struct Handoff {
     origin: String,
     opened_at: MonoInstant,
     expires_at: MonoInstant,
-    mark: Option<crate::browser_signed_in::HandoffMark>,
+    mark: Option<browser_signed_in::HandoffMark>,
     read_failed: bool,
     opening_cookie_names: BTreeSet<String>,
     saw_credential_field: bool,
@@ -868,8 +869,8 @@ pub trait OwnedBrowserProcess: Send {
         _deadline_ms: u64,
     ) -> Result<
         Result<
-            crate::classification::NonTypeClassificationRecord,
-            crate::classification::ClassificationUnavailable,
+            classification::NonTypeClassificationRecord,
+            classification::ClassificationUnavailable,
         >,
         NavigationDriveError,
     > {
@@ -883,7 +884,7 @@ pub trait OwnedBrowserProcess: Send {
         _position: BrowserClickPosition,
         _document_epoch: u64,
         _document_url: &str,
-        _expected: &crate::classification::NonTypeClassificationRecord,
+        _expected: &classification::NonTypeClassificationRecord,
         _deadline_ms: u64,
         _input_dispatched: &mut dyn FnMut(BrowserInputEvent),
     ) -> Result<BrowserClickOutcome, ClickDriveError> {
@@ -1081,7 +1082,8 @@ pub enum KillOutcome {
 /// check (`BrowserSessions::write_backstop`) that kills a ready session's
 /// browser whose CDP command has run that long, without the driver lock. Reads poll a non-blocking pipe and stop at
 /// their own deadline, so only a command write that blocks runs this far over.
-pub const WRITE_BACKSTOP_SLACK: Duration = Duration::from_millis(crate::budgets::BOUNDARY_SLACK_MS);
+pub const WRITE_BACKSTOP_SLACK: Duration =
+    Duration::from_millis(cerebellum_core::budgets::BOUNDARY_SLACK_MS);
 
 /// The text a call refused for possibly held input carries in `detail.reason`.
 pub const HELD_INPUT_UNCONFIRMED: &str = "held_input_unconfirmed";
@@ -1231,12 +1233,12 @@ impl Drop for ControlPermitHeld {
 
 /// The browser plane's pool of `MAX_BLOCKING_WORKERS_BROWSER` permits.
 #[derive(Clone)]
-struct BrowserPermits(Arc<crate::blocking_permits::PermitPool>);
+struct BrowserPermits(Arc<blocking_permits::PermitPool>);
 
 impl Default for BrowserPermits {
     fn default() -> Self {
-        Self(Arc::new(crate::blocking_permits::PermitPool::new(
-            crate::budgets::MAX_BLOCKING_WORKERS_BROWSER,
+        Self(Arc::new(blocking_permits::PermitPool::new(
+            crate::browser::budgets::MAX_BLOCKING_WORKERS_BROWSER,
         )))
     }
 }
@@ -1938,7 +1940,7 @@ pub struct BrowserSessions {
     sweeps: Arc<std::sync::atomic::AtomicUsize>,
     /// L3.
     shutdown: Arc<Mutex<ShutdownSide>>,
-    signed_in: Arc<crate::browser_signed_in::SignedInDomains>,
+    signed_in: Arc<browser_signed_in::SignedInDomains>,
     control_permit: ControlPermit,
     backstop_slack: BackstopSlack,
     /// The browser plane's blocking-worker pool, shared by every clone.
@@ -2377,7 +2379,7 @@ impl BrowserSessions {
     }
     pub fn with_signed_in_domains(
         mut self,
-        signed_in: Arc<crate::browser_signed_in::SignedInDomains>,
+        signed_in: Arc<browser_signed_in::SignedInDomains>,
     ) -> Self {
         self.signed_in = signed_in;
         self
@@ -2888,7 +2890,7 @@ impl BrowserSessions {
 
     /// A call's work and release permits from the browser plane's pool, or
     /// `None` when every pair is held.
-    pub(crate) fn try_call_permits(&self) -> Option<crate::blocking_permits::CallPermits> {
+    pub(crate) fn try_call_permits(&self) -> Option<blocking_permits::CallPermits> {
         self.permits.0.try_call()
     }
 
@@ -2902,7 +2904,7 @@ impl BrowserSessions {
     /// Size the blocking-worker pool, so tests can exhaust it.
     #[doc(hidden)]
     pub fn with_blocking_workers_for_test(mut self, size: usize) -> Self {
-        self.permits = BrowserPermits(Arc::new(crate::blocking_permits::PermitPool::new(size)));
+        self.permits = BrowserPermits(Arc::new(blocking_permits::PermitPool::new(size)));
         self
     }
 
@@ -3098,7 +3100,8 @@ impl BrowserSessions {
         if self.kill_cell(cell, false) {
             // The dying browser fails the holder's command; wait, within the
             // teardown budget, for the holder to give the session back.
-            let until = Instant::now() + Duration::from_millis(crate::budgets::TEARDOWN_MS);
+            let until =
+                Instant::now() + Duration::from_millis(crate::browser::budgets::TEARDOWN_MS);
             let holder_ended = {
                 let mut meta = recovered(cell.meta());
                 loop {
@@ -3449,7 +3452,7 @@ impl BrowserSessions {
         };
         if std::thread::Builder::new()
             .name("browser-shutdown-teardown".to_string())
-            .spawn(crate::thread_entry::protect(run))
+            .spawn(thread_entry::protect(run))
             .is_err()
         {
             // No thread could be started. The teardown then runs here,
@@ -3810,7 +3813,7 @@ pub(crate) fn main_frame_origin(url: &str) -> String {
         return "null".to_string();
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    crate::classification::canonical_origin(&format!("{scheme}://{authority}"))
+    classification::canonical_origin(&format!("{scheme}://{authority}"))
         .unwrap_or_else(|| "null".to_string())
 }
 
@@ -4030,36 +4033,33 @@ fn stable_route_id(route_key: &str) -> String {
 pub fn validate_empty_object(arguments: &Value) -> Option<Value> {
     let object = match arguments.as_object() {
         Some(object) => object,
-        None => return Some(crate::capability::invalid_request("$", "wrong_type")),
+        None => return Some(invalid_request("$", "wrong_type")),
     };
     object
         .keys()
         .min()
-        .map(|field| crate::capability::invalid_request(field, "unknown_field"))
+        .map(|field| invalid_request(field, "unknown_field"))
 }
 
 pub fn validate_close(arguments: &Value) -> Result<&str, Value> {
     let object = arguments
         .as_object()
-        .ok_or_else(|| crate::capability::invalid_request("$", "wrong_type"))?;
+        .ok_or_else(|| invalid_request("$", "wrong_type"))?;
     if let Some(field) = object
         .keys()
         .filter(|field| field.as_str() != "browser_session_id")
         .min()
     {
-        return Err(crate::capability::invalid_request(field, "unknown_field"));
+        return Err(invalid_request(field, "unknown_field"));
     }
     let value = object
         .get("browser_session_id")
-        .ok_or_else(|| crate::capability::invalid_request("browser_session_id", "missing_field"))?;
+        .ok_or_else(|| invalid_request("browser_session_id", "missing_field"))?;
     let value = value
         .as_str()
-        .ok_or_else(|| crate::capability::invalid_request("browser_session_id", "wrong_type"))?;
+        .ok_or_else(|| invalid_request("browser_session_id", "wrong_type"))?;
     if value.is_empty() {
-        return Err(crate::capability::invalid_request(
-            "browser_session_id",
-            "empty_value",
-        ));
+        return Err(invalid_request("browser_session_id", "empty_value"));
     }
     Ok(value)
 }
@@ -5414,11 +5414,11 @@ mod tests {
     fn close_validation_is_exact() {
         assert_eq!(
             validate_close(&json!({})).unwrap_err(),
-            crate::capability::invalid_request("browser_session_id", "missing_field")
+            invalid_request("browser_session_id", "missing_field")
         );
         assert_eq!(
             validate_close(&json!({"z": 1, "a": 2})).unwrap_err(),
-            crate::capability::invalid_request("a", "unknown_field")
+            invalid_request("a", "unknown_field")
         );
     }
 

@@ -1,5 +1,5 @@
 use super::*;
-use crate::{
+use cerebellum_permissions::{
     ability_grants::invocation::commit::CommitRefusals,
     ability_grants::{invocation::CommitRefused, InvocationGuard},
 };
@@ -39,7 +39,7 @@ pub(super) fn check_committed_site(
     document: Option<&CommittedDocument>,
 ) -> Result<(), CommitRefused> {
     let origin = document.and_then(|document| {
-        crate::classification::canonical_grant_origin(&document.security_origin)
+        cerebellum_permissions::classification::canonical_grant_origin(&document.security_origin)
     });
     guard.check_origin(origin.as_deref())
 }
@@ -49,7 +49,7 @@ pub(super) fn check_input_site(
     origin: &str,
     refusals: &CommitRefusals,
 ) -> Result<(), BrowserError> {
-    let origin = crate::classification::canonical_origin_from_url(origin);
+    let origin = cerebellum_permissions::classification::canonical_origin_from_url(origin);
     guard
         .check_origin(origin.as_deref())
         .map_err(|refusal| refuse_site(refusals, refusal))

@@ -23,7 +23,7 @@ impl From<RegistryError> for DataRootError {
 /// Use the Unix service's data-home lookup order and relative backup layout.
 /// When Windows browser support is disabled, do not resolve or open either path.
 pub fn open_production() -> Result<Option<ProfileLifecycle>, DataRootError> {
-    if !crate::browser_build_admits() {
+    if !crate::browser_config::browser_build_admits() {
         return Ok(None);
     }
     let home = cerebellum_core::platform_dirs::data_home().ok_or(DataRootError::MissingDataHome)?;
@@ -32,7 +32,7 @@ pub fn open_production() -> Result<Option<ProfileLifecycle>, DataRootError> {
 
 /// A rebind checks an existing restore; it must never create a new browser root.
 pub(crate) fn open_for_rebind() -> Result<Option<ProfileLifecycle>, DataRootError> {
-    if !crate::browser_build_admits() {
+    if !crate::browser_config::browser_build_admits() {
         return Ok(None);
     }
     let home = cerebellum_core::platform_dirs::data_home().ok_or(DataRootError::MissingDataHome)?;
@@ -43,7 +43,7 @@ pub(crate) fn open_for_rebind() -> Result<Option<ProfileLifecycle>, DataRootErro
 
 /// Use an explicit existing data home; a missing one never falls back to production.
 pub fn open_at_data_home(home: &Path) -> Result<Option<ProfileLifecycle>, DataRootError> {
-    if !crate::browser_build_admits() {
+    if !crate::browser_config::browser_build_admits() {
         return Ok(None);
     }
     open_checked_data_home(home).map(Some)

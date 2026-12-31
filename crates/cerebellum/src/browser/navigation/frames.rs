@@ -438,11 +438,12 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
         // All documents share the read's deadline. Capture the main document
         // first and reserve a final slice for its identity recheck; embedded
         // documents cannot spend that slice or renew the allowance.
-        let allowance =
-            Duration::from_millis(deadline_ms.min(crate::budgets::FRAME_SNAPSHOT_PHASE_MS));
+        let allowance = Duration::from_millis(
+            deadline_ms.min(crate::browser::budgets::FRAME_SNAPSHOT_PHASE_MS),
+        );
         let deadline = clock.now() + allowance;
-        let work_deadline =
-            deadline - (allowance / 4).min(Duration::from_millis(crate::budgets::CDP_STEP_MS));
+        let work_deadline = deadline
+            - (allowance / 4).min(Duration::from_millis(crate::browser::budgets::CDP_STEP_MS));
         let result = (|| {
             let main = before
                 .iter()
@@ -561,7 +562,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
                     .ok_or_else(|| NavigationDriveError::CdpFailure.at_step("Page.getFrameTree"))?;
                 let remaining = work_deadline.saturating_duration_since(clock.now());
                 let share = (remaining / (before.len() - frame_index) as u32)
-                    .min(Duration::from_millis(crate::budgets::CDP_STEP_MS));
+                    .min(Duration::from_millis(crate::browser::budgets::CDP_STEP_MS));
                 let frame_deadline = clock.now() + share;
                 let params = serde_json::json!({"frameId":frame.frame_id})
                     .as_object()

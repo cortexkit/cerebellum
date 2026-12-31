@@ -4,11 +4,12 @@ use super::{
     resolution::{ResolutionBudget, ResolutionFailure, ResolutionWorkers},
     BrowserProduct,
 };
-use crate::BrowserConfig;
+use crate::browser_config::BrowserConfig;
 use std::time::{Duration, Instant};
 use tokio::{sync::oneshot, time};
 
-const MAX_DETECTION_BUDGET: Duration = Duration::from_millis(crate::budgets::BROWSER_DETECT_MS);
+const MAX_DETECTION_BUDGET: Duration =
+    Duration::from_millis(crate::browser::budgets::BROWSER_DETECT_MS);
 
 pub(crate) enum DetectionChoice {
     Disabled,
@@ -115,7 +116,7 @@ pub(crate) async fn detect<T: Send + 'static>(
         return Detection::Off;
     };
 
-    let supported = crate::browser_build_admits();
+    let supported = crate::browser_config::browser_build_admits();
     let workers = ResolutionWorkers::shared();
     #[cfg(test)]
     let (supported, workers) = hooks.map_or((supported, workers), |hooks| {

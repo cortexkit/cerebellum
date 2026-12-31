@@ -2,7 +2,8 @@ use super::{
     bounded_string, optional_integer, parse_severity, required_string, BrowserError, BrowserPlane,
     DEFAULT_READ_PAGE_MAX_BYTES,
 };
-use crate::{authorization::Severity, browser_session::NavigationWait};
+use crate::browser_session::NavigationWait;
+use cerebellum_permissions::authorization::Severity;
 use serde_json::Value;
 
 pub(crate) struct NavigateRequest<'a> {
@@ -41,7 +42,7 @@ impl<'a> NavigateRequest<'a> {
             Some(_) => return Err(invalid("read_page", "wrong_type")),
         };
         let read_max_bytes = optional_integer(object, "max_bytes", 1, 262_144)?.unwrap_or(
-            if crate::codemode::program() {
+            if cerebellum_core::call_context::program() {
                 262_144
             } else {
                 DEFAULT_READ_PAGE_MAX_BYTES

@@ -47,9 +47,9 @@ impl BrowserError {
         match self {
             Self::TargetMoved => refusal_text::TARGET_MOVED,
             Self::TargetChanged { remedy, .. } => return remedy.clone(),
-            Self::ClickUnconfirmed => crate::user_browser::UNKNOWN_DISPATCH_REMEDY,
+            Self::ClickUnconfirmed => super::shared_reply::UNKNOWN_DISPATCH_REMEDY,
             Self::ClosedDuringNavigation => refusal_text::CLOSED_DURING_NAVIGATION,
-            Self::TypeField { reason_code, input_type } => return crate::classification::type_field_remedy(reason_code, input_type, false),
+            Self::TypeField { reason_code, input_type } => return cerebellum_permissions::classification::type_field_remedy(reason_code, input_type, false),
             Self::InvalidRequest { reason_code, .. } if *reason_code == "path_abandons_custody" => {
                 "omit path; authenticated-session pixels stay inside this module's retention machinery"
             }
@@ -81,7 +81,7 @@ impl BrowserError {
                 "This ref comes from an older snapshot and can't be used for zoom any more. Take a snapshot without zoom and use its refs."
             }
             Self::StaleSnapshot { reason_code: "classification_changed" } => {
-                crate::classification::CLASSIFICATION_CHANGED_REMEDY
+                cerebellum_permissions::classification::CLASSIFICATION_CHANGED_REMEDY
             }
             Self::StaleSnapshot { reason_code: "viewport_transform_changed" } => {
                 refusal_text::for_code("viewport_transform_changed").expect("a text for this reason")
@@ -98,8 +98,8 @@ impl BrowserError {
             Self::RefAmbiguous { .. } => {
                 "This ref matches more than one element now. Take a new snapshot and use a ref from it."
             }
-            Self::ClassificationUnavailable(crate::classification::ClassificationUnavailable::TargetNotInDocument { .. }) => "The page changed, and this element isn't on it any more. Take a new snapshot and use a ref from it. The old ref won't work again.",
-            Self::ClassificationUnavailable(crate::classification::ClassificationUnavailable::NotCaptured) => "It isn't known yet what this element does. Take a new snapshot, then click a ref from it.",
+            Self::ClassificationUnavailable(cerebellum_permissions::classification::ClassificationUnavailable::TargetNotInDocument { .. }) => "The page changed, and this element isn't on it any more. Take a new snapshot and use a ref from it. The old ref won't work again.",
+            Self::ClassificationUnavailable(cerebellum_permissions::classification::ClassificationUnavailable::NotCaptured) => "It isn't known yet what this element does. Take a new snapshot, then click a ref from it.",
             Self::ClassificationUnavailable(_) => "It couldn't be checked what this element does, so it wasn't used. Take a new snapshot once the page has loaded, and use a ref from it. If it's refused again, tell the person.",
             Self::Intercepted(detail) => return click::intercepted_remedy(Some(detail)),
             Self::ElementIntercepted => return click::intercepted_remedy(None),
@@ -417,20 +417,20 @@ pub enum BrowserError {
     AuthorizationOriginScope {
         attempted_origin: String,
         granted_origins: Vec<String>,
-        required: crate::authorization::Severity,
+        required: cerebellum_permissions::authorization::Severity,
         required_hazards: std::collections::BTreeSet<HazardClass>,
     },
     /// The conversation holds no grant. Reported as `no_grant`, with the
     /// origin and severity a grant must cover to admit this action.
     AuthorizationNoGrantForAction {
         attempted_origin: String,
-        required: crate::authorization::Severity,
+        required: cerebellum_permissions::authorization::Severity,
     },
     /// A picture would show an embedded page of the local network, and what allows
     /// reading the page itself doesn't cover that.
     EmbeddedLocalPage {
         attempted_origin: String,
-        required: crate::authorization::Severity,
+        required: cerebellum_permissions::authorization::Severity,
     },
     /// The page's visible area changed during a picture, or embedded frames appeared
     /// during the last one and nobody knows what they showed, so no picture is used.
@@ -439,8 +439,8 @@ pub enum BrowserError {
     /// action needs.
     AuthorizationSeverityInsufficient {
         attempted_origin: String,
-        required: crate::authorization::Severity,
-        granted_ceilings: Vec<crate::authorization::Severity>,
+        required: cerebellum_permissions::authorization::Severity,
+        granted_ceilings: Vec<cerebellum_permissions::authorization::Severity>,
     },
     HazardNotDisclosed {
         missing: HazardClass,
@@ -450,13 +450,13 @@ pub enum BrowserError {
         /// The origin, severity and every hazard a grant must cover to admit
         /// this action; `missing` alone can leave another one uncovered.
         attempted_origin: String,
-        required: crate::authorization::Severity,
+        required: cerebellum_permissions::authorization::Severity,
         required_hazards: std::collections::BTreeSet<HazardClass>,
     },
     /// The requested severity is under the action's floor. `required` is the
     /// value the authorization check computed for this target.
     SeverityBelowFloor {
-        required: crate::authorization::Severity,
+        required: cerebellum_permissions::authorization::Severity,
         classification_unavailable: Option<ClassificationUnavailable>,
     },
     NavigationPolicyRejected {

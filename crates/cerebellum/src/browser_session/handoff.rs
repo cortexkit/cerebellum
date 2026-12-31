@@ -39,7 +39,7 @@ fn present_window(
     process.present(route, remaining)
 }
 
-use crate::budgets::{HANDOFF_CLOSE_MS, HANDOFF_OPEN_EVIDENCE_MS, HANDOFF_PRESENT_MS};
+use crate::browser::budgets::{HANDOFF_CLOSE_MS, HANDOFF_OPEN_EVIDENCE_MS, HANDOFF_PRESENT_MS};
 
 fn time_left(deadline: Instant) -> Result<u64, NavigationDriveError> {
     let ms = remaining_handoff_ms(Instant::now(), deadline);

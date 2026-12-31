@@ -1,5 +1,5 @@
 use super::*;
-use crate::classification::{ClassificationError, FormMethod, ImplicitSubmit};
+use cerebellum_permissions::classification::{ClassificationError, FormMethod, ImplicitSubmit};
 
 impl DomClassificationContext<'_> {
     pub(super) fn implicit_submit(

@@ -271,7 +271,7 @@ impl ConnectionWorker {
         // acknowledges completion, including cancellation and paired input release.
         if control {
             let deadline = deadline.unwrap_or_else(|| {
-                Instant::now() + Duration::from_millis(crate::budgets::EXIT_OBSERVATION_MS)
+                Instant::now() + Duration::from_millis(crate::browser::budgets::EXIT_OBSERVATION_MS)
             });
             rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 .map_err(|_| {
@@ -711,7 +711,7 @@ impl OwnedBrowserProcess for ConnectionWorker {
     }
     forward!(fn expect_point_viewport(&mut self, viewport: Option<crate::browser::screenshot_frame::ImageViewport>) -> Result<(), NavigationDriveError>;
         { viewport } => |viewport| move |p: &mut dyn OwnedBrowserProcess| p.expect_point_viewport(viewport));
-    forward!(fn classify_point(&mut self, context: &str, position: BrowserClickPosition, epoch: u64, url: &str, deadline: u64) -> Result<Result<crate::classification::NonTypeClassificationRecord, crate::classification::ClassificationUnavailable>, NavigationDriveError>;
+    forward!(fn classify_point(&mut self, context: &str, position: BrowserClickPosition, epoch: u64, url: &str, deadline: u64) -> Result<Result<cerebellum_permissions::classification::NonTypeClassificationRecord, cerebellum_permissions::classification::ClassificationUnavailable>, NavigationDriveError>;
         { (context.to_owned(), position, epoch, url.to_owned(), deadline) } => |(context, position, epoch, url, deadline)| move |p: &mut dyn OwnedBrowserProcess| p.classify_point(&context, position, epoch, &url, deadline));
     #[allow(clippy::too_many_arguments)]
     fn click_point_classified(
@@ -720,7 +720,7 @@ impl OwnedBrowserProcess for ConnectionWorker {
         position: BrowserClickPosition,
         epoch: u64,
         url: &str,
-        expected: &crate::classification::NonTypeClassificationRecord,
+        expected: &cerebellum_permissions::classification::NonTypeClassificationRecord,
         deadline: u64,
         callback: &mut dyn FnMut(BrowserInputEvent),
     ) -> Result<BrowserClickOutcome, ClickDriveError> {

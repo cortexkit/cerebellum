@@ -68,13 +68,13 @@ impl FormDescendantClassification {
             || self
                 .autocomplete_tokens
                 .iter()
-                .any(|token| crate::classification::credential_token(token))
+                .any(|token| cerebellum_permissions::classification::credential_token(token))
     }
 
     fn financial(&self) -> bool {
         self.autocomplete_tokens
             .iter()
-            .any(|token| crate::classification::financial_token(token))
+            .any(|token| cerebellum_permissions::classification::financial_token(token))
     }
 }
 
@@ -123,12 +123,11 @@ impl TypeTarget {
     pub fn apply_snapshot_ref(
         &mut self,
         reference: &crate::snapshot_store::RefRecord,
-    ) -> Result<(), crate::classification::ClassificationUnavailable> {
+    ) -> Result<(), cerebellum_permissions::classification::ClassificationUnavailable> {
         let record = reference.classification.as_ref().map_err(Clone::clone)?;
-        let frame = reference
-            .frame_document
-            .as_ref()
-            .ok_or(crate::classification::ClassificationUnavailable::NotCaptured)?;
+        let frame = reference.frame_document.as_ref().ok_or(
+            cerebellum_permissions::classification::ClassificationUnavailable::NotCaptured,
+        )?;
         let identity = serde_json::json!([
             record.node_identity,
             frame.frame_id,
@@ -200,12 +199,12 @@ impl TypeTarget {
             || self
                 .autocomplete_tokens
                 .iter()
-                .any(|token| crate::classification::credential_token(token))
+                .any(|token| cerebellum_permissions::classification::credential_token(token))
             || descendant_credential;
         let financial = self
             .autocomplete_tokens
             .iter()
-            .any(|token| crate::classification::financial_token(token))
+            .any(|token| cerebellum_permissions::classification::financial_token(token))
             || descendant_financial;
 
         ClassificationRecord {
@@ -300,7 +299,7 @@ impl fmt::Debug for ClassificationFingerprint {
 pub struct TypeDispatch {
     pub shown: Option<crate::browser::navigation::shown::Shown>,
     pub identity: crate::snapshot_store::BackendNodeIdentity,
-    pub classification: crate::classification::NonTypeClassificationRecord,
+    pub classification: cerebellum_permissions::classification::NonTypeClassificationRecord,
     pub frame: Option<crate::snapshot_store::FrameDocument>,
     pub document: Option<crate::snapshot_store::CommittedDocument>,
 }
