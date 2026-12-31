@@ -23,6 +23,8 @@ chrome-for-testing-parent-probe = ["cerebellum-chrome/chrome-for-testing-parent-
 bridge-test-identities = ["cerebellum-bridge-protocol/bridge-test-identities", "cerebellum-chrome/bridge-test-identities"]
 # Lets tests load ability fixtures from a folder. Execution still needs the host review key.
 test-support = ["cerebellum-desktop/module-test-support", "cerebellum-permissions/module-test-support"]
+# Requests the whole-module fixtures; build.rs decides whether to include them.
+module-fixtures = []
 
 [[bin]]
 name = "ck-cerebellum"
@@ -126,6 +128,7 @@ cortexkit-doctor = "=0.7.8"
 cortexkit-windows-program-info = "=0.1.2"
 
 [dev-dependencies]
+cerebellum = { path = ".", features = ["module-fixtures"] }
 cortexkit-mail-source = "=0.1.0"
 cerebellum-native-host = { path = "../cerebellum-native-host" }
 cerebellum-core = { path = "../cerebellum-core", features = ["test-support"] }

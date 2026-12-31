@@ -336,7 +336,7 @@ fn strip_inline_image(result: &mut ToolResult, reason: &str) -> Option<String> {
     Some(notice(id.as_deref(), reason))
 }
 
-pub(crate) fn encode(reply: Value) -> Result<Vec<u8>, ModuleError> {
+pub fn encode(reply: Value) -> Result<Vec<u8>, ModuleError> {
     encode_with_held(reply, None)
 }
 

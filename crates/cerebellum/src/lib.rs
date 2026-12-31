@@ -102,6 +102,9 @@ pub mod connector_evidence;
 pub mod consent_drain;
 #[cfg(test)]
 mod desktop_tests;
+#[cfg(any(test, module_fixtures))]
+#[doc(hidden)]
+pub mod for_tests;
 #[cfg(any(unix, all(windows, windows_agent_browser_reviewed)))]
 pub mod doctor;
 // The doctor library is a plain Windows dependency so that the review key, an
@@ -1889,6 +1892,8 @@ fn consent_context(
 /// It also decides how the process ends: a SIGTERM ending does not return at
 /// all, because the process re-raises the signal once teardown has finished.
 pub async fn run_entry() -> Result<(), ModuleError> {
+    #[cfg(module_fixtures)]
+    std::hint::black_box("CEREBELLUM_MODULE_FIXTURES_V1");
     // First, before anything can spawn a process: loading the browser
     // configuration can already run a browser probe, and a child started
     // before adoption would inherit the registration socket or launch-nonce pipe.

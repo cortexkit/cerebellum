@@ -463,6 +463,7 @@ readonly REVIEWED_CARGO_COMMIT=6b5fa4792519f6f5da5af5cc67d7f00ae8170532
 # Each counts by itself: module-test-support of the permission rules can be on
 # while cerebellum's own test-support is off.
 readonly TEST_FEATURES=(
+  'cerebellum module-fixtures'
   'cerebellum test-support'
   'cerebellum test-observer'
   'cerebellum-browser test-support'
@@ -486,6 +487,7 @@ readonly PLATFORM_TEST_FEATURES=(
 )
 # A program that includes one of these packages' fixtures carries its marker bytes.
 readonly TEST_SUPPORT_MARKERS=(
+  CEREBELLUM_MODULE_FIXTURES_V1
   CEREBELLUM_PERMISSIONS_TEST_SUPPORT_V1
   CEREBELLUM_DESKTOP_TEST_SUPPORT_V1
   CEREBELLUM_BROWSER_TEST_SUPPORT_V1

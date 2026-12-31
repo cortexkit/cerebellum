@@ -374,6 +374,7 @@ members = ["native-host", "crates/cerebellum-*"]
 
 [features]
 test-support = ["cerebellum-desktop/module-test-support", "cerebellum-permissions/module-test-support"]
+module-fixtures = []
 test-observer = []
 
 [dependencies]
@@ -394,6 +395,7 @@ cerebellum-linux = { path = "crates/cerebellum-linux" }
 cerebellum-windows = { path = "crates/cerebellum-windows" }
 
 [dev-dependencies]
+cerebellum = { path = ".", features = ["module-fixtures"] }
 cerebellum-computer = { path = "crates/cerebellum-computer", features = ["test-support"] }
 cerebellum-core = { path = "crates/cerebellum-core", features = ["test-support"] }
 cerebellum-desktop = { path = "crates/cerebellum-desktop", features = ["test-support"] }
@@ -425,6 +427,7 @@ version = "0.0.0"
 edition = "2021"
 EOF
 printf 'fn main() { println!("strip fixture"); }\n' > src/bin/ck-cerebellum.rs
+: > src/lib.rs
 cp src/bin/ck-cerebellum.rs native-host/src/bin/ck-cerebellum-native-host.rs
 printf 'fn main() { println!("review copy driver: none"); }\n' > examples/what_ships.rs
 PATH="$release_path" CARGO_HOME="$scratch/lock-cargo" cargo generate-lockfile --offline
@@ -792,6 +795,9 @@ done
 rm "$scratch/host-tuple"
 plant 's|^test-support = .*|default = ["test-support"]\ntest-support = []|'
 expect_release "cerebellum's own test-support" 1 'cerebellum has the feature test-support, which must not ship' '-vV tree'
+unplant
+plant 's|^module-fixtures = .*|default = ["module-fixtures"]\nmodule-fixtures = []|'
+expect_release "cerebellum's own module-fixtures" 1 'cerebellum has the feature module-fixtures, which must not ship' '-vV tree'
 unplant
 plant 's|^test-observer = .*|default = ["test-observer"]\ntest-observer = []|'
 expect_release "cerebellum's own test-observer" 1 'cerebellum has the feature test-observer, which must not ship' '-vV tree'

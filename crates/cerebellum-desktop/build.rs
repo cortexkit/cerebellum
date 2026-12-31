@@ -66,7 +66,11 @@ fn main() {
 
     review_keys::refuse_release_desk_probe();
     release_cargo_config::refuse_repository_cargo_config();
-    fixture_build::bind_fixtures("cerebellum-desktop", "desktop_fixtures");
+    fixture_build::bind_fixtures(
+        "cerebellum-desktop",
+        "desktop_fixtures",
+        "CARGO_FEATURE_TEST_SUPPORT",
+    );
     for key in RELEASE_INPUTS {
         println!("cargo:rerun-if-env-changed={key}");
     }

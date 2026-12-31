@@ -14,7 +14,7 @@ Test code is found structurally, not by line matching:
   * under `crates/*/src/`, an item carrying a test-enabling attribute is test
     code: `#[cfg(test)]` (also inside `all(..)`/`any(..)`, never under
     `not(..)`), `#[test]`, or a path ending in `test` such as `#[tokio::test]`;
-    `permission_fixtures`, `desktop_fixtures`, `browser_fixtures` and `chrome_fixtures` count as `test`, because their
+    `permission_fixtures`, `desktop_fixtures`, `browser_fixtures`, `chrome_fixtures` and `module_fixtures` count as `test`, because their
     build scripts set them for the tests of other crates only;
     an inner `#![cfg(test)]` makes the rest of its file test code;
   * a function whose name contains `for_test` is test support, compiled into
@@ -205,7 +205,7 @@ def _matching(tokens: List[Token], open_index: int) -> int:
     return len(tokens) - 1
 
 
-TEST_CFGS = ("test", "permission_fixtures", "desktop_fixtures", "browser_fixtures", "chrome_fixtures")
+TEST_CFGS = ("test", "permission_fixtures", "desktop_fixtures", "browser_fixtures", "chrome_fixtures", "module_fixtures")
 
 
 def _cfg_enables_test(predicate: List[Token]) -> bool:
