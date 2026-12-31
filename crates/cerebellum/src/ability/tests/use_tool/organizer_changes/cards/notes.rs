@@ -167,6 +167,12 @@ async fn notes_organizer_cards_keep_only_the_change_and_quote_lines_for_all_four
             .as_str()
             .unwrap_or_default();
         assert!(text.contains(report), "missing Notes card text for {op}");
+        let named = if op == "notes.create" {
+            "Title: “New note”"
+        } else {
+            "Note: “Milk”"
+        };
+        assert!(text.lines().any(|line| line == named), "{text}");
         crate::consent_card::words::assert_words_cover(op, &card, &card["words"]);
         assert_eq!(
             card["words"]["preview_notes"],

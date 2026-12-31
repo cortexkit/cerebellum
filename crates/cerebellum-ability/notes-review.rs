@@ -18,10 +18,6 @@ pub fn bind() {
         "Notes builds cannot use a desk-check-only/ review in release"
     );
     if !revision.is_empty() {
-        assert!(
-            std::env::var("PROFILE").as_deref() != Ok("release"),
-            "Notes' texts aren't in the shared vocabulary yet"
-        );
         println!("cargo:rustc-cfg=notes_reviewed");
     }
 }

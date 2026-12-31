@@ -123,17 +123,11 @@ impl SectionKind {
             Self::Store(Token::Mail) => {
                 (Phrase::MailboxesItMayRead, Phrase::NounMailbox, "mailbox")
             }
-            #[cfg(notes_reviewed)]
-            Self::Store(Token::Notes) => {
-                // These words are provisional; published vocabulary editions cannot be changed.
-                return SectionText {
-                    label: Said::as_written("Note folders it may read"),
-                    item_noun: Said::as_written("note folder"),
-                    item_kind: "note_folder",
-                };
-            }
-            #[cfg(not(notes_reviewed))]
-            Self::Store(Token::Notes) => unreachable!("unreviewed Notes cannot be offered"),
+            Self::Store(Token::Notes) => (
+                Phrase::NoteFoldersItMayRead,
+                Phrase::NounNoteFolder,
+                "note_folder",
+            ),
         };
         SectionText {
             label: label.into(),

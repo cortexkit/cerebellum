@@ -362,6 +362,7 @@
             "contacts",
             "mail",
             "messages",
+            "notes",
             "reminders"
           ]
         }
@@ -490,6 +491,7 @@
             "contacts",
             "mail",
             "messages",
+            "notes",
             "reminders"
           ]
         }
@@ -508,6 +510,7 @@
             "contacts",
             "mail",
             "messages",
+            "notes",
             "reminders"
           ]
         }
@@ -526,6 +529,7 @@
             "contacts",
             "mail",
             "messages",
+            "notes",
             "reminders"
           ]
         }
@@ -544,6 +548,7 @@
             "contacts",
             "mail",
             "messages",
+            "notes",
             "reminders"
           ]
         }
@@ -562,6 +567,7 @@
             "contacts",
             "mail",
             "messages",
+            "notes",
             "reminders"
           ]
         }
@@ -580,6 +586,7 @@
             "contacts",
             "mail",
             "messages",
+            "notes",
             "reminders"
           ]
         }
@@ -629,6 +636,7 @@
             "noun_contact_group",
             "noun_mail_command",
             "noun_mailbox",
+            "noun_note_folder",
             "noun_reminder_list",
             "noun_site"
           ]
@@ -660,6 +668,7 @@
             "noun_contact_group",
             "noun_mail_command",
             "noun_mailbox",
+            "noun_note_folder",
             "noun_reminder_list",
             "noun_site"
           ]
@@ -679,6 +688,7 @@
             "noun_contact_group",
             "noun_mail_command",
             "noun_mailbox",
+            "noun_note_folder",
             "noun_reminder_list",
             "noun_site"
           ]
@@ -1847,6 +1857,11 @@
       "about": "The ability comes from another publisher, and CortexKit hasn't looked through it."
     },
     {
+      "code": "note_folders_it_may_read",
+      "as": "label",
+      "about": "Above the list of folders in Apple Notes to pick from when an ability is switched on."
+    },
+    {
       "code": "notes_keeps_recently_deleted",
       "as": "sentence",
       "about": "On a note deletion preview: Notes keeps the deleted note in its Recently Deleted folder for up to 30 days."
@@ -1901,6 +1916,11 @@
       "code": "noun_mailbox",
       "as": "value",
       "about": "One mailbox, as it stands in a sentence such as \"Choose at least one … first\"."
+    },
+    {
+      "code": "noun_note_folder",
+      "as": "value",
+      "about": "One folder in Apple Notes, as it stands in a sentence such as \"Choose at least one … first\"."
     },
     {
       "code": "noun_reminder_list",
