@@ -295,7 +295,7 @@ impl Limits {
     ) -> Result<(), GuardRefusal> {
         self.check_observation(&original.owner, original)?;
         if original.watch.map(|stamp| stamp.hard_end) != current.map(|stamp| stamp.hard_end)
-            || current.is_some_and(|stamp| !stamp.open)
+            || current.is_some_and(|stamp| !stamp.open && !original.allows_closed_at(stamp))
         {
             return Err(self.refusal(&original.owner));
         }

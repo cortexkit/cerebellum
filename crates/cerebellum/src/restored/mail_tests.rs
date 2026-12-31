@@ -14,6 +14,24 @@ use crate::fleet_permissions::tests::{
 };
 use crate::grant_revokes::FirstDrain;
 
+#[test]
+fn w11_restoring_any_entry_removes_the_mail_list_mark() {
+    let home = cortexkit_test_support::ScratchDir::new("restored-mail-list");
+    let root = home.path();
+    let path = root.join(crate::ability_grants::mail_limit::MailListMark::FILE);
+    std::fs::write(
+        &path,
+        br#"{"version":1,"machine":"desk","group":"one","membership":"member"}"#,
+    )
+    .unwrap();
+    super::take_over(root, 0).unwrap();
+    assert!(path.exists());
+    std::fs::write(root.join(super::NOTE), br#"{"entries":[]}"#).unwrap();
+    super::take_over(root, 0).unwrap();
+    assert!(!path.exists());
+    assert!(!super::waits(root));
+}
+
 fn restored(desk: &mut Desk) -> PathBuf {
     let folder = desk.restoring(super::waits);
     std::fs::write(folder.join(super::NOTE), b"{}").unwrap();

@@ -44,6 +44,10 @@ impl WatchStamp {
     pub fn hard_end(self) -> u64 {
         self.hard_end
     }
+
+    pub fn ended(self) -> bool {
+        self.ended
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -278,6 +282,9 @@ impl Limits {
                 state.residence = stable;
             }
             state.elsewhere = answer.residence == Residence::Elsewhere;
+            if !conflict {
+                state.last_residence = Some(answer.residence);
+            }
         } else if answer.residence == Residence::Elsewhere {
             state.elsewhere = true;
         }
@@ -298,6 +305,7 @@ impl Limits {
 
     fn pair_current(&self, evidence: &Evidence<'_>, stamp: WatchStamp) -> bool {
         stamp.open
+            && !evidence.inventory.offline()
             && stamp == self.seen_watch
             && evidence.stamp == stamp
             && self
@@ -421,7 +429,10 @@ impl AbilityGrants {
             return false;
         };
         let current = watch.borrow();
-        if !stamp.open || stamp != *current {
+        if stamp.ended
+            || stamp != *current
+            || !stamp.open && inventory.as_ref().is_some_and(|i| !i.offline())
+        {
             return false;
         }
         mail.update_watch(stamp);
@@ -505,6 +516,7 @@ impl AbilityGrants {
             generation: Arc::clone(&facts.generation),
             disk: Some(proof),
             watch: Some(evidence.stamp),
+            offline: false,
         }))
     }
 
@@ -576,7 +588,7 @@ impl AbilityGrants {
             let inventory = mail
                 .inventory
                 .as_ref()
-                .filter(|_| mail.watch_current())
+                .filter(|inventory| !inventory.offline() && mail.watch_current())
                 .cloned();
             (
                 mail.observations,

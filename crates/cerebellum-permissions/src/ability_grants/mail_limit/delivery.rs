@@ -226,7 +226,7 @@ impl AbilityGrants {
         let watch = state.mail.watch.as_ref().map(|watch| watch.borrow());
         let current = watch.as_deref().copied();
         if call.0.permit.watch.map(|stamp| stamp.hard_end) != current.map(|stamp| stamp.hard_end)
-            || current.is_some_and(|stamp| !stamp.open)
+            || current.is_some_and(|stamp| !stamp.open && !call.0.permit.allows_closed_at(stamp))
             || (!renew_watch && call.reply_watch() != current)
         {
             return Err(state.mail.refusal(owner));

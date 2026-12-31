@@ -13,11 +13,12 @@ use crate::{
     ability_catalog::{marker_watch::RETRY_DELAY, route::MailOpener, Consumer},
     ability_grants::{
         mail_limit::{
-            replies::Inventory, CheckedAccess, FreshAnswer, FreshAnswers, Permit, WatchLease,
-            WatchStamp, CHECK_READ_BUDGET,
+            replies::Inventory, CheckedAccess, FreshAnswer, FreshAnswers, MailListMark, Permit,
+            WatchLease, WatchStamp, CHECK_READ_BUDGET,
         },
         AbilityGrants, GuardRefusal,
     },
+    fleet_permissions::MailMembership,
     module_runtime::shared_bus::SharedBus,
 };
 
@@ -30,6 +31,7 @@ mod assigned;
 #[cfg(any(test, mail_source_reviewed))]
 pub(crate) use assigned::AssignmentUpdates;
 mod confirmation;
+mod ordinary;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -40,8 +42,15 @@ struct Published {
     attempt: u64,
     stamp: WatchStamp,
     inventory: Option<Arc<Inventory>>,
+    member: Option<MailMembership>,
     #[cfg(any(test, mail_source_reviewed))]
     assignment_index: assigned::IndexSlot,
+}
+
+impl Published {
+    fn no_current_list(&self) -> bool {
+        self.inventory.as_ref().is_none_or(|list| list.offline())
+    }
 }
 
 struct Reader {
@@ -56,8 +65,11 @@ struct Reader {
     writes_done: watch::Sender<u64>,
     #[cfg(test)]
     attempts_done: AtomicU64,
+    #[cfg(test)]
+    live_completed: AtomicU64,
     order: AtomicU64,
     limit: Option<usize>,
+    mark: Option<Arc<MailListMark>>,
     #[cfg(any(test, mail_source_reviewed))]
     index_build: tokio::sync::Mutex<()>,
 }
@@ -103,8 +115,9 @@ pub(crate) fn start<B: super::watch::Bus + Send + Sync + 'static>(
     catalog: Option<Arc<Consumer>>,
     route: Arc<dyn MailOpener>,
     machine_id: Option<&str>,
+    mark: Option<MailListMark>,
 ) -> Option<Task> {
-    let (reader, lease, inventory) = Reader::attach(&store, route, machine_id, None)?;
+    let (reader, lease, inventory) = Reader::attach(&store, route, machine_id, None, mark)?;
     let events = lease.0.clone();
     #[cfg(any(test, mail_source_reviewed))]
     let index_reader = Arc::clone(&reader);
@@ -131,7 +144,7 @@ pub(crate) async fn start_attended(
     route: Arc<dyn MailOpener>,
     machine: &str,
 ) -> Option<Arc<Task>> {
-    let (reader, lease, inventory) = Reader::attach(store, route, Some(machine), None)?;
+    let (reader, lease, inventory) = Reader::attach(store, route, Some(machine), None, None)?;
     lease.update(Update::Opened);
     let events = Arc::clone(&lease.0);
     let mut lease_view = lease.subscribe();
@@ -164,6 +177,7 @@ impl Reader {
         route: Arc<dyn MailOpener>,
         machine_id: Option<&str>,
         limit: Option<usize>,
+        mark: Option<MailListMark>,
     ) -> Option<(Arc<Self>, Lease, watch::Sender<Published>)> {
         let lease = Arc::new(WatchLease::default());
         let events = lease.subscribe();
@@ -171,6 +185,7 @@ impl Reader {
             attempt: 0,
             stamp: *events.borrow(),
             inventory: None,
+            member: None,
             #[cfg(any(test, mail_source_reviewed))]
             assignment_index: Default::default(),
         });
@@ -186,8 +201,11 @@ impl Reader {
             writes_done: watch::channel(0).0,
             #[cfg(test)]
             attempts_done: AtomicU64::new(0),
+            #[cfg(test)]
+            live_completed: AtomicU64::new(0),
             order: AtomicU64::new(0),
             limit,
+            mark: mark.map(Arc::new),
             #[cfg(any(test, mail_source_reviewed))]
             index_build: Default::default(),
         });
@@ -211,19 +229,30 @@ impl Reader {
         stamp: WatchStamp,
         after: Option<&Arc<Inventory>>,
     ) -> Option<Arc<Inventory>> {
+        self.get_snapshot(stamp, after)
+            .await?
+            .inventory
+            .filter(|i| !i.offline())
+    }
+
+    async fn get_snapshot(
+        &self,
+        stamp: WatchStamp,
+        after: Option<&Arc<Inventory>>,
+    ) -> Option<Published> {
         let mut published = self.inventory.clone();
         let mut lease = self.lease.clone();
         if *lease.borrow_and_update() != stamp {
             return None;
         }
         let seen = published.borrow_and_update().clone();
-        if seen.stamp == stamp {
-            if let Some(inventory) = seen
+        if seen.stamp == stamp
+            && seen
                 .inventory
-                .filter(|i| after.is_none_or(|old| !Arc::ptr_eq(i, old)))
-            {
-                return Some(inventory);
-            }
+                .as_ref()
+                .is_some_and(|i| !i.offline() && after.is_none_or(|old| !Arc::ptr_eq(i, old)))
+        {
+            return Some(seen);
         }
         let wanted = seen
             .attempt
@@ -239,7 +268,7 @@ impl Reader {
             }
             let current = published.borrow_and_update().clone();
             if current.stamp == stamp && current.attempt >= wanted {
-                return current.inventory;
+                return Some(current);
             }
         }
     }
@@ -248,6 +277,9 @@ impl Reader {
         let mut lease = self.lease.clone();
         let mut last = published.borrow().clone();
         let mut retry_at = Instant::now();
+        let mut members = self.mark.as_ref().map(|mark| mark.members());
+        let mut last_member = None;
+        let mut written = self.writes_done.subscribe();
         loop {
             let stamp = *lease.borrow_and_update();
             let changed = stamp != last.stamp;
@@ -263,8 +295,28 @@ impl Reader {
                 }
             }
             let requested = self.wanted.load(Ordering::Relaxed) > last.attempt;
-            if stamp.open()
-                && (changed || requested || last.inventory.is_none() && Instant::now() >= retry_at)
+            let member = members
+                .as_mut()
+                .and_then(|members| members.borrow_and_update().clone());
+            let joined = stamp.open() && member != last_member && member.is_some();
+            last_member.clone_from(&member);
+            let needs_list = if joined && !changed && !requested {
+                let mark = Arc::clone(self.mark.as_ref().expect("membership watch has a mark"));
+                let member = member.clone().expect("joined membership");
+                spawn_blocking(move || !mark.matches(&member))
+                    .await
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+            if stamp.ended() {
+                return;
+            }
+            if requested
+                || stamp.open()
+                    && (changed
+                        || needs_list
+                        || last.no_current_list() && Instant::now() >= retry_at)
             {
                 let Some(store) = self.store.upgrade() else {
                     return;
@@ -286,7 +338,9 @@ impl Reader {
                 let Some(store) = self.store.upgrade() else {
                     return;
                 };
-                let inventory = result.map(Arc::new);
+                let inventory = result
+                    .filter(|inventory| stamp.open() || inventory.offline())
+                    .map(Arc::new);
                 let checked = inventory.clone();
                 if !matches!(
                     spawn_blocking({
@@ -314,10 +368,12 @@ impl Reader {
                         .expect("Mail inventory attempts exhausted"),
                     stamp,
                     inventory,
+                    member,
                     #[cfg(any(test, mail_source_reviewed))]
                     assignment_index: Default::default(),
                 };
                 published.send_replace(last.clone());
+                self.remember_list(&last).await;
                 self.confirm.notify_one();
                 retry_at = Instant::now() + RETRY_DELAY;
                 continue;
@@ -325,6 +381,7 @@ impl Reader {
             if changed {
                 last.stamp = stamp;
                 last.inventory = None;
+                last.member = None;
                 #[cfg(any(test, mail_source_reviewed))]
                 {
                     last.assignment_index = Default::default();
@@ -334,8 +391,26 @@ impl Reader {
             tokio::select! {
                 result = lease.changed() => if result.is_err() { return },
                 () = self.refresh.notified() => {},
-                () = tokio::time::sleep_until(retry_at), if stamp.open() && last.inventory.is_none() => {},
+                () = membership_changed(&mut members) => {},
+                Ok(()) = written.changed(), if last.member.is_some() => {
+                    self.remember_list(&last).await;
+                },
+                () = tokio::time::sleep_until(retry_at), if stamp.open() && last.no_current_list() => {},
             }
+        }
+    }
+
+    async fn remember_list(&self, published: &Published) {
+        if let (Some(store), Some(mark), Some(inventory), Some(member)) = (
+            self.store.upgrade(),
+            self.mark.clone(),
+            published.inventory.clone().filter(|i| !i.offline()),
+            published.member.clone(),
+        ) {
+            let stamp = published.stamp;
+            let _ =
+                spawn_blocking(move || store.remember_mail_list(&inventory, stamp, &mark, &member))
+                    .await;
         }
     }
 
@@ -362,6 +437,15 @@ impl Reader {
             retry = pending.then(|| Instant::now() + RETRY_DELAY);
         }
     }
+}
+
+async fn membership_changed(members: &mut Option<watch::Receiver<Option<MailMembership>>>) {
+    if let Some(watch) = members {
+        if watch.changed().await.is_ok() {
+            return;
+        }
+    }
+    std::future::pending().await
 }
 
 async fn wait_for_retry(at: Option<Instant>) {
@@ -398,10 +482,15 @@ impl Reader {
         let store = self.store.upgrade()?;
         let owner = owner.to_owned();
         let arrived = self.next_order();
-        spawn_blocking(move || store.publish_mail_access(&owner, stamp, answer, began, arrived))
-            .await
-            .ok()
-            .flatten()
+        let result = spawn_blocking(move || {
+            store.publish_mail_access(&owner, stamp, answer, began, arrived)
+        })
+        .await
+        .ok()
+        .flatten();
+        #[cfg(test)]
+        self.live_completed.fetch_add(1, Ordering::Relaxed);
+        result
     }
 
     async fn pair(
@@ -411,10 +500,22 @@ impl Reader {
         cutoff: Instant,
     ) -> Option<(Arc<Inventory>, CheckedAccess)> {
         // A live limit does not have to wait for the other reply to finish.
-        let (mut inventory, mut access) = tokio::join!(
+        let (inventory, access) = tokio::join!(
             self.get_inventory(stamp, None),
             self.live(stamp, owner, cutoff)
         );
+        self.finish_pair(stamp, owner, cutoff, inventory, access)
+            .await
+    }
+
+    async fn finish_pair(
+        &self,
+        stamp: WatchStamp,
+        owner: &str,
+        cutoff: Instant,
+        mut inventory: Option<Arc<Inventory>>,
+        mut access: Option<CheckedAccess>,
+    ) -> Option<(Arc<Inventory>, CheckedAccess)> {
         if *self.lease.borrow() != stamp {
             return None;
         }
@@ -423,7 +524,13 @@ impl Reader {
                 .as_ref()
                 .is_some_and(|live| snapshot.position() != live.position())
             {
-                inventory = self.get_inventory(stamp, Some(snapshot)).await;
+                inventory = self
+                    .get_snapshot(stamp, Some(snapshot))
+                    .await
+                    .and_then(|p| p.inventory);
+                if inventory.as_ref().is_some_and(|list| list.offline()) {
+                    return None;
+                }
                 access = self.live(stamp, owner, cutoff).await;
             } else if access
                 .as_ref()
@@ -435,7 +542,11 @@ impl Reader {
         Some((inventory?, access?))
     }
 
-    async fn lookup(&self, owner: &str, cutoff: Instant) -> Result<Permit, GuardRefusal> {
+    async fn lookup(
+        self: &Arc<Self>,
+        owner: &str,
+        cutoff: Instant,
+    ) -> Result<Permit, GuardRefusal> {
         let Some(store) = self.store.upgrade() else {
             return Err(GuardRefusal::MailLimitUnknown { retryable: true });
         };
@@ -459,19 +570,20 @@ impl Reader {
         let first = *self.lease.borrow();
         loop {
             let stamp = *self.lease.borrow();
-            if !stamp.open() || stamp.hard_end() != first.hard_end() || Instant::now() >= cutoff {
+            if stamp.ended() || stamp.hard_end() != first.hard_end() || Instant::now() >= cutoff {
                 return Err(refusal().await);
             }
-            let pair = self.pair(stamp, owner, cutoff).await;
+            let evidence = self.ordinary_evidence(stamp, owner, cutoff).await;
             if *self.lease.borrow() != stamp {
                 continue;
             }
-            let Some((inventory, access)) = pair else {
+            let Some(evidence) = evidence else {
                 return Err(refusal().await);
             };
             let store = Arc::clone(&store);
             let owner = owner.to_owned();
             let write = Arc::clone(&self.write);
+            let mark = self.mark.clone();
             let result = spawn_blocking(move || {
                 let scan = || {
                     let (proof, repair) = store
@@ -483,16 +595,43 @@ impl Reader {
                     Ok::<_, GuardRefusal>(proof)
                 };
                 let mut proof = scan()?;
-                let evidence = (stamp, &inventory, &access);
-                if store.prepare_mail_lift(&owner, evidence, cutoff) {
-                    let _ = store.write_mail_registry_state();
-                    proof = scan()?;
-                }
-                loop {
-                    if let Some(permit) = store.verify_mail_pair(&owner, evidence, proof, cutoff)? {
-                        break Ok(permit);
+                match evidence {
+                    ordinary::Evidence::Current(inventory, access) => {
+                        let evidence = (stamp, &inventory, &access);
+                        if store.prepare_mail_lift(&owner, evidence, cutoff) {
+                            let _ = store.write_mail_registry_state();
+                            proof = scan()?;
+                        }
+                        loop {
+                            if let Some(permit) =
+                                store.verify_mail_pair(&owner, evidence, proof, cutoff)?
+                            {
+                                break Ok(permit);
+                            }
+                            proof = scan()?;
+                        }
                     }
-                    proof = scan()?;
+                    ordinary::Evidence::Offline(snapshot) => {
+                        let Some(((mark, member), inventory)) = mark
+                            .as_deref()
+                            .zip(snapshot.member.as_ref())
+                            .zip(snapshot.inventory.as_ref())
+                        else {
+                            return Err(store.mail_refusal(&owner));
+                        };
+                        loop {
+                            if let Some(permit) = store.verify_mail_offline(
+                                &owner,
+                                (stamp, inventory),
+                                (mark, member),
+                                proof,
+                                cutoff,
+                            )? {
+                                break Ok(permit);
+                            }
+                            proof = scan()?;
+                        }
+                    }
                 }
             })
             .await;
