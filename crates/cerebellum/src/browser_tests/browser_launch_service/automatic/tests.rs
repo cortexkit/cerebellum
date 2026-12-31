@@ -518,7 +518,6 @@ fn invocation_guard(cancelled: crate::CancelHandle) -> Arc<crate::ability_grants
         agent_id: "agent".into(),
         ability: "@fixture/browser".into(),
         reach: Reach {
-            mail_address: false,
             apps: vec![],
             sites: vec![site.clone()],
             stores: vec![],
@@ -527,7 +526,6 @@ fn invocation_guard(cancelled: crate::CancelHandle) -> Arc<crate::ability_grants
         reach_digest: "sha256:test".into(),
         acts_allowed: true,
         picks: Picks {
-            mail_address: None,
             apps: vec![],
             sites: vec![site],
             stores: Default::default(),

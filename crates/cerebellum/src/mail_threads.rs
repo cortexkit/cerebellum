@@ -37,7 +37,8 @@ static NOTES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 /// Keeps a line about how a call found out about Mail, for the program that checks
 /// the real Mail on a test Mac. Without the `desk-probe` feature nothing is kept.
 /// A line never holds a text or an address of an email.
-pub(crate) fn note(line: impl FnOnce() -> String) {
+#[cfg(target_os = "macos")]
+fn note(line: impl FnOnce() -> String) {
     #[cfg(all(feature = "desk-probe", target_os = "macos"))]
     NOTES.lock().unwrap().push(line());
     #[cfg(not(all(feature = "desk-probe", target_os = "macos")))]

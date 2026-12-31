@@ -123,13 +123,6 @@ fn excess_marks(text: &[char]) -> Vec<usize> {
     excess
 }
 
-pub(super) fn without_excess_marks(text: &str) -> Vec<char> {
-    let text: Vec<char> = text.chars().collect();
-    let excess = excess_marks(&text);
-    let kept = |(at, c)| excess.binary_search(&at).is_err().then_some(c);
-    text.iter().copied().enumerate().filter_map(kept).collect()
-}
-
 fn has_too_many_empty_lines(text: &[char]) -> bool {
     let mut empty = 0;
     text.split(|c| breaks_line(*c)).any(|line| {
@@ -223,19 +216,6 @@ fn is_currency_or_unit(c: char) -> bool {
         c,
         '$' | '¢'..='¥' | '\u{20a0}'..='\u{20cf}' | '°' | '‰' | '′' | '″' | '℃' | '℉'
     )
-}
-
-/// One line with plain spaces in place of the blanks that it may not have.
-pub(super) fn with_plain_blanks(line: &[char]) -> String {
-    let mut plain = String::new();
-    for row in rows(line) {
-        if row.is_allowed() {
-            plain.extend(row.text);
-        } else {
-            plain.push_str(&" ".repeat(row.text.len().min(row.most_blanks())));
-        }
-    }
-    plain
 }
 
 /// The two selectors that ask for a character as text or as an emoji.

@@ -4,7 +4,6 @@ use std::path::Path;
 use crate::fixture_request::{allowed, review_inputs, REVIEW_INPUTS, TEST_INPUTS};
 
 const COMMANDS: &str = "CEREBELLUM_APP_COMMANDS_REVIEW_REVISION";
-const MAIL: &str = "CEREBELLUM_MAIL_ADDRESS_REVIEW_REVISION";
 const PRIVATE_INPUT: &str = "CEREBELLUM_PRIVATE_INPUT_ROUTE_REVIEW_REVISION";
 
 fn script() -> String {
@@ -30,7 +29,7 @@ fn only_an_unoptimized_development_build_gets_the_fixtures() {
         (Some("debug"), None, false),
         (Some("test"), Some("0"), false),
     ] {
-        let unset = [(COMMANDS, None), (MAIL, Some(OsStr::new("")))];
+        let unset = [(COMMANDS, None), (PRIVATE_INPUT, Some(OsStr::new("")))];
         let decision = allowed(profile, level, unset);
         assert_eq!(decision.is_ok(), expected, "{profile:?} {level:?}");
     }
@@ -61,13 +60,7 @@ fn only_the_exact_test_values_leave_the_fixtures_on() {
         }
         assert!(!debug_with(&[(PRIVATE_INPUT, value)]), "{value}");
     }
-    assert!(debug_with(&[
-        (COMMANDS, "app-commands-ci"),
-        (MAIL, "mail-address-ci")
-    ]));
     for (key, value) in [
-        (COMMANDS, "mail-address-ci"),
-        (MAIL, "app-commands-ci"),
         (COMMANDS, "desk-check-only/ci"),
         (
             "CEREBELLUM_LINUX_USER_BROWSER_REVIEW_REVISION",
@@ -98,12 +91,7 @@ fn a_value_that_is_no_text_turns_the_fixtures_off() {
 fn the_release_script_names_every_input_once() {
     let script = script();
     let names = review_inputs(&script).unwrap();
-    for key in [
-        COMMANDS,
-        MAIL,
-        PRIVATE_INPUT,
-        "CEREBELLUM_REVIEW_COPY_DRIVER",
-    ] {
+    for key in [COMMANDS, PRIVATE_INPUT, "CEREBELLUM_REVIEW_COPY_DRIVER"] {
         assert!(names.contains(&key), "{key}");
     }
     for (key, _) in TEST_INPUTS {

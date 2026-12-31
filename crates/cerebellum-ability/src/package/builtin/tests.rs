@@ -1,10 +1,10 @@
 use serde_json::{json, Value};
 
-use super::{builtin_guide, builtin_manifest, mail_address_texts as texts};
+use super::{builtin_guide, builtin_manifest};
 use crate::{
     package::{
-        builtin_names, check_guide, codemode_operation_name, load_bytes, parse_builtin,
-        review_manifest, PackageError, PackageReason, HOST_BUILTINS, MAIL_ADDRESS,
+        builtin_names, check_guide, codemode_operation_name, parse_builtin, HOST_BUILTINS,
+        MAIL_ADDRESS,
     },
     schema::{args_schema, result_schema, validate_shape},
     Operation, Platform, Token, TOKENS,
@@ -244,153 +244,11 @@ fn notes_is_not_a_recognized_store_without_its_review() {
 }
 
 #[test]
-fn mail_address_reads_and_replies_and_only_its_compiled_manifest_may_declare_the_reach() {
-    let builtin = HOST_BUILTINS
+fn retired_mail_address_has_no_builtin_manifest_but_stays_reserved() {
+    assert!(builtin_names().any(|name| name == MAIL_ADDRESS));
+    assert!(!HOST_BUILTINS
         .iter()
-        .find(|row| row.name == MAIL_ADDRESS)
-        .unwrap();
-    let package = parse_builtin(builtin.manifest).unwrap();
-    let manifest = package.manifest();
-    assert_eq!(manifest["name"], MAIL_ADDRESS);
-    assert_eq!(package.namespace(), Some("mail_address"));
-    assert_eq!(manifest["title"], "Mail to one address");
-    assert_eq!(manifest["platforms"], json!(["macos"]));
-    assert_eq!(
-        manifest["reach"],
-        json!({"apps":[],"sites":[],"stores":[],"mail_address":true})
-    );
-    assert!(package.commands().is_empty());
-    assert!(package.module_bytes().is_none());
-    let operations = manifest["operations"].as_array().unwrap();
-    let operations: Vec<_> = operations
-        .iter()
-        .map(|operation| {
-            (
-                operation["name"].as_str().unwrap(),
-                operation["acts"] == true,
-            )
-        })
-        .collect();
-    assert_eq!(
-        operations,
-        [
-            ("messages.list", false),
-            ("messages.get", false),
-            ("messages.reply", true),
-        ]
-    );
-    check_guide(
-        builtin.guide.as_bytes(),
-        package.namespace(),
-        operations.iter().map(|(name, _)| *name),
-    )
-    .unwrap();
-    // The Fonso decides nothing about a reply but its text.
-    let reply = package.operation_schemas("messages.reply").unwrap().input();
-    let input = json!({"id": "an id", "text": "Thank you."});
-    assert!(reply.validate(&input, None).is_ok());
-    for other in ["to", "from", "subject", "cc", "bcc", "attachments"] {
-        let mut more = input.clone();
-        more[other] = json!("ada@example.com");
-        assert!(reply.validate(&more, None).is_err(), "{other}");
-    }
-
-    let expected = PackageError {
-        field: "/reach/mail_address".into(),
-        reason: PackageReason::MemberUnknown,
-    };
-    let mut copied = builtin.manifest.to_vec();
-    copied.push(b' ');
-    assert_eq!(parse_builtin(&copied).unwrap_err(), expected);
-
-    // External manifests have no built-in namespace member. Even a renamed
-    // package using the rest of the same declaration can't request this reach.
-    let mut external = manifest.clone();
-    external.as_object_mut().unwrap().remove("namespace");
-    for name in [MAIL_ADDRESS, "@example/ability-inbox"] {
-        external["name"] = json!(name);
-        let bytes = serde_json::to_vec(&external).unwrap();
-        assert_eq!(load_bytes(&bytes, Vec::new()).unwrap_err(), expected);
-        // Review redacts unknown member names; the refusal reason is the same.
-        assert_eq!(
-            review_manifest(&bytes).unwrap_err(),
-            PackageError {
-                field: "/reach".into(),
-                reason: PackageReason::MemberUnknown,
-            }
-        );
-    }
-}
-
-#[test]
-fn mail_address_texts_use_the_words_the_person_knows() {
-    let builtin = HOST_BUILTINS
-        .iter()
-        .find(|row| row.name == MAIL_ADDRESS)
-        .unwrap();
-    assert!(!builtin.guide.to_lowercase().contains("provisional"));
-    assert!(builtin.guide.len() <= 4096, "{} bytes", builtin.guide.len());
-
-    let manifest: Value = serde_json::from_slice(builtin.manifest).unwrap();
-    let mut said = vec![manifest["title"].as_str().unwrap(), builtin.guide];
-    for operation in manifest["operations"].as_array().unwrap() {
-        said.extend(["title", "summary"].map(|member| operation[member].as_str().unwrap()));
-    }
-    said.extend([
-        texts::LABEL,
-        texts::ITEM_NOUN,
-        texts::HINT,
-        texts::INVALID,
-        texts::NEW_MAIL_TOOL,
-        texts::NOT_RUNNING,
-        texts::NOT_PERMITTED,
-        texts::TIMEOUT,
-        texts::REPLY_TITLE,
-        texts::REPLY_PROMPT,
-        texts::REPLY_SEND,
-        texts::REPLY_DECLINE,
-        texts::REPLY_NOTE,
-        texts::NOTE_UNCHECKED,
-        texts::NOTE_NOT_PROVEN,
-        texts::NOTE_AUTOMATIC,
-        texts::NOTE_ANSWERED,
-        texts::REPLY_ORIGINAL,
-        texts::REPLY_ORIGINAL_BELOW,
-        texts::RECIPIENT_UNCLEAR,
-        texts::RECIPIENT_UNSUPPORTED,
-        texts::SENDER_UNAVAILABLE,
-        texts::ORIGINAL_CHANGED,
-        texts::ORIGINAL_ANSWERED,
-        texts::ORIGINAL_ANSWER_UNKNOWN,
-        texts::REPLY_NOT_NOTED,
-        texts::REPLY_BELOW_ORIGINAL,
-        texts::REPLY_NOT_CHECKED,
-        texts::DRAFT_MAY_BE_LEFT,
-        texts::NO_MORE_EMAILS,
-        texts::NO_MORE_ANSWERS,
-        texts::RESTARTED_FIRST,
-        texts::RESTARTING,
-        texts::NOT_REOPENED,
-    ]);
-    for text in said {
-        for word in text.split(|c: char| !c.is_alphanumeric()) {
-            let word = word.to_lowercase();
-            assert!(
-                ![
-                    "agent",
-                    "agents",
-                    "assistant",
-                    "device",
-                    "mac",
-                    "machine",
-                    "session",
-                    "user",
-                ]
-                .contains(&word.as_str()),
-                "{word:?} in {text:?}"
-            );
-        }
-    }
+        .any(|builtin| builtin.name == MAIL_ADDRESS));
 }
 
 #[test]

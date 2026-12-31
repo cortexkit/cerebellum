@@ -29,7 +29,6 @@ async fn mixed_organizer_and_mail_settings_check_the_proof_before_writing_either
                     stores: [(token.as_str().into(), vec![pick.into()])].into(),
                     apps: vec![],
                     sites: vec![],
-                    mail_address: None,
                 },
                 granted_at_ms: 1,
                 machine_uuid: None,

@@ -19,7 +19,7 @@ use crate::{canonical::canonical_json_bytes, schema::CheckedSchema};
 use builtin::host::HostReach;
 pub use builtin::{
     builtin_guide, builtin_mail_drafts_manifest, builtin_manifest,
-    host::{HostBuiltin, HOST_BUILTINS, MAIL_ADDRESS, MAIL_DRAFTS, PHOTOSHOP_EXPORT},
+    host::{HostBuiltin, HOST_BUILTINS, MAIL_DRAFTS, PHOTOSHOP_EXPORT},
     mail_address_texts,
 };
 #[cfg(any(organizer_changes_reviewed, test))]
@@ -35,6 +35,9 @@ pub use review::{review_manifest, CheckedCommand, ReviewedManifest};
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 const MAX_PACKAGE_BYTES: u64 = 10 * 1024 * 1024;
 pub const NOTES_NAME: &str = "@cortexkit/ability-notes";
+pub const MAIL_ADDRESS: &str = "@cortexkit/ability-mail-address";
+/// Old permissions must never be able to name a newly installed package.
+pub const RETIRED_BUILTIN_NAMES: &[&str] = &[MAIL_ADDRESS];
 
 const STORE_BUILTIN_NAMES: &[&str] = &[
     "@cortexkit/ability-calendar",
@@ -51,6 +54,7 @@ fn builtin_names() -> impl Iterator<Item = &'static str> {
         .iter()
         .copied()
         .chain(HOST_BUILTINS.iter().map(|builtin| builtin.name))
+        .chain(RETIRED_BUILTIN_NAMES.iter().copied())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

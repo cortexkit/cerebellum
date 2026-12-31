@@ -21,16 +21,11 @@ use crate::{
 
 use super::*;
 
-#[cfg(mail_address_reviewed)]
-mod admission;
 mod assigned;
 #[cfg(all(app_commands_reviewed, mail_reviewed))]
 mod commands;
 mod confirmations;
-#[cfg(mail_address_reviewed)]
-mod release;
 pub(super) mod source_support;
-#[cfg(mail_address_reviewed)]
 mod startup;
 
 const ID: &str = "01010101010101010101010101010101";
@@ -56,7 +51,6 @@ struct Script {
     inventory: VecDeque<(Value, Reply)>,
     default_inventory: Option<Reply>,
     access: BTreeMap<String, Reply>,
-    #[cfg(mail_address_reviewed)]
     next_access: BTreeMap<String, VecDeque<Reply>>,
     ack: BTreeMap<String, Reply>,
     ack_open_gate: Option<Arc<Notify>>,
@@ -163,15 +157,11 @@ impl CatalogReadRoute for Route {
                 ACCESS => {
                     assert_eq!(params["fresh"], true);
                     let owner = params["agent_id"].as_str().unwrap();
-                    #[cfg(mail_address_reviewed)]
-                    if let Some(reply) = peer
-                        .next_access
+                    peer.next_access
                         .get_mut(owner)
                         .and_then(VecDeque::pop_front)
-                    {
-                        return Self::answer(method, reply);
-                    }
-                    peer.access.get(owner).cloned().unwrap_or(Reply::Refused)
+                        .or_else(|| peer.access.get(owner).cloned())
+                        .unwrap_or(Reply::Refused)
                 }
                 ACK => peer
                     .ack

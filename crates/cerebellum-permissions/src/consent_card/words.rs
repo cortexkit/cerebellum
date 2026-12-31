@@ -13,7 +13,6 @@ use std::fmt;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cerebellum_ability::label::{clean_app_name, ANOTHER_MAIL_ACCOUNT, UNNAMED_APP};
-use cerebellum_ability::package::mail_address_texts as mail;
 use cortexkit_causes::{
     As, Join, Phrase as SentPhrase, PhraseDefinition, Text, ThingOf, Value as SentValue, ValueSpec,
     ValueType,
@@ -939,9 +938,6 @@ phrases! {
     AskToSendThisEmail = "ask_to_send_this_email", SENTENCE,
         "The question on the card that shows a whole email before it is sent.":
         "Send this email with Apple Mail?",
-    AskToSendThisReply = "ask_to_send_this_reply", SENTENCE,
-        "The question on the card that shows a whole reply before it is sent.":
-        mail::REPLY_PROMPT,
     AskToUseProfilesHere = "ask_to_use_profiles_here", SENTENCE,
         "The question on the card for when the folder of the Fonso browser was moved or restored.":
         "Use the Fonso browser profiles at their new location?",
@@ -1065,27 +1061,12 @@ phrases! {
     DontAllow = "dont_allow", BUTTON,
         "The answer that turns down what the card asks.":
         "Don't allow",
-    DontReply = "dont_reply", BUTTON,
-        "On the card with a whole reply: the answer that doesn't send it.":
-        mail::REPLY_DECLINE,
     DontSend = "dont_send", BUTTON,
         "On the card with a whole email: the answer that doesn't send it.":
         "Don't send",
     Email = "email", LABEL,
         "In front of the whole email or reply that the person is asked to send.":
         "Email",
-    EmailAlreadyAnswered = "email_already_answered", SENTENCE,
-        "On the card for a reply: somebody already answered the email.":
-        mail::NOTE_ANSWERED,
-    EmailLooksAutomatic = "email_looks_automatic", SENTENCE,
-        "On the card for a reply: the email seems to come from a program.":
-        mail::NOTE_AUTOMATIC,
-    EmailNotChecked = "email_not_checked", SENTENCE,
-        "On the card for a reply: nothing could be found out about the email that is answered.":
-        mail::NOTE_UNCHECKED,
-    EmailSenderNotProven = "email_sender_not_proven", SENTENCE,
-        "On the card for a reply: the sender of the email could be somebody else than it says.":
-        mail::NOTE_NOT_PROVEN,
     EndsEarlyAfterARestart = "ends_early_after_a_restart", SENTENCE,
         "Below an answer for a while: it ends before its time if this part of CortexKit restarts.":
         "Ends early if Browser and Computer Use restarts.",
@@ -1137,9 +1118,6 @@ phrases! {
     Location = "location", LABEL,
         "In front of the path of the folder where the Fonso browser is now.":
         "New location",
-    MailAddsItBelow = "mail_adds_it_below", SENTENCE,
-        "Beside Original email: Apple Mail puts the email that is answered below the reply.":
-        mail::REPLY_ORIGINAL_BELOW,
     MailItMayRead = "mail_it_may_read", LABEL,
         "Mac only: above the list of mail accounts and their mailboxes to pick from when an ability is switched on.":
         "Mail it may read",
@@ -1174,9 +1152,6 @@ phrases! {
     NotAudited = "not_audited", SENTENCE,
         "The ability comes from another publisher, and CortexKit hasn't looked through it.":
         "Not audited by CortexKit.",
-    Note = "note", LABEL,
-        "In front of what the person should know about an email before they let a Fonso answer it.":
-        mail::REPLY_NOTE,
     NounApp = "noun_app", VALUE,
         "One app, as it stands in a sentence such as \"Choose at least one … first\".":
         "app",
@@ -1219,9 +1194,6 @@ phrases! {
     OrganizerTurnOnReadOnly = "organizer_turn_on_read_only", SENTENCE,
         "On the permission card that turns on a personal store which also has change operations.":
         "This gives the Fonso read access only. Making changes is a separate setting.",
-    OriginalEmail = "original_email", LABEL,
-        "In front of what happens to the email that is answered.":
-        mail::REPLY_ORIGINAL,
     OtherBrowsers = "other_browsers", LABEL,
         "In front of what saving a login can do to the person's other browsers.":
         "Other browsers",
@@ -1261,12 +1233,6 @@ phrases! {
     ReminderListsItMayRead = "reminder_lists_it_may_read", LABEL,
         "Above the list of reminder lists to pick from when an ability is switched on.":
         "Reminder lists it may read",
-    Reply = "reply", BUTTON,
-        "On the card with a whole reply: the answer that sends it.":
-        mail::REPLY_SEND,
-    ReplyToThisEmail = "reply_to_this_email", TITLE,
-        "The title of the card that shows a whole reply before it is sent.":
-        mail::REPLY_TITLE,
     SaveALogin = "save_a_login", TITLE,
         "The title of the card before the person signs in to a site so that the login can be saved.":
         "Save a login",

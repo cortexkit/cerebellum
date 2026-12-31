@@ -13,7 +13,7 @@ use cerebellum_ability::{
     notes::{self, revision, DeskError, EditPlan, Field, NotesDesk, PlanError},
 };
 
-use crate::mail_address::apple::pause::Pause;
+use crate::mail_address::pause::Pause;
 
 use super::{super::read::Folder, *};
 

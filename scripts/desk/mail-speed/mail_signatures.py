@@ -3,8 +3,8 @@
 
 `run-mail-signatures.sh` chooses signatures in Mail on a test Mac. In each setting
 some emails are made by script without the commands (the control) and some by the
-commands' own code, new ones and replies. The made-up server of `mail_lab.py` has
-every email that Mail sent.
+commands' own code. Native replies are measured only as controls. The made-up
+server of `mail_lab.py` has every email that Mail sent.
 
 The control says which signature Mail adds by itself. Where it adds none, right
 emails of the commands prove nothing about signatures, and the table says so.
@@ -21,9 +21,8 @@ import email
 import os
 import sys
 
-import mail_answers
 import mail_lab
-from mail_answers import Case
+import signature_mail
 
 Setting = collections.namedtuple("Setting", "title choose plant count")
 # `count` is how many emails of each kind are sent. Where chance decides, it is 10.
@@ -60,10 +59,9 @@ def replies():
     """The mails to answer, one for each reply."""
     subject = mail_lab.product_subject
     return {
-        name: Case("", subject(name), "Re: " + subject(name), True)
+        name: subject(name)
         for setting in SETTINGS
-        for maker in (CONTROL, OURS)
-        for name in names(setting, maker, REPLY)
+        for name in names(setting, CONTROL, REPLY)
     }
 
 
@@ -78,7 +76,6 @@ def steps():
                 (CONTROL, NEW, "signatures message"),
                 (OURS, NEW, "product"),
                 (CONTROL, REPLY, "signatures reply"),
-                (OURS, REPLY, "answers reply"),
             ):
                 if plant:
                     # The commands delete it, so it has to come back each time.
@@ -89,24 +86,24 @@ def steps():
 
 def load(folder):
     cases = replies()
-    mail_answers.load(folder, cases=cases)
+    signature_mail.load(folder, cases)
     for setting in SETTINGS:
         for name in names(setting, OURS, NEW):
             path = os.path.join(folder, "text-%s.txt" % name)
             with open(path, "w", encoding="utf-8", newline="") as file:
-                file.write(mail_answers.answer(name))
+                file.write(signature_mail.answer(name))
     return len(cases)
 
 
 class Run:
     def __init__(self, folder):
         self.folder = folder
-        self.sent = mail_answers.sent_mails(folder)
+        self.sent = signature_mail.sent_mails(folder)
         paths = ("seen-%s.json", "step-failed-%s")
         self.seen_path, self.failed_path = (os.path.join(folder, path) for path in paths)
 
     def seen(self, name):
-        return mail_answers._read(self.seen_path % name)
+        return signature_mail._read(self.seen_path % name)
 
     def planted(self, name):
         """Whether the old temporary signature was there, where it had to be."""
@@ -114,18 +111,18 @@ class Run:
 
     def of(self, name, kind):
         if kind == REPLY:
-            to = mail_answers.sender(name)
+            to = signature_mail.sender(name)
             return [
                 one.mail for one in self.sent if to in map(str.lower, one.envelope["recipients"])
             ]
         subject = mail_lab.product_subject(name)
         return [
-            one.mail for one in self.sent if mail_answers.decoded(one.mail["Subject"]) == subject
+            one.mail for one in self.sent if signature_mail.decoded(one.mail["Subject"]) == subject
         ]
 
 
 def additional(name, kind, mail, wanted):
-    original = mail_answers._body(name) if kind == REPLY else ()
+    original = signature_mail._body(name) if kind == REPLY else ()
     return mail_lab.additional_text(mail, wanted, original, "Ada Sample")
 
 
@@ -149,20 +146,13 @@ def judge_ours(run, name, kind):
     seen, mails = run.seen(name), run.of(name, kind)
     if seen is None or not run.planted(name):
         return UNKNOWN, "not run"
-    if kind == REPLY:
-        reply = seen.get("reply")
-        if reply is None or reply.get("outcome") == mail_answers.KIT_REFUSED:
-            return UNKNOWN, seen.get("kit") or "the kit refused"
-        sent = mail_answers._status(reply) == "sent"
-        why = mail_answers.told(reply)
-    else:
-        sent, why = not seen.get("why"), seen.get("why") or ""
-        if seen.get("left"):
-            sent, why = False, "a temporary signature was left"
+    sent, why = not seen.get("why"), seen.get("why") or ""
+    if seen.get("left"):
+        sent, why = False, "a temporary signature was left"
     problems = [] if sent else [why]
     for mail in mails:
-        problems += mail_answers.text_problems(name, mail)
-        more = additional(name, kind, mail, mail_answers.answer(name).split("\n"))
+        problems += signature_mail.text_problems(name, mail)
+        more = additional(name, kind, mail, signature_mail.answer(name).split("\n"))
         problems += ["additional text, " + mail_lab.shown_more(one) for one in more]
     if len(mails) > 1 or (sent and not mails):
         problems.append("%d emails arrived" % len(mails))
@@ -184,6 +174,8 @@ def table(run):
             verdicts = {}
             for maker, judge in ((CONTROL, judge_control), (OURS, judge_ours)):
                 verdicts[maker] = collections.Counter()
+                if maker == OURS and kind == REPLY:
+                    continue
                 for name in names(setting, maker, kind):
                     verdict, why = judge(run, name, kind)
                     verdicts[maker][verdict] += 1
@@ -191,12 +183,14 @@ def table(run):
                         details.append("  %-24s %s: %s" % (name, verdict, why))
             control, ours = verdicts[CONTROL], verdicts[OURS]
             rows.append((columns % (setting, kind, _counted(control), _counted(ours))).rstrip())
-            right = right and ours[RIGHT] == count and not control[UNKNOWN]
+            right = right and not control[UNKNOWN] and (kind == REPLY or ours[RIGHT] == count)
             measured = count - control[UNKNOWN]
             added = measured - control[NOTHING]
             where = "%s, %s" % (setting, "new emails" if kind == NEW else "replies")
             if setting == "none" and measured and not added:
                 said = "Mail added nothing to the %d emails made without us, as expected." % measured
+            elif kind == REPLY:
+                said = "Only Mail's own replies were measured."
             elif not measured:
                 said = "the control was NOT measured, so the emails of ours prove nothing."
             elif added:

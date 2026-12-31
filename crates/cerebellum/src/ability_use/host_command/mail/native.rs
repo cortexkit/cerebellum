@@ -9,8 +9,6 @@ use cerebellum_macos::apple_mail::{
 
 use tokio::time::Instant;
 
-#[cfg(mail_address_reviewed)]
-use super::DraftHead;
 use super::{Account, Adapter, MailError, ReadBack, Set, Threads, Window};
 
 /// It can't be made without saying whether macOS may ask the person about Mail.
@@ -146,33 +144,6 @@ impl Adapter for Native {
     fn make(&mut self, time: &mut Window) -> Result<Self::Message, MailError> {
         let process = self.process(time)?;
         time.native(|window| process.make(window))
-    }
-
-    #[cfg(mail_address_reviewed)]
-    fn reply(&mut self, time: &mut Window, original: u64) -> Result<Self::Message, MailError> {
-        // Mail's own numbers fit, so no mail has one that doesn't.
-        let original = original.try_into().map_err(|_| MailError::BuildFailed)?;
-        let process = self.process(time)?;
-        time.native(|window| process.reply(window, original))
-    }
-
-    #[cfg(mail_address_reviewed)]
-    fn drafts(&mut self, time: &mut Window) -> Result<Vec<i32>, MailError> {
-        let process = self.process(time)?;
-        time.native(|window| process.draft_numbers(window))
-    }
-
-    #[cfg(mail_address_reviewed)]
-    fn draft_head(&mut self, time: &mut Window, number: i32) -> Result<DraftHead, MailError> {
-        let process = self.process(time)?;
-        let (subject, to) = time.native(|window| process.draft_head(window, number))?;
-        Ok(DraftHead { subject, to })
-    }
-
-    #[cfg(mail_address_reviewed)]
-    fn draft_text(&mut self, time: &mut Window, number: i32) -> Result<String, MailError> {
-        let process = self.process(time)?;
-        time.native(|window| process.draft_content(window, number))
     }
 
     fn set(

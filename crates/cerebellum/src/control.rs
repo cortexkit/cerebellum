@@ -377,6 +377,7 @@ pub(super) fn collected_health(
             json!(planes.map_or("not_opened", |planes| planes.private_content.health())),
         );
     }
+    #[cfg(any(test, mail_source_reviewed))]
     if let Some(worker) = planes.and_then(|planes| planes.mail_address.as_ref()) {
         if let ModuleControlResponse::HealthCheck {
             metrics: Some(Value::Object(metrics)),

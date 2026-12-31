@@ -1014,58 +1014,6 @@ fn added_recipients_count_as_read_only_with_an_address_for_each_one() {
 }
 
 #[test]
-fn drafts_are_asked_for_by_number_in_the_drafts_of_all_accounts() {
-    let numbers = drafts::numbers_event(PID).unwrap();
-    assert_event(&numbers, b"core", b"getd");
-    let every = assert_property(&direct_object(&numbers), b"ID  ");
-    let mailbox = assert_all(&every, b"mssg");
-    assert_eq!(assert_property(&mailbox, b"drmb").kind(), code(b"null"));
-
-    let content = drafts::content_event(PID, FIRST).unwrap();
-    assert_event(&content, b"core", b"getd");
-    let plain = content.get(code(b"rtyp")).unwrap();
-    assert_eq!(plain.as_code(code(b"type")), Some(code(b"utxt")));
-    let subject = drafts::subject_event(PID, FIRST).unwrap();
-    assert_event(&subject, b"core", b"getd");
-    let recipients = drafts::recipients_event(PID, FIRST).unwrap();
-    assert_event(&recipients, b"core", b"getd");
-    let every = assert_property(&direct_object(&recipients), b"radd");
-    for draft in [
-        assert_property(&direct_object(&content), b"ctnt"),
-        assert_property(&direct_object(&subject), b"subj"),
-        assert_all(&every, b"trcp"),
-    ] {
-        let number = assert_selector(&draft, b"mssg", b"ID  ");
-        assert_eq!(number.as_i32(), Some(FIRST));
-        let mailbox = draft.get(code(b"from")).unwrap();
-        assert_eq!(assert_property(&mailbox, b"drmb").kind(), code(b"null"));
-    }
-}
-
-#[test]
-fn a_list_of_drafts_counts_only_when_every_number_in_it_can_be_read() {
-    use wire::numbers_of_every as numbers;
-    assert_eq!(numbers(Err(MailError::ObjectGone)), Ok(Vec::new()));
-    for error in [MailError::Reply(-1712), MailError::BadReply] {
-        assert_eq!(numbers(Err(error)), Err(error));
-    }
-    let reply_with = |value: Desc| {
-        let mut reply = Desc::event(PID, code(b"aevt"), code(b"ansr")).unwrap();
-        reply.put(code(b"----"), &value).unwrap();
-        reply
-    };
-    let integer = |n: i32| Desc::data(code(b"long"), &n.to_ne_bytes()).unwrap();
-    let text = || Desc::text("59").unwrap();
-    let list = |items: &[Desc]| reply_with(Desc::list(items).unwrap());
-    assert_eq!(numbers(Ok(list(&[]))), Ok(vec![]));
-    let two = list(&[integer(FIRST), integer(SECOND)]);
-    assert_eq!(numbers(Ok(two)), Ok(vec![FIRST, SECOND]));
-    let bad = list(&[integer(FIRST), text()]);
-    assert_eq!(numbers(Ok(bad)), Err(MailError::BadReply));
-    assert_eq!(numbers(Ok(reply_with(text()))), Err(MailError::BadReply));
-}
-
-#[test]
 fn a_message_without_a_signature_has_nothing_and_not_an_error() {
     let nothing = [
         Desc::tagged(code(b"type"), code(b"msng")).unwrap(),
@@ -1104,19 +1052,16 @@ fn stale_handles_and_exhausted_windows_do_not_reach_the_issue_notification() {
     let mut stale = OutgoingMessage {
         process: mail_process(PID, 11),
         id: FIRST,
-        is_reply: false,
         gone: false,
     };
     let mut gone = OutgoingMessage {
         process: mail,
         id: SECOND,
-        is_reply: false,
         gone: true,
     };
     let mut expired = OutgoingMessage {
         process: mail,
         id: FIRST,
-        is_reply: false,
         gone: false,
     };
     let mut window = EventWindow::new(Instant::now(), Duration::from_secs(1));
@@ -1195,7 +1140,6 @@ fn received_mail_is_asked_for_by_inbox_and_number_only() {
         (Source, b"raso", None),
         (Content, b"ctnt", None),
         (Headers, b"alhe", None),
-        (WasRepliedTo, b"isrp", None),
         (ToAddresses, b"radd", Some(b"trcp")),
         (ToNames, b"pnam", Some(b"trcp")),
         (CcAddresses, b"radd", Some(b"crcp")),
@@ -1214,34 +1158,6 @@ fn received_mail_is_asked_for_by_inbox_and_number_only() {
         let plain = event.get(code(b"rtyp"));
         assert_eq!(plain.is_ok(), field == Content);
     }
-}
-
-#[test]
-fn a_reply_names_the_mail_by_its_number_and_opens_no_window_and_answers_only_the_sender() {
-    let event = inbox::reply_event(PID, FIRST).unwrap();
-    assert_event(&event, b"emal", b"rpms");
-    let mail = direct_object(&event);
-    let number = assert_selector(&mail, b"mssg", b"ID  ");
-    assert_eq!(number.as_i32(), Some(FIRST));
-    let unified = assert_property(&mail.get(code(b"from")).unwrap(), b"inmb");
-    assert_eq!(unified.kind(), code(b"null"));
-    for option in [b"ropw", b"rpal"] {
-        assert_eq!(event.get(code(option)).unwrap().as_bool(), Some(false));
-    }
-}
-
-#[test]
-fn an_accounts_server_and_the_setting_for_quotes_are_plain_reads() {
-    let server = inbox::server_event(PID, "account-id").unwrap();
-    assert_event(&server, b"core", b"getd");
-    let account = assert_property(&direct_object(&server), b"host");
-    let id = assert_selector(&account, b"mact", b"ID  ");
-    assert_eq!(id.as_text().as_deref(), Some("account-id"));
-
-    let quotes = inbox::quotes_event(PID).unwrap();
-    assert_event(&quotes, b"core", b"getd");
-    let application = assert_property(&direct_object(&quotes), b"inom");
-    assert_eq!(application.kind(), code(b"null"));
 }
 
 #[test]
@@ -1267,12 +1183,10 @@ fn received_values_keep_missing_ones_apart_from_unreadable_ones() {
         Some(ReceivedValue::Text(Some(_)))
     ));
     let flag = Desc::boolean(true).unwrap();
-    for field in [Junk, WasRepliedTo] {
-        assert!(matches!(
-            value(&flag, field),
-            Some(ReceivedValue::Flag(true))
-        ));
-    }
+    assert!(matches!(
+        value(&flag, Junk),
+        Some(ReceivedValue::Flag(true))
+    ));
     for (reply, field) in [
         (&flag, Subject),
         (&names, Subject),

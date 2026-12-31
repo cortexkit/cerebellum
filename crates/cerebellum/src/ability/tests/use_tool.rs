@@ -16,15 +16,10 @@ use cerebellum_ability::{
 use tokio::sync::mpsc;
 
 mod automations_discovery;
-#[cfg(mail_address_reviewed)]
-mod incoming_mail;
-#[cfg(mail_address_reviewed)]
-pub(crate) use incoming_mail::IncomingMail;
 #[cfg(any_app_commands_reviewed)]
 mod commands;
 #[cfg(all(app_commands_reviewed, mail_reviewed))]
 pub(crate) use commands::CommandHarness;
-mod mail_address;
 mod native;
 mod organizer_changes;
 mod organizer_resends;
@@ -49,6 +44,18 @@ struct FakeStore {
 
 pub(crate) fn fake_calendar_plane() -> AbilityPlane {
     AbilityPlane::new(Platform::Linux, Arc::new(FakeStore::default()), true)
+}
+
+pub(crate) fn counting_mail_plane() -> (AbilityPlane, impl Fn() -> bool) {
+    let source = Arc::new(FakeStore::default());
+    let plane = AbilityPlane::new(
+        Platform::MacOs,
+        Arc::clone(&source) as Arc<dyn StatusSource>,
+        true,
+    );
+    (plane, move || {
+        source.steps.lock().unwrap().contains(&"read")
+    })
 }
 
 impl StatusSource for FakeStore {
@@ -194,7 +201,6 @@ impl Fixture {
             granted_at_ms: 1,
             machine_uuid: None,
             picks: Picks {
-                mail_address: None,
                 apps: vec![],
                 sites: vec![],
                 stores: if ids.is_empty() {
@@ -504,30 +510,29 @@ async fn flow_miss_has_settings_remedy_and_never_touches_a_source() {
 }
 
 #[tokio::test]
-async fn mail_address_miss_on_an_attended_route_points_to_settings_without_a_card() {
-    if option_env!("CEREBELLUM_MAIL_ADDRESS_REVIEW_REVISION")
-        .is_none_or(|key| key.trim().is_empty())
-    {
-        return;
-    }
+async fn retired_ability_is_indistinguishable_from_an_unknown_ability() {
     let fixture = Fixture::with_source(Platform::MacOs, FakeStore::default());
-    // The registry knows of no limit, so what's missing is the permission.
-    fixture.store().enable_unrestricted_mail_fixture(AGENT);
     fixture.head();
     let (kind, reply) = fixture
         .call(
             CHANNEL,
-            crate::ability::MAIL_ADDRESS,
+            cerebellum_ability::package::MAIL_ADDRESS,
             "messages.list",
             json!({}),
             None,
         )
         .await;
     assert_eq!(kind, FrameType::Response);
-    assert_eq!(
-        reply,
-        json!({"outcome":"ability_grant_required", "remedy":"Turn on this ability in this Fonso's settings."})
-    );
+    let expected = fixture
+        .call(
+            CHANNEL,
+            "@example/ability-unknown",
+            "messages.list",
+            json!({}),
+            None,
+        )
+        .await;
+    assert_eq!((kind, reply), expected);
     assert!(fixture.source.steps.lock().unwrap().is_empty());
     assert_eq!(fixture.service.opens(), 0);
 }

@@ -1,9 +1,6 @@
 //! This test needs its own process because it installs a process-wide tracing subscriber.
 #![cfg(all(app_commands_test_support, app_commands_reviewed))]
 
-#[path = "mail_privacy/address.rs"]
-mod address;
-
 use std::{
     io::{self, Write},
     path::Path,
@@ -57,10 +54,7 @@ fn apple_mail_command_recordings_and_marker_scan() {
         .enable_all()
         .build()
         .unwrap()
-        .block_on(async {
-            scan(log.clone()).await;
-            address::scan(&log).await;
-        });
+        .block_on(scan(log));
 }
 
 async fn scan(log: Log) {

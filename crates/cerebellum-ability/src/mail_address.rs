@@ -1,16 +1,12 @@
-//! The one email address a permission can be limited to.
+//! The address grammar and comparison used by the assigned Mail reader.
 //!
-//! The saved permission, the card that asks for it and the mail command all
-//! have to agree on what an address is, so the rule and the comparison live
-//! here. This rule only keeps out text that a mail header, a list of recipients
-//! or a script could read as something other than one address. The mail
+//! Account selection and message matching need to agree on what an address is.
+//! This rule keeps out text that a mail header, recipient list, or script could
+//! read as something other than one address. The mail
 //! commands' recipient grammar (`app_command::address_parts`) allows fewer
 //! characters, so not every address valid here can be mailed through them.
 
 pub mod incoming;
-mod reply;
-
-pub use reply::{Content, FullMailItem, Mail, MailItem};
 
 /// The longest address a permission can name, in bytes.
 pub const MAX_MAIL_ADDRESS_BYTES: usize = 100;

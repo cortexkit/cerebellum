@@ -14,22 +14,10 @@ use super::super::{native::Native, *};
 /// A call of an agent has longer. The programs do checks of their own in between.
 const CALL: Duration = Duration::from_secs(5 * 60);
 
-/// Gets the number of a finished outgoing message right before it is sent. After
-/// an error the message isn't sent.
-pub type BeforeSend = Box<dyn FnMut(i32) -> Result<(), String> + Send>;
-
 /// Outlives the adapter, which the command uses up.
 #[derive(Default)]
-#[cfg_attr(
-    not(mail_address_reviewed),
-    allow(dead_code, reason = "only a reply needs more than the events")
-)]
 pub(super) struct Seen {
     pub(super) events: Vec<String>,
-    /// How long all events took together.
-    pub(super) time: Duration,
-    /// How many files the message had when it was read back last.
-    pub(super) files: Option<u32>,
 }
 
 /// The commands' adapter, with a line for each event: its name, what came of it
@@ -37,7 +25,6 @@ pub(super) struct Seen {
 pub(super) struct Logged {
     native: Native,
     seen: Arc<Mutex<Seen>>,
-    before_send: Option<BeforeSend>,
     /// What the message named as its signature after ours was deleted.
     signature: Option<Option<String>>,
 }
@@ -48,16 +35,7 @@ impl Logged {
             // A person has started the program and can answer macOS.
             native: Native::which_may_ask(true),
             seen,
-            before_send: None,
             signature: None,
-        }
-    }
-
-    #[cfg(mail_address_reviewed)]
-    pub(super) fn watched(seen: Arc<Mutex<Seen>>, before_send: BeforeSend) -> Self {
-        Self {
-            before_send: Some(before_send),
-            ..Self::new(seen)
         }
     }
 
@@ -80,7 +58,6 @@ impl Logged {
             }
         };
         let mut seen = self.seen();
-        seen.time += time.spent;
         let spent = time.spent.as_millis();
         seen.events.push(format!("{name}: {shown}, {spent} ms"));
         drop(seen);
@@ -119,39 +96,6 @@ impl Adapter for Logged {
 
     fn make(&mut self, time: &mut Window) -> Result<Self::Message, MailError> {
         self.log("make", time, |mail, time| mail.make(time))
-    }
-
-    #[cfg(mail_address_reviewed)]
-    fn reply(&mut self, time: &mut Window, original: u64) -> Result<Self::Message, MailError> {
-        self.log("reply", time, |mail, time| mail.reply(time, original))
-    }
-
-    #[cfg(mail_address_reviewed)]
-    fn drafts(&mut self, time: &mut Window) -> Result<Vec<i32>, MailError> {
-        self.log("list the drafts", time, |mail, time| mail.drafts(time))
-    }
-
-    #[cfg(mail_address_reviewed)]
-    fn draft_head(&mut self, time: &mut Window, number: i32) -> Result<DraftHead, MailError> {
-        self.log("read whose a new draft is", time, |mail, time| {
-            mail.draft_head(time, number)
-        })
-    }
-
-    #[cfg(mail_address_reviewed)]
-    fn draft_text(&mut self, time: &mut Window, number: i32) -> Result<String, MailError> {
-        let text = self.log("read a new draft", time, |mail, time| {
-            mail.draft_text(time, number)
-        });
-        // Mail can list a draft before it has all of its text. Only made-up emails
-        // are in this Mail, so the text may stand in the log.
-        if let Ok(text) = &text {
-            let begins: String = text.chars().take(60).collect();
-            let length = text.chars().count();
-            let event = format!("  draft {number}, {length} characters: {begins:?}");
-            self.seen().events.push(event);
-        }
-        text
     }
 
     fn set(
@@ -238,7 +182,6 @@ impl Adapter for Logged {
             None => "unreadable".to_owned(),
         };
         let mut seen = self.seen();
-        seen.files = Some(read.attachment_count);
         seen.events.push(format!(
             "  it has {} To, {} Cc, {} Bcc, {} files; content: {content}",
             read.to.len(),
@@ -275,13 +218,6 @@ impl Adapter for Logged {
         target: &mut Self::Message,
         prepare: impl FnOnce() -> Result<I, MailError>,
     ) -> Result<bool, MailError> {
-        if let Some(check) = &mut self.before_send {
-            if let Err(why) = check(target.id_for_probe()) {
-                let line = format!("NOT SENT, the attended program refused: {why}");
-                self.seen().events.push(line);
-                return Err(MailError::IssueRefused("refused_by_the_attended_program"));
-            }
-        }
         self.log("send", time, |mail, time| mail.send(time, target, prepare))
     }
 

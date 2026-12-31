@@ -398,7 +398,7 @@ export CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION="windows-agent-browser-r
 #
 # Binding lines may go in after a reviewed commit, in any order, and several keys
 # may name the same commit. build.rs compares the tree with the commits of five
-# keys: the readers, picture text, the Mail commands, Mail to one address and Photoshop export. For
+# keys: the readers, picture text, the Mail commands and Photoshop export. For
 # each it sets aside the key's own line and the exact lines of the other four
 # that this build is bound with. A line in another place, a second one or one with
 # another value makes the keys stale (crates/cerebellum/readers_review_binding.rs,
@@ -413,14 +413,6 @@ export CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION="windows-agent-browser-r
 # reviewed commit. A build without it has none of these. build.rs accepts this
 # form:
 #   export CEREBELLUM_PERMISSION_NOTICE_REVIEW_REVISION=permission-notice-review/v1@<sha>
-
-# Mail to one address, with replies: the key is UNSET until its review is issued,
-# and without it the ability is compiled out. It has the same form and the same
-# rules as the key of the Mail commands, because a reply leaves through the same
-# code. Bind it with exactly one line, directly below the line that closes this
-# block:
-#   export CEREBELLUM_MAIL_ADDRESS_REVIEW_REVISION=mail-address-review/v1@<sha>
-# Mail address review binding (leave unbound until reviewed).
 
 # Photoshop export: saving a picture of an open Photoshop document. The key is
 # deliberately UNSET until its review is issued. It follows the rules of the
@@ -576,10 +568,9 @@ if [[ $# == 1 && $1 == --readers-bound ]]; then
 fi
 # Whether this build may send events to Mail, for the scripts that sign
 # ck-cerebellum: only such a build is signed with the Apple Events
-# entitlement (scripts/release/signing-inputs.sh). Both Mail abilities send them,
-# so either key is enough.
+# entitlement (scripts/release/signing-inputs.sh).
 if [[ $# == 1 && $1 == --mail-events-bound ]]; then
-  if [[ -n ${CEREBELLUM_APP_COMMANDS_REVIEW_REVISION:-}${CEREBELLUM_MAIL_ADDRESS_REVIEW_REVISION:-} ]]; then
+  if [[ -n ${CEREBELLUM_APP_COMMANDS_REVIEW_REVISION:-} ]]; then
     echo yes
   else
     echo no
@@ -587,9 +578,9 @@ if [[ $# == 1 && $1 == --mail-events-bound ]]; then
   printf '%s\n' "$RELEASE_SUCCESS_MARKER"
   exit 0
 fi
-# The signers need Apple Events whenever any of the three commands keys is bound.
+# The signers need Apple Events whenever an app command key is bound.
 if [[ $# == 1 && $1 == --app-commands-bound ]]; then
-  if [[ -n ${CEREBELLUM_APP_COMMANDS_REVIEW_REVISION:-}${CEREBELLUM_MAIL_ADDRESS_REVIEW_REVISION:-}${CEREBELLUM_PHOTOSHOP_EXPORT_REVIEW_REVISION:-} ]]; then
+  if [[ -n ${CEREBELLUM_APP_COMMANDS_REVIEW_REVISION:-}${CEREBELLUM_PHOTOSHOP_EXPORT_REVIEW_REVISION:-} ]]; then
     echo yes
   else
     echo no

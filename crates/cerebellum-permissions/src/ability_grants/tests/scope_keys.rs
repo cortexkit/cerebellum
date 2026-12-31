@@ -20,7 +20,6 @@ const ALL_PLATFORMS: [Platform; 3] = [Platform::MacOs, Platform::Windows, Platfo
 
 fn current(token: Token) -> Reach {
     Reach {
-        mail_address: false,
         app_commands: vec![],
         apps: vec![],
         sites: vec![],
@@ -66,7 +65,6 @@ fn messages_row(ids: &[&str]) -> GrantRow {
         reach_digest: "sha256:messages".into(),
         acts_allowed: false,
         picks: Picks {
-            mail_address: None,
             apps: vec![],
             sites: vec![],
             stores: [(
@@ -282,7 +280,6 @@ fn assert_current_messages_grant_survives_an_earlier_writer(ids: &[&str]) {
         reach_digest: "sha256:messages".into(),
         acts_allowed: false,
         picks: Picks {
-            mail_address: None,
             apps: vec![],
             sites: vec![],
             stores: [(Token::Messages.as_str().into(), ids.clone())].into(),

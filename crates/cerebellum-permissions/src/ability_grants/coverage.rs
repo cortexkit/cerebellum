@@ -11,7 +11,6 @@ pub struct AllowedReach {
     sites: Vec<String>,
     stores: BTreeMap<String, Vec<String>>,
     app_commands: Vec<AppCommandReach>,
-    mail_address: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -38,11 +37,6 @@ impl AllowedReach {
 
     pub fn app_commands(&self) -> Result<&[AppCommandReach], OutOfReach> {
         nonempty(&self.app_commands)
-    }
-
-    /// The one email address whose mail may be read.
-    pub fn mail_address(&self) -> Result<&str, OutOfReach> {
-        self.mail_address.as_deref().ok_or(OutOfReach)
     }
 }
 
@@ -76,7 +70,6 @@ impl GrantRow {
                 .app_commands
                 .iter()
                 .all(|command| self.reach.app_commands.contains(command))
-            && (self.reach.mail_address || !current.mail_address)
     }
 
     /// Return the old picks still offered by the new reach and fresh listings.
@@ -97,7 +90,6 @@ impl GrantRow {
             !ids.is_empty()
         });
         Picks {
-            mail_address: None,
             apps: apps.into_iter().map(|app| app.title).collect(),
             sites,
             stores,
@@ -165,11 +157,6 @@ impl GrantRow {
                 .filter(|command| self.reach.app_commands.contains(command))
                 .cloned()
                 .collect(),
-            mail_address: self
-                .picks
-                .mail_address
-                .clone()
-                .filter(|_| self.reach.mail_address && current.mail_address),
         }
     }
 }
@@ -200,6 +187,5 @@ impl Picks {
         stores_within
             && self.apps.iter().all(|app| saved.apps.contains(app))
             && self.sites.iter().all(|site| saved.sites.contains(site))
-            && self.mail_address == saved.mail_address
     }
 }

@@ -127,7 +127,7 @@ impl Source for NotesSource {
                 // hasn't answered before the source's turn ends.
                 let answer_by = end - Duration::from_millis(100);
                 if Instant::now() >= answer_by
-                    || !runtime.block_on(question.ask_and_wait(Some(answer_by), None, None))
+                    || !runtime.block_on(question.ask_and_wait(answer_by))
                 {
                     return Err(Refusal::NotesPermission.into());
                 }

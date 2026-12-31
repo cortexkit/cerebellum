@@ -484,7 +484,6 @@ async fn failed_allow_uses_a_grant_written_while_the_card_was_open() {
         .reach_digest
         .clone_from(&version.reach_digest);
     management_row.picks = Picks {
-        mail_address: None,
         apps: vec![],
         sites: vec![],
         stores: [("cap/calendar.read@1".into(), vec!["b".into()])].into(),
@@ -971,6 +970,52 @@ async fn restart_refuses_rejoin_and_removal_drops_pending_only_offer() {
     }
 }
 
+#[tokio::test]
+async fn answering_a_recovered_card_for_a_retired_ability_does_not_grant_anything() {
+    let retired = cerebellum_ability::package::MAIL_ADDRESS;
+    let home = DataHome::new();
+    let store = home.store(Some(MACHINE));
+    let service = cingulate();
+    let live = live("first");
+    let registry = Arc::new(Registry::default());
+    registry
+        .save(&[RaisedCard {
+            kind: CardKind::AbilityTurnOn,
+            subject: crate::cingulate_client::subject::ability_turn_on(
+                AGENT,
+                retired,
+                "sha256:example",
+                true,
+            ),
+            ..login(ASK, &live)
+        }])
+        .unwrap();
+    let desk = ConsentDesk::with_store(Arc::new(service.clone()), registry);
+    feed(
+        &service,
+        vec![
+            json!({"elicitation_id": ASK, "state": "answered", "answered_choice_id": "allow", "picks": ["one@example.invalid"]}),
+        ],
+    );
+    service.then(wire::CONSENT_ACK, Reply::Result(json!({})));
+    let report = TurnOnSettlement {
+        grants: &store,
+        resolve: OfferLookup::Fixture(&|_| panic!("a recovered card does not provide an offer")),
+        choices: &Sources::default(),
+        publish: &|_| panic!("a retired ability cannot change grants"),
+        catalog: None,
+    }
+    .drain_before_lookup(&ConsentDrain::default(), &desk, &live, None)
+    .await
+    .unwrap();
+    assert_eq!(report.without_effect, [ASK]);
+    assert_eq!(report.acked, Some(1));
+    assert!(report.applied.is_empty());
+    assert!(store.snapshot(AGENT, retired).unwrap().row.is_none());
+    assert!(!home.path().exists());
+    assert!(!format!("{:?}", service.calls()).contains("one@example.invalid"));
+}
+
 #[tokio::test(start_paused = true)]
 async fn unanswered_and_settled_offers_expire_on_separate_clocks() {
     let home = DataHome::new();
@@ -1036,7 +1081,6 @@ async fn unanswered_and_settled_offers_expire_on_separate_clocks() {
 #[tokio::test]
 async fn an_exclusive_option_must_be_the_only_pick_in_its_section() {
     let reach = crate::ability_grants::Reach {
-        mail_address: false,
         app_commands: vec![],
         apps: vec![],
         sites: vec![],

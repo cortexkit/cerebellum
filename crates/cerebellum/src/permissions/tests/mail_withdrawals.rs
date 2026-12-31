@@ -375,8 +375,7 @@ mod outstanding {
             result.remove("apple_mail_access");
             let abilities = list["result"]["abilities"].as_array_mut().unwrap();
             abilities.retain(|row| {
-                row["ability"] != cerebellum_ability::package::MAIL_ADDRESS
-                    && row["ability"] != cerebellum_ability::package::PHOTOSHOP_EXPORT
+                row["ability"] != cerebellum_ability::package::PHOTOSHOP_EXPORT
                     && row["ability"] != "@cortexkit/ability-notes"
             });
             // A build that may change calendars, contacts and reminders lists more.

@@ -309,7 +309,7 @@ pub(in crate::ability_grants) struct Disk {
     fault: Mutex<Option<TestFault>>,
     #[cfg(any(test, permission_fixtures))]
     after_sync: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    #[cfg(all(any(test, permission_fixtures), mail_address_reviewed))]
+    #[cfg(any(test, permission_fixtures))]
     before_limits: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(any(test, permission_fixtures))]
     scans: std::sync::atomic::AtomicUsize,
@@ -326,7 +326,7 @@ impl Disk {
             fault: Mutex::default(),
             #[cfg(any(test, permission_fixtures))]
             after_sync: Mutex::default(),
-            #[cfg(all(any(test, permission_fixtures), mail_address_reviewed))]
+            #[cfg(any(test, permission_fixtures))]
             before_limits: Mutex::default(),
             #[cfg(any(test, permission_fixtures))]
             scans: std::sync::atomic::AtomicUsize::new(0),
@@ -380,7 +380,7 @@ impl Disk {
         floor: Option<&Identity>,
         limits: Option<&Identity>,
     ) -> io::Result<Identity> {
-        #[cfg(all(any(test, permission_fixtures), mail_address_reviewed))]
+        #[cfg(any(test, permission_fixtures))]
         if kind == Kind::Limits {
             let before_limits = lock(&self.before_limits)?.take();
             if let Some(before_limits) = before_limits {
@@ -566,7 +566,7 @@ impl AbilityGrants {
         *self.mail_disk.as_ref().unwrap().after_sync.lock().unwrap() = Some(Box::new(action));
     }
 
-    #[cfg(all(any(test, permission_fixtures), mail_address_reviewed))]
+    #[cfg(any(test, permission_fixtures))]
     pub fn before_mail_limits_write_for_test(&self, action: impl FnOnce() + Send + 'static) {
         *self
             .mail_disk
@@ -577,7 +577,7 @@ impl AbilityGrants {
             .unwrap() = Some(Box::new(action));
     }
 
-    #[cfg(all(any(test, permission_fixtures), mail_address_reviewed))]
+    #[cfg(any(test, permission_fixtures))]
     pub fn mail_writer_idle_for_test(&self) -> bool {
         self.mail_disk.as_ref().unwrap().writer.try_lock().is_ok()
     }

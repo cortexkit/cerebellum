@@ -239,7 +239,6 @@ fn allows_apple_mail(row: &GrantRow, current: &Reach, acts: bool) -> bool {
     const APPLE_MAIL: &str = "com.apple.mail";
     row.allowed_reach(current, acts).is_some_and(|allowed| {
         allowed.store_ids(Token::Mail.as_str()).is_ok()
-            || allowed.mail_address().is_ok()
             || allowed
                 .app_commands()
                 .is_ok_and(|commands| commands.iter().any(|command| command.app == APPLE_MAIL))

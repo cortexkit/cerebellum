@@ -193,17 +193,6 @@ pub(crate) type TestAdapter = Arc<
         + Sync,
 >;
 
-/// The same for a reply to an email.
-#[cfg(all(mail_address_reviewed, any(test, app_commands_test_support)))]
-pub(crate) type TestReplyAdapter = Arc<
-    dyn Fn(
-            Context,
-            mail::ReplyRequest,
-        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Outcome> + Send>>
-        + Send
-        + Sync,
->;
-
 #[allow(dead_code, reason = "Mail events run only on macOS")]
 pub(crate) enum Outcome {
     Created,
@@ -429,64 +418,6 @@ pub(super) async fn invoke(
     .await
 }
 
-/// Reply to one email in the mail that this permission lets the Fonso read. The
-/// permission names no command, so what is asked for here isn't in its reach.
-#[cfg(mail_address_reviewed)]
-pub(super) async fn reply(
-    call: &Call<'_, '_>,
-    id: String,
-    text: String,
-    guard: &Arc<InvocationGuard>,
-    audit: &mut Audit,
-) -> Result<Value, Failure> {
-    let refused = |code| {
-        guard.end(code);
-        refusal(code)
-    };
-    if let Err(reason) = guard.check_read().await {
-        guard.end(reason.code());
-        return Err(reason.into());
-    }
-    let address = guard
-        .reach()
-        .mail_address()
-        .map_err(|error| refused(error.code()))?;
-    let worker = call
-        .planes
-        .mail_address
-        .as_ref()
-        .ok_or_else(|| refused("internal_error"))?;
-    #[cfg(any(mail_command_worker, test))]
-    {
-        let request = mail::ReplyRequest {
-            worker: Arc::clone(worker),
-            replies: Arc::clone(&call.planes.lookup.abilities.email_rules.replies),
-            address: address.to_owned(),
-            id,
-            text,
-        };
-        #[cfg(any(test, app_commands_test_support))]
-        let adapter = {
-            let fixture = &call.planes.lookup.abilities.ability_access_fixture;
-            fixture.reply_to_mail.clone()
-        };
-        let run = move |context| async move {
-            #[cfg(any(test, app_commands_test_support))]
-            if let Some(adapter) = adapter {
-                return adapter(context, request).await;
-            }
-            run_reply(context, request).await
-        };
-        start(call, true, false, guard, audit, run).await
-    }
-    // Mail runs only on macOS.
-    #[cfg(not(any(mail_command_worker, test)))]
-    {
-        let _ = (worker, address, id, text, audit);
-        Err(refused("internal_error"))
-    }
-}
-
 /// `sends` says whether the person has a say in each email, by a rule or on a
 /// card.
 async fn start<F>(
@@ -693,14 +624,5 @@ async fn run_adapter(_context: Context, _args: CommandArgs) -> Outcome {
         }
     }
     #[cfg(not(target_os = "macos"))]
-    Outcome::Refused("internal_error")
-}
-
-#[cfg(all(mail_address_reviewed, any(mail_command_worker, test)))]
-async fn run_reply(_context: Context, _request: mail::ReplyRequest) -> Outcome {
-    #[cfg(target_os = "macos")]
-    if !cfg!(test) {
-        return mail::native_reply(_context, _request).await;
-    }
     Outcome::Refused("internal_error")
 }

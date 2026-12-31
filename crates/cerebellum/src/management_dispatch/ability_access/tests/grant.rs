@@ -2,7 +2,6 @@ use super::*;
 
 mod app_commands;
 mod hidden_builtins;
-mod mail_address;
 
 use crate::ability_grants::{
     card_text::FleetIdentity,

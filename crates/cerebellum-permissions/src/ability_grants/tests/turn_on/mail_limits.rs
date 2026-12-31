@@ -776,7 +776,6 @@ async fn mail_l3_a_false_revision_retires_a_settings_save_and_offer_without_obse
             stores: [(Token::Mail.as_str().into(), vec![BOX.into()])].into(),
             apps: vec![],
             sites: vec![],
-            mail_address: None,
         },
         granted_at_ms: 1,
         machine_uuid: None,

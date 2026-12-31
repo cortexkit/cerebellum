@@ -6,7 +6,7 @@
 
 use cerebellum_ability::Token;
 use cortexkit_causes::Cause;
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use super::{catalog_refusal, pick_refusal, refusal};
 use crate::{
@@ -39,7 +39,6 @@ pub(super) fn store_cause(error: &StoreError, grants: bool) -> Cause {
         // An earlier removal has to be saved before anything else can be.
         StoreError::RemovalOwed => (Code::AbilityPermissionsNotSaved, true),
         StoreError::MachineUnknown => (Code::ComputerIdMissing, false),
-        StoreError::AddressTaken { .. } => (Code::AddressTaken, true),
         StoreError::CatalogCommitting => (Code::AbilitiesBeingChecked, true),
     };
     if grants && before_saving {
@@ -133,16 +132,6 @@ fn store_reason(store: Token, reason: &str) -> Option<Cause> {
         _ => Code::StoreFailed,
     };
     Some(code.about(store))
-}
-
-/// The person typed something that isn't one address.
-pub(super) fn invalid_address(refused: Value) -> Value {
-    beside(refused, Code::AddressInvalid.cause())
-}
-
-pub(super) fn taken_address(agent_id: &str) -> Value {
-    let refused = json!({"outcome": "address_taken", "detail": {"agent_id": agent_id}});
-    beside(refused, Code::AddressTaken.cause())
 }
 
 /// Access is off, but Apple Mail still has an email or a draft.

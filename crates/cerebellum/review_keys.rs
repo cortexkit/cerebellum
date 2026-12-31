@@ -19,7 +19,6 @@ pub(super) struct MacReviewRevisions {
     readers: Option<String>,
     picture: Option<String>,
     commands: Option<String>,
-    mail_address: Option<String>,
     photoshop: Option<String>,
 }
 
@@ -29,7 +28,6 @@ impl MacReviewRevisions {
             readers: review_env(READERS_REVIEW_KEY),
             picture: review_env(picture_text_review::KEY),
             commands: review_env(app_commands_review::COMMANDS.binding.key),
-            mail_address: review_env(app_commands_review::ADDRESS.binding.key),
             photoshop: review_env(app_commands_review::PHOTOSHOP.binding.key),
         }
     }
@@ -41,7 +39,6 @@ impl MacReviewRevisions {
             (readers_review_binding::READERS, &self.readers),
             (picture_text_review::BINDING, &self.picture),
             (app_commands_review::COMMANDS.binding, &self.commands),
-            (app_commands_review::ADDRESS.binding, &self.mail_address),
             (app_commands_review::PHOTOSHOP.binding, &self.photoshop),
         ];
         all.into_iter()
@@ -61,20 +58,15 @@ type OtherBindings<'a> = Vec<(Binding, &'a str)>;
 
 pub(super) struct CommandReviews {
     pub(super) commands: bool,
-    pub(super) address: bool,
     pub(super) photoshop: bool,
     pub(super) fixture: bool,
 }
 
 impl CommandReviews {
     pub(super) fn bound_host_builtins(&self) -> String {
-        use app_commands_review::{ADDRESS, COMMANDS, PHOTOSHOP};
+        use app_commands_review::{COMMANDS, PHOTOSHOP};
 
-        let bound = [
-            (COMMANDS, self.commands),
-            (ADDRESS, self.address),
-            (PHOTOSHOP, self.photoshop),
-        ];
+        let bound = [(COMMANDS, self.commands), (PHOTOSHOP, self.photoshop)];
         let builtins = host_builtins::HOST_BUILTINS.iter().filter_map(|builtin| {
             let key = bound
                 .iter()
@@ -91,11 +83,10 @@ pub(super) fn check_command_reviews(
     revisions: &MacReviewRevisions,
     module_test_support: bool,
 ) -> CommandReviews {
-    use app_commands_review::{ADDRESS, COMMANDS, PHOTOSHOP};
+    use app_commands_review::{COMMANDS, PHOTOSHOP};
 
     let release = std::env::var("PROFILE").as_deref() == Ok("release");
     let commands = command_key_is_bound(&COMMANDS, &revisions.commands, revisions, release);
-    let address = command_key_is_bound(&ADDRESS, &revisions.mail_address, revisions, release);
     let photoshop = command_key_is_bound(&PHOTOSHOP, &revisions.photoshop, revisions, release);
 
     let [mail_fixture, photoshop_fixture] = [
@@ -112,7 +103,6 @@ pub(super) fn check_command_reviews(
     });
     CommandReviews {
         commands,
-        address,
         photoshop,
         fixture: mail_fixture || photoshop_fixture,
     }
@@ -695,7 +685,7 @@ fn check_ability_package_host_review(
 #[cfg(test)]
 mod tests {
     use super::app_commands_fixture;
-    use super::app_commands_review::{Revision, ADDRESS, COMMANDS, PHOTOSHOP};
+    use super::app_commands_review::{Revision, COMMANDS, PHOTOSHOP};
     use super::check_ability_package_host_review as check;
     use super::permission_notice_reviewed;
     use super::{host_builtins, parse_command_key, CommandReviews};
@@ -741,16 +731,11 @@ mod tests {
 
     #[test]
     fn each_app_command_key_offers_only_its_own_ability() {
-        let keys = [
-            COMMANDS.binding.key,
-            ADDRESS.binding.key,
-            PHOTOSHOP.binding.key,
-        ];
-        for set in 0..8 {
+        let keys = [COMMANDS.binding.key, PHOTOSHOP.binding.key];
+        for set in 0..4 {
             let reviews = CommandReviews {
                 commands: set & 1 != 0,
-                address: set & 2 != 0,
-                photoshop: set & 4 != 0,
+                photoshop: set & 2 != 0,
                 fixture: false,
             };
             let bound = reviews.bound_host_builtins();
@@ -765,7 +750,7 @@ mod tests {
 
     #[test]
     fn a_wrong_app_command_value_stops_the_build_and_names_its_key() {
-        let keys = [COMMANDS, ADDRESS, PHOTOSHOP];
+        let keys = [COMMANDS, PHOTOSHOP];
         for key in &keys {
             assert_eq!(
                 parse_command_key(key, key.test_value, false),

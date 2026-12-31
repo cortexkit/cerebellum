@@ -71,7 +71,6 @@ fn main() {
 
 fn bind_mail_reviews(revisions: &MacReviewRevisions) {
     for cfg in [
-        "mail_address_reviewed",
         "mail_source_reviewed",
         "mail_reviewed",
         "app_commands_reviewed",
@@ -96,16 +95,13 @@ fn bind_mail_reviews(revisions: &MacReviewRevisions) {
     if reviews.commands {
         println!("cargo:rustc-cfg=app_commands_reviewed");
     }
-    if reviews.address {
-        println!("cargo:rustc-cfg=mail_address_reviewed");
-    }
-    if reviews.commands || reviews.address {
+    if reviews.commands {
         println!("cargo:rustc-cfg=mail_reviewed");
     }
     if reviews.photoshop {
         println!("cargo:rustc-cfg=photoshop_export_reviewed");
     }
-    if reviews.commands || reviews.address || reviews.photoshop {
+    if reviews.commands || reviews.photoshop {
         println!("cargo:rustc-cfg=any_app_commands_reviewed");
     }
 

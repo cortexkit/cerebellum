@@ -1134,10 +1134,7 @@ mod windows_withheld;
 /// capability that fails as an unknown method, which is indistinguishable from
 /// the module not having it at all -- except that the caller was told otherwise.
 pub fn dispatchable_tool(name: &str) -> Option<&str> {
-    dispatchable_tool_with_browser(name, false).or_else(|| {
-        (name == mail_address::tool::NAME && mail_address::tool::served(ability::platform()))
-            .then_some(name)
-    })
+    dispatchable_tool_with_browser(name, false)
 }
 
 pub use management_dispatch::dispatchable_management_operation;
@@ -2182,6 +2179,11 @@ fn prepare_module(
     calls: Option<journal::call_records::CallRecords>,
 ) -> module_runtime::Prepared {
     let real_module = calls.is_some();
+    if real_module {
+        if let Ok(path) = cerebellum_core::journal::journal_data_path(crate::mail_replies::FILE) {
+            crate::mail_replies::remove_retired_file(&path);
+        }
+    }
     let mut health_config = config.health;
     health_config.in_flight_age_stale_ms = budgets::IN_FLIGHT_AGE_STALE_MS;
     let health_state = Arc::new(HealthState::with_config(health_config));
@@ -2226,7 +2228,7 @@ fn prepare_module(
             planes.management.abilities.ability_grants.as_ref(),
             &planes.calls,
         )));
-        #[cfg(all(target_os = "macos", any(mail_address_reviewed, mail_source_reviewed)))]
+        #[cfg(all(target_os = "macos", mail_source_reviewed))]
         {
             planes.mail_address = mail_address::MailWorker::for_apple_mail()
                 .ok()
@@ -3662,9 +3664,8 @@ async fn handle_route_request(
                 discovery = tool_provider::is_discovery(name);
                 provider_operation = tool_provider::is_operation(name)
                     || name == journal::call_records::WITHDRAW_OPERATION;
-                ability_without_agent = (name == flat_tools::ABILITY_USE
-                    && ability_use::agent(&facts).is_none())
-                    || mail_address::tool::route_refusal(Some(name), &facts, planes).is_some();
+                ability_without_agent =
+                    name == flat_tools::ABILITY_USE && ability_use::agent(&facts).is_none();
                 if name == flat_tools::BROWSER_USE && request["arguments"]["browser"] == "user" {
                     if let Some(error) = tool_dispatch::user_browser_call_mode_refusal(
                         &facts,

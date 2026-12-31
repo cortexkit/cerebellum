@@ -4,7 +4,7 @@ use std::{
 };
 
 use cerebellum_ability::{
-    package::{builtin_manifest, HOST_BUILTINS},
+    package::{builtin_manifest, HOST_BUILTINS, RETIRED_BUILTIN_NAMES},
     tokens::Token,
     TOKENS,
 };
@@ -62,8 +62,10 @@ impl SelectionError {
 }
 
 pub fn builtin(name: &str) -> bool {
-    // Reserve host-run names even when this build cannot list or serve them.
+    // Neither retired names nor built-ins that this build cannot serve may
+    // be resolved by the package installer.
     name == cerebellum_ability::package::NOTES_NAME
+        || RETIRED_BUILTIN_NAMES.contains(&name)
         || HOST_BUILTINS.iter().any(|entry| entry.name == name)
         || builtin_reader(name).is_some()
 }

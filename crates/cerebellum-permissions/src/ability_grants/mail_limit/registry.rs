@@ -760,7 +760,7 @@ impl AbilityGrants {
             })
     }
 
-    #[cfg(all(any(test, permission_fixtures), mail_address_reviewed))]
+    #[cfg(any(test, permission_fixtures))]
     pub fn mail_ack_settled_for_startup_test(&self, owner: &str) -> bool {
         self.lock()
             .unwrap()

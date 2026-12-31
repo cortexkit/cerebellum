@@ -43,7 +43,7 @@ fn package_version(reach: &Reach) -> AbilityVersion {
 
 #[test]
 fn g1_classifies_reach_not_title_or_picks() {
-    use cerebellum_ability::package::{builtin_mail_drafts_manifest, parse_builtin, HOST_BUILTINS};
+    use cerebellum_ability::package::{builtin_mail_drafts_manifest, parse_builtin};
 
     let mail = Token::Mail.as_str();
     let calendar = Token::Calendar.as_str();
@@ -70,32 +70,27 @@ fn g1_classifies_reach_not_title_or_picks() {
         command.app.make_ascii_uppercase();
     }
     assert!(!broad(&command));
-
-    let address = HOST_BUILTINS
-        .iter()
-        .find(|builtin| builtin.name == "@cortexkit/ability-mail-address")
-        .unwrap();
-    let address = parse_builtin(address.manifest).unwrap();
-    assert!(broad(&AbilityVersion::from_package(&address).reach));
 }
 
 pub(super) fn row(owner: &str, mail: bool) -> (GrantRow, AbilityVersion) {
-    let address = if owner == A {
-        "a@example.invalid"
-    } else {
-        "b@example.invalid"
-    };
-    let mut row = GrantRow::for_mail_address(owner, address, "synthetic-machine");
-    if !mail {
-        row.ability = "@synthetic/ability-calendar".into();
-        row.reach.mail_address = false;
-        row.picks.mail_address = None;
-    }
-    let version = AbilityVersion {
-        ability: row.ability.clone(),
-        reach_digest: row.reach_digest.clone(),
-        reach: row.reach.clone(),
-        acts: true,
+    let token = if mail { Token::Mail } else { Token::Calendar };
+    let manifest = cerebellum_ability::package::builtin_manifest(token);
+    let version = AbilityVersion::from_package(
+        &cerebellum_ability::package::parse_builtin(manifest).unwrap(),
+    );
+    let row = GrantRow {
+        agent_id: owner.into(),
+        ability: version.ability.clone(),
+        reach: version.reach.clone(),
+        reach_digest: version.reach_digest.clone(),
+        acts_allowed: version.acts,
+        picks: crate::ability_grants::Picks {
+            apps: vec![],
+            sites: vec![],
+            stores: [(token.as_str().into(), vec!["fixture-pick".into()])].into(),
+        },
+        granted_at_ms: 1,
+        machine_uuid: Some("synthetic-machine".into()),
     };
     (row, version)
 }
@@ -440,7 +435,7 @@ async fn g3_changes_signal_only_the_owners_mail_and_do_not_publish_grants() {
     assert!(calendar.reserve_source().is_ok());
     assert!(b.reserve_source().unwrap().is_some());
     assert!(store
-        .snapshot(A, "@cortexkit/ability-mail-address")
+        .snapshot(A, "@cortexkit/ability-mail")
         .unwrap()
         .row
         .is_some());

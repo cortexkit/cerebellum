@@ -10,49 +10,15 @@ const READ_LIMIT: Duration = Duration::from_secs(2);
 #[derive(Debug)]
 pub struct ComputerUnavailable;
 
-pub struct ComputerReader(Reader);
-
-enum Reader {
-    Live(Box<dyn Opener>),
-    /// The attended programs run without a daemon that could name the computer.
-    #[cfg(all(
-        feature = "desk-probe",
-        target_os = "macos",
-        any(test, mail_address_reviewed)
-    ))]
-    Attended(ComputerId),
-}
+pub struct ComputerReader(Box<dyn Opener>);
 
 impl ComputerReader {
     pub fn new(opener: Box<dyn Opener>) -> Self {
-        Self(Reader::Live(opener))
-    }
-
-    /// Always names this computer, without asking a daemon.
-    #[cfg(all(
-        feature = "desk-probe",
-        target_os = "macos",
-        mail_address_reviewed,
-        not(test)
-    ))]
-    pub fn made_up(id: ComputerId) -> Self {
-        Self(Reader::Attended(id))
+        Self(opener)
     }
 
     async fn read(&self) -> Result<ComputerId, ComputerUnavailable> {
-        #[allow(
-            clippy::infallible_destructuring_match,
-            reason = "The attended variant is available only in Mac desk-probe builds"
-        )]
-        let opener = match &self.0 {
-            Reader::Live(opener) => opener,
-            #[cfg(all(
-                feature = "desk-probe",
-                target_os = "macos",
-                any(test, mail_address_reviewed)
-            ))]
-            Reader::Attended(id) => return Ok(id.clone()),
-        };
+        let opener = &self.0;
         // A refusal (including no recorded identity or no caller admission)
         // is not an identity. Never fall back to a fingerprint or peer id.
         tokio::time::timeout(READ_LIMIT, async {

@@ -65,7 +65,6 @@ fn catalog_tools(planes: &Planes) -> Vec<CatalogTool> {
         computer_definition(planes),
         browser_definition(planes.browser_admitted()),
         Some(ability_definition()),
-        mail_address_definition(planes),
     ]
     .into_iter()
     .flatten()
@@ -90,22 +89,6 @@ fn ability_definition() -> Arc<CatalogTool> {
         LazyLock::new(|| Arc::new(build_ability_definition()));
     Arc::clone(&DEFINITION)
 }
-
-/// Only automations may call this tool, so `flow` is its only call mode.
-fn mail_address_definition(planes: &Planes) -> Option<Arc<CatalogTool>> {
-    static DEFINITION: LazyLock<Arc<CatalogTool>> = LazyLock::new(|| {
-        let definition = new_definition(
-            mail_address::tool::definition(),
-            budgets::MAIL_ADDRESS_NEW_REPLY_MAX_MS,
-            INITIAL_TOOL_VERSION,
-            vec![CallMode::Flow],
-        );
-        Arc::new(definition.with_emits_events(false))
-    });
-    mail_address::tool::served(planes.management.abilities.abilities.platform)
-        .then(|| Arc::clone(&DEFINITION))
-}
-
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 struct ComputerDefinition {
     admitted: Arc<BTreeSet<String>>,
@@ -156,7 +139,6 @@ fn definition_for_call(
         flat_tools::BROWSER_USE => browser_definition(browser_admitted),
         flat_tools::COMPUTER_USE => computer_definition(planes),
         flat_tools::ABILITY_USE => Some(ability_definition()),
-        mail_address::tool::NAME => mail_address_definition(planes),
         _ => None,
     }
 }
@@ -1315,8 +1297,7 @@ mod admission_tests {
         let mut edited = planes(false);
         edited.computer_admitted = Arc::new(BTreeSet::from(["computer.list_apps".to_owned()]));
         let catalog_pin = |planes: &Planes, action: &str| {
-            let mut tools = catalog_tools(planes);
-            tools.retain(|tool| tool.name != crate::mail_address::tool::NAME);
+            let tools = catalog_tools(planes);
             assert_eq!(tools.len(), 2);
             assert_eq!(tools[0].name, name);
             assert_eq!(tools[1].name, flat_tools::ABILITY_USE);

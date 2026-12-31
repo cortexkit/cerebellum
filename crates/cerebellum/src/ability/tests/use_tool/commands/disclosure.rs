@@ -488,7 +488,10 @@ async fn mail_command_c10_silent_replay_uses_its_own_cutoff_and_marker_does_not_
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(cutoff, deadline - crate::mail_address::reads::REPLY_RESERVE);
+        assert_eq!(
+            cutoff,
+            deadline - crate::ability_grants::mail_limit::REPLY_RESERVE
+        );
         match interruption {
             "marker" => watch.update(Update::MarkerChanged),
             "lost watch" => watch.update(Update::Closed),

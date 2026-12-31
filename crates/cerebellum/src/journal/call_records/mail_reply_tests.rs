@@ -124,7 +124,7 @@ async fn mail_command_k6_an_early_settlement_return_is_not_a_terminal_write() {
 }
 
 #[tokio::test]
-async fn mail_release_settled_or_unsettled_unkept_success_gets_the_same_safe_reply() {
+async fn mail_release_before_or_after_settlement_gets_the_same_safe_reply() {
     for before in [false, true] {
         let store = Arc::new(AbilityGrants::in_memory());
         let mail = admitted(&store).await;
@@ -133,18 +133,31 @@ async fn mail_release_settled_or_unsettled_unkept_success_gets_the_same_safe_rep
             panic!("expected a new call")
         };
         calls.bind_mail_admission(PRINCIPAL.into(), KEY.into(), mail.clone());
-        calls.never_hold_success(PRINCIPAL.into(), KEY.into());
-        let reading = make_frame(
-            json!({"result": {"items": ["test reading"]}}),
+        let reply = make_frame(
+            json!({"result": {"status": "created"}}),
             FrameType::Response,
         );
+        let settle_command = |ticket| {
+            calls.settle(
+                ticket,
+                Settlement::from_reply(
+                    &reply,
+                    DispatchEvidence {
+                        gate_dispatched: true,
+                        committed: true,
+                        ..Default::default()
+                    },
+                ),
+                2,
+            );
+        };
         let latch = || {
             mail.choose_reply(narrow_refusal());
             calls.keep_safe_mail_reply(
                 &key(),
                 &mail,
                 Frame {
-                    header: reading.header,
+                    header: reply.header,
                     body: Vec::new(),
                 },
             );
@@ -152,10 +165,10 @@ async fn mail_release_settled_or_unsettled_unkept_success_gets_the_same_safe_rep
         if before {
             latch();
             assert!(matches!(begin(&calls), Begin::InFlight));
-            settle(&calls, ticket, &reading);
+            settle_command(ticket);
         } else {
-            settle(&calls, ticket, &reading);
-            assert!(matches!(begin(&calls), Begin::NotRetained { .. }));
+            settle_command(ticket);
+            assert!(matches!(begin(&calls), Begin::MailReplay(_)));
             latch();
         }
         let Begin::MailReplay(replay) = begin(&calls) else {

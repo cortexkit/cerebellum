@@ -16,9 +16,9 @@ mod coverage;
 mod invocation;
 pub use invocation::CalendarCall;
 #[cfg(test)]
-mod mail_address;
-#[cfg(test)]
 mod removal;
+#[cfg(test)]
+mod retired_builtins;
 #[cfg(test)]
 mod scope_keys;
 #[cfg(test)]

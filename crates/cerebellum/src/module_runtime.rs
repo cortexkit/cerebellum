@@ -26,7 +26,7 @@ pub(super) struct RegistryInputs<B = cortexkit_bus_client::BusClient> {
     shared_bus: Arc<shared_bus::SharedBus>,
 }
 
-#[cfg(all(test, mail_address_reviewed))]
+#[cfg(test)]
 impl<B> RegistryInputs<B> {
     pub(crate) fn for_test(bus: shared_bus::SharedBus<B>, opener: Arc<dyn MailOpener>) -> Self {
         Self {

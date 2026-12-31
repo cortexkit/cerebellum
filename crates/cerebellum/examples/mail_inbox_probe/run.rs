@@ -16,17 +16,11 @@ use cerebellum_macos::apple_mail::inbox_probe::{
 };
 use cerebellum_macos::apple_mail::{open_events_for_attended_check, MailError, MailProcess};
 
-#[cfg(mail_address_reviewed)]
-use crate::answers::Answers;
 use crate::decode::{self, Reply, Value};
 use crate::guard::{has_room, held_back, only_the_made_up_account, ADDRESS};
 use crate::ids::{self, Ids};
 use crate::order::{direction, newest_end, End, Tag};
-#[cfg(mail_address_reviewed)]
-use crate::restart_case::Case;
 use crate::signatures::Signatures;
-use crate::source;
-use crate::source_calls::{calls_path, simple_name, Source};
 use crate::stats;
 
 const REPORTS: &str = "/tmp/cereb-desk";
@@ -68,26 +62,12 @@ const USAGE: &str = "usage: mail_inbox_probe --report /tmp/cereb-desk/run-NAME.l
   text CASE                      get a text into a message in one way
   product NAME                   send or save a text with the commands' own code
   text-format-back               undo a change of Mail's format for messages
-  source STEP list               all pages of the reader for one address
-  source STEP get ID...          mails by their ids
-  source STEP check [CURSOR]     look for new mail
-  source STEP read-states ID...  Mail's own read state, by Message-ID
-  source STEP closed ID          all three while Mail is closed
-  answers ready                  wait until Mail makes a message quickly
-  answers reply NAME...          let messages.reply answer the mails of these cases
-  answers open NAME              the same while another outgoing message is open
-  answers moved NAME             the same for a mail that leaves the inbox meanwhile
-  answers end                    what is left in Mail after all replies
   signatures begin               remember the signatures, and make two of the person's own
   signatures choose none|own|random  what Mail gives a new message by itself
   signatures plant               put an old temporary signature of ours into the list
   signatures message NAME        send a new message that the commands didn't make
   signatures reply NAME          the same for a reply to the made-up mail of this case
   signatures back                put the signatures back as they were
-  limit NAME                     fill Mail up to its limit of messages, and ask the
-                                 commands and the reader what they say then
-  restart NAME CASE              fill Mail up to where the commands stop, and see whether an
-                                 allowed reply restarts it: works, window, front or outbox
   room COUNT                     whether COUNT more messages keep Mail far from it
   quit-mail                      ask Mail to quit";
 
@@ -189,32 +169,10 @@ fn checked_run() -> Outcome<()> {
         ["text", name] => Step::Text(name),
         ["product", name] if simple_name(name) => Step::Product(name),
         ["text-format-back"] => Step::TextFormatBack,
-        ["source", source @ ..] => match Source::read(source).zip(calls_path(report)) {
-            Some((source, calls)) => Step::Source(source, calls),
-            None => return refuse(USAGE),
-        },
-        #[cfg(mail_address_reviewed)]
-        ["answers", answers @ ..] => match Answers::read(answers) {
-            Some(answers) => Step::Answers(answers),
-            None => return refuse(USAGE),
-        },
-        #[cfg(not(mail_address_reviewed))]
-        ["answers", ..] => return refuse("this program was built without messages.reply"),
         ["signatures", signatures @ ..] => match Signatures::read(signatures) {
             Some(signatures) => Step::Signatures(signatures),
             None => return refuse(USAGE),
         },
-        #[cfg(mail_address_reviewed)]
-        ["limit", name] if simple_name(name) => Step::Limit(name),
-        #[cfg(not(mail_address_reviewed))]
-        ["limit", _] => return refuse("this program was built without messages.reply"),
-        #[cfg(mail_address_reviewed)]
-        ["restart", name, case] if simple_name(name) => match Case::read(case) {
-            Some(case) => Step::Restart(name, case),
-            None => return refuse(USAGE),
-        },
-        #[cfg(not(mail_address_reviewed))]
-        ["restart", ..] => return refuse("this program was built without messages.reply"),
         ["room", count] => match count.parse() {
             Ok(count) => Step::Room(count),
             Err(_) => return refuse(USAGE),
@@ -231,12 +189,7 @@ fn checked_run() -> Outcome<()> {
     open_events_for_attended_check();
     let process = match MailProcess::running(Instant::now() + PATIENT) {
         Ok(process) => process,
-        Err(MailError::NotRunning) => match &command {
-            Step::Source(source, calls) if source.needs_mail_closed() => {
-                return source::with_mail_closed(source, calls)
-            }
-            _ => return failed("Mail is not running"),
-        },
+        Err(MailError::NotRunning) => return failed("Mail is not running"),
         Err(error) => return failed(format!("Mail could not be identified: {error:?}")),
     };
     let mut probe = Probe { process, report };
@@ -271,14 +224,7 @@ fn checked_run() -> Outcome<()> {
         Step::Text(name) => probe.text_case(name),
         Step::Product(name) => probe.product_case(name),
         Step::TextFormatBack => probe.put_format_back(),
-        Step::Source(source, calls) => probe.read_for_one_address(&source, &calls),
-        #[cfg(mail_address_reviewed)]
-        Step::Answers(answers) => probe.answers(&answers),
         Step::Signatures(signatures) => probe.signatures(&signatures),
-        #[cfg(mail_address_reviewed)]
-        Step::Limit(name) => probe.limit_case(name),
-        #[cfg(mail_address_reviewed)]
-        Step::Restart(name, case) => probe.restart_case(name, case),
         Step::Room(count) => probe.check_room(count),
         Step::Quit => probe.quit_mail(),
     }
@@ -306,15 +252,7 @@ enum Step<'a> {
     Text(&'a str),
     Product(&'a str),
     TextFormatBack,
-    /// The reader for one address, and the file for its answers.
-    Source(Source<'a>, PathBuf),
-    #[cfg(mail_address_reviewed)]
-    Answers(Answers<'a>),
     Signatures(Signatures<'a>),
-    #[cfg(mail_address_reviewed)]
-    Limit(&'a str),
-    #[cfg(mail_address_reviewed)]
-    Restart(&'a str, Case),
     Room(u32),
     Quit,
 }
@@ -322,6 +260,14 @@ enum Step<'a> {
 fn report_path(path: &str) -> Option<&Path> {
     let name = path.strip_prefix(REPORTS)?.strip_prefix("/run-")?;
     simple_name(name.strip_suffix(".log")?).then_some(Path::new(path))
+}
+
+/// A name used as a single component of a scratch path.
+pub fn simple_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
 }
 
 /// A file in the private folder of this run, whose checks have passed.

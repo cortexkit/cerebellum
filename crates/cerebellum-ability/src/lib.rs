@@ -20,7 +20,6 @@ pub mod ids;
 pub mod items;
 pub mod label;
 pub mod mail_address;
-pub mod mail_reply;
 pub mod mailboxes;
 pub mod mime;
 pub mod notes;

@@ -572,9 +572,6 @@ fn provider_manifest(
         .provides(vec![
             ProviderRole::ToolProvider {
                 tools: std::iter::once(crate::flat_tools::ability_tool())
-                    .chain(crate::mail_address::tool::declared(
-                        crate::ability::platform(),
-                    ))
                     .chain(assigned_mail)
                     .chain(
                         browser_configured
@@ -650,9 +647,6 @@ fn provider_manifest(
             ]
             .into_iter()
             .chain(crate::ability::manifest_capabilities())
-            .chain(crate::mail_address::tool::capability(
-                crate::ability::platform(),
-            ))
             .collect(),
             requires: Vec::new(),
             must_never_reach: Vec::new(),
@@ -1402,7 +1396,6 @@ mod tests {
             tools
                 .iter()
                 .map(|tool| tool.name.as_str())
-                .filter(|name| *name != crate::mail_address::tool::NAME)
                 .collect::<Vec<_>>(),
             ["ability_use"]
         );
@@ -1415,7 +1408,6 @@ mod tests {
             tools
                 .iter()
                 .map(|tool| tool.name.as_str())
-                .filter(|name| *name != crate::mail_address::tool::NAME)
                 .collect::<Vec<_>>(),
             [
                 "ability_use",
@@ -1818,9 +1810,7 @@ mod tests {
     fn browser_tool_count(tools: &[Tool]) -> usize {
         tools
             .iter()
-            .filter(|tool| {
-                tool.name != "ability_use" && tool.name != crate::mail_address::tool::NAME
-            })
+            .filter(|tool| tool.name != "ability_use")
             .count()
     }
 

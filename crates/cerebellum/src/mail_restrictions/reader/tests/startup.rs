@@ -20,29 +20,25 @@ use tokio::{
 
 use super::*;
 use crate::{
-    ability::{IncomingMail, MAIL_ADDRESS},
+    ability::counting_mail_plane,
     cingulate_client::{desk::ConsentDesk, ScriptedCingulate},
-    mail_address::{
-        fake::{FakeMail, Message},
-        MailWorker,
-    },
     mail_restrictions::watch::tests::{self as fake_bus, Dial, Driver},
     module_runtime::{self, RegistryInputs},
     test_support::HANG_GUARD,
     ModuleConfig, ModuleEnding,
 };
 
-const B: &str = IncomingMail::OWNER;
+const B: &str = "fixture-alfonso";
+const MAIL: &str = "@cortexkit/ability-mail";
 const SECOND_MACHINE_ID: &str = "02020202020202020202020202020202";
 const HARDWARE: &str = "03030303030303030303030303030303";
-const SUBJECT: &str = "Synthetic startup message";
 
 struct Module {
     daemon: TcpStream,
     run: JoinHandle<ModuleEnding>,
     dial: mpsc::UnboundedReceiver<Dial>,
     store: Arc<AbilityGrants>,
-    source: FakeMail,
+    read_mail: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 /// The panic names the line that waited, which an `async fn` can't.
@@ -116,12 +112,10 @@ impl Module {
         let (bus, dial) = fake_bus::shared();
         let registry = RegistryInputs::for_test(bus, Arc::new(peer.clone()));
         let store = Arc::new(AbilityGrants::at_data_home(home, Some(HARDWARE.into())));
-        let mut message = Message::new("synthetic-inbox", 1, 21, IncomingMail::ADDRESS);
-        message.full.details.subject = Some(SUBJECT.into());
-        let source = FakeMail::new(vec![message]);
+        let (plane, read_mail) = counting_mail_plane();
+        let read_mail = Arc::new(read_mail);
         let prepare = {
             let store = store.clone();
-            let source = source.clone();
             move |planes: &mut crate::Planes| {
                 store
                     .mail_call_records_opened(planes.calls.opened_without_error())
@@ -130,11 +124,10 @@ impl Module {
                     crate::computer_capability::apps::PlatformResolver::new(),
                 ));
                 management.abilities.ability_grants = Some(store);
-                management.abilities.abilities = IncomingMail::plane();
+                management.abilities.abilities = plane;
                 planes.management = Arc::new(management);
                 let desk = ScriptedCingulate::new().accept_execution_reports();
                 planes.consent = Arc::new(ConsentDesk::new(Arc::new(desk)));
-                planes.mail_address = Some(Arc::new(MailWorker::start(source).unwrap()));
             }
         };
         let run = tokio::spawn(module_runtime::run(
@@ -176,7 +169,7 @@ impl Module {
             run,
             dial,
             store,
-            source,
+            read_mail,
         }
     }
 
@@ -241,7 +234,7 @@ impl Module {
             corr,
             json!({
                 "name": "ability_use",
-                "arguments": {"ability": MAIL_ADDRESS, "action": "messages.list", "input": {}}
+                "arguments": {"ability": MAIL, "action": "messages.list", "input": {}}
             }),
         )
         .await;
@@ -297,8 +290,20 @@ async fn send(stream: &mut TcpStream, ty: FrameType, channel: u16, corr: u64, bo
 }
 
 fn seed(home: &Path) {
-    let store = AbilityGrants::at_data_home(home, Some(HARDWARE.into()));
-    IncomingMail::save_existing(&store);
+    use cerebellum_ability::{
+        package::{builtin_manifest, parse_builtin},
+        tokens::Token,
+    };
+    let version = crate::ability_grants::turn_on::AbilityVersion::from_package(
+        &parse_builtin(builtin_manifest(Token::Mail)).unwrap(),
+    );
+    let grants = home.join("cortexkit/cerebellum/journal/ability-grants.json");
+    std::fs::create_dir_all(grants.parent().unwrap()).unwrap();
+    std::fs::write(grants, serde_json::to_vec(&json!({"format":1,"rows":[{
+        "agent_id":B,"ability":MAIL,"reach":version.reach,"reach_digest":version.reach_digest,
+        "acts_allowed":false,"picks":{"apps":[],"sites":[],"stores":{(Token::Mail.as_str()):["first"]}},
+        "granted_at_ms":1,"machine_uuid":HARDWARE
+    }]})).unwrap()).unwrap();
 }
 
 async fn open(
@@ -308,7 +313,7 @@ async fn open(
 }
 
 fn assert_mail(reply: &Value) {
-    assert!(reply.to_string().contains(SUBJECT), "{reply}");
+    assert!(reply["result"]["items"].is_array(), "{reply}");
 }
 
 fn assert_refusal(reply: &Value, refusal: GuardRefusal) {
@@ -335,11 +340,11 @@ async fn i1_authenticated_hello_uses_service_identity_not_hardware() {
     let mut driver = module.watch().await;
     module.bind(1, B).await;
     assert_refusal(&module.call(1, 21).await, UNKNOWN);
-    assert!(module.source.questions().is_empty());
+    assert!(!(module.read_mail)());
     let _items = open(&mut driver).await;
     until(|| module.store.mail_ack_confirmed_for_test(A, 1)).await;
     assert_mail(&module.call(1, 22).await);
-    assert!(!module.source.questions().is_empty());
+    assert!((module.read_mail)());
     assert_eq!(peer.count(ACK), 1);
     module.end().await;
 }
@@ -361,7 +366,7 @@ async fn i1_missing_null_and_malformed_identity_cannot_allow_lift_or_acknowledge
         let refused = module.call(1, 21).await;
         assert_refusal(&refused, HARD);
         assert!(refused.get("retryable").is_none(), "{refused}");
-        assert!(module.source.questions().is_empty());
+        assert!(!(module.read_mail)());
 
         peer.inventory(inventory(2, &[(A, 2, false)]));
         peer.access(A, access(2, 2, false, "here", 0));
@@ -419,10 +424,7 @@ async fn i2_eof_cancels_the_outstanding_release_and_receipt_then_new_hello_start
     module.bind(1, B).await;
     module.request(1, 31).await;
     until(|| peer.0.lock().unwrap().next_access[B].is_empty()).await;
-    assert!(
-        !module.source.questions().is_empty(),
-        "the read reached its release check"
-    );
+    assert!((module.read_mail)(), "the read reached its release check");
     let dropped = peer.0.lock().unwrap().dropped_routes;
     module.daemon.shutdown().await.unwrap();
     until(|| peer.0.lock().unwrap().dropped_routes >= dropped + 2).await;
@@ -445,7 +447,7 @@ async fn i2_eof_cancels_the_outstanding_release_and_receipt_then_new_hello_start
     // A store keeps the limits file open, and Windows can't replace it then.
     // The program that restarts is gone by now, so its store has to be, too.
     let ended = Arc::downgrade(&module.store);
-    drop((module.store, module.source, module.daemon, module.dial));
+    drop((module.store, module.read_mail, module.daemon, module.dial));
     until(|| ended.strong_count() == 0).await;
 
     let peer = fixture_peer();
@@ -531,7 +533,7 @@ async fn u1_registry_without_current_read_methods_never_authorizes_at_startup() 
         assert_refusal(&module.call(1, 21).await, UNKNOWN);
         assert!(peer.count(missing) > 0);
         assert_eq!(peer.count(ACK), 0);
-        assert!(module.source.questions().is_empty());
+        assert!(!(module.read_mail)());
         module.end().await;
     }
 }

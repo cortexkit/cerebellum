@@ -6,7 +6,7 @@ use std::{
     time::Instant,
 };
 
-use crate::{ability::Refusal, mail_address::apple::pause::Pause};
+use crate::{ability::Refusal, mail_address::pause::Pause};
 
 type Work<S> = Box<dyn FnOnce(&mut S, &mut Pause) + Send>;
 

@@ -111,7 +111,7 @@ run_test_support_checks() {
   # own key, so it runs in all four builds: with Mail's key, with Photoshop's,
   # with both and with none.
   CEREBELLUM_APP_COMMANDS_REVIEW_REVISION=app-commands-ci \
-    CEREBELLUM_MAIL_ADDRESS_REVIEW_REVISION=mail-address-ci run_teed "$log" \
+    run_teed "$log" \
     "$root/scripts/lib/gate-cargo-test.sh" \
     --locked -p cerebellum --features test-support --test mail_privacy --test photoshop_privacy \
     -- "$@" || return $?

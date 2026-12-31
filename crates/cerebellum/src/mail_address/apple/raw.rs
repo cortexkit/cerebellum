@@ -33,14 +33,9 @@ pub(crate) enum Fact {
     MessageId,
     Junk,
     ToAddresses,
-    ToNames,
     CcAddresses,
-    CcNames,
     Sender,
     Subject,
-    Read,
-    /// One entry for each attachment.
-    AttachmentNames,
     /// Bytes of the whole mail.
     Size,
     /// The mail as it was sent. Mail gives each byte as the character with the
@@ -49,8 +44,6 @@ pub(crate) enum Fact {
     /// The text as Mail shows it.
     Content,
     Headers,
-    /// Whether Mail knows of an answer to it.
-    WasRepliedTo,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -98,30 +91,10 @@ pub(crate) trait RawMail: Send + Sync + 'static {
     /// One run of Mail.
     type Process: Copy + Eq + Send + Sync;
 
-    /// Sends no event. It may never return while Mail answers nobody, whatever
-    /// the deadline.
-    fn state(&self, deadline: Instant) -> State;
     /// Sends no event.
     fn process(&self, deadline: Instant) -> Result<Self::Process, EventError>;
     /// Of exactly this run of Mail, or None if it can't be read. Sends no event.
     fn worker_threads(&self, mail: Self::Process, deadline: Instant) -> Option<Threads>;
-    /// The inboxes of all enabled accounts.
-    fn inboxes(&self, mail: Self::Process, limit: Duration) -> Result<Vec<Inbox>, EventError>;
-    /// Mail's number of every mail in the inbox.
-    fn numbers(
-        &self,
-        mail: Self::Process,
-        inbox: &Inbox,
-        limit: Duration,
-    ) -> Result<Vec<u64>, EventError>;
-    /// The second in which each mail was received, in the order of `numbers`.
-    /// None for a mail without a received time.
-    fn dates(
-        &self,
-        mail: Self::Process,
-        inbox: &Inbox,
-        limit: Duration,
-    ) -> Result<Vec<Option<i64>>, EventError>;
     /// An answer doesn't say that the mail is still in this inbox.
     fn fact(
         &self,
@@ -131,18 +104,7 @@ pub(crate) trait RawMail: Send + Sync + 'static {
         fact: Fact,
         limit: Duration,
     ) -> Result<Value, EventError>;
-    /// The name of the server that the account gets its mail from. None if its
-    /// settings name none.
-    fn server(
-        &self,
-        mail: Self::Process,
-        account: &str,
-        limit: Duration,
-    ) -> Result<Option<String>, EventError>;
-    /// Whether Mail puts the original below a reply, by the person's setting.
-    fn quotes_original(&self, mail: Self::Process, limit: Duration) -> Result<bool, EventError>;
-
-    /// Passive permission for exactly this process. Like `state`, it may stall.
+    /// Passive permission for exactly this process. It may stall.
     #[cfg(any(
         test,
         mail_source_reviewed,

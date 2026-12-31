@@ -42,7 +42,7 @@ mod outlook;
 pub(crate) mod serving;
 use serving::{ReadOperation, ReadReply, ReadRequest, ReadResult, ReadStage, ScopeChoice};
 
-pub(crate) use cerebellum_ability::package::{MAIL_ADDRESS, MAIL_DRAFTS};
+pub(crate) use cerebellum_ability::package::MAIL_DRAFTS;
 
 /// Whether this build may run `command` on `platform`. Only the review key of
 /// the built-in ability that declares the command decides.
@@ -697,14 +697,10 @@ impl Refusal {
     }
 }
 
-/// The refusal every ability gives for a list cursor it doesn't accept.
-pub(crate) fn args_invalid() -> Value {
-    let (outcome, message) = Refusal::ArgsInvalid.wire();
-    json!({"outcome": outcome, "message": message})
-}
-
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::counting_mail_plane;
 
 #[cfg(all(test, target_os = "macos"))]
 #[test]
@@ -755,5 +751,3 @@ fn default_ability_helpers_use_the_compiled_review() {
 pub(crate) use tests::fake_calendar_plane;
 #[cfg(all(test, app_commands_reviewed, mail_reviewed))]
 pub(crate) use tests::CommandHarness;
-#[cfg(all(test, mail_address_reviewed))]
-pub(crate) use tests::IncomingMail;

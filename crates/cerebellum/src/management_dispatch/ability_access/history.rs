@@ -309,16 +309,6 @@ fn difference(
             }
         }
     }
-    if source.picks.mail_address.as_ref().is_some_and(|address| {
-        !other
-            .and_then(|scope| scope.picks.mail_address.as_ref())
-            .is_some_and(|after| address.eq_ignore_ascii_case(after))
-    }) {
-        counts.add("email address");
-        if let Some(removed) = &mut legacy {
-            removed.add(None, "email address");
-        }
-    }
     let mut commands_removed = false;
     for command in source.reach.app_commands.iter().filter(|_| source.acts) {
         if !other.is_some_and(|scope| scope.acts && scope.reach.app_commands.contains(command)) {
@@ -343,11 +333,8 @@ fn difference(
             }
         }
     }
-    // Command and watched-address abilities describe their scope in those
-    // units; the general action flag is for other abilities that can act.
-    let general_actions = |scope: Scope<'_>| {
-        scope.acts && scope.reach.app_commands.is_empty() && scope.picks.mail_address.is_none()
-    };
+    // Command abilities describe their scope in commands, not general actions.
+    let general_actions = |scope: Scope<'_>| scope.acts && scope.reach.app_commands.is_empty();
     if general_actions(source) && !other.is_some_and(general_actions) {
         counts.add("action");
     }
@@ -490,27 +477,26 @@ mod tests {
     }
 
     #[test]
-    fn replacing_an_email_address_still_reports_one_address_without_naming_it() {
-        let saved = GrantRow::for_mail_address("test-agent", "old@example.invalid", "machine");
-        let next = super::super::AbilityVersion {
-            ability: saved.ability.clone(),
-            reach: saved.reach.clone(),
-            reach_digest: saved.reach_digest.clone(),
-            acts: saved.acts_allowed,
-        };
-        let mut picks = saved.picks.clone();
-        picks.mail_address = Some("new@example.invalid".into());
-        assert_eq!(
-            reduction("Mail to one address", &saved, &next, &picks, None).as_deref(),
-            Some("Mail to one address: 1 email address")
-        );
-    }
-
-    #[test]
     fn new_action_and_command_scope_uses_units_not_operation_or_choice_names() {
-        let mut saved = GrantRow::for_mail_address("test-agent", "old@example.invalid", "machine");
-        saved.picks.mail_address = None;
-        saved.reach.mail_address = false;
+        let mut saved = GrantRow {
+            agent_id: "test-agent".into(),
+            ability: "@example/ability-edit".into(),
+            reach: Reach {
+                apps: vec![],
+                sites: vec![],
+                stores: vec![],
+                app_commands: vec![],
+            },
+            reach_digest: "sha256:test".into(),
+            acts_allowed: true,
+            picks: Picks {
+                apps: vec![],
+                sites: vec![],
+                stores: Default::default(),
+            },
+            granted_at_ms: 0,
+            machine_uuid: None,
+        };
         saved.picks.apps.push("Synthetic Editor".into());
         let mut next = super::super::AbilityVersion {
             ability: saved.ability,
@@ -556,7 +542,6 @@ mod tests {
             apps: vec![],
             sites: vec![],
             app_commands: vec![],
-            mail_address: false,
         };
         let next = super::super::AbilityVersion {
             ability: "@example/unified-inbox".into(),
@@ -603,7 +588,6 @@ mod tests {
                     ),
                 ]
                 .into(),
-                mail_address: None,
             },
             granted_at_ms: 1,
             machine_uuid: None,

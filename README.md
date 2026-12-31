@@ -90,10 +90,10 @@ external or user-modifiable installation locations. It also refuses Windows
 Security and the protected sign-in and lock screens, even with your approval.
 [Desktop apps on Windows](docs/windows-desktop.md) has the details.
 
-In builds that enable the macOS Mail and Messages readers, those readers
-require system SQLite 3.37 or newer. Older versions do not provide the table
-information needed to verify the stores' schema, so the readers report the
-stores as unsupported rather than reading them.
+In builds that enable reading Apple Mail mailboxes or Messages chats on macOS,
+those readers require system SQLite 3.37 or newer. Older versions do not provide
+the table information needed to verify the stores' schema, so the readers
+report the stores as unsupported rather than reading them.
 
 On Linux, a Fonso can list and open apps, read an app's contents, press
 buttons and other controls, write into fields, and wait for a change. On X11 it

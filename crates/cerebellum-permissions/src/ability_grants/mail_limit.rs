@@ -39,11 +39,10 @@ use replies::{Inventory, Residence};
 const APPLE_MAIL: &str = "com.apple.mail";
 
 pub fn broad(reach: &Reach) -> bool {
-    reach.mail_address
-        || reach
-            .stores
-            .iter()
-            .any(|store| store == Token::Mail.as_str())
+    reach
+        .stores
+        .iter()
+        .any(|store| store == Token::Mail.as_str())
         || reach
             .app_commands
             .iter()

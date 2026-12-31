@@ -17,12 +17,8 @@ mod native;
     allow(dead_code, reason = "only a module with a Mail key restarts Mail")
 )]
 mod native_restart;
-#[cfg(mail_address_reviewed)]
-mod place;
 #[cfg(all(mail_reviewed, any(test, target_os = "macos")))]
 mod removal;
-#[cfg(mail_address_reviewed)]
-mod reply;
 mod restart;
 mod send;
 #[cfg(any(app_commands_test_support, all(test, mail_reviewed)))]
@@ -54,8 +50,6 @@ pub(super) use authority::Commit;
 #[cfg(all(test, any_app_commands_reviewed))]
 pub(crate) use authority::TestChecks;
 use kind::{Kind, NewEmail};
-#[cfg(mail_address_reviewed)]
-pub(crate) use reply::ReplyRequest;
 pub(super) use restart::{add_restarted_first, AUTOMATION_TIME};
 #[cfg(all(test, mail_reviewed))]
 pub(crate) use send::sample_cards;
@@ -478,13 +472,6 @@ fn read_back_address(sender: &str) -> &str {
     address
 }
 
-/// What tells whose draft a message in Mail's drafts is.
-#[cfg(mail_address_reviewed)]
-struct DraftHead {
-    subject: String,
-    to: Vec<String>,
-}
-
 enum Set<'a> {
     Sender(&'a str),
     Subject(&'a str),
@@ -519,19 +506,6 @@ trait Adapter: Send + 'static {
     fn run(&self) -> Option<crate::mail_leftovers::Run>;
     fn accounts(&mut self, time: &mut Window) -> Result<Vec<Account>, MailError>;
     fn make(&mut self, time: &mut Window) -> Result<Self::Message, MailError>;
-    /// Make the reply to the received mail that Mail gave this number. Mail sets
-    /// its recipient, and a sender and a subject of its own.
-    #[cfg(mail_address_reviewed)]
-    fn reply(&mut self, time: &mut Window, original: u64) -> Result<Self::Message, MailError>;
-    /// Mail's number of every message in the drafts of all accounts.
-    #[cfg(mail_address_reviewed)]
-    fn drafts(&mut self, time: &mut Window) -> Result<Vec<i32>, MailError>;
-    #[cfg(mail_address_reviewed)]
-    fn draft_head(&mut self, time: &mut Window, number: i32) -> Result<DraftHead, MailError>;
-    /// The text that the draft with this number shows, with the original email
-    /// that Mail quotes in a reply.
-    #[cfg(mail_address_reviewed)]
-    fn draft_text(&mut self, time: &mut Window, number: i32) -> Result<String, MailError>;
     fn set(
         &mut self,
         time: &mut Window,
@@ -1144,12 +1118,6 @@ pub(super) async fn native_draft(context: Context, draft: MailDraft) -> Outcome 
 pub(super) async fn native_send(context: Context, draft: MailDraft) -> Outcome {
     let mail = context.native();
     send::run(context, draft, mail).await
-}
-
-#[cfg(all(target_os = "macos", mail_address_reviewed))]
-pub(super) async fn native_reply(context: Context, request: ReplyRequest) -> Outcome {
-    let mail = context.native();
-    send::run(context, request, mail).await
 }
 
 /// Remove what an earlier run of the module left in Mail's list of signatures,

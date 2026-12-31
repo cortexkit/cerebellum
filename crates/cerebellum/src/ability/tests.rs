@@ -18,11 +18,10 @@ use subc_protocol::{
 mod retired_wire;
 mod serving_tests;
 mod use_tool;
+pub(crate) use use_tool::counting_mail_plane;
 pub(crate) use use_tool::fake_calendar_plane;
 #[cfg(all(app_commands_reviewed, mail_reviewed))]
 pub(crate) use use_tool::CommandHarness;
-#[cfg(mail_address_reviewed)]
-pub(crate) use use_tool::IncomingMail;
 
 const DESCRIBE: &str = "fixture.status";
 const SCOPE_CHOICES: &str = "fixture.choices";
@@ -448,13 +447,6 @@ fn declared_manifest_capabilities_pass_pinned_hello_and_placement_grammar() {
             "cap-contacts-read/v1",
         ]
     };
-    // A build that offers the ability for one mail address declares it, too.
-    let mail_address = crate::mail_address::tool::capability(platform());
-    let expected: Vec<_> = expected
-        .iter()
-        .copied()
-        .chain(mail_address.as_deref())
-        .collect();
     assert_eq!(declared, expected);
     for capability in declared {
         assert!(subc_protocol::manifest::is_valid_capability_identifier(

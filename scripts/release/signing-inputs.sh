@@ -18,7 +18,7 @@
 #
 # "App commands bound" is the answer of `release_build --app-commands-bound`:
 # whether the build carries CEREBELLUM_APP_COMMANDS_REVIEW_REVISION (the Mail
-# commands) or CEREBELLUM_MAIL_ADDRESS_REVIEW_REVISION (Mail to one address)
+# commands)
 # or CEREBELLUM_PHOTOSHOP_EXPORT_REVIEW_REVISION (Photoshop export).
 #
 # WHY. Both abilities send Apple Events to another app. macOS refuses that from

@@ -4,8 +4,6 @@ pub use cerebellum_permissions::test_support::HANG_GUARD;
 pub(crate) mod cause_samples;
 #[cfg(test)]
 pub(crate) mod live_call;
-#[cfg(test)]
-pub(crate) mod mail_address_samples;
 pub(crate) mod mail_vectors;
 #[cfg(test)]
 pub(crate) mod organizer_vectors;
