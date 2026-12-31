@@ -487,7 +487,7 @@ async fn health_reports_turn_ended_counts_and_last_admitted_timestamp() {
     bind_management(
         &planes,
         Some(subc_protocol::Principal::Reserved {
-            module_id: "basal".to_string(),
+            module_id: "aft".to_string(),
         }),
     );
     let mut denied = params("head-a", "completed");
