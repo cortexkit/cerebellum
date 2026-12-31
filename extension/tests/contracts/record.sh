@@ -11,5 +11,5 @@ cargo test --locked -p cerebellum --lib --no-run
 node extension/tests/contracts/record.mjs "$shared" "$output" &
 recorder=$!
 CEREBELLUM_RECORD_CONTRACT="$shared" cargo test --locked -p cerebellum --lib -- \
-  --ignored --exact user_browser::tests::recorded_contracts::record_todays_contract
+  --ignored --exact user_browser_tests::recorded_contracts::record_todays_contract
 wait "$recorder"

@@ -7,7 +7,6 @@ use crate::journal::call_records::{CallRecords, ConsentEnding, ScopeIdentity};
 use crate::request_cancellations::CallCancellation;
 use crate::{AcceptedBindFacts, RouteBindings};
 use serde_json::{json, Value};
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -108,7 +107,6 @@ impl Drop for RunCall {
 }
 
 tokio::task_local! {
-    pub(crate) static CALL_DETAIL: RefCell<Option<Value>>;
     pub(crate) static REQUEST_CANCEL: Option<CallCancellation>;
 }
 
@@ -199,12 +197,17 @@ pub(crate) fn with_card_records<F: std::future::Future>(
     card_program::CALL_RECORDS.scope(calls, dispatch)
 }
 
-pub(crate) use cerebellum_core::call_context::{admitted_head_scope, legacy_run, program};
+pub(crate) use cerebellum_core::call_context::{
+    admitted_head_scope, legacy_run, program, program_active as active, CALL_DETAIL,
+};
 
-pub(crate) fn active() -> bool {
-    CALL_DETAIL
-        .try_with(|detail| detail.borrow().is_some())
-        .unwrap_or(false)
+pub(crate) async fn scope_chrome_reply<F: std::future::Future>(serve: F) -> F::Output {
+    cerebellum_core::call_context::PROGRAM_ENDS_ON_CARD
+        .scope(
+            ends_on_card,
+            cerebellum_core::reply_notes::CHROME_ORIGIN_RECEIVER.scope(origin, serve),
+        )
+        .await
 }
 
 fn app(bundle: &str) {
@@ -335,10 +338,6 @@ pub(crate) fn accepts_held() -> bool {
 pub(crate) fn ends_on_card() -> bool {
     active() && !accepts_held()
 }
-
-/// Whether a program's call is still suspended on this card. False outside a
-/// tool call, where no call records are in scope.
-pub(crate) use card_program::program_holds;
 
 /// Give a suspended program the same next step whatever card it waits for.
 /// The flows word their pending replies for a call that is over: the agent is

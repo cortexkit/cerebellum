@@ -21,7 +21,7 @@ use std::sync::LazyLock;
 use std::{collections::BTreeSet, sync::Mutex};
 use subc_protocol::call_mode::CallMode;
 
-pub(crate) mod argument_check;
+pub(crate) use cerebellum_core::argument_check;
 #[cfg(test)]
 mod assigned_mail;
 mod capability_guides;

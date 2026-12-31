@@ -466,6 +466,7 @@ readonly TEST_FEATURES=(
   'cerebellum test-support'
   'cerebellum test-observer'
   'cerebellum-browser test-support'
+  'cerebellum-chrome test-support'
   'cerebellum-computer test-support'
   'cerebellum-core test-support'
   'cerebellum-desktop test-support'
@@ -488,6 +489,7 @@ readonly TEST_SUPPORT_MARKERS=(
   CEREBELLUM_PERMISSIONS_TEST_SUPPORT_V1
   CEREBELLUM_DESKTOP_TEST_SUPPORT_V1
   CEREBELLUM_BROWSER_TEST_SUPPORT_V1
+  CEREBELLUM_CHROME_TEST_SUPPORT_V1
 )
 
 # Refuse a test feature in what ck-cerebellum is built from on target $1. Cargo

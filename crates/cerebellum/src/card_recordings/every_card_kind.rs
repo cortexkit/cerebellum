@@ -653,7 +653,7 @@ async fn stuck_profile_clear_card_decodes_in_core() {
 #[tokio::test]
 async fn user_browser_site_card_decodes_in_core() {
     use crate::website_grants::BrowserGrantChoice;
-    let body = crate::user_browser::website_offer::requested_site_question(
+    let body = cerebellum_chrome::for_tests::policy::requested_site_question(
         "https://example.net",
         3,
         &BTreeSet::from([HazardClass::CredentialFormSubmit]),
@@ -665,7 +665,7 @@ async fn user_browser_site_card_decodes_in_core() {
     let params = as_sent(
         CardKind::UserBrowserSite,
         body,
-        crate::user_browser::CONSENT_DEADLINE,
+        cerebellum_chrome::for_tests::policy::CONSENT_DEADLINE,
     )
     .params;
     assert_cingulate_accepts("user-browser site", &params);

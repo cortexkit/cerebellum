@@ -195,7 +195,7 @@ fn cards_with_standing(standing: bool) -> Vec<(CardKind, &'static str, Value, Du
         };
         crate::profile::managed::launch_recovery_clear_question(&preview)
     };
-    let user_browser_site = crate::user_browser::website_offer::requested_site_question(
+    let user_browser_site = cerebellum_chrome::for_tests::policy::requested_site_question(
         "https://example.net",
         3,
         &std::collections::BTreeSet::from([HazardClass::CredentialFormSubmit]),
@@ -298,7 +298,7 @@ fn cards_with_standing(standing: bool) -> Vec<(CardKind, &'static str, Value, Du
 }
 
 /// How long the user-browser site card waits, as `user_browser` enforces it.
-const USER_BROWSER_SITE_DEADLINE: Duration = crate::user_browser::CONSENT_DEADLINE;
+const USER_BROWSER_SITE_DEADLINE: Duration = cerebellum_chrome::for_tests::policy::CONSENT_DEADLINE;
 
 fn request_for(kind: CardKind, body: &Value, deadline: Duration) -> FixtureCard {
     FixtureCard::from_body(kind, body, deadline, Some(GOLDEN_CALL_KEY), None)

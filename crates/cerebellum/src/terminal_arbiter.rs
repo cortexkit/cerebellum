@@ -749,7 +749,7 @@ impl TerminalArbiter {
                     reply["result"] = json!({"status": "uncertain"});
                 }
                 if self.is_user_browser() {
-                    reply["remedy"] = json!(crate::user_browser::UNKNOWN_DISPATCH_REMEDY);
+                    reply["remedy"] = json!(crate::browser::shared_reply::UNKNOWN_DISPATCH_REMEDY);
                 }
                 if browser_release_possible == Some(true) {
                     reply["remedy"] = json!(crate::user_browser::RELEASE_TAB_STATUS_REMEDY);

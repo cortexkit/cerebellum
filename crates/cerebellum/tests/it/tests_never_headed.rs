@@ -6,7 +6,8 @@ use super::disclaimed_binary_paths::{tokens, Token, TokenKind};
 use super::support::source_scan;
 use std::path::{Path, PathBuf};
 
-const BRIDGE_PROCESS_TEST: &str = "cerebellum/src/user_browser_bridge/linux/tests/process.rs";
+const BRIDGE_PROCESS_TEST: &str =
+    "cerebellum-chrome/src/user_browser_bridge/linux/tests/process.rs";
 const WINDOWS_LAUNCH_TEST: &str = "cerebellum/src/desktop_tests/windows_app_state_tests/launch.rs";
 const WINDOWS_PROCESS_SECURITY_TEST: &str =
     "cerebellum/src/browser_tests/windows_launch/real_browser_tests/process_security.rs";
@@ -1193,9 +1194,10 @@ fn pinned_cursor_reexec_accepts_only_its_own_copied_test_binary() {
 
 /// The crates that start browsers, and the one whose tests are those of the
 /// permission rules.
-const LAUNCH_SCAN_CRATES: [&str; 4] = [
+const LAUNCH_SCAN_CRATES: [&str; 5] = [
     "cerebellum",
     "cerebellum-browser",
+    "cerebellum-chrome",
     "cerebellum-macos",
     "cerebellum-permissions",
 ];
@@ -1207,10 +1209,12 @@ fn test_launch_bypasses(crates: &Path) -> (Vec<String>, [usize; LAUNCH_SCAN_CRAT
     let mut scanned = [0; LAUNCH_SCAN_CRATES.len()];
     for (package, scanned) in LAUNCH_SCAN_CRATES.iter().zip(&mut scanned) {
         let before = files.len();
-        for directory in ["src", "tests", "examples"] {
-            let directory = crates.join(package).join(directory);
-            // Only the examples of a crate are optional.
-            if directory.is_dir() || !directory.ends_with("examples") {
+        for name in ["src", "tests", "examples"] {
+            let directory = crates.join(package).join(name);
+            // Chrome's tests live in src; the other crates also have integration targets.
+            let optional =
+                name == "examples" || (*package == "cerebellum-chrome" && name == "tests");
+            if directory.is_dir() || !optional {
                 rust_files(&directory, &mut files);
             }
         }
@@ -1375,7 +1379,7 @@ fn the_launch_scan_reads_the_test_code_of_the_permission_rules() {
     let gone = std::panic::catch_unwind(|| test_launch_bypasses(&scratch));
     std::fs::remove_dir_all(&scratch).unwrap();
 
-    assert_eq!(scanned, [0, 0, 0, 2]);
+    assert_eq!(scanned, [0, 0, 0, 0, 2]);
     assert_eq!(failures.len(), 1, "{failures:?}");
     assert!(
         failures[0].starts_with("cerebellum-permissions/src/planted.rs:1:"),
@@ -1525,7 +1529,8 @@ fn only_the_staged_windows_module_is_allowed_for_the_process_security_proof() {
 
 #[test]
 fn only_the_reviewed_linux_bridge_fixture_spawns_are_allowed() {
-    let source = include_str!("../../src/user_browser_bridge/linux/tests/process.rs");
+    let source =
+        include_str!("../../../cerebellum-chrome/src/user_browser_bridge/linux/tests/process.rs");
     assert_eq!(
         violations(BRIDGE_PROCESS_TEST, source),
         Vec::<String>::new()

@@ -29,6 +29,7 @@ use cerebellum_computer::app_state::picture_text::PictureTextRows;
 use cerebellum_core::reply_notes::InputPosted;
 #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
 use cerebellum_core::reply_notes::RESULT_BIND;
+pub(crate) use cerebellum_core::reply_notes::SETTLEMENT_NOTE_OMITTED;
 use cerebellum_core::reply_notes::{Posted, INPUT_POSTED};
 #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
 use sha2::{Digest, Sha256};
@@ -52,11 +53,6 @@ static TOOL_RESULT_ENCODING_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 const GENERIC_FALLBACK_ACTION_ALLOWLIST: &[&str] = &["close"];
 
 tokio::task_local! {
-    /// Set to true, for one tool call, when the person's-browser plane has
-    /// already told the model on an earlier read of the same tab that page
-    /// settlement is never observed there (see `omit_settlement_note`). The
-    /// call's dispatcher opens this scope with `false` next to `RESULT_BIND`.
-    pub(crate) static SETTLEMENT_NOTE_OMITTED: Cell<bool>;
     pub(crate) static RETURNED_BROWSER_TAB: ();
     /// Why this call's screenshot has no handle, for its text only: the bytes
     /// were returned, but too large for `image.resolve` to send back in one
@@ -69,15 +65,6 @@ tokio::task_local! {
 /// the model reads.
 pub(crate) fn image_handle_note(note: String) {
     let _ = IMAGE_HANDLE_NOTE.try_with(|slot| *slot.borrow_mut() = Some(note));
-}
-
-/// Leave the "Page settlement was not confirmed." lines out of the text of
-/// the reply this call is about to send. Only the text changes: the reply's
-/// `settled` and `settlement_reason` fields, and so its structured content
-/// and its raw JSON body, stay as they are. Outside a call's scope this does
-/// nothing, so the note prints unless a call explicitly asks to omit it.
-pub(crate) fn omit_settlement_note() {
-    let _ = SETTLEMENT_NOTE_OMITTED.try_with(|omitted| omitted.set(true));
 }
 
 /// Whether this reply's text carries the settlement note. It is left out
@@ -2031,7 +2018,7 @@ mod tests {
 
         let omitted = SETTLEMENT_NOTE_OMITTED
             .scope(Cell::new(false), async {
-                omit_settlement_note();
+                cerebellum_core::reply_notes::omit_settlement_note();
                 decoded(reply.clone())
             })
             .await;
@@ -2047,7 +2034,7 @@ mod tests {
             json!({"outcome":"ok","settled":false,"settlement_reason":"network was still busy"});
         let own_result = SETTLEMENT_NOTE_OMITTED
             .scope(Cell::new(false), async {
-                omit_settlement_note();
+                cerebellum_core::reply_notes::omit_settlement_note();
                 decoded(own.clone())
             })
             .await;

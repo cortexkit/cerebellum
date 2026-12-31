@@ -13,6 +13,7 @@ pub(crate) const WORKSPACE_CRATES: &[&str] = &[
     "crates/cerebellum-ability-pim",
     "crates/cerebellum-bridge-protocol",
     "crates/cerebellum-browser",
+    "crates/cerebellum-chrome",
     "crates/cerebellum-computer",
     // Includes src/launch_nonce.rs, the startup nonce reader shared by the planes.
     "crates/cerebellum-core",

@@ -78,7 +78,7 @@ pub fn test_source(source: &str) -> String {
 /// The source files among `files` that are out-of-line test modules: each file
 /// a `#[cfg(test)] mod name;` declaration loads (`name.rs` or `name/mod.rs`
 /// beside the declaring module, or an explicit `#[path]`), and every file
-/// beneath that module's directory. None of them ships, but nothing inside
+/// beneath that module's directory, also when the module is written in place. None of them ships, but nothing inside
 /// them says so.
 pub fn test_only_module_files(files: &[PathBuf]) -> Vec<PathBuf> {
     let mut modules = Vec::new();
@@ -169,7 +169,7 @@ fn test_only_module_names(source: &str, inside_test: bool) -> Vec<(String, Optio
         let item_tokens = tokens(&[(1, text.as_str())]);
         let words: Vec<&str> = item_tokens.iter().map(|(_, token)| *token).collect();
         // Past the attributes and any visibility, the item must read
-        // `mod name ;` exactly.
+        // `mod name ;` or `mod name {`.
         let mut index = 0;
         while index < words.len() && words[index] != "mod" {
             index += 1;
@@ -189,6 +189,9 @@ fn test_only_module_names(source: &str, inside_test: bool) -> Vec<(String, Optio
                 Some(value.split_once('"')?.0.to_string())
             });
             names.push(((*name).to_string(), path));
+        } else if let [_, name, "{", ..] = words.get(index..).unwrap_or(&[]) {
+            // A module written in place can still load files from its directory.
+            names.push(((*name).to_string(), None));
         }
     }
     names
@@ -366,7 +369,11 @@ fn test_attribute_end(code: &[char], index: usize) -> Option<usize> {
 fn is_test_only(predicate: &str) -> bool {
     if matches!(
         predicate,
-        "test" | "permission_fixtures" | "desktop_fixtures" | "browser_fixtures"
+        "test"
+            | "permission_fixtures"
+            | "desktop_fixtures"
+            | "browser_fixtures"
+            | "chrome_fixtures"
     ) {
         return true;
     }

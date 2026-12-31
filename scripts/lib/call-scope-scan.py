@@ -18,6 +18,8 @@ OWNER = Path("crates/cerebellum/src/terminal_arbiter.rs")
 LAUNCH_OWNER = Path("crates/cerebellum/src/terminal_arbiter/desktop_launch.rs")
 MODULE = OWNER.parent
 BROWSER_TEST = Path("crates/cerebellum-browser/src/test_call.rs")
+CHROME_ROOT = Path("crates/cerebellum-chrome/src")
+CHROME_OWNER = CHROME_ROOT / "user_browser/call.rs"
 SLOT_PATHS = (
     "CALL_TERMINAL",
     "CURRENT_CALL",
@@ -236,7 +238,7 @@ def scan(root):
         except (OSError, UnicodeError) as error:
             errors.append(f"{relative}:1: could not read Rust source: {error}")
             continue
-        if relative not in (OWNER, FILING_OWNER) and not any(
+        if relative not in (OWNER, FILING_OWNER) and not relative.is_relative_to(CHROME_ROOT) and not any(
                 name in source for name in (*SLOTS, "call_scope", "of_generation")):
             continue
         tokens = RUST.tokenize(source)
@@ -259,11 +261,15 @@ def scan(root):
                     declarations[words[slot]].append(f"{relative}:{tokens[slot][2]}")
                     if words[slot] == "CALL_MODE" and relative != MODE_OWNER:
                         report(slot, f"only {MODE_OWNER} may declare CALL_MODE")
+                    if words[slot] == "CHROME_CALL" and relative != CHROME_OWNER:
+                        report(slot, f"only {CHROME_OWNER} may declare CHROME_CALL")
                     allowed.add(slot)
 
         for i, word in enumerate(words):
             if i in allowed:
                 continue
+            if relative.is_relative_to(CHROME_ROOT) and word in ("from_accepted", "from_inbound"):
+                report(i, "Chrome receives a live call from the inbound dispatcher; it does not construct one")
             if (relative != LAUNCH_OWNER and word == "LaunchPermit"
                     and words[i + 1:i + 4] == [":", ":", "of_generation"]):
                 report(i, f"only {LAUNCH_OWNER} may assign a launch permit's generation")

@@ -27,7 +27,8 @@ async fn gives_up(desk: &Desk, domain: &str) -> Value {
 }
 
 async fn gives_up_as(desk: &Desk, holder: &GrantHolder, target: &RevokeTarget) -> Value {
-    crate::management::retained_browser_ops::revoke_own_rows(&desk.grants, target, holder).await
+    cerebellum_permissions::retained_browser_ops::revoke_own_rows(&desk.grants, target, holder)
+        .await
 }
 
 /// "On all computers", for the first permission.

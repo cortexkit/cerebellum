@@ -226,7 +226,7 @@ async fn ask_chrome<'a>(
         false,
     )
     .unwrap();
-    let body = crate::user_browser::website_offer::requested_site_question(
+    let body = cerebellum_chrome::for_tests::policy::requested_site_question(
         origin,
         tier,
         &intent.hazards,
@@ -234,7 +234,7 @@ async fn ask_chrome<'a>(
     );
     let card = GrantCardRequest::user_browser_site(
         &body,
-        crate::user_browser::CONSENT_DEADLINE,
+        cerebellum_chrome::for_tests::policy::CONSENT_DEADLINE,
         None,
         None,
     )

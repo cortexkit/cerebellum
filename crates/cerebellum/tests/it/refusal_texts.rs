@@ -110,12 +110,13 @@ fn crate_root() -> &'static Path {
 }
 
 /// The sources of the crates that word replies to an agent.
-fn source_roots() -> [PathBuf; 4] {
+fn source_roots() -> [PathBuf; 5] {
     [
         "src",
         "../cerebellum-permissions/src",
         "../cerebellum-desktop/src",
         "../cerebellum-browser/src",
+        "../cerebellum-chrome/src",
     ]
     .map(|sources| {
         let root = crate_root().join(sources);
@@ -404,10 +405,16 @@ fn every_sentence_that_asks_for_a_restart_names_the_command() {
     for source_root in source_roots() {
         let before = files.len();
         rust_files(&source_root, &mut files);
+        let minimum = if source_root.ends_with("cerebellum-chrome/src") {
+            50
+        } else {
+            100
+        };
         assert!(
-            files.len() > before + 100,
-            "{} is empty",
-            source_root.display()
+            files.len() > before + minimum,
+            "{} yielded only {} Rust files",
+            source_root.display(),
+            files.len() - before,
         );
     }
     let test_files = source_scan::test_only_module_files(&files);

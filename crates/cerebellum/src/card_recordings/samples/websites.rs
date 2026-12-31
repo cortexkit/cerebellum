@@ -23,7 +23,7 @@ pub(super) fn cards() -> Vec<Sample> {
     let yours = |name, origin, site: WebsiteAccessOffer, choices, escalation| Sample {
         name,
         kind: Some(CardKind::UserBrowserSite),
-        body: crate::user_browser::website_offer::site_question(
+        body: cerebellum_chrome::for_tests::policy::site_question(
             origin,
             site,
             website_offer::public_of(site, choices),

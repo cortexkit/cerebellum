@@ -218,8 +218,10 @@ mod turn_hints;
 #[cfg(test)]
 #[path = "../tests/support/turn_stop_vectors.rs"]
 mod turn_stop_vectors;
-mod user_browser;
-pub mod user_browser_bridge;
+use cerebellum_chrome as user_browser;
+pub use cerebellum_chrome::user_browser_bridge;
+#[cfg(test)]
+mod user_browser_tests;
 #[doc(hidden)]
 pub mod vault_transport;
 #[cfg(test)]
@@ -4167,14 +4169,6 @@ fn record_turn_ended_received(at_ms: u64) {
     TURN_ENDED_HAS_LAST_AT_MS.store(true, std::sync::atomic::Ordering::Release);
     TURN_ENDED_RECEIVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
-
-/// Process-lifetime history of the Chrome extension's native-host connection:
-/// when it last connected and disconnected, and why it last ended. A drop of
-/// this connection normally makes the extension release the tabs agents had
-/// claimed and hand them back to the person, so health is where that drop can
-/// be timed.
-static USER_BROWSER_CONNECTION_GAUGES: user_browser_bridge::ConnectionGauges =
-    user_browser_bridge::ConnectionGauges::new();
 
 /// Write `engram-catalog.json` into the module's data directory, so the
 /// backup module knows what that directory holds on every machine,

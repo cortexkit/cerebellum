@@ -2488,15 +2488,17 @@ pub(super) async fn handle_tool_request_inner(
             }
         };
         // Only a reusable picture with page proof gets a model-facing handle.
-        let mut result = user_browser::serve(
-            &planes.chrome_services(),
+        let cancellation = |request| planes.cancellations.get(request);
+        let services = planes.chrome_services(&cancellation);
+        let mut result = codemode::scope_chrome_reply(user_browser::serve(
+            &services,
             &accepted_facts,
             writer,
             (channel, epoch, corr),
             browser_route,
             action,
             arguments,
-        )
+        ))
         .await;
         let _ = grant_enforcement::reply_release::mark_page();
         image_handles::mint_reply(

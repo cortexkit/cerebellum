@@ -119,7 +119,7 @@ browser_source_plan() {
   metadata="$(cd "$repo_root" && cargo metadata --locked --format-version 1 --no-deps)" || return 1
   for path in crates/cerebellum-browser/src/browser/mod.rs \
     crates/cerebellum-browser/src/browser/nested/module.rs \
-    crates/cerebellum/src/user_browser.rs \
+    crates/cerebellum-chrome/src/user_browser.rs \
     crates/cerebellum/src/user_browser_session.rs \
     crates/cerebellum-browser/src/browser_session.rs \
     crates/cerebellum-browser/src/browser_launch_native.rs; do
@@ -150,7 +150,7 @@ standalone_source_plans() {
     browser_own_golden browser_session_wire conformance flow_live it || return 1
   expect_source_suites crates/cerebellum-browser/src/browser_session.rs \
     browser_own_golden browser_session_wire conformance flow_live it scope_revocation_live shutdown_endings || return 1
-  expect_source_suites crates/cerebellum/src/user_browser_bridge/session.rs \
+  expect_source_suites crates/cerebellum-chrome/src/user_browser_bridge/session.rs \
     bridge_peer_ci browser_own_golden browser_session_wire conformance flow_live it scope_revocation_live shutdown_endings || return 1
   expect_source_suites crates/cerebellum/src/doctor.rs conformance doctor doctor_windows it || return 1
   expect_source_suites crates/cerebellum/src/doctor/linux/edit.rs conformance doctor it || return 1

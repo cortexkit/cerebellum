@@ -1,8 +1,8 @@
-use super::retained_browser_ops::revoke_rows;
 use crate::agent_grants::{
     older_domains, AgentGrantStoreError, AgentGrants, BrowserTarget, GrantHolder,
 };
 use crate::browser_standing_grants::RevokeTarget;
+use cerebellum_permissions::retained_browser_ops::revoke_rows;
 use serde_json::json;
 
 #[tokio::test]
