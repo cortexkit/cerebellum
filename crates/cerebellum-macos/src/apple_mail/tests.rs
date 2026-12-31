@@ -12,7 +12,6 @@ const SECOND: i32 = 59;
 fn mail_process(pid: i32, started: u64) -> MailProcess {
     MailProcess {
         process: RunningProcess::fixture(BUNDLE, pid, started),
-        may_ask: true,
     }
 }
 
@@ -1099,7 +1098,7 @@ fn a_test_build_cannot_open_mail_events_or_issue_one() {
     let hook = || -> Result<(), MailError> { panic!("a closed event reached its issue hook") };
     let ticks = Ticks::within(Duration::from_secs(1)).unwrap();
     assert!(matches!(
-        event.send(ticks, true, hook),
+        event.send(ticks, false, hook),
         Err(MailError::EventsClosed)
     ));
 }
@@ -1232,13 +1231,10 @@ fn a_test_build_cannot_read_or_ask_for_the_permission() {
 }
 
 #[test]
-fn only_work_that_nobody_waits_for_forbids_macos_to_ask_the_person() {
+fn the_quiet_send_mode_forbids_macos_to_ask_the_person() {
     // The values of kAEWaitReply, kAENeverInteract, kAEDontReconnect and
     // kAEDontRecord, and of kAEDoNotPromptForUserConsent.
-    assert_eq!(native::send_mode(true), 0x1093);
     assert_eq!(native::send_mode(false), 0x2_1093);
-    let mail = mail_process(PID, 12);
-    assert!(!mail.never_asking().may_ask);
 }
 
 /// The process that was checked gets the quit event, and the event says nothing

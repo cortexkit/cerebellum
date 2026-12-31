@@ -20,7 +20,12 @@ mod assigned_notice;
 mod assigned_rules;
 #[cfg(any(test, mail_source_reviewed))]
 pub(crate) mod assigned_tool;
-#[cfg(mail_source_reviewed)]
+#[cfg(any(
+    mail_source_reviewed,
+    mail_command_worker,
+    all(test, mail_reviewed),
+    all(target_os = "macos", notes_reviewed)
+))]
 pub(crate) mod automation;
 // `ck doctor` checks the saved progress in every build that has a doctor.
 #[cfg(any(test, unix, all(windows, windows_agent_browser_reviewed)))]

@@ -277,7 +277,7 @@ impl MailProcess {
             self.process.same_process()?;
             let ticks = Ticks::within(timeout).ok_or(MailError::Expired)?;
             let started = Instant::now();
-            let reply = event.send(ticks, self.may_ask, || Ok(()));
+            let reply = event.send(ticks, false, || Ok(()));
             elapsed = started.elapsed();
             reply
         };

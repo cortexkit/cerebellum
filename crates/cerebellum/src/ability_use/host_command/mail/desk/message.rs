@@ -33,7 +33,7 @@ impl Logged {
     fn new(seen: Arc<Mutex<Seen>>) -> Self {
         Self {
             // A person has started the program and can answer macOS.
-            native: Native::which_may_ask(true),
+            native: Native::default(),
             seen,
             signature: None,
         }
@@ -277,7 +277,7 @@ pub fn made_by_programs(mail: &MailProcess) -> Result<Made, Duration> {
 
 /// How many temporary signatures Mail has now.
 pub fn temporary_signatures() -> Result<usize, String> {
-    let mut mail = Native::which_may_ask(true);
+    let mut mail = Native::default();
     let mut budget = Budget {
         deadline: Instant::now() + Native::EVENT_TIMEOUT * 5,
         remaining: Native::EVENT_TIMEOUT,

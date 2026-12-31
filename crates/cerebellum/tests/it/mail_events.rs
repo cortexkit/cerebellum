@@ -584,11 +584,9 @@ fn the_scripts_of_the_attended_check_do_only_what_each_is_for() {
     }
 }
 
-/// macOS asks the person about Mail only where the program lets it: in the
-/// question itself, and for the Mail commands, which the person approves one by
-/// one. A process handle says whether it may, and `never_asking` takes that away.
+/// Mail events are always quiet. Only the separate question can ask the person.
 #[test]
-fn reading_mail_never_makes_macos_ask_and_no_test_reaches_the_question() {
+fn mail_events_never_make_macos_ask_and_no_test_reaches_the_question() {
     // The declaration and one call.
     let asks = "AEDeterminePermissionToAutomateTarget";
     assert_eq!(uses(asks), [(NATIVE.to_owned(), 2)]);
@@ -602,11 +600,28 @@ fn reading_mail_never_makes_macos_ask_and_no_test_reaches_the_question() {
                 .expect("the call")
     );
 
-    let seam = code(SEAM);
-    let quiet = function_body(&seam, "pub fn never_asking(");
-    assert!(quiet.contains("may_ask: false"));
-    let exchange = function_body(&seam, "fn exchange<");
-    assert!(exchange.contains("event.send(ticks, self.may_ask,"));
+    let apple_mail = workspace().join(Path::new(SEAM).parent().unwrap());
+    let mut sources = Vec::new();
+    files(&apple_mail, &mut sources);
+    for path in sources.iter().filter(|path| is_rust(path)) {
+        let source = code(&relative(path));
+        let plain = source.matches("event.send(ticks, false,").count();
+        let quit = source.matches("event.send(ticks, SendMode::QUIT,").count();
+        let typed_send = source.matches("mail.send(").count();
+        let expected = match path.strip_prefix(&apple_mail).unwrap().to_str().unwrap() {
+            "mod.rs" | "reply_probe.rs" => (1, 0, 0),
+            "restart.rs" => (0, 1, 0),
+            "tests.rs" => (1, 0, 2),
+            _ => (0, 0, 0),
+        };
+        assert_eq!((plain, quit, typed_send), expected, "{}", path.display());
+        assert_eq!(
+            source.matches(".send(").count(),
+            plain + quit + typed_send,
+            "{}",
+            path.display()
+        );
+    }
 
     let inbox = code("crates/cerebellum-macos/src/apple_mail/inbox.rs");
     let status = function_body(&inbox, "pub fn permission(");
@@ -617,16 +632,17 @@ fn reading_mail_never_makes_macos_ask_and_no_test_reaches_the_question() {
     assert!(permission.contains("native::permission(&self.process, may_ask)"));
     assert_eq!(inbox.matches("native::permission(").count(), 1);
     let read = function_body(&inbox, "fn read_received(");
-    assert!(read.contains("let quiet = self.never_asking();"));
-    assert!(read.contains("quiet.exchange("));
+    assert!(read.contains("self.exchange("));
     assert_eq!(inbox.matches("exchange(").count(), 1);
     assert_eq!(inbox.matches(".send(").count(), 0);
-    // The native permission implementation, its test and the explicit management request.
+    // Reading incoming mail for an assigned address and background cleanup
+    // must not show a permission question.
     assert_eq!(
         users("ask_permission"),
         [
             "crates/cerebellum-macos/src/apple_mail/inbox.rs",
             "crates/cerebellum-macos/src/apple_mail/tests.rs",
+            "crates/cerebellum/src/ability_use/host_command/mail/native.rs",
             "crates/cerebellum/src/management_dispatch/permission_request/mail.rs",
         ]
     );

@@ -24,7 +24,6 @@ pub fn measure_restart(process: MailProcess, case: &str) -> Option<String> {
     if !super::attended_run_ready() {
         return None;
     }
-    let process = process.never_asking();
     is_fixture(process).then_some(())?;
     let activity = ActivityLog::in_memory();
     let restarts = Arc::new(MailRestarts::default());
@@ -73,9 +72,7 @@ pub fn measure_restart(process: MailProcess, case: &str) -> Option<String> {
     {
         return None;
     }
-    let new = MailProcess::running(Instant::now() + Duration::from_secs(5))
-        .ok()?
-        .never_asking();
+    let new = MailProcess::running(Instant::now() + Duration::from_secs(5)).ok()?;
     if new == process || !is_fixture(new) || super::made_by_programs(&new).ok()?.messages >= 10 {
         return None;
     }

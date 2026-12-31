@@ -1,5 +1,7 @@
 use super::*;
 
+mod automation;
+
 use crate::ability_use::host_command::mail::tests::{
     cancel_only_invocation_after_mark, check_single_mark, Change, Fake, Step, Step::*, TEXT,
 };

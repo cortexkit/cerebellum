@@ -9,30 +9,15 @@ use cerebellum_macos::apple_mail::{
 
 use tokio::time::Instant;
 
-use super::{Account, Adapter, MailError, ReadBack, Set, Threads, Window};
+use super::{automation::Ask, Account, Adapter, MailError, ReadBack, Set, Threads, Window};
+use crate::mail_address::automation::{Question, QUESTION};
 
-/// It can't be made without saying whether macOS may ask the person about Mail.
+#[derive(Default)]
 pub(super) struct Native {
     process: Option<MailProcess>,
-    /// If the person hasn't let this program control Mail, macOS then refuses the
-    /// events instead of asking the person.
-    never_asks: bool,
 }
 
 impl Native {
-    /// For events that no command needs.
-    #[cfg(all(mail_reviewed, not(test)))]
-    pub(super) fn never_asking() -> Self {
-        Self::which_may_ask(false)
-    }
-
-    pub(super) fn which_may_ask(may_ask: bool) -> Self {
-        Self {
-            process: None,
-            never_asks: !may_ask,
-        }
-    }
-
     fn process(&mut self, time: &Window) -> Result<MailProcess, MailError> {
         self.process_by(time.deadline)
     }
@@ -42,10 +27,7 @@ impl Native {
         if let Some(process) = self.process {
             return Ok(process);
         }
-        let mut process = MailProcess::running(deadline.into_std()).map_err(MailError::from)?;
-        if self.never_asks {
-            process = process.never_asking();
-        }
+        let process = MailProcess::running(deadline.into_std()).map_err(MailError::from)?;
         self.process = Some(process);
         Ok(process)
     }
@@ -118,6 +100,21 @@ impl Adapter for Native {
 
     fn rebind(&mut self) {
         self.process = None;
+    }
+
+    fn automation_question(&self) -> Option<Arc<Question>> {
+        Some(Arc::clone(&QUESTION))
+    }
+
+    fn automation_permission(&mut self, deadline: Instant) -> Result<Option<Ask>, MailError> {
+        let process = self.process_by(deadline)?;
+        match process.permission()? {
+            0 => Ok(None),
+            -1744 => Ok(Some(Box::new(move || {
+                let _ = process.ask_permission();
+            }))),
+            status => Err(NativeError::Transport(status).into()),
+        }
     }
 
     #[cfg(all(mail_reviewed, any(test, target_os = "macos")))]
@@ -328,7 +325,7 @@ mod tests {
             #[cfg(feature = "desk-probe")]
             detail: None,
         };
-        let mut adapter = Native::which_may_ask(true);
+        let mut adapter = Native::default();
         assert!(matches!(
             adapter.accounts(&mut window),
             Err(MailError::Failed)
@@ -336,16 +333,6 @@ mod tests {
         assert!(matches!(adapter.make(&mut window), Err(MailError::Failed)));
         assert_eq!(window.spent, Duration::ZERO);
         assert_eq!(adapter.worker_threads(deadline), None);
-    }
-
-    #[test]
-    fn an_adapter_that_may_not_ask_never_does() {
-        assert!(Native::which_may_ask(false).never_asks);
-        assert!(!Native::which_may_ask(true).never_asks);
-        let mut quiet = Native::which_may_ask(false);
-        // It looks for Mail again after a restart of Mail.
-        quiet.rebind();
-        assert!(quiet.never_asks);
     }
 
     #[test]

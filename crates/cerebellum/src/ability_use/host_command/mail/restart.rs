@@ -123,6 +123,7 @@ impl<A: Adapter, K: Kind> Work<A, K> {
         self.runs_seen = runs;
         self.adapter.rebind();
         self.budget.remaining = Self::BUDGET;
+        self.check_automation(context, false)?;
         sender.check(&self.reread_accounts()?)
     }
 

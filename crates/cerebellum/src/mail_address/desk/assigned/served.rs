@@ -132,11 +132,9 @@ async fn run(
 ) -> Option<String> {
     let machine = MachineId::parse(MACHINE).ok()?;
     let current = MailProcess::running(std::time::Instant::now() + Duration::from_secs(2)).ok()?;
-    if current.never_asking() != process.never_asking() {
+    if current != process {
         return None;
     }
-    // The adapter compares the unmodified lookup result for process identity.
-    // Its Mail events still never prompt for macOS permission.
     let source = AppleMail::new(Arc::new(Native), Arc::default()).for_attended_pair(current);
     let mail = Arc::new(MailWorker::start(source).ok()?);
     // The registry needs a real picker ID to assign an account. The same
@@ -325,7 +323,6 @@ async fn check_reads_at_the_limit(
 }
 
 fn exhaust_fixture(process: MailProcess) -> Option<()> {
-    let process = process.never_asking();
     let window = || {
         let limit = Duration::from_secs(2);
         EventWindow::new(std::time::Instant::now() + limit, limit)
