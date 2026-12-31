@@ -120,6 +120,7 @@ impl Test {
             observation: 1,
             connection: 1,
             hard_end: 0,
+            ended: false,
         };
         let (watch, observed) = watch::channel(stamp);
         let registry = Arc::new(RegistryAnswers {

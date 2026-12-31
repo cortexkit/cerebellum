@@ -18,9 +18,14 @@ pub(crate) struct IncomingMail {
 
 impl IncomingMail {
     pub(crate) const OWNER: &str = AGENT;
+    pub(crate) const ADDRESS: &str = mail_address::ADDRESS;
 
     pub(crate) fn save_existing(store: &AbilityGrants) {
-        mail_address::save_address(store, mail_address::ADDRESS);
+        mail_address::save_address(store, Self::ADDRESS);
+    }
+
+    pub(crate) fn plane() -> AbilityPlane {
+        AbilityPlane::new(Platform::MacOs, Arc::new(FakeStore::default()), true)
     }
 
     pub(crate) fn new(store: Arc<AbilityGrants>) -> Self {

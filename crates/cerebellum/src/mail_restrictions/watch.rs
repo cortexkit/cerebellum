@@ -12,7 +12,7 @@ use crate::{
 };
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Update {
@@ -26,16 +26,7 @@ pub(crate) enum Update {
 /// Receives lifecycle changes synchronously, including close on cancellation.
 /// An open or invalidation asks the reader for a new inventory; the reader
 /// must not wait for that read in the callback, since the watch stays active.
-#[allow(dead_code, reason = "the Mail registry reader will drive this watch")]
-pub(crate) async fn run(
-    bus: &SharedBus,
-    triggers: Option<&Triggers>,
-    report: impl FnMut(Update) + Send,
-) {
-    watch(bus, triggers, report).await;
-}
-
-async fn watch<B: Bus + Send + Sync + 'static>(
+pub(crate) async fn watch<B: Bus + Send + Sync + 'static>(
     bus: &SharedBus<B>,
     triggers: Option<&Triggers>,
     report: impl FnMut(Update) + Send,
@@ -75,13 +66,13 @@ impl<F: FnMut(Update)> Drop for Status<F> {
     }
 }
 
-trait Bus {
+pub(crate) trait Bus {
     fn state(&self) -> watch::Receiver<ConnectionState>;
     fn replacements(&self) -> watch::Receiver<u64>;
     fn open(&self) -> impl Future<Output = Result<impl Markers + Send, Error>> + Send;
 }
 
-trait Markers {
+pub(crate) trait Markers {
     fn next_item(&mut self) -> impl Future<Output = Result<BucketItem, Error>> + Send;
 }
 

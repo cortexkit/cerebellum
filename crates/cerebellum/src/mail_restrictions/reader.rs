@@ -5,15 +5,13 @@ use std::sync::{
 
 use tokio::{
     sync::{watch, Notify},
-    task::spawn_blocking,
+    task::{spawn_blocking, JoinHandle},
     time::Instant,
 };
 
 use crate::{
     ability_catalog::{
-        marker_watch::{Triggers, RETRY_DELAY},
-        reader::CHECK_READ_BUDGET,
-        route::CatalogOpener,
+        marker_watch::RETRY_DELAY, reader::CHECK_READ_BUDGET, route::CatalogOpener, Consumer,
     },
     ability_grants::{
         mail_limit::{CheckedAccess, Evidence, FreshAnswer, FreshAnswers, Permit, WatchStamp},
@@ -58,7 +56,15 @@ struct Lease(watch::Sender<WatchStamp>);
 
 impl Lease {
     fn update(&self, event: Update) {
-        self.0.send_modify(|stamp| {
+        Self::publish(&self.0, event, false);
+    }
+
+    fn publish(events: &watch::Sender<WatchStamp>, event: Update, ended: bool) {
+        events.send_if_modified(|stamp| {
+            if stamp.ended {
+                return false;
+            }
+            stamp.ended = ended;
             stamp.observation = stamp
                 .observation
                 .checked_add(1)
@@ -80,35 +86,59 @@ impl Lease {
                     .checked_add(1)
                     .expect("Mail connection epoch exhausted");
             }
+            true
         });
+    }
+
+    fn end(events: &watch::Sender<WatchStamp>) {
+        Self::publish(events, Update::Closed, true);
     }
 }
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        self.update(Update::Closed);
+        Self::end(&self.0);
+    }
+}
+
+pub(crate) struct Task {
+    lease: watch::Sender<WatchStamp>,
+    worker: JoinHandle<()>,
+}
+
+impl Drop for Task {
+    fn drop(&mut self) {
+        // Close authority now, including for blocking checks that can outlive
+        // cancellation of the async reader and its acknowledgment routes.
+        Lease::end(&self.lease);
+        self.worker.abort();
     }
 }
 
 /// Own the watch, inventory task and local retries for the service connection.
 /// Startup supplies the identity attested by that connection, not grant hardware.
-#[allow(dead_code, reason = "the module startup will run the Mail reader")]
-pub(crate) async fn run(
+pub(crate) fn start<B: super::watch::Bus + Send + Sync + 'static>(
     store: Arc<AbilityGrants>,
-    bus: &SharedBus,
-    triggers: Option<&Triggers>,
+    bus: Arc<SharedBus<B>>,
+    catalog: Option<Arc<Consumer>>,
     route: Arc<dyn CatalogOpener>,
     machine_id: Option<&str>,
-) {
-    let Some((reader, lease, inventory)) = Reader::attach(&store, route, machine_id, None) else {
-        return;
-    };
-    tokio::join!(
-        async move { super::watch::run(bus, triggers, |event| lease.update(event)).await },
-        reader.drive_inventory(inventory),
-        reader.drive_writer(),
-        reader.retry_owners(),
-    );
+) -> Option<Task> {
+    let (reader, lease, inventory) = Reader::attach(&store, route, machine_id, None)?;
+    let events = lease.0.clone();
+    let worker = tokio::spawn(async move {
+        let triggers = catalog.as_deref().map(Consumer::triggers);
+        tokio::join!(
+            async move { super::watch::watch(&bus, triggers, |event| lease.update(event)).await },
+            reader.drive_inventory(inventory),
+            reader.drive_writer(),
+            reader.retry_owners(),
+        );
+    });
+    Some(Task {
+        lease: events,
+        worker,
+    })
 }
 
 impl Reader {

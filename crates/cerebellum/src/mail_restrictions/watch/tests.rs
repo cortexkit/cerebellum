@@ -23,18 +23,19 @@ async fn watch_dials(
     }
 }
 
-type Open = oneshot::Sender<mpsc::UnboundedReceiver<Result<BucketItem, Error>>>;
+pub(in crate::mail_restrictions) type Open =
+    oneshot::Sender<mpsc::UnboundedReceiver<Result<BucketItem, Error>>>;
 
-struct FakeBus {
+pub(in crate::mail_restrictions) struct FakeBus {
     state: watch::Receiver<ConnectionState>,
     replacements: watch::Receiver<u64>,
     opens: mpsc::UnboundedSender<Open>,
 }
 
-struct Driver {
-    state: watch::Sender<ConnectionState>,
+pub(in crate::mail_restrictions) struct Driver {
+    pub(in crate::mail_restrictions) state: watch::Sender<ConnectionState>,
     replacements: watch::Sender<u64>,
-    opens: mpsc::UnboundedReceiver<Open>,
+    pub(in crate::mail_restrictions) opens: mpsc::UnboundedReceiver<Open>,
 }
 
 impl FakeBus {
@@ -89,9 +90,10 @@ type Connection = (
     watch::Receiver<u64>,
     watch::Receiver<ConnectionState>,
 );
-type Dial = oneshot::Sender<Result<Connection, ()>>;
+pub(in crate::mail_restrictions) type Dial = oneshot::Sender<Result<Connection, ()>>;
 
-fn shared() -> (SharedBus<FakeBus>, mpsc::UnboundedReceiver<Dial>) {
+pub(in crate::mail_restrictions) fn shared() -> (SharedBus<FakeBus>, mpsc::UnboundedReceiver<Dial>)
+{
     let (asked, asks) = mpsc::unbounded_channel();
     let shared = SharedBus::for_test(move || {
         let (send, receive) = oneshot::channel();
@@ -101,7 +103,7 @@ fn shared() -> (SharedBus<FakeBus>, mpsc::UnboundedReceiver<Dial>) {
     (shared, asks)
 }
 
-fn connect(dial: Dial) -> Driver {
+pub(in crate::mail_restrictions) fn connect(dial: Dial) -> Driver {
     let (client, driver) = FakeBus::connected();
     let changes = client.replacements();
     let state = client.state();
@@ -109,7 +111,9 @@ fn connect(dial: Dial) -> Driver {
     driver
 }
 
-fn open(request: Open) -> mpsc::UnboundedSender<Result<BucketItem, Error>> {
+pub(in crate::mail_restrictions) fn open(
+    request: Open,
+) -> mpsc::UnboundedSender<Result<BucketItem, Error>> {
     let (send, rx) = mpsc::unbounded_channel();
     request.send(rx).unwrap();
     send

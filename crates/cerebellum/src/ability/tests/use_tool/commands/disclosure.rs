@@ -231,6 +231,7 @@ pub(super) fn watched_store(home: &std::path::Path) -> WatchedStore {
         observation: 1,
         connection: 1,
         hard_end: 0,
+        ended: false,
     };
     let (watch, observed) = watch::channel(stamp);
     let (read, reads) = mpsc::unbounded_channel();

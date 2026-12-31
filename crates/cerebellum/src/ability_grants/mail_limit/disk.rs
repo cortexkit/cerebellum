@@ -309,6 +309,8 @@ pub(in crate::ability_grants) struct Disk {
     fault: Mutex<Option<TestFault>>,
     #[cfg(test)]
     after_sync: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(all(test, mail_address_reviewed))]
+    before_limits: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
     scans: std::sync::atomic::AtomicUsize,
 }
@@ -324,6 +326,8 @@ impl Disk {
             fault: Mutex::default(),
             #[cfg(test)]
             after_sync: Mutex::default(),
+            #[cfg(all(test, mail_address_reviewed))]
+            before_limits: Mutex::default(),
             #[cfg(test)]
             scans: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -376,6 +380,13 @@ impl Disk {
         floor: Option<&Identity>,
         limits: Option<&Identity>,
     ) -> io::Result<Identity> {
+        #[cfg(all(test, mail_address_reviewed))]
+        if kind == Kind::Limits {
+            let before_limits = lock(&self.before_limits)?.take();
+            if let Some(before_limits) = before_limits {
+                before_limits();
+            }
+        }
         #[cfg(test)]
         if kind == Kind::Limits && *lock(&self.fault)? == Some(TestFault::BeforeLimits) {
             return Err(io::Error::other("injected Mail limits write failure"));
@@ -553,6 +564,22 @@ impl AbilityGrants {
     #[cfg(test)]
     pub(crate) fn after_mail_sync_for_test(&self, action: impl FnOnce() + Send + 'static) {
         *self.mail_disk.as_ref().unwrap().after_sync.lock().unwrap() = Some(Box::new(action));
+    }
+
+    #[cfg(all(test, mail_address_reviewed))]
+    pub(crate) fn before_mail_limits_write_for_test(&self, action: impl FnOnce() + Send + 'static) {
+        *self
+            .mail_disk
+            .as_ref()
+            .unwrap()
+            .before_limits
+            .lock()
+            .unwrap() = Some(Box::new(action));
+    }
+
+    #[cfg(all(test, mail_address_reviewed))]
+    pub(crate) fn mail_writer_idle_for_test(&self) -> bool {
+        self.mail_disk.as_ref().unwrap().writer.try_lock().is_ok()
     }
 
     #[cfg(test)]

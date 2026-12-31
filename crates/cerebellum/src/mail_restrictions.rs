@@ -8,8 +8,4 @@ mod reader;
 pub(crate) mod watch;
 pub(crate) mod wire;
 
-#[allow(
-    unused_imports,
-    reason = "the module startup will start the Mail reader"
-)]
-pub(crate) use reader::run;
+pub(crate) use reader::start;

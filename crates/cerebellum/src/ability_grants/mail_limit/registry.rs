@@ -23,6 +23,7 @@ pub(crate) struct WatchStamp {
     pub(crate) observation: u64,
     pub(crate) connection: u64,
     pub(crate) hard_end: u64,
+    pub(crate) ended: bool,
 }
 
 pub(crate) struct CheckedAccess {
@@ -627,5 +628,15 @@ impl AbilityGrants {
                         && facts.highest == revision
                 })
             })
+    }
+
+    #[cfg(all(test, mail_address_reviewed))]
+    pub(crate) fn mail_ack_settled_for_startup_test(&self, owner: &str) -> bool {
+        self.lock()
+            .unwrap()
+            .mail
+            .owners
+            .get(owner)
+            .is_some_and(|facts| facts.confirmed.is_some())
     }
 }
