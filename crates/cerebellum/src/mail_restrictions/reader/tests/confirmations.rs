@@ -21,7 +21,7 @@ impl Peer {
     }
 }
 
-struct Jobs(Vec<tokio::task::JoinHandle<()>>);
+pub(super) struct Jobs(Vec<tokio::task::JoinHandle<()>>);
 
 impl Drop for Jobs {
     fn drop(&mut self) {
@@ -43,7 +43,7 @@ impl Jobs {
 }
 
 impl Rig {
-    fn background(&self) -> Jobs {
+    pub(super) fn background(&self) -> Jobs {
         let reader = Arc::clone(&self.reader);
         let writer = tokio::spawn(async move { reader.drive_writer().await });
         let reader = Arc::clone(&self.reader);

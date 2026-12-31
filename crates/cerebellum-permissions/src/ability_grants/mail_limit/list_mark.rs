@@ -30,7 +30,8 @@ impl AbilityGrants {
     ) -> io::Result<()> {
         if self.lock().is_ok_and(|state| {
             let mail = &state.mail;
-            mail.service_identified
+            !inventory.offline()
+                && mail.service_identified
                 && mail.watch_current()
                 && mail.seen_watch == stamp
                 && mail

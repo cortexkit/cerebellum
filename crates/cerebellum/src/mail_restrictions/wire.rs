@@ -9,26 +9,37 @@ use crate::{
 };
 
 use super::{ACCESS, RESTRICTIONS};
+use crate::ability_catalog::reader::CallError;
+
+pub(super) enum AccessError {
+    HubNotReady,
+    Unavailable,
+}
+
 pub(super) async fn read_access(
     opener: &dyn CatalogOpener,
     owner: &str,
     deadline: Instant,
-) -> Option<Access> {
+) -> Result<Access, AccessError> {
     timeout_at(deadline, async {
-        let mut route = opener.open().await.ok()?;
+        let mut route = opener.open().await.map_err(|_| AccessError::Unavailable)?;
         if Instant::now() >= deadline {
-            return None;
+            return Err(AccessError::Unavailable);
         }
         let value = route
             .call(ACCESS, json!({"agent_id": owner, "fresh": true}))
             .await
-            .ok()?;
-        let result = Access::from_reply(value)?;
-        (Instant::now() < deadline).then_some(result)
+            .map_err(|error| match error {
+                CallError::Refused(code, _) if code == "hub_not_ready" => AccessError::HubNotReady,
+                _ => AccessError::Unavailable,
+            })?;
+        let result = Access::from_reply(value).ok_or(AccessError::Unavailable)?;
+        (Instant::now() < deadline)
+            .then_some(result)
+            .ok_or(AccessError::Unavailable)
     })
     .await
-    .ok()
-    .flatten()
+    .map_err(|_| AccessError::Unavailable)?
 }
 
 pub(super) async fn read_inventory(

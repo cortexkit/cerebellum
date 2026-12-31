@@ -14,6 +14,7 @@ use super::limits_file::Decision;
 pub struct Inventory {
     pub(super) position: u64,
     pub(super) rows: Vec<Decision>,
+    offline: bool,
     /// Whether the store holds this one. Only the store changes it, under its
     /// lock; reading it needs no lock.
     held: AtomicBool,
@@ -34,6 +35,10 @@ impl Inventory {
 
     pub fn position(&self) -> u64 {
         self.position
+    }
+
+    pub fn offline(&self) -> bool {
+        self.offline
     }
 
     #[cfg(any(test, permission_fixtures, mail_source_reviewed))]
@@ -163,14 +168,23 @@ impl InventoryPages {
     }
 
     fn read(&mut self, value: Value) -> Option<Page> {
-        let position = current(&value)?;
+        let offline = match value.get("sync_state")?.as_str()? {
+            "current" => false,
+            "offline" => true,
+            _ => return None,
+        };
+        let position = decimal(value.get("log_position")?)?;
         let inventory = self.inventory.get_or_insert_with(|| Inventory {
             position,
             rows: Vec::new(),
+            offline,
             held: AtomicBool::new(false),
         });
+        if inventory.offline != offline {
+            return None;
+        }
         if inventory.position != position {
-            return Some(Page::Changed);
+            return (!offline).then_some(Page::Changed);
         }
         let rows = value.get("restrictions")?.as_array()?;
         let cursor = match value.get("next_cursor") {

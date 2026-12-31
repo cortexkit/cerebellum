@@ -7,6 +7,7 @@ mod disk_files;
 mod drain;
 mod limits_file;
 mod list_mark;
+mod offline;
 mod registry;
 pub mod replies;
 pub use list_mark::MailListMark;
@@ -68,6 +69,13 @@ pub struct Permit {
     generation: Arc<Drain>,
     disk: Option<disk::Proof>,
     watch: Option<WatchStamp>,
+    offline: bool,
+}
+
+impl Permit {
+    fn allows_closed_at(&self, stamp: WatchStamp) -> bool {
+        self.offline && self.watch == Some(stamp)
+    }
 }
 
 pub struct AdmittedCall {
@@ -191,6 +199,8 @@ struct Owner {
     highest: u64,
     residence_revision: u64,
     residence: Option<Residence>,
+    // Lives only in this process: a restart has no observed residence, not a received "unknown".
+    last_residence: Option<Residence>,
     residence_barrier: u64,
     #[cfg(any(test, permission_fixtures, mail_source_reviewed))]
     access_position: u64,
@@ -340,6 +350,7 @@ impl Limits {
     ) -> Result<(), GuardRefusal> {
         self.check_observation(owner, permit)?;
         if permit.watch == watch
+            && watch.is_none_or(|stamp| stamp.open || permit.allows_closed_at(stamp))
             && self.disk.proof(owner) == permit.disk
             && (permit.disk.is_some() || self.fixture(owner))
         {
@@ -571,6 +582,7 @@ impl Limits {
                 generation: Arc::clone(&state.generation),
                 disk: self.disk.proof(owner),
                 watch: None,
+                offline: false,
             };
             self.check(owner, &permit)?;
             return Ok(permit);

@@ -50,7 +50,7 @@ impl Reader {
                 {
                     let published = observed.borrow_and_update();
                     if published.stamp == stamp {
-                        break published.inventory.clone()?;
+                        break published.inventory.clone().filter(|i| !i.offline())?;
                     }
                 }
                 tokio::select! {

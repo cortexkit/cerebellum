@@ -26,6 +26,7 @@ mod assigned;
 mod commands;
 mod confirmations;
 mod list_mark;
+mod offline;
 pub(super) mod source_support;
 mod startup;
 
@@ -41,6 +42,7 @@ const LIMITED: GuardRefusal = GuardRefusal::MailLimited;
 enum Reply {
     Body(Value),
     Refused,
+    HubNotReady,
     Silent,
     Held(Arc<Notify>, Value),
     Lost,
@@ -182,6 +184,7 @@ impl Route {
             match reply {
                 Reply::Body(value) => Ok(value),
                 Reply::Refused => Err(CallError::Refused("unknown_method".into(), None)),
+                Reply::HubNotReady => Err(CallError::Refused("hub_not_ready".into(), None)),
                 Reply::Silent => pending().await,
                 Reply::Lost => Err(CallError::Transport),
                 Reply::Envelope(body) => {
@@ -530,7 +533,7 @@ async fn u5_each_silent_read_closes_its_route_at_the_absolute_budget() {
         wire::read_access(&peer, A, deadline)
     );
     assert_eq!(Instant::now() - start, CHECK_READ_BUDGET);
-    assert!(inventory.is_none() && access.is_none());
+    assert!(inventory.is_none() && access.is_err());
     assert_eq!(peer.0.lock().unwrap().dropped_routes, 2);
 }
 

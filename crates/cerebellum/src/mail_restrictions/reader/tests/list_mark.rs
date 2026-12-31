@@ -73,6 +73,34 @@ async fn w12_current_list_writes_mark_without_raising_the_old_format_floor() {
 }
 
 #[tokio::test]
+async fn w12_a_current_list_with_pending_rows_is_marked_only_after_the_write() {
+    for restricted in [true, false] {
+        let desk = Desk::new();
+        membership(&desk, Some(MEMBER)).await;
+        let peer = Peer::default();
+        peer.inventory(inventory(1, &[(A, 1, restricted)]));
+        peer.access(A, access(1, 1, restricted, "here", 0));
+        let rig = marked_rig(&desk, peer, true, None);
+        let inventory = rig.snapshot().await.unwrap();
+        let published = rig.reader.inventory.borrow().clone();
+        let mark = rig.reader.mark.as_ref().unwrap();
+        rig.store
+            .remember_mail_list(
+                &inventory,
+                published.stamp,
+                mark,
+                published.member.as_ref().unwrap(),
+            )
+            .unwrap();
+        assert!(!mark_file(&rig).exists());
+        assert!(!rig.files().join("limits.json").exists());
+        let _jobs = rig.background();
+        reached(|| mark_file(&rig).exists()).await;
+        assert_eq!(rig.saved()["decisions"][0]["restricted"], restricted);
+    }
+}
+
+#[tokio::test]
 async fn w17_first_book_requires_another_list_on_a_quiet_watch() {
     let desk = Desk::new();
     let peer = Peer::default();
