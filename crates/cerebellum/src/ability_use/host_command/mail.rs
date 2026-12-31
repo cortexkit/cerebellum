@@ -235,6 +235,9 @@ impl Refusal {
             reply["message"] = json!("No draft was created and no email was sent in Apple Mail.");
         } else if self.code == "automation_permission_required" {
             reply["message"] = json!(crate::email_rules::AUTOMATION_PERMISSION_REMEDY);
+        } else if self.code == "sender_unresolved" {
+            reply["message"] =
+                json!("Use a 'from' address that belongs to only one enabled Apple Mail account.");
         }
         reply
     }
@@ -353,7 +356,10 @@ impl Sender {
             }
             (account, from)
         } else {
-            sole_sender(accounts).ok_or_else(|| Refusal::new("sender_unresolved"))?
+            sole_sender(accounts).ok_or_else(|| Refusal {
+                told: Some("Set 'from' to an address from an enabled Apple Mail account."),
+                ..Refusal::new("sender_unresolved")
+            })?
         };
         let mut sender = Self {
             account_id: account.id.clone(),
