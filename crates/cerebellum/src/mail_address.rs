@@ -12,7 +12,7 @@
 pub(crate) mod apple;
 #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
 mod assigned;
-#[cfg(test)]
+#[cfg(any(test, mail_source_reviewed))]
 mod assigned_fields;
 #[cfg(test)]
 mod assigned_notice;
@@ -20,7 +20,7 @@ mod assigned_notice;
 mod assigned_rules;
 #[cfg(test)]
 pub(crate) mod assigned_tool;
-#[cfg(test)]
+#[cfg(any(test, mail_source_reviewed))]
 mod batches;
 pub(crate) mod cursor;
 #[cfg(any(all(feature = "desk-probe", target_os = "macos"), test))]
@@ -32,6 +32,8 @@ mod notice_cursor;
 pub(crate) mod page;
 pub(crate) mod permission;
 pub(crate) mod reads;
+#[cfg(any(test, mail_source_reviewed))]
+mod source;
 pub(crate) mod tool;
 pub(crate) mod visible;
 mod worker;
@@ -62,6 +64,8 @@ use cerebellum_ability::{
 use serde_json::{json, Value};
 
 use page::{Page, PageQuery, Position};
+#[cfg(mail_source_reviewed)]
+pub(crate) use source::progress::{FORMAT as SOURCE_FORMAT, TREE as SOURCE_TREE};
 use visible::ReadError;
 #[cfg(all(test, mail_address_reviewed))]
 pub(crate) use worker::never_quotes_mail;
@@ -72,7 +76,7 @@ use crate::email_rules::mail_threads::RESTART_NEEDED;
 pub(crate) const ASSIGNED_READ: &str = "mail.read/v1";
 
 /// Last UTC millisecond that both the notice reader and the message reader accept.
-#[cfg(test)]
+#[cfg(any(test, mail_source_reviewed))]
 const LAST_MAIL_MS: u64 = 253_402_300_799_999;
 /// Mail needs about 2.5 seconds for the facts of this many mails.
 pub(crate) const PAGE_SIZE: usize = 25;

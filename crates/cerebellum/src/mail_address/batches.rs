@@ -10,10 +10,15 @@ use std::collections::HashSet;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde::{Deserialize, Deserializer, Serialize};
 
+use super::source::progress::{Fault, ProgressFile};
+pub(super) use image::MAX_IMAGE_BYTES;
+
 const MAX_SEEN: usize = 20_000;
+const MAX_KEPT: usize = 40;
+const WINDOW_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
 const BATCH_AGE_MS: u64 = 30 * 24 * 60 * 60 * 1_000;
 const MS_PER_SECOND: u64 = 1_000;
-const VERSION: u32 = 1;
+pub(super) const VERSION: u32 = 1;
 
 type Fingerprint = [u8; 32];
 type Nonce = [u8; 16];
@@ -116,18 +121,27 @@ pub(super) enum Handoff {
     Proposed(Box<Proposal<Reply>>),
 }
 
-/// Save `next()` durably, then call `publish()`. Dropping an unsaved
-/// proposal leaves the current progress and its reply unpublished.
+/// A pending transition does not expose its reply until the file is durable.
 pub(super) struct Proposal<T> {
     next: Progress,
     reply: T,
 }
 
 impl<T> Proposal<T> {
+    pub(super) fn commit(self, file: &ProgressFile) -> Result<(Progress, T), Fault> {
+        if self.next.0.binding != file.scope(self.next.0.revision).binding {
+            return Err(Fault::Foreign);
+        }
+        file.save(&self.next)?;
+        Ok((self.next, self.reply))
+    }
+
+    #[cfg(test)]
     pub(super) fn next(&self) -> &Progress {
         &self.next
     }
 
+    #[cfg(test)]
     pub(super) fn publish(self) -> (Progress, T) {
         (self.next, self.reply)
     }
@@ -149,6 +163,7 @@ struct Image {
     admissions: Vec<Admission>,
     #[serde(deserialize_with = "present")]
     accepted: Option<BatchKey>,
+    kept: Vec<Kept>,
     #[serde(deserialize_with = "present")]
     pending: Option<Frozen>,
     #[serde(deserialize_with = "present")]
@@ -198,6 +213,21 @@ struct Frozen {
 struct Member {
     identity: Fingerprint,
     evidence: Fingerprint,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Kept {
+    key: BatchKey,
+    accepted_at_ms: u64,
+    members: Vec<KeptMember>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeptMember {
+    identity: Fingerprint,
+    received_at_ms: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

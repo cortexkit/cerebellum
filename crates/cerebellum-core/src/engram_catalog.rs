@@ -284,6 +284,7 @@ mod tests {
                 ("removal-reports", Class::DeviceLocal),
                 ("ability-changes", Class::DeviceLocal),
                 ("mail-restrictions", Class::Excluded),
+                ("mail-source", Class::Excluded),
             ]
         );
         // Every tree that keeps a format floor holds durable data the module
@@ -303,6 +304,14 @@ mod tests {
         assert_eq!(limits.class, Class::Excluded);
         assert_eq!(limits.mechanism, Mechanism::Filetree);
         assert_eq!(limits.reason.as_deref(), Some("The limits on Apple Mail access that this computer applies. They must never come back from a backup, because an older copy could hide a newer limit. Without the file, this computer reads the limits again before any Fonso uses Apple Mail."));
+        let progress = descriptor
+            .entries
+            .iter()
+            .find(|entry| entry.entry_id == "cerebellum/mail-source")
+            .expect("Mail notice progress must stay excluded even on rollback");
+        assert_eq!(progress.path.as_deref(), Some("mail-source"));
+        assert_eq!(progress.class, Class::Excluded);
+        assert_eq!(progress.mechanism, Mechanism::Filetree);
         let marks = descriptor
             .entries
             .iter()

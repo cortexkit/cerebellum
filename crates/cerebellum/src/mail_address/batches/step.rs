@@ -14,6 +14,7 @@ impl Progress {
             checked: None,
             admissions: Vec::new(),
             accepted: None,
+            kept: Vec::new(),
             pending: None,
             discarded: None,
             settled: None,
@@ -46,6 +47,7 @@ impl Progress {
         let mut next = self.0.clone();
         next.revision = scope.revision;
         next.accepted = None;
+        next.kept.clear();
         next.discarded = None;
         next.remember_retired(&self.0);
         Ok(Proposal {
@@ -61,6 +63,47 @@ impl Progress {
             from_ms: gap.from_ms,
             to_ms: gap.to_ms,
         }))
+    }
+
+    pub(in super::super) fn revision(&self) -> u64 {
+        self.0.revision
+    }
+
+    pub(in super::super) fn needs_baseline(&self) -> bool {
+        self.0.needs_baseline
+    }
+
+    /// Exclusive receipt second for a new check. A pending group pins the edge.
+    pub(in super::super) fn window_cutoff_second(&self, checked_at_ms: u64) -> Option<u64> {
+        self.0.window_cutoff_second(checked_at_ms)
+    }
+
+    /// These identities only narrow a fresh checked listing; they do not authorize reading items.
+    pub(in super::super) fn members(
+        &self,
+        batch_ref: &str,
+        now_ms: u64,
+    ) -> Option<Vec<Fingerprint>> {
+        let image = &self.0;
+        if now_ms > LAST_MAIL_MS || image.checked.is_none_or(|times| times.now_ms > now_ms) {
+            return None;
+        }
+        if let Some(batch) = image.pending.as_ref().filter(|batch| {
+            batch.key.revision == image.revision
+                && !image.needs_baseline
+                && !batch.changed
+                && !proof_expired(batch.checked_at_ms, now_ms)
+                && batch.key.batch_ref() == batch_ref
+        }) {
+            return Some(batch.members.iter().map(|member| member.identity).collect());
+        }
+        image
+            .kept
+            .iter()
+            .find(|batch| {
+                !proof_expired(batch.accepted_at_ms, now_ms) && batch.key.batch_ref() == batch_ref
+            })
+            .map(|batch| batch.members.iter().map(|member| member.identity).collect())
     }
 
     pub(in super::super) fn acknowledge_gap(
@@ -169,20 +212,23 @@ impl Progress {
         let Some(items) = scanned_items(&scan)? else {
             return self.reset(GapCause::Capacity, now_ms, &mut mint);
         };
-        let mut next = image.clone();
-        if !next.admit(&scan, &items)? {
-            return self.reset(GapCause::Capacity, now_ms, &mut mint);
-        }
         // Check the age after validating the scan, before acknowledging a
         // position or freezing a batch from the scan results.
         if proof_expired(scan.checked_at_ms, now_ms) {
             return self.reset(GapCause::History, now_ms, &mut mint);
         }
+        image.check_receipts(&items)?;
+        let mut next = image.clone();
         next.checked = Some(CheckTimes {
             checked_at_ms: scan.checked_at_ms,
             now_ms,
         });
-        next.apply(intent);
+        next.apply(intent, now_ms);
+        next.expire_kept(now_ms);
+        next.advance_window(scan.checked_at_ms);
+        if !next.admit(&scan) {
+            return self.reset(GapCause::Capacity, now_ms, &mut mint);
+        }
         let reply = next.reply(&scan, &items, &mut mint)?;
         Ok(self.propose(next, reply))
     }
@@ -247,6 +293,7 @@ impl Progress {
         next.pending = None;
         next.discarded = None;
         next.settled = None;
+        next.expire_kept(now_ms);
         next.needs_baseline = false;
         let reply = next.nothing();
         Ok(self.propose(next, reply))
@@ -397,21 +444,62 @@ impl Image {
         Ok(())
     }
 
-    fn admit(
-        &mut self,
-        scan: &Scan<'_>,
-        items: &HashMap<Fingerprint, &Item>,
-    ) -> Result<bool, Refusal> {
-        let mut known = HashSet::with_capacity(self.admissions.len());
-        for item in &self.admissions {
+    fn check_receipts(&self, items: &HashMap<Fingerprint, &Item>) -> Result<(), Refusal> {
+        let receipts = self
+            .admissions
+            .iter()
+            .map(|item| (item.identity, item.received_at_ms))
+            .chain(self.kept.iter().flat_map(|batch| {
+                batch
+                    .members
+                    .iter()
+                    .map(|item| (item.identity, item.received_at_ms))
+            }));
+        for (identity, received_at_ms) in receipts {
             if items
-                .get(&item.identity)
-                .is_some_and(|current| current.received_at_ms != item.received_at_ms)
+                .get(&identity)
+                .is_some_and(|current| current.received_at_ms != received_at_ms)
             {
                 return Err(Refusal::InvalidScan);
             }
-            known.insert(item.identity);
         }
+        Ok(())
+    }
+
+    fn window_cutoff_second(&self, checked_at_ms: u64) -> Option<u64> {
+        if self.pending.is_some() {
+            return self.receipt_cutoff_second;
+        }
+        let edge = checked_at_ms
+            .checked_sub(WINDOW_MS)
+            .map(|ms| ms / MS_PER_SECOND);
+        let oldest_unconfirmed = self
+            .admissions
+            .iter()
+            .filter(|item| !item.acknowledged)
+            .map(|item| item.received_at_ms / MS_PER_SECOND)
+            .min();
+        // The edge is exclusive and receipts have second precision. Keep
+        // the entire second containing the earliest unconfirmed admission.
+        let edge = match oldest_unconfirmed {
+            Some(second) => edge
+                .zip(second.checked_sub(1))
+                .map(|(edge, limit)| edge.min(limit)),
+            None => edge,
+        };
+        self.receipt_cutoff_second.max(edge)
+    }
+
+    fn advance_window(&mut self, checked_at_ms: u64) {
+        self.receipt_cutoff_second = self.window_cutoff_second(checked_at_ms);
+        if let Some(cutoff) = self.receipt_cutoff_second {
+            self.admissions
+                .retain(|item| item.received_at_ms / MS_PER_SECOND > cutoff);
+        }
+    }
+
+    fn admit(&mut self, scan: &Scan<'_>) -> bool {
+        let mut known: HashSet<_> = self.admissions.iter().map(|item| item.identity).collect();
         // Walk the supplied order, not the lookup index. Previously admitted
         // items keep their original slots even if temporarily ineligible.
         for item in scan.eligible {
@@ -423,7 +511,7 @@ impl Image {
                 continue;
             }
             if self.admissions.len() == MAX_SEEN {
-                return Ok(false);
+                return false;
             }
             self.admissions.push(Admission {
                 identity: item.identity,
@@ -431,10 +519,17 @@ impl Image {
                 acknowledged: false,
             });
         }
-        Ok(true)
+        true
     }
 
-    fn apply(&mut self, intent: Intent) {
+    fn expire_kept(&mut self, now_ms: u64) {
+        let excess = self.kept.len().saturating_sub(MAX_KEPT);
+        self.kept.drain(..excess);
+        self.kept
+            .retain(|batch| !proof_expired(batch.accepted_at_ms, now_ms));
+    }
+
+    fn apply(&mut self, intent: Intent, now_ms: u64) {
         if !matches!(intent, Intent::Accept | Intent::Discard | Intent::Settle(_)) {
             return;
         }
@@ -442,17 +537,33 @@ impl Image {
             .pending
             .take()
             .expect("only a matched pending batch can be settled");
+        let mut kept = Vec::new();
         if matches!(
             intent,
             Intent::Accept | Intent::Settle(Disposition::Accepted)
         ) {
             let members: HashSet<_> = batch.members.iter().map(|member| member.identity).collect();
             for entry in &mut self.admissions {
-                entry.acknowledged |= members.contains(&entry.identity);
+                if members.contains(&entry.identity) {
+                    entry.acknowledged = true;
+                    if intent == Intent::Accept {
+                        kept.push(KeptMember {
+                            identity: entry.identity,
+                            received_at_ms: entry.received_at_ms,
+                        });
+                    }
+                }
             }
         }
         match intent {
-            Intent::Accept => self.accepted = Some(batch.key),
+            Intent::Accept => {
+                self.accepted = Some(batch.key);
+                self.kept.push(Kept {
+                    key: batch.key,
+                    accepted_at_ms: now_ms,
+                    members: kept,
+                });
+            }
             Intent::Discard => {
                 self.discarded = Some(Discarded {
                     key: batch.key,

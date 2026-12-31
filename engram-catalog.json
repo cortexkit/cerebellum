@@ -86,6 +86,13 @@
       "reason": "The limits on Apple Mail access that this computer applies. They must never come back from a backup, because an older copy could hide a newer limit. Without the file, this computer reads the limits again before any Fonso uses Apple Mail.",
       "mechanism": "filetree",
       "path": "mail-restrictions"
+    },
+    {
+      "entry_id": "cerebellum/mail-source",
+      "class": "excluded",
+      "reason": "Apple Mail notice progress belongs to this computer. Restoring an older copy could announce mail that was already delivered.",
+      "mechanism": "filetree",
+      "path": "mail-source"
     }
   ]
 }

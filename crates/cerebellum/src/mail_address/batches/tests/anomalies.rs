@@ -29,8 +29,12 @@ fn notice_dates_match_the_automation_clock_range() {
 fn notice_dates_cannot_be_out_of_range_after_restart() {
     let last = 253_402_300_799_999;
     let mut h = Harness::new(1);
+    let receipt = Item {
+        received_at_ms: last,
+        ..item(1)
+    };
     let _ = batch(
-        h.poll(request(1), complete(last, &[item(1)]), last),
+        h.poll(request(1), complete(last, &[receipt]), last),
         1,
         last,
     );
