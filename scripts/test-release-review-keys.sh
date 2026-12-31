@@ -688,6 +688,10 @@ bind_at '# Organizer changes review binding (leave unbound until reviewed).' \
   "export $changes_key=organizer-changes-review/v1@$later_commit"
 refuses "$changes_key (organizer-changes-review/v1@$later_commit) does not name an ancestor"
 set_macos_exports '' ''
+bind_at '# The Notes binding line goes directly below this line.' \
+  "export $notes_key=notes-review/v1@$later_commit"
+refuses "$notes_key (notes-review/v1@$later_commit) does not name an ancestor"
+set_macos_exports '' ''
 
 # Only the argument stage.sh passes names the agent that may drive the desktop
 # app's review copy. The variable alone never reaches the compiler, and a build

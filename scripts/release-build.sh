@@ -433,8 +433,13 @@ export CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION="windows-agent-browser-r
 #   export CEREBELLUM_ORGANIZER_CHANGES_REVIEW_REVISION=organizer-changes-review/v1@<sha>
 # Organizer changes review binding (leave unbound until reviewed).
 
-# CEREBELLUM_NOTES_REVIEW_REVISION is deliberately unset. Notes builds remain
-# for review only until their texts are in the shared vocabulary.
+# Apple Notes: reading notes in picked folders, and changing them when the
+# organizer key above is bound, too. The key is deliberately UNSET until its
+# review is issued. A build with it signs the module with the Apple Events
+# entitlement. Only an export in this script can bind it for release; preflight
+# checks the ancestor. Accepted form, directly below the anchor:
+#   export CEREBELLUM_NOTES_REVIEW_REVISION=notes-review/v1@<sha>
+# The Notes binding line goes directly below this line.
 
 # Assigned Apple Mail stays compiled out until its local authority and
 # recovery checks have been reviewed. When binding the review, put exactly
@@ -592,9 +597,9 @@ if [[ $# == 1 && $1 == --mail-events-bound ]]; then
   printf '%s\n' "$RELEASE_SUCCESS_MARKER"
   exit 0
 fi
-# The signers need Apple Events for app commands and for the assigned source.
+# The signers need Apple Events for app commands, the assigned source and Notes.
 if [[ $# == 1 && $1 == --app-commands-bound ]]; then
-  if [[ -n ${CEREBELLUM_APP_COMMANDS_REVIEW_REVISION:-}${CEREBELLUM_PHOTOSHOP_EXPORT_REVIEW_REVISION:-}${CEREBELLUM_MAIL_SOURCE_REVIEW_REVISION:-} ]]; then
+  if [[ -n ${CEREBELLUM_APP_COMMANDS_REVIEW_REVISION:-}${CEREBELLUM_PHOTOSHOP_EXPORT_REVIEW_REVISION:-}${CEREBELLUM_MAIL_SOURCE_REVIEW_REVISION:-}${CEREBELLUM_NOTES_REVIEW_REVISION:-} ]]; then
     echo yes
   else
     echo no

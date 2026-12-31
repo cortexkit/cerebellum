@@ -117,29 +117,41 @@ expect "stage.sh signs the module with the identifier ck-cerebellum" 0 "" \
 source "$SCRIPT_DIR/release/clean-env.sh"
 mail_key=CEREBELLUM_APP_COMMANDS_REVIEW_REVISION
 photoshop_key=CEREBELLUM_PHOTOSHOP_EXPORT_REVIEW_REVISION
-bound_line="$(grep -cE "^export ($mail_key|$photoshop_key)=" "$REPO/scripts/release-build.sh" || true)"
+source_key=CEREBELLUM_MAIL_SOURCE_REVIEW_REVISION
+notes_key=CEREBELLUM_NOTES_REVIEW_REVISION
+bound_line="$(grep -cE "^export ($mail_key|$photoshop_key|$source_key|$notes_key)=" "$REPO/scripts/release-build.sh" || true)"
 want=no
 [ "$bound_line" = 0 ] || want=yes
 expect_lines "release-build.sh --app-commands-bound follows the keys it binds" "$want"$'\n'"$RELEASE_SUCCESS_MARKER" \
   env -i PATH="$PATH" HOME="$HOME" bash --noprofile --norc "$REPO/scripts/release-build.sh" --app-commands-bound
 
-# No key, each key alone, and both together.
+# No key, each key alone, and all together.
 mkdir -p "$TMP_DIR/keys/scripts/release"
 cp "$REPO/scripts/release/clean-env.sh" "$TMP_DIR/keys/scripts/release/"
-for keys in "" "$mail_key" "$photoshop_key" "$mail_key $photoshop_key"; do
-  awk -v keys="$keys" -v mail="$mail_key" -v photoshop="$photoshop_key" '
+for keys in "" "$mail_key" "$photoshop_key" "$source_key" "$notes_key" \
+  "$mail_key $photoshop_key $source_key $notes_key"; do
+  awk -v keys="$keys" -v mail="$mail_key" -v photoshop="$photoshop_key" \
+    -v source="$source_key" -v notes="$notes_key" '
     BEGIN {
       n = split(keys, keys_to_bind, " ")
       for (i = 1; i <= n; i++) bound[keys_to_bind[i]] = 1
     }
     index($0, "export " mail "=") == 1 ||
-    index($0, "export " photoshop "=") == 1 { next }
+    index($0, "export " photoshop "=") == 1 ||
+    index($0, "export " source "=") == 1 ||
+    index($0, "export " notes "=") == 1 { next }
     { print }
     $0 == "# The app commands binding line goes directly below this line." && bound[mail] {
       print "export " mail "=macos-app-commands-review/v1@0123abcd"
     }
     $0 == "# The Photoshop export binding line goes directly below this line." && bound[photoshop] {
       print "export " photoshop "=macos-photoshop-export-review/v1@0123abcd"
+    }
+    $0 == "# The Mail source binding line goes directly below this line." && bound[source] {
+      print "export " source "=mail-source-review/v1@0123abcd"
+    }
+    $0 == "# The Notes binding line goes directly below this line." && bound[notes] {
+      print "export " notes "=notes-review/v1@0123abcd"
     }
   ' "$REPO/scripts/release-build.sh" > "$TMP_DIR/keys/scripts/release-build.sh"
   want=no

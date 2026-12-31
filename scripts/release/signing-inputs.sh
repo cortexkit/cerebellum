@@ -18,14 +18,15 @@
 #
 # "App commands bound" is the answer of `release_build --app-commands-bound`:
 # whether the build carries CEREBELLUM_APP_COMMANDS_REVIEW_REVISION (the Mail
-# commands)
-# or CEREBELLUM_PHOTOSHOP_EXPORT_REVIEW_REVISION (Photoshop export).
+# commands), CEREBELLUM_PHOTOSHOP_EXPORT_REVIEW_REVISION (Photoshop export),
+# CEREBELLUM_MAIL_SOURCE_REVIEW_REVISION (mail to an assigned address) or
+# CEREBELLUM_NOTES_REVIEW_REVISION (Apple Notes).
 #
-# WHY. Both abilities send Apple Events to another app. macOS refuses that from
+# WHY. These parts send Apple Events to another app. macOS refuses that from
 # a hardened program unless its signature carries
 # com.apple.security.automation.apple-events, and refuses it without asking
-# the person. So a build with either ability signs ck-cerebellum with that one
-# entitlement, and a build with neither signs it with none: a capability the
+# the person. So a build with any of them signs ck-cerebellum with that one
+# entitlement, and a build with none of them signs it with none: a capability the
 # module never uses must not be granted to it.
 #
 # The PIM helper keeps its own entitlements plist. Every other binary is
