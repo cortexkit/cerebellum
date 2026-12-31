@@ -45,10 +45,17 @@ struct Module {
     source: FakeMail,
 }
 
-async fn bounded<T>(future: impl std::future::Future<Output = T>) -> T {
-    timeout(HANG_GUARD, future)
-        .await
-        .expect("startup test timed out")
+/// The panic names the line that waited, which an `async fn` can't.
+#[track_caller]
+fn bounded<T>(
+    future: impl std::future::Future<Output = T>,
+) -> impl std::future::Future<Output = T> {
+    let waited = std::panic::Location::caller();
+    async move {
+        timeout(HANG_GUARD, future)
+            .await
+            .unwrap_or_else(|_| panic!("startup test timed out at {waited}"))
+    }
 }
 
 fn limits_file(home: &Path) -> PathBuf {
@@ -72,13 +79,13 @@ fn set_receipt(peer: &Peer, receipt: Reply) {
     peer.0.lock().unwrap().ack.insert(A.into(), receipt);
 }
 
-async fn until(mut condition: impl FnMut() -> bool) {
-    bounded(async {
+#[track_caller]
+fn until(mut condition: impl FnMut() -> bool) -> impl std::future::Future<Output = ()> {
+    bounded(async move {
         while !condition() {
             sleep(Duration::from_millis(5)).await;
         }
     })
-    .await;
 }
 
 impl Module {
@@ -435,6 +442,11 @@ async fn i2_eof_cancels_the_outstanding_release_and_receipt_then_new_hello_start
         ModuleEnding::Disconnected(Ok(()))
     ));
     assert!(!module.store.mail_ack_settled_for_startup_test(A));
+    // A store keeps the limits file open, and Windows can't replace it then.
+    // The program that restarts is gone by now, so its store has to be, too.
+    let ended = Arc::downgrade(&module.store);
+    drop((module.store, module.source, module.daemon, module.dial));
+    until(|| ended.strong_count() == 0).await;
 
     let peer = fixture_peer();
     let mut restarted = Module::start(home.path(), &peer, Some(json!(SECOND_MACHINE_ID))).await;
