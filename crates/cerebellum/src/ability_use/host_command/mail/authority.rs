@@ -293,7 +293,7 @@ impl Commit {
         context.check_running()?;
         check_at_mark()?;
         let mark = MarkedCommit(Arc::clone(&context.terminal));
-        if let Err(cause) = checked.begin_mutation_checked(cutoff) {
+        if let Err(cause) = checked.begin(cutoff) {
             check_cutoff(cutoff)?;
             context.check_running()?;
             return Err(mark_failure(cause));

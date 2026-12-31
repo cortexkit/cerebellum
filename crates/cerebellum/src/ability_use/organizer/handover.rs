@@ -11,6 +11,7 @@
 
 use cerebellum_ability::helper_server::pim_changes::ExpectedResult;
 use cerebellum_core::activity::{Begun, Code};
+use cerebellum_core::call::MutationDenied;
 
 use super::{
     approval::{refusal_of_stop, Finalized},
@@ -22,7 +23,6 @@ use crate::ability_helper::change_turn::ApplyOutcome;
 use crate::{
     ability_grants::organizer::{ChangeHandoff, HandoffError},
     ability_helper::change_turn::NotSent,
-    terminal_arbiter::MutationDenied,
 };
 
 pub(super) async fn finish(admitted: Admitted) -> Outcome {
@@ -186,16 +186,14 @@ impl Admission {
                     if route.in_flight.is_none() || !route.bind.present(channel, epoch) {
                         return Err(Refusal::new("withdrawn"));
                     }
-                    checked
-                        .begin_mutation_checked(cutoff)
-                        .map_err(|denied| match denied {
-                            MutationDenied::OrdinaryGrant | MutationDenied::Invocation => {
-                                Refusal::new("withdrawn")
-                            }
-                            MutationDenied::Desk | MutationDenied::Stopped => {
-                                Refusal::new(stopped().unwrap_or("cancelled"))
-                            }
-                        })?;
+                    checked.begin(cutoff).map_err(|denied| match denied {
+                        MutationDenied::OrdinaryGrant | MutationDenied::Invocation => {
+                            Refusal::new("withdrawn")
+                        }
+                        MutationDenied::Desk | MutationDenied::Stopped => {
+                            Refusal::new(stopped().unwrap_or("cancelled"))
+                        }
+                    })?;
                     *begun = Some(self.activity.begin());
                     terminal.witness().mark_committed();
                     #[cfg(test)]

@@ -19,6 +19,15 @@ pub(crate) enum MailReservation {
     Rule,
 }
 
+/// A pending mark from a particular call, which may instead be discarded.
+#[cfg(any(mail_command_worker, test, organizer_changes_reviewed))]
+pub(crate) trait CheckedMutation: Send {
+    fn begin(
+        self: Box<Self>,
+        cutoff: tokio::time::Instant,
+    ) -> Result<(), cerebellum_core::call::MutationDenied>;
+}
+
 pub(crate) trait AbilityCall: Call {
     fn answered_by_cancel(&self) -> bool;
     fn begin_own_browser_startup(&self) -> bool;
@@ -51,10 +60,7 @@ pub(crate) trait AbilityCall: Call {
     #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
     fn request_identity(&self) -> (u16, u32, u64);
     #[cfg(any(mail_command_worker, test, organizer_changes_reviewed))]
-    fn check_mutation(
-        self: Arc<Self>,
-        cutoff: tokio::time::Instant,
-    ) -> crate::terminal_arbiter::CheckedMutation;
+    fn check_mutation(self: Arc<Self>, cutoff: tokio::time::Instant) -> Box<dyn CheckedMutation>;
     #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
     fn ordinary_grants_live(&self) -> bool;
     #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]

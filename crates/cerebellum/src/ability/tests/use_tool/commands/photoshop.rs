@@ -1289,7 +1289,7 @@ async fn a_lost_mail_worker_keeps_its_answers() {
             if marked {
                 let cutoff = Instant::now() + HANG_GUARD;
                 let checked = Arc::clone(&context.terminal).check_mutation(cutoff);
-                assert!(checked.begin_mutation_checked(cutoff).is_ok());
+                assert!(checked.begin(cutoff).is_ok());
                 context.terminal.witness().mark_committed();
             }
             panic!("the worker is lost")

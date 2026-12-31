@@ -85,8 +85,8 @@ impl AbilityCall for TerminalArbiter {
     fn check_mutation(
         self: std::sync::Arc<Self>,
         cutoff: tokio::time::Instant,
-    ) -> super::CheckedMutation {
-        TerminalArbiter::check_mutation(self, cutoff)
+    ) -> Box<dyn crate::ability::call::CheckedMutation> {
+        Box::new(TerminalArbiter::check_mutation(self, cutoff))
     }
 
     #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]

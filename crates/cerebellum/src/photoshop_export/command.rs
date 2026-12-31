@@ -990,7 +990,7 @@ impl<'a, P: Photoshop> Asking<'a, P> {
         let checked = Arc::clone(&self.context.terminal).check_mutation(cutoff);
         // Those checks read files and can take a while.
         self.check_stop()?;
-        checked.begin_mutation_checked(cutoff).map_err(|denied| {
+        checked.begin(cutoff).map_err(|denied| {
             self.check().err().unwrap_or_else(|| match denied {
                 MutationDenied::OrdinaryGrant | MutationDenied::Invocation => withdrawn(),
                 MutationDenied::Desk | MutationDenied::Stopped => Refusal::new("cancelled"),
