@@ -66,7 +66,7 @@ impl StatusSource for FakeStore {
     }
 
     fn choices(&self, token: Token) -> Result<Vec<ScopeChoice>, Refusal> {
-        assert_eq!(token, Token::Calendar);
+        assert!(matches!(token, Token::Calendar | Token::Mail), "{token:?}");
         self.steps.lock().unwrap().push("choices");
         Ok(["first", "second"]
             .map(|id| ScopeChoice {

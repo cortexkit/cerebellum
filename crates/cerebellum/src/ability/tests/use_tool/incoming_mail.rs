@@ -64,6 +64,27 @@ impl IncomingMail {
         self.fixture.service.opens()
     }
 
+    /// Let the next `count` cards be filed and refused at once.
+    #[cfg(all(feature = "test-support", app_commands_reviewed))]
+    pub(crate) fn refuse_cards(&self, count: usize) {
+        for _ in 0..count {
+            self.fixture.service.then(
+                crate::cingulate_client::wire::CONSENT_REQUEST,
+                crate::cingulate_client::Reply::Refused("not_put_to_anyone"),
+            );
+        }
+    }
+
+    #[cfg(all(feature = "test-support", app_commands_reviewed))]
+    pub(crate) fn cards_filed(&self) -> usize {
+        self.fixture
+            .service
+            .methods()
+            .iter()
+            .filter(|method| *method == crate::cingulate_client::wire::CONSENT_REQUEST)
+            .count()
+    }
+
     pub(crate) async fn notice(&self) -> Value {
         mail_address::incoming_notice(&self.fixture).await
     }

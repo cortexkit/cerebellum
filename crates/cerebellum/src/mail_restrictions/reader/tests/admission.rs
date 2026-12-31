@@ -331,20 +331,29 @@ async fn u1_mail_address_new_sends_a_count_only_with_current_authority() {
 
 #[cfg(all(feature = "test-support", app_commands_reviewed))]
 #[tokio::test]
-async fn b4_reach_fields_block_and_a_registry_permit_admits_only_the_command() {
-    for (revision, restricted, reason) in [(0, false, UNKNOWN), (1, true, LIMITED)] {
+async fn b4_reach_fields_block_a_limited_fonso_and_ask_for_one_with_a_registry_permit() {
+    for (revision, restricted) in [(0, false), (1, true)] {
         let peer = Peer::default();
         let rows = [(OWNER, revision, restricted)];
         peer.inventory(inventory(1, if restricted { &rows } else { &[] }));
         peer.access(OWNER, access(1, revision, restricted, "here", 0));
         let rig = Rig::new(peer.clone(), true, Some(ID), None);
         let mut call = IncomingMail::new(rig.store.clone());
+        if !restricted {
+            call.refuse_cards(3);
+        }
         let answers = call.package_calls().await;
-        assert_eq!(answers[..3], vec![expected(reason); 3]);
         if restricted {
+            assert_eq!(answers[..3], vec![expected(LIMITED); 3]);
             // The limit is said before anything about the call's input.
             assert_eq!(answers[3], expected(LIMITED));
         } else {
+            // Nothing is turned on yet, so each of the three asks the person.
+            assert_eq!(call.cards_filed(), 3);
+            for answer in &answers[..3] {
+                let outcome = answer["outcome"].as_str().unwrap();
+                assert!(!GuardRefusal::is_mail_code(outcome), "{answer}");
+            }
             assert_eq!(answers[3]["outcome"], "ability_input_invalid");
         }
         if restricted {
@@ -358,7 +367,9 @@ async fn b4_reach_fields_block_and_a_registry_permit_admits_only_the_command() {
             assert_eq!(peer.count(ACCESS), reads);
         }
         assert!(call.source.questions().is_empty());
-        assert_eq!(call.card_requests(), 0);
+        if restricted {
+            assert_eq!(call.card_requests(), 0);
+        }
         let reads = peer.count(ACCESS);
         call.calendar_and_withdraw().await;
         assert_eq!(peer.count(ACCESS), reads);
