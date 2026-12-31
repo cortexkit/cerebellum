@@ -24,7 +24,7 @@ const LIMIT: Duration = Duration::from_secs(5);
 const MAIL_LIMIT: Duration = Duration::from_secs(2);
 const _: () = assert!(MAIL_LIMIT.as_nanos() < ENOUGH.as_nanos());
 /// An event is only sent with at least this much time.
-const INBOX_LEAST: Duration = Duration::from_secs(2);
+pub(super) const INBOX_LEAST: Duration = Duration::from_secs(2);
 const MAIL_LEAST: Duration = Duration::from_millis(500);
 /// Mail counts as not answering only if an event had this much time. With less,
 /// the question was short of time, and that is no reason to leave Mail alone.
@@ -96,7 +96,7 @@ impl<R: RawMail> Asking<'_, R> {
         self.deadline.saturating_duration_since(Instant::now())
     }
 
-    fn time(&self, least: Duration) -> Result<Duration, SourceError> {
+    pub(super) fn time(&self, least: Duration) -> Result<Duration, SourceError> {
         let left = self.left();
         if left < least {
             return Err(SourceError::Deadline);
@@ -105,7 +105,7 @@ impl<R: RawMail> Asking<'_, R> {
     }
 
     /// The time for an event about a single mail.
-    fn time_for_a_mail(&self) -> Result<Duration, SourceError> {
+    pub(super) fn time_for_a_mail(&self) -> Result<Duration, SourceError> {
         Ok(self.time(MAIL_LEAST)?.min(MAIL_LIMIT))
     }
 

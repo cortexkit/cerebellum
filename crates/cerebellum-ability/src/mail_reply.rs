@@ -9,7 +9,10 @@ mod checked;
 
 use crate::{
     app_command::{address_eq, address_parts, clean_subject, MAX_SUBJECT_SCALARS},
-    mail_address::same_mail_address,
+    mail_address::{
+        incoming::{displayed_address, from_address, FromError},
+        same_mail_address,
+    },
     mime::{self, Header},
 };
 use checked::{read, Token};
@@ -36,26 +39,18 @@ pub enum Unclear {
 /// doesn't show them as the sender.
 pub fn recipient(headers: &str, shown: &str, own: &str) -> Result<String, Unclear> {
     let headers = mime::raw_headers(headers).map_err(|_| Unclear::Unreadable)?;
-    let mut from = named(&headers, "From");
-    let (Some(from), None) = (from.next(), from.next()) else {
-        return Err(Unclear::NotOneAddress);
+    let address = match from_address(&headers) {
+        Ok(Some(address)) => address,
+        Ok(None) | Err(FromError::NotOneAddress) => return Err(Unclear::NotOneAddress),
+        Err(FromError::Unreadable) => return Err(Unclear::Unreadable),
     };
-    let address = mime::sole_address(from)
-        .map_err(|_| Unclear::Unreadable)?
-        .ok_or(Unclear::NotOneAddress)?;
     if address_parts(&address).is_none() {
         return Err(Unclear::Unreadable);
     }
     if same_mail_address(&address, own) {
         return Err(Unclear::OwnAddress);
     }
-    // A name can contain a `<`, so the last one begins the address.
-    let shown = shown.trim();
-    let shown = shown
-        .strip_suffix('>')
-        .and_then(|text| text.rsplit_once('<'))
-        .map_or(shown, |(_, address)| address.trim());
-    if !address_eq(shown, &address) {
+    if !address_eq(displayed_address(shown), &address) {
         return Err(Unclear::NotWhatMailShows);
     }
     Ok(address)

@@ -15,6 +15,8 @@ use crate::{
     ability_grants::AbilityGrants, egress::StoredReply, AcceptedBindFacts, Frame, ModuleError,
 };
 
+pub(crate) mod mail;
+
 #[derive(Clone)]
 pub(crate) struct DeliveryGrant {
     store: Arc<AbilityGrants>,

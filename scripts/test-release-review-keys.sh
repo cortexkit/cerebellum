@@ -380,6 +380,7 @@ test-observer = []
 cerebellum-computer = { path = "crates/cerebellum-computer" }
 cerebellum-core = { path = "crates/cerebellum-core" }
 cerebellum-desktop = { path = "crates/cerebellum-desktop" }
+cerebellum-browser = { path = "crates/cerebellum-browser" }
 cerebellum-permissions = { path = "crates/cerebellum-permissions" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -395,6 +396,7 @@ cerebellum-windows = { path = "crates/cerebellum-windows" }
 cerebellum-computer = { path = "crates/cerebellum-computer", features = ["test-support"] }
 cerebellum-core = { path = "crates/cerebellum-core", features = ["test-support"] }
 cerebellum-desktop = { path = "crates/cerebellum-desktop", features = ["test-support"] }
+cerebellum-browser = { path = "crates/cerebellum-browser", features = ["test-support"] }
 cerebellum-permissions = { path = "crates/cerebellum-permissions", features = ["test-support"] }
 EOF
 }
@@ -408,6 +410,7 @@ write_module_manifest
 write_crate cerebellum-core $'[features]\ntest-support = []\ntest-support-notes = []'
 write_crate cerebellum-computer $'[features]\ntest-support = []\n\n[dependencies]\ncerebellum-core = { path = "../cerebellum-core" }'
 write_crate cerebellum-desktop $'[features]\ntest-support = []\nmodule-test-support = []\ndesk-probe = []\n\n[dependencies]\ncerebellum-core = { path = "../cerebellum-core" }'
+write_crate cerebellum-browser $'[features]\ntest-support = []\n'
 write_crate cerebellum-permissions $'[features]\ntest-support = []\nmodule-test-support = []\ndesk-probe = []\n\n[dependencies]\ncerebellum-core = { path = "../cerebellum-core" }'
 write_crate cerebellum-macos $'[features]\ntest-support = []'
 write_crate cerebellum-linux $'[features]\natspi-test-support = []\nx11-test-support = []'
@@ -759,7 +762,8 @@ unplant() {
 normal_dependency='/^\[dependencies\]/,/^\[dev-dependencies\]/'
 for planted in 'cerebellum-permissions test-support' 'cerebellum-permissions module-test-support' \
   'cerebellum-permissions desk-probe' 'cerebellum-core test-support' 'cerebellum-computer test-support' \
-  'cerebellum-desktop test-support' 'cerebellum-desktop module-test-support' 'cerebellum-desktop desk-probe'; do
+  'cerebellum-desktop test-support' 'cerebellum-desktop module-test-support' 'cerebellum-desktop desk-probe' \
+  'cerebellum-browser test-support'; do
   read -r package feature <<< "$planted"
   plant "${normal_dependency}s|\"crates/$package\"|&, features = [\"$feature\"]|"
   expected="$package has the feature $feature, which must not ship"
@@ -800,6 +804,9 @@ expect_release 'a release without the permission rules' 1 'cerebellum-permission
 unplant
 plant '/^cerebellum-desktop = /d;s|^test-support = .*|test-support = []|'
 expect_release 'a release without the desktop library' 1 'cerebellum-desktop is not among the packages of the release' '-vV tree'
+unplant
+plant '/^cerebellum-browser = /d'
+expect_release 'a release without the browser library' 1 'cerebellum-browser is not among the packages of the release' '-vV tree'
 unplant
 expect_release 'the feature check of a clean workspace' 0 'no test feature is on in the release' '-vV tree'
 

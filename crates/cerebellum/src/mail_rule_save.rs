@@ -42,6 +42,9 @@ enum State {
 #[derive(Default)]
 pub(crate) struct RuleSave(Mutex<State>);
 
+#[derive(Clone, Copy)]
+pub(crate) struct RuleDisclosure(State);
+
 impl RuleSave {
     fn set(&self, state: State) {
         *self.0.lock().unwrap_or_else(PoisonError::into_inner) = state;
@@ -77,18 +80,26 @@ impl RuleSave {
         }
     }
 
-    pub(crate) fn disclose(&self, reply: &mut Value) {
-        let state = *self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        match state {
+    pub(crate) fn disclosure(&self) -> RuleDisclosure {
+        RuleDisclosure(*self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+impl RuleDisclosure {
+    pub(crate) fn disclose(self, reply: &mut Value) {
+        let uncertain = reply["effect_status"] == "effect_indeterminate";
+        match self.0 {
             State::None => {}
-            // Nothing is sent before the save has reported its end.
+            // Once the Send event is reserved, an unconfirmed rule write
+            // cannot prove that Mail didn't send the email.
+            State::Unconfirmed if uncertain => {}
             State::Unconfirmed => {
                 let rest = rest_after(UNCONFIRMED, reply);
                 reply["message"] = json!(format!("{UNCONFIRMED}{rest}"));
             }
             State::Saved => {
                 reply["rule_saved"] = json!(true);
-                if reply["effect_status"] == "effect_indeterminate" {
+                if uncertain {
                     let rest = rest_after(MAY_HAVE_GONE, reply);
                     reply["message"] = json!(format!("{SAVED_UNCERTAIN}{rest}"));
                 } else if reply.get("result").is_none() {
@@ -103,6 +114,14 @@ impl RuleSave {
                 add_signed(reply);
             }
             State::Signed => add_signed(reply),
+        }
+        if (self.0 != State::None || reply["residual_message"] == true)
+            && reply.get("outcome").is_some()
+        {
+            if let Some(object) = reply.as_object_mut() {
+                object.remove("retryable");
+                object.remove("remedy");
+            }
         }
     }
 }

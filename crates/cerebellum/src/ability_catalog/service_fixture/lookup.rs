@@ -459,6 +459,14 @@ async fn recorded_list_frame(planes: &Planes) -> subc_protocol::Frame {
     frame
 }
 
+/// The catalog samples predate this Desktop-only member. Keep every other byte pinned.
+fn without_mail_access(bytes: &[u8]) -> Vec<u8> {
+    let reply = std::str::from_utf8(bytes).unwrap();
+    let member = r#","apple_mail_access":"none""#;
+    assert_eq!(reply.matches(member).count(), 1);
+    reply.replacen(member, "", 1).into_bytes()
+}
+
 // The reviewed Linux build produces four of the five `unavailable` codes. The
 // fifth (`ability_host_unavailable`) masks the other three whenever the host
 // review key is unset, so it is recorded separately below.
@@ -518,9 +526,10 @@ async fn unavailable_installed_rows_match_the_recorded_list_sample() {
 
     let planes = linux_list_planes(&install);
     let frame = recorded_list_frame(&planes).await;
+    let listed = without_mail_access(&frame.body);
     let recorded = recorded_list_reply("list.unavailable");
     if cfg!(ability_package_host_reviewed) {
-        assert_eq!(frame.body, recorded);
+        assert_eq!(listed, recorded);
     } else {
         let mut expected: Value = serde_json::from_slice(&recorded).unwrap();
         for row in expected["result"]["abilities"].as_array_mut().unwrap() {
@@ -531,10 +540,7 @@ async fn unavailable_installed_rows_match_the_recorded_list_sample() {
                 row["unavailable"] = json!(KEYLESS);
             }
         }
-        assert_eq!(
-            serde_json::from_slice::<Value>(&frame.body).unwrap(),
-            expected
-        );
+        assert_eq!(serde_json::from_slice::<Value>(&listed).unwrap(), expected);
     }
     let reply: serde_json::Value = serde_json::from_slice(&frame.body).unwrap();
     let abilities = reply["result"]["abilities"].as_array().unwrap();
@@ -580,6 +586,7 @@ async fn host_unreviewed_list_row_matches_the_recorded_sample() {
 
     let planes = linux_list_planes(&install);
     let frame = recorded_list_frame(&planes).await;
+    let listed = without_mail_access(&frame.body);
     let recorded = recorded_list_reply("list.unavailable-host");
     if cfg!(ability_package_host_reviewed) {
         let mut expected: Value = serde_json::from_slice(&recorded).unwrap();
@@ -593,12 +600,9 @@ async fn host_unreviewed_list_row_matches_the_recorded_sample() {
             host.as_object_mut().unwrap().remove("unavailable"),
             Some(json!(KEYLESS))
         );
-        assert_eq!(
-            serde_json::from_slice::<Value>(&frame.body).unwrap(),
-            expected
-        );
+        assert_eq!(serde_json::from_slice::<Value>(&listed).unwrap(), expected);
     } else {
-        assert_eq!(frame.body, recorded);
+        assert_eq!(listed, recorded);
     }
     let reply: serde_json::Value = serde_json::from_slice(&frame.body).unwrap();
     let abilities = reply["result"]["abilities"].as_array().unwrap();

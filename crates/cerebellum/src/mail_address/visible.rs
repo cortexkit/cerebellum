@@ -6,8 +6,7 @@ use cerebellum_ability::mail_address::same_mail_address;
 use serde_json::{json, Value};
 
 use super::{
-    id::MailId, Details, Found, FullMail, InboxMail, Lookup, MailKey, MailWorker, Original,
-    SourceError,
+    id::MailId, Details, Found, FullMail, InboxMail, Lookup, MailKey, Original, SourceError,
 };
 
 /// The source only answers with mail from an account's inbox, and leaves out
@@ -35,6 +34,7 @@ pub(crate) enum ReadError {
     NotFound,
     InvalidCursor,
     Source(SourceError),
+    Guard(crate::ability_grants::GuardRefusal),
 }
 
 impl From<SourceError> for ReadError {
@@ -49,6 +49,18 @@ impl ReadError {
             Self::NotFound => json!({"outcome": "mail_not_found"}),
             Self::InvalidCursor => crate::ability::args_invalid(),
             Self::Source(error) => error.reply(),
+            Self::Guard(reason) => match crate::ability_runtime::Failure::from(reason) {
+                crate::ability_runtime::Failure::Reply(reply) => reply,
+                _ => json!({"outcome": reason.code()}),
+            },
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn unguarded_source_error(self) -> SourceError {
+        match self {
+            Self::Source(error) => error,
+            other => panic!("expected a source error from an unguarded question, got {other:?}"),
         }
     }
 }
@@ -57,11 +69,11 @@ impl ReadError {
 /// the same place, and the last keys can be without one. The mail counts as gone
 /// when it is no longer visible, or when its number now belongs to another mail.
 pub(crate) async fn details(
-    worker: &MailWorker,
+    worker: super::worker::Questions<'_>,
     address: &str,
     keys: &[MailKey],
     deadline: Instant,
-) -> Result<Vec<Found<Visible<Details>>>, SourceError> {
+) -> Result<Vec<Found<Visible<Details>>>, ReadError> {
     let found = worker
         .details(keys.to_vec(), address.to_owned(), deadline)
         .await?;
@@ -86,7 +98,7 @@ pub(crate) async fn details(
 /// Reads one mail by an id from an earlier reply. The returned id has the
 /// number Mail uses now, so it can differ from the one given.
 pub(crate) async fn read(
-    worker: &MailWorker,
+    worker: super::worker::Questions<'_>,
     address: &str,
     id: &str,
     deadline: Instant,
@@ -102,7 +114,7 @@ pub(crate) async fn read(
     allow(dead_code, reason = "only a build with the review key can reply")
 )]
 pub(crate) async fn original<T: Send + 'static>(
-    worker: &MailWorker,
+    worker: super::worker::Questions<'_>,
     address: &str,
     id: &str,
     deadline: Instant,

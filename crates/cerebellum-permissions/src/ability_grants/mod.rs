@@ -6,6 +6,7 @@ mod catalog;
 mod coverage;
 mod deleted;
 pub mod invocation;
+pub mod mail_limit;
 #[cfg(any(test, permission_fixtures, organizer_changes_reviewed))]
 pub mod organizer;
 mod publication;
@@ -170,6 +171,11 @@ pub enum GrantCommit {
     Stopped,
 }
 
+enum GrantMailProof<'a> {
+    Settings(Option<&'a mail_limit::SettingsMailProof>),
+    TurnOn(Option<&'a mail_limit::AdmittedCall>),
+}
+
 impl CommittedChange {
     fn new(pair: Pair, state: AccessState, row_removed: bool) -> Self {
         Self {
@@ -188,6 +194,8 @@ pub struct AbilityGrants {
     grants: GrantCell,
     machine_uuid: Option<String>,
     filings: Mutex<BTreeMap<Pair, Weak<tokio::sync::Mutex<()>>>>,
+    mail_answers: OnceLock<Box<dyn mail_limit::FreshAnswers>>,
+    mail_disk: Option<mail_limit::Disk>,
     _production: Option<ProductionOwner<'static>>,
     catalog: OnceLock<Option<Weak<crate::ability_catalog::reconcile::Reconciler>>>,
     #[cfg(any(test, permission_fixtures, organizer_changes_reviewed))]
@@ -247,22 +255,29 @@ impl AbilityGrants {
             organizer_changes: None,
             #[cfg(any(test, permission_fixtures))]
             settings_save_probe: Default::default(),
+            mail_answers: OnceLock::new(),
+            mail_disk: None,
         }
     }
 
     pub fn production() -> Result<Self, StoreError> {
         let owner = ProductionOwner::acquire(&PRODUCTION_OPEN)?;
+        let data_home =
+            cerebellum_core::platform_dirs::data_home().ok_or(StoreError::DataHomeUnavailable)?;
         let path = cerebellum_core::journal::journal_data_path(STORE_FILE)
             .map_err(|_| StoreError::DataHomeUnavailable)?;
         Ok(Self {
             grants: GrantCell::new(Filesystem::new(path)),
             machine_uuid: crate::computer_grants::this_machine_uuid(),
             filings: Mutex::default(),
+            mail_answers: OnceLock::new(),
+            mail_disk: Some(mail_limit::Disk::new(&data_home)),
             _production: Some(owner),
             catalog: OnceLock::new(),
             #[cfg(organizer_changes_reviewed)]
-            organizer_changes: cerebellum_core::platform_dirs::data_home()
-                .map(|home| Arc::new(crate::ability_changes::store::Store::open(&home))),
+            organizer_changes: Some(Arc::new(crate::ability_changes::store::Store::open(
+                &data_home,
+            ))),
             #[cfg(all(not(organizer_changes_reviewed), any(test, permission_fixtures)))]
             organizer_changes: None,
             #[cfg(any(test, permission_fixtures))]
@@ -345,15 +360,16 @@ impl AbilityGrants {
         &self,
         agent_id: &str,
         _request_live: impl Fn() -> bool,
-    ) -> Result<Vec<(GrantRow, bool)>, StoreError> {
+        relevant: Option<&dyn Fn(&GrantRow) -> bool>,
+    ) -> Result<(Vec<(GrantRow, bool)>, bool), StoreError> {
         #[cfg(any(test, permission_fixtures, organizer_changes_reviewed))]
-        return self.rows_and_opt_ins(agent_id, _request_live);
+        return self.rows_and_opt_ins(agent_id, _request_live, relevant);
         #[cfg(not(any(test, permission_fixtures, organizer_changes_reviewed)))]
-        Ok(self
-            .rows_for_agent(agent_id)?
-            .into_iter()
-            .map(|row| (row, false))
-            .collect())
+        self.rows_for_agent_checking_identity(agent_id, relevant)
+            .map(|(rows, may_miss_row)| {
+                let rows = rows.into_iter().map(|row| (row, false)).collect();
+                (rows, may_miss_row)
+            })
     }
 
     /// Open against an explicit data home. The store does not touch the file
@@ -375,6 +391,8 @@ impl AbilityGrants {
             organizer_changes: None,
             #[cfg(any(test, permission_fixtures))]
             settings_save_probe: Default::default(),
+            mail_answers: OnceLock::new(),
+            mail_disk: Some(mail_limit::Disk::new(data_home)),
         }
     }
 
@@ -539,18 +557,35 @@ impl AbilityGrants {
 
     /// Rows for one agent on this machine, before checking coverage of a version.
     pub fn rows_for_agent(&self, agent_id: &str) -> Result<Vec<GrantRow>, StoreError> {
+        self.rows_for_agent_checking_identity(agent_id, None)
+            .map(|(rows, _)| rows)
+    }
+
+    /// Also report whether a matching durable row could belong to this machine
+    /// when its identity is missing. Such a row never enters the returned rows.
+    pub(crate) fn rows_for_agent_checking_identity(
+        &self,
+        agent_id: &str,
+        relevant: Option<&dyn Fn(&GrantRow) -> bool>,
+    ) -> Result<(Vec<GrantRow>, bool), StoreError> {
         let mut state = self.lock()?;
         let stored = self.load_locked(&mut state)?;
-        let rows = if self.machine_uuid.is_some() {
-            &stored
-        } else {
-            state.rows()
-        };
-        Ok(rows
+        let rows = self
+            .current_rows(&state, &stored)
             .values()
             .filter(|row| row.agent_id == agent_id && self.row_is_usable(&state, row))
             .cloned()
-            .collect())
+            .collect();
+        let may_miss_row = self.machine_uuid.is_none()
+            && relevant.is_some_and(|relevant| {
+                stored.values().any(|row| {
+                    row.agent_id == agent_id
+                        && row.durable()
+                        && state.row_counts(&Pair::from(row))
+                        && relevant(row)
+                })
+            });
+        Ok((rows, may_miss_row))
     }
 
     /// Rows for every agent on this machine whose ability is `wanted`, all from
@@ -578,6 +613,7 @@ impl AbilityGrants {
     /// Save a validated Allow or grant if the pair and ability have not changed.
     /// The caller validates the offer, reach and picks before attempting to save.
     /// `Ok(None)` means the stamp is stale and nothing was written.
+    #[cfg(any(test, permission_fixtures, feature = "desk-probe"))]
     pub fn compare_and_write(
         &self,
         row: GrantRow,
@@ -591,6 +627,7 @@ impl AbilityGrants {
 
     /// Settings grants must still own a live request once they acquire the
     /// store lock. A request can end while waiting for another writer.
+    #[cfg(any(test, permission_fixtures))]
     pub fn commit_settings_grant(
         &self,
         row: GrantRow,
@@ -603,6 +640,29 @@ impl AbilityGrants {
         self.commit_settings_grant_locked(&mut state, row, expected, live)
     }
 
+    pub fn commit_settings_grant_checked(
+        &self,
+        row: GrantRow,
+        expected: Stamp,
+        mail: Option<&mail_limit::SettingsMailProof>,
+        live: impl FnOnce() -> bool,
+    ) -> Result<Result<GrantCommit, GuardRefusal>, StoreError> {
+        #[cfg(any(test, permission_fixtures, organizer_changes_reviewed))]
+        self.reject_unguarded_organizer_write(&row.ability)?;
+        let mut state = self.lock()?;
+        if !live() {
+            return Ok(Ok(GrantCommit::Stopped));
+        }
+        self.compare_and_write_checked(&mut state, row, expected, GrantMailProof::Settings(mail))
+            .map(|result| {
+                result.map(|change| match change {
+                    Some(change) => GrantCommit::Saved(change),
+                    None => GrantCommit::Stale,
+                })
+            })
+    }
+
+    #[cfg(any(test, permission_fixtures))]
     fn commit_settings_grant_locked(
         &self,
         state: &mut ProcessState,
@@ -625,10 +685,37 @@ impl AbilityGrants {
     /// `admit` runs under the store lock and may not reenter the store. It
     /// receives whether each row's stamp is stale, in the order given.
     /// `Ok(None)` means it declined or a stamp was stale: nothing was written.
+    #[cfg(any(test, permission_fixtures))]
     pub fn commit_settings_grants(
         &self,
         grants: Vec<(GrantRow, Stamp)>,
         admit: impl FnOnce(&[bool]) -> bool,
+    ) -> Result<Option<Vec<CommittedChange>>, StoreError> {
+        self.commit_settings_grants_inner(grants, None, true, |stale, reasons| {
+            let stale: Vec<_> = stale
+                .iter()
+                .zip(reasons)
+                .map(|(stale, reason)| *stale || reason.is_some())
+                .collect();
+            admit(&stale)
+        })
+    }
+
+    pub fn commit_settings_grants_checked(
+        &self,
+        grants: Vec<(GrantRow, Stamp)>,
+        mail: Option<&mail_limit::SettingsMailProof>,
+        admit: impl FnOnce(&[bool], &[Option<GuardRefusal>]) -> bool,
+    ) -> Result<Option<Vec<CommittedChange>>, StoreError> {
+        self.commit_settings_grants_inner(grants, mail, false, admit)
+    }
+
+    fn commit_settings_grants_inner(
+        &self,
+        grants: Vec<(GrantRow, Stamp)>,
+        mail: Option<&mail_limit::SettingsMailProof>,
+        legacy: bool,
+        admit: impl FnOnce(&[bool], &[Option<GuardRefusal>]) -> bool,
     ) -> Result<Option<Vec<CommittedChange>>, StoreError> {
         #[cfg(any(test, permission_fixtures, organizer_changes_reviewed))]
         for (row, _) in &grants {
@@ -646,13 +733,98 @@ impl AbilityGrants {
                     || state.ended(&pair.agent_id)
             })
             .collect();
-        if !admit(&stale) || stale.contains(&true) {
+        let watch = (!legacy && grants.iter().any(|(row, _)| mail_limit::broad(&row.reach)))
+            .then(|| state.mail.watch_receiver())
+            .flatten();
+        let decision = watch.as_ref().map(tokio::sync::watch::Receiver::borrow);
+        if !Self::admit_settings_mail(
+            &state,
+            grants.iter().map(|(row, _)| row),
+            &stale,
+            mail,
+            decision.as_deref().copied(),
+            legacy,
+            admit,
+        ) {
             return Ok(None);
         }
         let rows = grants.into_iter().map(|(row, _)| row).collect();
-        self.save_grants_locked(&mut state, stored, rows).map(Some)
+        let result = self.save_grants_locked(&mut state, stored, rows).map(Some);
+        drop(decision);
+        result
     }
 
+    fn admit_settings_mail<'a>(
+        state: &ProcessState,
+        rows: impl Iterator<Item = &'a GrantRow>,
+        stale: &[bool],
+        mail: Option<&mail_limit::SettingsMailProof>,
+        decision: Option<mail_limit::WatchStamp>,
+        legacy: bool,
+        admit: impl FnOnce(&[bool], &[Option<GuardRefusal>]) -> bool,
+    ) -> bool {
+        let reasons: Vec<_> = rows
+            .map(|row| {
+                if !mail_limit::broad(&row.reach) {
+                    return None;
+                }
+                if legacy {
+                    state.mail.entry_permit(&row.agent_id).err()
+                } else {
+                    mail.ok_or_else(|| state.mail.refusal(&row.agent_id))
+                        .and_then(|proof| proof.check_at(&state.mail, &row.agent_id, decision))
+                        .err()
+                }
+            })
+            .collect();
+        admit(stale, &reasons) && !stale.contains(&true) && reasons.iter().all(Option::is_none)
+    }
+
+    fn check_mail_grant(
+        state: &ProcessState,
+        row: &GrantRow,
+        mail: GrantMailProof<'_>,
+    ) -> Result<(), GuardRefusal> {
+        if !mail_limit::broad(&row.reach) {
+            return Ok(());
+        }
+        let refused = || state.mail.refusal(&row.agent_id);
+        match mail {
+            GrantMailProof::Settings(proof) => {
+                proof.ok_or_else(refused)?.check(&state.mail, &row.agent_id)
+            }
+            GrantMailProof::TurnOn(call) => call
+                .filter(|call| {
+                    call.owner() == row.agent_id && tokio::time::Instant::now() < call.cutoff
+                })
+                .ok_or_else(refused)?
+                .check(&state.mail),
+        }
+    }
+
+    fn compare_and_write_checked(
+        &self,
+        state: &mut ProcessState,
+        row: GrantRow,
+        expected: Stamp,
+        mail: GrantMailProof<'_>,
+    ) -> Result<Result<Option<CommittedChange>, GuardRefusal>, StoreError> {
+        let stored = self.load_locked(state)?;
+        let pair = Pair::from(&row);
+        if let Err(reason) = Self::check_mail_grant(state, &row, mail) {
+            return Ok(Err(reason));
+        }
+        if state.removal_owed(&pair.ability) {
+            return Err(StoreError::RemovalOwed);
+        }
+        if state.stamp(&pair) != expected || state.ended(&pair.agent_id) {
+            return Ok(Ok(None));
+        }
+        let mut changes = self.save_grants_locked(state, stored, vec![row])?;
+        Ok(Ok(changes.pop()))
+    }
+
+    #[cfg(any(test, permission_fixtures, feature = "desk-probe"))]
     fn compare_and_write_locked(
         &self,
         state: &mut ProcessState,
@@ -664,7 +836,10 @@ impl AbilityGrants {
         if state.removal_owed(&pair.ability) {
             return Err(StoreError::RemovalOwed);
         }
-        if state.stamp(&pair) != expected || state.ended(&pair.agent_id) {
+        if state.stamp(&pair) != expected
+            || state.ended(&pair.agent_id)
+            || (mail_limit::broad(&row.reach) && state.mail.entry_permit(&row.agent_id).is_err())
+        {
             return Ok(None);
         }
         let mut changes = self.save_grants_locked(state, stored, vec![row])?;

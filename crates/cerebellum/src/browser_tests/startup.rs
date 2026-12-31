@@ -78,19 +78,22 @@ fn automatic_keeps_the_idle_timeout_and_opens_the_launcher_only_in_approved_buil
     assert!(!JournalPersistence::for_module(false).is_durable());
     for idle_timeout in [700, 30] {
         let mut input = PlaneInputs::new(startup(Some("automatic"), idle_timeout), true);
-        input.hooks = Some(ConstructionHooks {
-            open_launch: Some(Box::new(move |config, journal, registry| {
-                assert!(crate::browser_build_admits());
-                assert_eq!(journal, JournalPersistence::Isolated);
-                assert_pathless_at_engine(config, idle_timeout);
-                Arc::new(ProductionLaunchService::open_publishing(
-                    config.clone(),
-                    JournalPersistence::Isolated,
-                    registry,
-                ))
-            })),
-            ..ConstructionHooks::default()
-        });
+        cerebellum_browser::for_tests::set_hooks(
+            &mut input,
+            ConstructionHooks {
+                open_launch: Some(Box::new(move |config, journal, registry| {
+                    assert!(crate::browser_build_admits());
+                    assert_eq!(journal, JournalPersistence::Isolated);
+                    assert_pathless_at_engine(config, idle_timeout);
+                    Arc::new(ProductionLaunchService::open_publishing(
+                        config.clone(),
+                        JournalPersistence::Isolated,
+                        registry,
+                    ))
+                })),
+                ..ConstructionHooks::default()
+            },
+        );
         let registry = LaunchRecoveryRegistry::new();
         let construction = input.build(SessionInputs {
             journal: JournalPersistence::Isolated,
@@ -98,7 +101,7 @@ fn automatic_keeps_the_idle_timeout_and_opens_the_launcher_only_in_approved_buil
             recovery: &registry,
         });
         assert_eq!(
-            construction.has_launch_service_for_test(),
+            cerebellum_browser::for_tests::has_launch_service(&construction),
             crate::browser_build_admits()
         );
         assert_pathless_at_engine(construction.config.as_ref().unwrap(), idle_timeout);

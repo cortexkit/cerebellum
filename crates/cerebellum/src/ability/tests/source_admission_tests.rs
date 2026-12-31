@@ -2,6 +2,138 @@ use super::*;
 use crate::TerminalCause;
 
 #[tokio::test]
+async fn a_mail_dispatch_gives_back_its_hold_on_error_panic_and_cancellation() {
+    use crate::{
+        ability_grants::{turn_on::AbilityVersion, AbilityGrants, GrantRow, Picks, Stamp},
+        test_support::HANG_GUARD,
+    };
+    use cerebellum_ability::package::{builtin_manifest, parse_builtin};
+
+    enum Ending {
+        Error,
+        Panic,
+        Cancel(Arc<Block>),
+    }
+    struct MailSource(Ending);
+    impl StatusSource for MailSource {
+        fn status(&self, _: &'static [Token]) -> Result<Vec<(Token, Availability)>, ()> {
+            Ok(vec![(
+                Token::Mail,
+                Availability {
+                    unavailable_reason: None,
+                },
+            )])
+        }
+
+        fn read(
+            &self,
+            _: Token,
+            _: &str,
+            _: &ValidatedArgs,
+            _: &BoundScope,
+        ) -> Result<SourceRead, Refusal> {
+            match &self.0 {
+                Ending::Error => Err(Refusal::ScopeStale),
+                Ending::Panic => panic!("synthetic reader stopped"),
+                Ending::Cancel(block) => {
+                    block.started.notify_one();
+                    let mut done = block.done.lock().unwrap();
+                    while !*done {
+                        done = block.wake.wait(done).unwrap();
+                    }
+                    Err(Refusal::ScopeStale)
+                }
+            }
+        }
+    }
+
+    for (ending, expected) in [
+        (Ending::Error, Some(Refusal::ScopeStale)),
+        (Ending::Panic, Some(Refusal::SourceFailed)),
+        (Ending::Cancel(Arc::new(Block::default())), None),
+    ] {
+        let cancel = match &ending {
+            Ending::Cancel(block) => Some(Release(Arc::clone(block))),
+            _ => None,
+        };
+        let store = Arc::new(AbilityGrants::in_memory());
+        let owner = "synthetic-mail-reader";
+        store.enable_unrestricted_mail_fixture(owner);
+        let version =
+            AbilityVersion::from_package(&parse_builtin(builtin_manifest(Token::Mail)).unwrap());
+        let row = GrantRow {
+            agent_id: owner.into(),
+            ability: version.ability.clone(),
+            reach: version.reach.clone(),
+            reach_digest: version.reach_digest.clone(),
+            acts_allowed: version.acts,
+            granted_at_ms: 0,
+            machine_uuid: None,
+            picks: Picks {
+                apps: vec![],
+                sites: vec![],
+                mail_address: None,
+                stores: [(Token::Mail.as_str().into(), vec!["fixture-mailbox".into()])].into(),
+            },
+        };
+        store
+            .compare_and_write(row.clone(), Stamp::default())
+            .unwrap()
+            .unwrap();
+        let stamp = store.snapshot(owner, &row.ability).unwrap().stamp;
+        let guard = InvocationGuard::bind(&store, &row, stamp, version, None, None).unwrap();
+        let call = guard.mail_call().unwrap();
+        let reader =
+            AbilityPlane::with_readers(Platform::MacOs, Arc::new(MailSource(ending)), true);
+        let waiting = Arc::clone(&guard);
+        let dispatch = tokio::spawn(async move {
+            let args = json!({});
+            let read = StoreCall::prepare(Token::Mail, "mailboxes.list", &args, None).unwrap();
+            let gate = Arc::new(TerminalArbiter::new(request(json!({}))));
+            reader
+                .read_guarded(gate, read, &waiting, || {
+                    assert_eq!(waiting.mail_call().unwrap().in_flight_for_test(), 2);
+                })
+                .await
+        });
+        if let Some(release) = cancel {
+            tokio::time::timeout(HANG_GUARD, release.0.started.notified())
+                .await
+                .unwrap();
+            assert_eq!(call.in_flight_for_test(), 2);
+            dispatch.abort();
+            assert!(tokio::time::timeout(HANG_GUARD, dispatch)
+                .await
+                .unwrap()
+                .unwrap_err()
+                .is_cancelled());
+            assert_eq!(
+                call.in_flight_for_test(),
+                2,
+                "the worker still owns the question"
+            );
+            drop(release);
+            tokio::time::timeout(HANG_GUARD, async {
+                while call.in_flight_for_test() != 1 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+        } else {
+            assert_eq!(
+                tokio::time::timeout(HANG_GUARD, dispatch)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                Err(expected.unwrap().wire())
+            );
+        }
+        assert_eq!(call.in_flight_for_test(), 1);
+    }
+}
+
+#[tokio::test]
 async fn contact_choice_names_and_private_ids_do_not_enter_the_log() {
     const MARKER: &str = "marked-private-contact-name";
     let (planes, source) = setup(

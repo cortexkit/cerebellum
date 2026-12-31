@@ -60,8 +60,8 @@ pub(super) use restart::{add_restarted_first, AUTOMATION_TIME};
 #[cfg(all(test, mail_reviewed))]
 pub(crate) use send::sample_cards;
 pub(super) use send::Services as SendServices;
-use text::hold;
 pub(super) use text::Temporary;
+use text::{hold, TextWait};
 
 const ADAPTER_BUDGET: Duration = Duration::from_secs(31);
 /// Event time for the sender, the subject and all recipients together, so that
@@ -90,6 +90,15 @@ impl Command {
             Self::Send => "No email was sent. A draft of it may be in Drafts in Apple Mail.",
         }
     }
+}
+
+pub(crate) fn residual_warning(sends: bool) -> &'static str {
+    if sends {
+        Command::Send
+    } else {
+        Command::CreateDraft
+    }
+    .left_behind()
 }
 
 const NOTE_NOT_WRITTEN: &str = "No draft was created and no email was sent in Apple Mail, because Alfonso couldn't save a file that it needs first. Try again. If that fails too, tell the person that the disk may be full.";
@@ -130,6 +139,7 @@ pub(super) fn add_copy(reply: &mut Value, outcome: &str, sender: &str) {
 
 pub(crate) struct Refusal {
     pub(super) code: &'static str,
+    retryable: bool,
     /// The command whose outgoing message Mail may keep as a draft.
     residual: Option<Command>,
     cause: Option<&'static str>,
@@ -146,6 +156,7 @@ impl Refusal {
     fn new(code: &'static str) -> Self {
         Self {
             code,
+            retryable: false,
             residual: None,
             cause: None,
             from: None,
@@ -153,6 +164,10 @@ impl Refusal {
             reason: None,
             told: None,
         }
+    }
+
+    fn deadline() -> Self {
+        Self::new(crate::ability_grants::GuardRefusal::Deadline.code())
     }
 
     /// For a worker that ended without saying whether it had issued Make.
@@ -190,7 +205,9 @@ impl Refusal {
         if let Some(reason) = self.reason {
             reply["reason"] = json!(reason);
         }
-        if matches!(self.code, "consent_unavailable" | "rules_unavailable") {
+        if self.residual.is_none()
+            && (self.retryable || matches!(self.code, "consent_unavailable" | "rules_unavailable"))
+        {
             reply["retryable"] = json!(true);
         }
         if self.code == "rule_not_saved" {
@@ -225,6 +242,21 @@ impl Refusal {
             reply["message"] = json!(crate::email_rules::AUTOMATION_PERMISSION_REMEDY);
         }
         reply
+    }
+
+    pub(super) fn disclosure_sentence(&self) -> Option<&'static str> {
+        match self.code {
+            "rule_not_saved" => Some(mail_rule_save::NOT_SAVED),
+            "save_unconfirmed" => Some(mail_rule_save::UNCONFIRMED),
+            "mail_failed" if self.residual.is_none() => {
+                Some("No draft was created and no email was sent in Apple Mail.")
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn residual_warning(&self) -> Option<&'static str> {
+        self.residual.map(|command| command.left_behind())
     }
 }
 
@@ -698,6 +730,7 @@ impl<A: Adapter, K: Kind> Work<A, K> {
                 return Err(refusal);
             }
         }
+        context.check_question(self.make_cutoff(), false)?;
         let accounts = self
             .budget
             .event(|time| self.adapter.accounts(time))
@@ -742,27 +775,22 @@ impl<A: Adapter, K: Kind> Work<A, K> {
         &mut self,
         context: &Context,
         sender: &Sender,
+        wait: &TextWait,
         before_make: impl FnOnce(&mut Self) -> Result<(), Refusal>,
     ) -> Result<Vec<Account>, Refusal> {
-        let check_before_make = || {
-            context.check_pre_make()?;
-            context.check_before_write()
-        };
         let before_make = |work: &mut Self| {
             work.under_way = Some(context.restarts.under_way());
             work.follow_restart(context, sender)?;
             before_make(work)
         };
-        let made = self.make_and_set(sender, check_before_make, before_make, || {
-            context.check_before_write()
-        });
+        let made = self.make_and_set(Some(context), wait, sender, before_make);
         if !self.make_issued {
             self.under_way = None;
         }
         made?;
-        context.check_running()?;
+        context.check_question(self.commit_cutoff(), false)?;
         self.read_back(sender)?;
-        context.check_running()?;
+        context.check_question(self.commit_cutoff(), false)?;
         self.reread_accounts()
     }
 
@@ -773,15 +801,36 @@ impl<A: Adapter, K: Kind> Work<A, K> {
     /// holds no text of another email.
     fn make_and_set(
         &mut self,
+        // The separately built desk probe already owns its test messages.
+        // Ability requests always supply their admitted Context.
+        context: Option<&Context>,
+        wait: &TextWait,
         sender: &Sender,
-        check_before_make: impl Fn() -> Result<(), Refusal>,
         before_make: impl FnOnce(&mut Self) -> Result<(), Refusal>,
-        check_before_write: impl Fn() -> Result<(), Refusal>,
     ) -> Result<(), Refusal> {
-        check_before_make()?;
+        let make_cutoff = self.make_cutoff();
+        // A slow first answer must not take Mail's text lock away from another call.
+        if let Some(context) = context {
+            tokio::runtime::Handle::current().block_on(context.prepare_mail(
+                make_cutoff,
+                true,
+                false,
+            ))?;
+        }
         let lock = self.adapter.text_lock();
-        let _held = hold(&lock, self.make_cutoff(), &check_before_make)?;
+        let check_running = || context.map_or(Ok(()), Context::check_pre_make);
+        let _held = hold(&lock, make_cutoff, &|| {
+            check_running()?;
+            context.map_or(Ok(()), |context| context.check_question(make_cutoff, false))
+        })?;
+        let check_before_make = || {
+            check_running()?;
+            context.map_or(Ok(()), |context| wait.check(context, make_cutoff))
+        };
         check_before_make()?;
+        if context.is_some_and(|context| !context.activity.take_over()) {
+            return Err(Refusal::new("cancelled"));
+        }
         before_make(self)?;
         // Before the message is made, because Mail can't be made to forget it.
         let expected = self.temporary.leftovers.expect().map_err(|_| Refusal {
@@ -796,13 +845,25 @@ impl<A: Adapter, K: Kind> Work<A, K> {
             .before_make(&mut self.adapter, &mut self.budget, &check_before_make)?;
         check_before_make()?;
         self.check_time_for_make()?;
+        let reserved = context
+            .map(|context| context.reserve_make(make_cutoff))
+            .transpose()?
+            .flatten();
         let made = self
             .budget
             .event(|time| self.kind.make(&mut self.adapter, time));
+        if let Some(context) = context {
+            context.native_returned(reserved);
+        }
         self.make_issued = made
             .as_ref()
             .err()
-            .is_none_or(|error| error.may_have_issued());
+            .is_none_or(|error| error.may_have_arrived());
+        if !self.make_issued {
+            if let Some(context) = context {
+                context.terminal.mail_make_did_not_reach();
+            }
+        }
         self.message =
             Some(made.map_err(|error| self.adapter.refusal(self.budget.deadline, error))?);
         let recipients = K::ADDS_RECIPIENTS.then(|| self.draft.to());
@@ -818,6 +879,8 @@ impl<A: Adapter, K: Kind> Work<A, K> {
                 .map(|address| Set::Recipient(address)),
         );
         let mut left = FIELDS_TIMEOUT;
+        let cutoff = self.commit_cutoff();
+        let check_before_write = || context.map_or(Ok(()), |context| wait.check(context, cutoff));
         for field in fields {
             check_before_write()?;
             let target = self.message.as_mut().expect("constructed message");
@@ -829,7 +892,9 @@ impl<A: Adapter, K: Kind> Work<A, K> {
         }
         // After the sender, because Mail may put in the signature of the
         // sender's account when the sender changes.
-        self.put_text(expected, &check_before_write)
+        self.put_text(expected, &check_before_write, &|| {
+            context.map_or(Ok(()), |context| context.check_local_before(cutoff))
+        })
     }
 
     /// When this ends, too little time is left for making the message.
@@ -877,8 +942,18 @@ impl<A: Adapter, K: Kind> Work<A, K> {
 
     /// The last look at the message before the committed Save or Send. The
     /// signature comes last, because Mail may change it by itself.
-    fn check_before_commit(&mut self, sender: &Sender) -> Result<(), Refusal> {
+    ///
+    /// Only the desk check, which owns its test messages, has no `context`.
+    fn check_before_commit(
+        &mut self,
+        context: Option<&Context>,
+        sender: &Sender,
+    ) -> Result<(), Refusal> {
+        let allowed =
+            |cutoff| context.map_or(Ok(()), |context| context.check_question(cutoff, true));
+        allowed(self.commit_cutoff())?;
         self.read_back(sender)?;
+        allowed(self.commit_cutoff())?;
         self.check_signature()
     }
 
@@ -891,8 +966,13 @@ impl<A: Adapter, K: Kind> Work<A, K> {
         })
     }
 
-    fn save(mut self, sender: &Sender, mark: authority::AuthorizedCommit) -> Outcome {
-        if let Err(refusal) = self.check_before_commit(sender) {
+    fn save(
+        mut self,
+        context: &Context,
+        sender: &Sender,
+        mark: authority::AuthorizedCommit,
+    ) -> Outcome {
+        if let Err(refusal) = self.check_before_commit(Some(context), sender) {
             return self.give_up(refusal);
         }
         let issue = match tokio::runtime::Handle::current()
@@ -902,21 +982,29 @@ impl<A: Adapter, K: Kind> Work<A, K> {
             Err(refusal) => return self.give_up(refusal),
         };
         let mut begun = None;
+        let mut reserved = None;
+        let mut refused = None;
         let target = self.message.as_mut().expect("constructed message");
         let result = self.budget.event(|time| {
             let deadline = time.deadline;
             let wait = Self::permissions_wait(time);
             self.adapter.save(time, target, || {
-                let (handoff, action) = issue
+                let (handoff, action, reservation) = issue
                     .issue(deadline, wait, None, || Ok(()))
-                    .map_err(|why| MailError::IssueRefused(why.code))?;
+                    .map_err(|why| {
+                    let code = why.code;
+                    refused = Some(why);
+                    MailError::IssueRefused(code)
+                })?;
                 begun = Some(action);
+                reserved = reservation;
                 Ok(handoff)
             })
         });
         let Some(begun) = begun else {
-            let error = result.err().unwrap_or(MailError::Failed);
-            return self.give_up(error.refusal());
+            return self.give_up(
+                refused.unwrap_or_else(|| result.err().unwrap_or(MailError::Failed).refusal()),
+            );
         };
         // Once issued, even a failed Save may have taken effect.
         let outcome = if result.is_err()
@@ -929,6 +1017,7 @@ impl<A: Adapter, K: Kind> Work<A, K> {
         } else {
             self.with_copy(Outcome::Created, sender)
         };
+        context.native_returned(reserved);
         begun.end(cerebellum_core::activity::Code::new(outcome.code()));
         outcome
     }
@@ -978,7 +1067,12 @@ async fn create_when_ready(
     let (work, sender_and_accounts) = match tokio::task::spawn_blocking(move || {
         let mut work = work;
         let prepared = work.resolve_sender(&prepare_context).and_then(|sender| {
-            let accounts = work.construct(&prepare_context, &sender, Work::check_can_make)?;
+            let accounts = work.construct(
+                &prepare_context,
+                &sender,
+                &TextWait::default(),
+                Work::check_can_make,
+            )?;
             Ok((sender, accounts))
         });
         (work, prepared)
@@ -1011,10 +1105,7 @@ async fn create_when_ready(
     // The context also keeps the agent's call counted as running until the
     // native work ends, even if the call has already answered `uncertain`.
     let worker_context = Arc::clone(&context);
-    let worker = tokio::task::spawn_blocking(move || {
-        let _context = worker_context;
-        work.save(&sender, mark)
-    });
+    let worker = tokio::task::spawn_blocking(move || work.save(&worker_context, &sender, mark));
     let result = tokio::select! {
         biased;
         _ = context.handoff.unknown() => return Outcome::DraftUncertain,

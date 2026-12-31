@@ -79,6 +79,13 @@
       "reason": "Organizer change opt-ins and standing approvals belong to this computer and must not be restored on another computer.",
       "mechanism": "filetree",
       "path": "ability-changes"
+    },
+    {
+      "entry_id": "cerebellum/mail-restrictions",
+      "class": "excluded",
+      "reason": "The limits on Apple Mail access that this computer applies. They must never come back from a backup, because an older copy could hide a newer limit. Without the file, this computer reads the limits again before any Fonso uses Apple Mail.",
+      "mechanism": "filetree",
+      "path": "mail-restrictions"
     }
   ]
 }

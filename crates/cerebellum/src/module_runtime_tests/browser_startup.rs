@@ -1,10 +1,8 @@
 use super::*;
-use crate::{
-    browser_choice::resolution::{ResolutionWorkers, TEST_LOCK},
-    management_dispatch::browser_detect::tests::{
-        inject, planes, query, query_reply, status, view,
-    },
+use crate::management_dispatch::browser_detect::tests::{
+    inject, planes, query, query_reply, status, view,
 };
+use cerebellum_browser::for_tests::resolution::{ResolutionWorkers, TEST_LOCK};
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use tokio::{io::DuplexStream, sync::oneshot, time};
 

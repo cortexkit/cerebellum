@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use cerebellum::mail_desk;
+use cerebellum::{mail_address_desk::assigned, mail_desk};
 use cerebellum_macos::apple_mail::inbox_probe::{
     AccountField, MailField, Mails, Question, RawValue,
 };
@@ -19,9 +19,8 @@ use cerebellum_macos::apple_mail::{open_events_for_attended_check, MailError, Ma
 #[cfg(mail_address_reviewed)]
 use crate::answers::Answers;
 use crate::decode::{self, Reply, Value};
-use crate::guard::{held_back, only_the_made_up_account, ADDRESS};
+use crate::guard::{has_room, held_back, only_the_made_up_account, ADDRESS};
 use crate::ids::{self, Ids};
-use crate::limit_case::has_room;
 use crate::order::{direction, newest_end, End, Tag};
 #[cfg(mail_address_reviewed)]
 use crate::restart_case::Case;
@@ -52,6 +51,7 @@ const PERMISSION_ASKED: u8 = 3;
 const USED_UP: u8 = 4;
 const USAGE: &str = "usage: mail_inbox_probe --report /tmp/cereb-desk/run-NAME.log COMMAND
   accounts                       check that only the made-up account exists
+  assigned                       measure a checked assigned page and open
   wait-synced COUNT SECONDS      wait until Mail shows the whole inbox
   wait-exactly COUNT SECONDS     the same, but not one mail may be missing
   measure                        all speed measurements
@@ -155,6 +155,7 @@ fn checked_run() -> Outcome<()> {
     };
     let command = match command {
         ["accounts"] => Step::Accounts,
+        ["assigned"] => Step::Assigned,
         [wait @ ("wait-synced" | "wait-exactly"), count, seconds] => {
             match (count.parse(), seconds.parse()) {
                 (Ok(count), Ok(seconds)) => Step::WaitSynced {
@@ -239,6 +240,9 @@ fn checked_run() -> Outcome<()> {
         Err(error) => return failed(format!("Mail could not be identified: {error:?}")),
     };
     let mut probe = Probe { process, report };
+    if let Step::Assigned = command {
+        return probe.measure_assigned();
+    }
     // Answered without asking Mail, which may answer nobody.
     if let Step::Room(count) = command {
         return probe.check_room(count);
@@ -247,6 +251,7 @@ fn checked_run() -> Outcome<()> {
     probe.only_the_made_up_account()?;
     match command {
         Step::Accounts => Ok(()),
+        Step::Assigned => unreachable!("handled without prompting"),
         Step::WaitSynced {
             count,
             limit,
@@ -281,6 +286,7 @@ fn checked_run() -> Outcome<()> {
 
 enum Step<'a> {
     Accounts,
+    Assigned,
     WaitSynced {
         count: usize,
         limit: Duration,
@@ -459,11 +465,12 @@ impl Probe {
         }
     }
 
+    // Checking whether Mail can create more messages also needs this count
+    // in builds without the tests for reading mail sent to one address.
     pub fn made(&self) -> Outcome<mail_desk::Made> {
-        let made = mail_desk::made_by_programs(&self.process);
-        made.or_else(|tried| {
+        mail_desk::made_by_programs(&self.process).or_else(|tried| {
             failed(format!(
-                "macOS didn't tell Mail's worker threads in {} ms of trying",
+                "macOS didn't report Mail's worker threads in {} ms of trying",
                 tried.as_millis()
             ))
         })
@@ -532,6 +539,47 @@ impl Probe {
              (accounts: {})",
             decode::shape(&ids)
         )))
+    }
+
+    fn measure_assigned(&mut self) -> Outcome<()> {
+        let process = self.process;
+        self.process = process.never_asking();
+        let preflight = assigned::preflight(
+            || self.process.permission().ok(),
+            || self.only_the_made_up_account().is_ok(),
+        )
+        .map_err(|refusal| {
+            Stop::Refused(
+                match refusal {
+                    assigned::Refusal::Permission => {
+                        "passive permission to control Mail was not confirmed"
+                    }
+                    // The original check's event error can name a Mail account.
+                    assigned::Refusal::Account => {
+                        "could not confirm the single synthetic Mail account"
+                    }
+                }
+                .into(),
+            )
+        })?;
+        let result = assigned::measure(process, preflight, DEADLINE)
+            .map_err(|reason| Stop::Failed(reason.into()))?;
+        self.line(format!(
+            "inbox_count={} empty_inbox={} page_count={} page_ms={}",
+            result.inbox_count,
+            result.inbox_count == 0,
+            result.page_count,
+            result.page_time.as_millis(),
+        ))?;
+        if let Some(took) = result.open_time {
+            self.line(format!(
+                "open_count=1 text_count={} open_ms={}",
+                result.text_count,
+                took.as_millis()
+            ))
+        } else {
+            self.line("open_count=0")
+        }
     }
 
     // -- measuring

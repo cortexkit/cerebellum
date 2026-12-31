@@ -368,8 +368,10 @@ async fn failures_respect_the_issue_boundary_and_known_message_target() {
             true,
         ),
     ] {
-        // Every refusal after Make says that a draft may be left.
-        let residual = stage != Accounts && !issued;
+        // The automation denial proves that Mail did not receive the Make event.
+        let residual = stage != Accounts
+            && !issued
+            && !(stage == Make && matches!(change, Change::Permission));
         let fake = fake_at(stage, change);
         let f = setup(&fake);
         let reply = draft(&f, DRAFT).await;
@@ -457,6 +459,16 @@ async fn a_commit_claim_cannot_take_a_second_mark() {
     assert_eq!(draft(&f, DRAFT).await["outcome"], "cancelled");
     assert_eq!(snapshot(&f, "draft").state, CallState::Unknown);
     assert_audit(&f, "cancelled", false).await;
+}
+
+#[tokio::test]
+async fn mail_command_c2_a_make_that_could_not_reach_mail_has_no_residual_warning() {
+    let fake = fake_at(Make, Change::NotRunning);
+    let f = setup(&fake);
+    let reply = draft(&f, DRAFT).await;
+    assert_eq!(reply["outcome"], "mail_not_running", "{reply}");
+    assert!(reply.get("residual_message").is_none());
+    assert!(!fake.steps().contains(&Save));
 }
 
 #[tokio::test]
@@ -597,12 +609,16 @@ async fn a_grant_read_stalling_past_the_cutoff_cannot_mark_or_delay_the_reply() 
 }
 
 #[tokio::test]
-async fn route_closed_drops_a_keyed_result_before_and_after_the_mark() {
-    for (step, outcome) in [(ReadBack, "withdrawn"), (FinalReadBack, "created")] {
+async fn route_closed_drops_a_keyed_result_before_and_after_issue() {
+    for (step, outcome) in [
+        (ReadBack, "withdrawn"),
+        (FinalReadBack, "withdrawn"),
+        (Save, "created"),
+    ] {
         let entered = Arc::new(Notify::new());
         let (release, blocked) = std::sync::mpsc::channel();
         let mut fake = Fake::default();
-        fake.hook = Some(Arc::new({
+        let pause = Arc::new({
             let entered = Arc::clone(&entered);
             let blocked = Mutex::new(blocked);
             move |actual| {
@@ -612,7 +628,12 @@ async fn route_closed_drops_a_keyed_result_before_and_after_the_mark() {
                 }
                 None
             }
-        }));
+        });
+        if step == Save {
+            fake.after_issue = Some(pause);
+        } else {
+            fake.hook = Some(pause);
+        }
         let f = setup(&fake);
         let request = command("create_draft", DRAFT, "", Some("draft"));
         let (writer, mut outgoing) = mpsc::channel(8);
@@ -651,8 +672,8 @@ async fn route_closed_drops_a_keyed_result_before_and_after_the_mark() {
         while let Ok(frame) = outgoing.try_recv() {
             assert_ne!((frame.header.channel, frame.header.corr), (CHANNEL, 7));
         }
-        assert_eq!(fake.steps().contains(&Save), step == FinalReadBack);
-        assert_audit(&f, outcome, step == ReadBack).await;
+        assert_eq!(fake.steps().contains(&Save), step == Save);
+        assert_audit(&f, outcome, step != Save).await;
         f.head();
         assert_eq!(
             wire_call(&f, request).await.1["code"],

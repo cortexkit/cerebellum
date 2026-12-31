@@ -17,17 +17,44 @@ mod order;
 mod races;
 mod restart;
 mod review;
+pub(super) use review::cancel as cancel_command;
 mod shared;
 mod text;
 
-const SEND: &str = r#"{"from":"From@example.net","to":["test@example.com","other@example.com"],"subject":"private-message-marker","body":"private-body-marker\n日本語\n"}"#;
+pub(super) const SEND: &str = r#"{"from":"From@example.net","to":["test@example.com","other@example.com"],"subject":"private-message-marker","body":"private-body-marker\n日本語\n"}"#;
 const MACHINE: &str = "11223344556677889900aabbccddeeff";
 const REQUEST: &str = wire::CONSENT_REQUEST;
 const AWAIT: &str = wire::CONSENT_AWAIT;
 const WITHDRAW: &str = wire::CONSENT_WITHDRAW;
 
 fn rig_for(fake: &Fake, preview_once: bool) -> Fixture {
-    let mut f = rig();
+    let f = prepare_rig(rig(), fake, preview_once);
+    seed(&f);
+    f
+}
+
+pub(super) fn with_store(fake: &Fake, store: Arc<AbilityGrants>, owner: &str) -> Fixture {
+    let mut f = Fixture::with_source(Platform::MacOs, FakeStore::default());
+    Arc::get_mut(&mut f.planes.management)
+        .unwrap()
+        .abilities
+        .ability_grants = Some(store);
+    f.bind(
+        CHANNEL,
+        "command-test-head",
+        false,
+        Some(owner),
+        true,
+        ABILITY_USE_CAPABILITY,
+    );
+    prepare_rig(f, fake, false)
+}
+
+pub(super) async fn allow_for_commands(f: &Fixture) {
+    add(f, Effect::Allow).await;
+}
+
+fn prepare_rig(mut f: Fixture, fake: &Fake, preview_once: bool) -> Fixture {
     Arc::get_mut(&mut f.planes.management)
         .unwrap()
         .abilities
@@ -39,7 +66,6 @@ fn rig_for(fake: &Fake, preview_once: bool) -> Fixture {
     with_adapter(&mut f, fake.driver());
     let leftovers = &f.planes.management.abilities.email_rules.leftovers;
     leftovers.connect(fake.remover());
-    seed(&f);
     f
 }
 
@@ -298,7 +324,8 @@ async fn send_issue_boundary_preserves_call_record_evidence_and_says_what_is_lef
             assert!(reply.get("outcome").is_none());
         } else {
             assert_eq!(reply["outcome"], expected, "{stage:?}: {reply}");
-            let made = stage != Accounts;
+            let made =
+                stage != Accounts && !(stage == Make && matches!(change, Change::Permission));
             assert_eq!(
                 reply["residual_message"] == true,
                 made,

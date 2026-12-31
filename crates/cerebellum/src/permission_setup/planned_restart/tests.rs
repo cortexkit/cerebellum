@@ -332,9 +332,11 @@ impl Work {
                     panic!("a free slot");
                 };
                 Box::new(move |planes| {
-                    planes
-                        .sessions
-                        .abandon_launch_attempt("fonso", &browser_session_id);
+                    cerebellum_browser::for_tests::abandon_launch_attempt(
+                        &planes.sessions,
+                        "fonso",
+                        &browser_session_id,
+                    );
                 })
             }
             Self::RunningCall => {
@@ -364,7 +366,7 @@ impl Work {
                 })
             }
             Self::LoginCapture => {
-                let release = planes.capture.hold_slot_for_test();
+                let release = cerebellum_browser::for_tests::hold_capture_slot(&planes.capture);
                 Box::new(move |_| release())
             }
         }

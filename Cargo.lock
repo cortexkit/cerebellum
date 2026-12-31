@@ -348,6 +348,7 @@ dependencies = [
  "cerebellum-ability-host",
  "cerebellum-ability-pim",
  "cerebellum-bridge-protocol",
+ "cerebellum-browser",
  "cerebellum-computer",
  "cerebellum-core",
  "cerebellum-desktop",
@@ -366,6 +367,7 @@ dependencies = [
  "cortexkit-doctor-conformance",
  "cortexkit-fleet-guard",
  "cortexkit-lease",
+ "cortexkit-mail-source",
  "cortexkit-occipital-lang",
  "cortexkit-occipital-registry",
  "cortexkit-paths",
@@ -463,6 +465,34 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "zeroize",
+]
+
+[[package]]
+name = "cerebellum-browser"
+version = "0.4.0"
+dependencies = [
+ "base64 0.22.1",
+ "cerebellum-computer",
+ "cerebellum-core",
+ "cerebellum-linux",
+ "cerebellum-macos",
+ "cerebellum-permissions",
+ "cerebellum-windows",
+ "cortexkit-lease",
+ "cortexkit-resource-busy",
+ "cortexkit-test-support",
+ "cortexkit-windows-program-info",
+ "getrandom 0.2.17",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subc-jsonc",
+ "subc-os",
+ "subc-protocol",
+ "subc-transport",
+ "tokio",
  "zeroize",
 ]
 
@@ -1051,6 +1081,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "cortexkit-mail-source"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aaee3f55acac0dc2cee829892507a85ae75de09c695f5e55d8e4983778545fa1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "unicode-normalization",
+]
+
+[[package]]
 name = "cortexkit-occipital-lang"
 version = "0.1.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1139,9 +1180,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-harness"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "54901f6290132d5f70ffbf6bd3e06d31c128cb70566a73fb201866b8394bb8aa"
+checksum = "f4ecbff53b4be82fe8e68ea76e3a664ed6ca2ab34a3eda0b841c63cabbb1535f"
 dependencies = [
  "async-trait",
 ]
@@ -1161,9 +1202,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-tool-provider"
-version = "0.15.39"
+version = "0.15.49"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "914c4ae9b0e10836dbdbfb2639bead858651204dfae5e3bbf6c4c1c9c5885c3a"
+checksum = "d263b4422bb818f856b5336659622bf0f658a7a1dd7e35f596a31b04084984f4"
 dependencies = [
  "cortexkit-bus-naming",
  "cortexkit-role-tool-display",
@@ -1176,9 +1217,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-tool-provider-conformance"
-version = "0.15.44"
+version = "0.15.54"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a8c4aa41705795fd1ccffc96c4380c62f0fc5ed48bc67e34efd78bffb11bce69"
+checksum = "f7d3d29f794fb1ecd5308474b29580a7c54f19fd685fb3205c6e31b1547356f4"
 dependencies = [
  "async-trait",
  "cortexkit-role-harness",

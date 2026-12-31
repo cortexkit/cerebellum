@@ -3,15 +3,16 @@ use cortexkit_test_support::ScratchDir;
 use std::{fs, path::Path};
 
 const NAME: &str = "@acme/ability-window";
-const MANIFEST: &str = include_str!("../../../../tests/fixtures/test-ability-package.json");
-const VALID_WASM: &[u8] = include_bytes!(
+pub(super) const MANIFEST: &str =
+    include_str!("../../../../tests/fixtures/test-ability-package.json");
+pub(super) const VALID_WASM: &[u8] = include_bytes!(
     "../../../../../cerebellum-ability/tests/vectors/package-v1/valid-reach/@acme/ability-sample/module.wasm"
 );
 
 #[cfg(all(feature = "test-support", ability_package_host_reviewed))]
 use crate::ability_runtime::test_guest::{scripted_returning, STORE_GUEST};
 
-fn write_package(folder: &Path, name: &str, manifest: &[u8], module: &[u8]) {
+pub(super) fn write_package(folder: &Path, name: &str, manifest: &[u8], module: &[u8]) {
     let path = folder.join(name);
     fs::create_dir_all(&path).unwrap();
     fs::write(path.join("ability.json"), manifest).unwrap();

@@ -446,10 +446,7 @@ async fn own_press_key_on_a_filled_page_that_came_back_is_reported_as_sent() {
     let (planes, _, page, _) = fixture().await;
     let read = read_input(&planes, &["type", "text"], None).await;
     let identity = &planes.routes.get(8, 3).unwrap().identity;
-    planes
-        .browser
-        .note_filled_page_for_test(identity, "loader")
-        .await;
+    cerebellum_browser::for_tests::note_filled_page(&planes.browser, identity, "loader").await;
     let reply = decode(exchange(&planes, 9, 3, key(&read, "e1", "tab", "tab")).await);
     assert_eq!(page.inputs.load(Ordering::SeqCst), 1);
     let reply = model_body(&reply);

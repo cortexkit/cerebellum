@@ -10,7 +10,7 @@ pub(crate) mod command;
     all(test, unix, photoshop_export_reviewed)
 ))]
 #[cfg_attr(
-    not(target_os = "macos"),
+    not(all(feature = "desk-probe", target_os = "macos")),
     allow(dead_code, reason = "only the attended check on a Mac uses all of it")
 )]
 pub mod desk;

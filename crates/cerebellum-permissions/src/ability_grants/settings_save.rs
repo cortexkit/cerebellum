@@ -6,7 +6,7 @@
 //! whether changes are on. Each is captured before the confirmation. A save
 //! that only takes something away asks nobody, but these three can still move
 //! between its check and its commit, so they are captured for it too.
-//! [`AbilityGrants::recheck_settings_save`] compares them again while it holds
+//! [`AbilityGrants::with_checked_settings_save`] compares them again while it holds
 //! every lock a commit needs, and is the only way to build a [`CheckedSave`].
 
 use std::{collections::BTreeSet, sync::MutexGuard};
@@ -14,7 +14,9 @@ use std::{collections::BTreeSet, sync::MutexGuard};
 use cerebellum_ability::changes::target::GrantGeneration;
 
 use super::{
-    AbilityGrants, CommittedChange, GrantRow, Pair, ProcessState, Rows, Stamp, StoreError,
+    mail_limit::{self, SettingsMailProof},
+    AbilityGrants, CommittedChange, GrantRow, GuardRefusal, Pair, ProcessState, Rows, Stamp,
+    StoreError,
 };
 use crate::ability_catalog::reconcile::Serving;
 use crate::ability_changes::{
@@ -144,8 +146,8 @@ pub enum CaptureError {
 
 /// The immutable row proposals and captured organizer state of one save.
 pub struct CapturedSave {
-    items: Vec<SaveItem>,
-    state: Option<StoreState>,
+    pub(super) items: Vec<SaveItem>,
+    pub(super) state: Option<StoreState>,
 }
 
 impl<Live: Fn() -> bool> CheckedSave<'_, Live> {
@@ -369,16 +371,15 @@ impl AbilityGrants {
     pub fn commit_settings_save(
         &self,
         captured: CapturedSave,
+        mail: Option<&SettingsMailProof>,
         live: impl Fn() -> bool,
-        admit: impl FnOnce(&[bool]) -> bool,
+        admit: impl FnOnce(&[bool], &[Option<GuardRefusal>]) -> bool,
         serving: Option<&Serving<'_>>,
     ) -> Result<Option<SettingsSave>, StoreError> {
         for item in &captured.items {
             self.named_catalog(&item.row.ability, serving)?;
         }
-        self.recheck_settings_save(serving, captured.state, captured.items, live, admit)?
-            .map(CheckedSave::commit)
-            .transpose()
+        self.with_checked_settings_save(serving, captured, live, mail, admit, CheckedSave::commit)
     }
 
     pub(super) fn organizer_changes_supported(&self, ability: &str) -> bool {
@@ -423,13 +424,14 @@ impl AbilityGrants {
         &self,
         agent_id: &str,
         request_live: impl Fn() -> bool,
-    ) -> Result<Vec<(GrantRow, bool)>, StoreError> {
+        relevant: Option<&dyn Fn(&GrantRow) -> bool>,
+    ) -> Result<(Vec<(GrantRow, bool)>, bool), StoreError> {
         let changes = self
             .organizer_changes
             .as_ref()
             .and_then(|store| store.load(request_live).ok());
-        let rows = self.rows_for_agent(agent_id)?;
-        Ok(rows
+        let (rows, may_miss_row) = self.rows_for_agent_checking_identity(agent_id, relevant)?;
+        let rows = rows
             .into_iter()
             .map(|row| {
                 let on = changes
@@ -438,7 +440,8 @@ impl AbilityGrants {
                     .is_some_and(|changes| opted_in(changes, Some(&row)).is_some());
                 (row, on)
             })
-            .collect())
+            .collect();
+        Ok((rows, may_miss_row))
     }
 
     /// Turn changes off for this pair, then remove its grant with `revoke`,
@@ -469,7 +472,7 @@ impl AbilityGrants {
         (revoked, changes.into_drain())
     }
 
-    /// Whether a save needs [`Self::recheck_settings_save`]: it has an ability
+    /// Whether a save needs [`Self::with_checked_settings_save`]: it has an ability
     /// this computer could change when it was checked, or can change now.
     pub(crate) fn needs_organizer_recheck(&self, items: &[SaveItem]) -> bool {
         items.iter().any(|item| {
@@ -481,17 +484,21 @@ impl AbilityGrants {
     /// captured before the confirmation with what holds now. The caller already
     /// holds the catalog's serving guard, if the save needs it.
     ///
-    /// `admit` receives whether each item changed, in the order given, and may
-    /// not reenter either store. `Ok(None)` means that it declined, that an
-    /// item changed or that the request stopped; nothing was written.
-    pub(crate) fn recheck_settings_save<'a, Live: Fn() -> bool>(
+    /// `admit` receives whether each item changed and any Mail refusals and may
+    /// not reenter the stores. A refusal leaves both stores unchanged.
+    pub(super) fn with_checked_settings_save<'a, Live: Fn() -> bool, T>(
         &'a self,
         serving: Option<&'a Serving<'a>>,
-        captured: Option<StoreState>,
-        items: Vec<SaveItem>,
+        captured: CapturedSave,
         request_live: Live,
-        admit: impl FnOnce(&[bool]) -> bool,
-    ) -> Result<Option<CheckedSave<'a, Live>>, StoreError> {
+        mail: Option<&SettingsMailProof>,
+        admit: impl FnOnce(&[bool], &[Option<GuardRefusal>]) -> bool,
+        commit: impl FnOnce(CheckedSave<'a, Live>) -> Result<T, StoreError>,
+    ) -> Result<Option<T>, StoreError> {
+        let CapturedSave {
+            state: captured,
+            items,
+        } = captured;
         let store = self
             .organizer_changes
             .as_ref()
@@ -525,17 +532,38 @@ impl AbilityGrants {
                     || opted_in(&changes, row.as_ref()) != organizer.generation
             })
             .collect();
-        if !admit(&changed) || changed.contains(&true) {
+        // A watch invalidation cannot pass the check and overtake the write.
+        let watch = items
+            .iter()
+            .any(|item| mail_limit::broad(&item.row.reach))
+            .then(|| state.mail.watch_receiver())
+            .flatten();
+        let decision = watch.as_ref().map(tokio::sync::watch::Receiver::borrow);
+        if !Self::admit_settings_mail(
+            &state,
+            items.iter().map(|item| &item.row),
+            &changed,
+            mail,
+            decision.as_deref().copied(),
+            false,
+            admit,
+        ) {
             return Ok(None);
         }
-        Ok(captured.map(|captured| CheckedSave {
-            grants: self,
-            serving,
-            captured,
-            changes,
-            state,
-            stored,
-            items,
-        }))
+        let result = captured
+            .map(|captured| {
+                commit(CheckedSave {
+                    grants: self,
+                    serving,
+                    captured,
+                    changes,
+                    state,
+                    stored,
+                    items,
+                })
+            })
+            .transpose();
+        drop(decision);
+        result
     }
 }

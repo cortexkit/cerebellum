@@ -212,7 +212,7 @@ fn launcher_planes(site: SiteFixture) -> (Planes, Arc<Launcher>) {
         site,
         ..Launcher::default()
     });
-    planes.launch_service = Some(Arc::new(launcher.clone()));
+    planes.launch_service = Some(Arc::new(SharedLauncher(launcher.clone())));
     (planes, launcher)
 }
 

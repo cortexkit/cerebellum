@@ -180,7 +180,7 @@ async fn capture_browser_login_inner(
         let _ = handoff.proceed.send(handed_over);
         #[cfg(test)]
         if handed_over {
-            module.note_detached();
+            cerebellum_browser::for_tests::note_capture_detached(&module);
         }
         // A capture stopped here ends as cancelled, which settles the saved
         // hold as interrupted. The call's own record ended with the handover, so
@@ -207,7 +207,7 @@ async fn capture_browser_login_inner(
         })
         .await;
         #[cfg(test)]
-        module.note_detached_settlement();
+        cerebellum_browser::for_tests::note_capture_settlement(&module);
     });
     let mut reply = json!({
         "outcome":"capture_pending", "origin":handoff.origin,
@@ -659,11 +659,17 @@ async fn dispatch_keyed_tool_request(
         })
         .await
     };
-    if let Begin::Replay(reply) | Begin::AbilityReplay(reply, ..) = &begun {
+    let replay_action = match &begun {
+        Begin::Replay(reply) | Begin::AbilityReplay(reply, ..) => {
+            Some(reply.action().expect("recorded action"))
+        }
+        Begin::MailReplay(replay) => Some(&replay.action),
+        _ => None,
+    };
+    if let Some(action) = replay_action {
         // The journal only returns a cached reply with matching caller facts
         // and a remembered original action.
         let name = name.expect("a replay has a recorded tool name");
-        let action = reply.action().expect("a replay has a recorded action");
         let Some(capability) =
             admitted_capability(name, planes, planes.browser_dispatch_admitted())
         else {
@@ -739,6 +745,17 @@ async fn dispatch_keyed_tool_request(
     }
     let ticket = match begun {
         Begin::Execute(ticket) => ticket,
+        Begin::MailReplay(replay) => {
+            return Box::pin(ability_calls::send_mail_replay(
+                planes,
+                &facts,
+                writer,
+                (ver, channel, epoch, corr),
+                *replay,
+                call_key,
+            ))
+            .await;
+        }
         Begin::AbilityReplay(reply, state, kept) => {
             let agent = crate::ability_use::agent(&facts).expect("replay admission checked agent");
             #[cfg(any(test, organizer_changes_reviewed))]
@@ -1018,6 +1035,7 @@ async fn dispatch_keyed_tool_request(
     // finishes within the settlement budget. Every other frame (a consent
     // question, say) is forwarded untouched.
     let (proxy, mut outgoing) = mpsc::channel::<Frame>(16);
+    let delivery = Arc::new(crate::egress::RecordingProxy::new(&proxy));
     let mut pending = PendingSettlement {
         ticket: Some(ticket),
         observation: CallObservation::new()
@@ -1029,22 +1047,25 @@ async fn dispatch_keyed_tool_request(
     };
     let result = {
         let observation = pending.observation.clone();
-        let call = call_context::CALL_KEY.scope(
-            call_key,
-            Box::pin(handle_tool_request(
-                call,
-                &proxy,
-                planes,
-                &observation,
-                ingress.admitted(&observation),
-            )),
+        let call = crate::egress::RECORDING_PROXY.scope(
+            Arc::clone(&delivery),
+            call_context::CALL_KEY.scope(
+                call_key,
+                Box::pin(handle_tool_request(
+                    call,
+                    &proxy,
+                    planes,
+                    &observation,
+                    ingress.admitted(&observation),
+                )),
+            ),
         );
         tokio::pin!(call);
         loop {
             tokio::select! {
                 biased;
                 Some(out) = outgoing.recv() => {
-                    forward_recording_reply(out, &mut pending, writer, planes).await?;
+                    Box::pin(forward_from_recording_proxy(out, &delivery, &mut pending, writer, planes)).await?;
                 }
                 result = &mut call => break result,
             }
@@ -1052,7 +1073,14 @@ async fn dispatch_keyed_tool_request(
     };
     drop(proxy);
     while let Ok(out) = outgoing.try_recv() {
-        forward_recording_reply(out, &mut pending, writer, planes).await?;
+        Box::pin(forward_from_recording_proxy(
+            out,
+            &delivery,
+            &mut pending,
+            writer,
+            planes,
+        ))
+        .await?;
     }
     // No reply: the route closed while the call ran, so nobody is owed one.
     // The call may have acted, which is what the record now says.
@@ -1349,6 +1377,24 @@ pub(super) async fn forward_recording_reply(
 ) -> Result<(), ModuleError> {
     record_reply(&out, pending, planes).await;
     send(writer, out).await
+}
+
+async fn forward_from_recording_proxy(
+    out: Frame,
+    delivery: &crate::egress::RecordingProxy,
+    pending: &mut PendingSettlement,
+    writer: &mpsc::Sender<Frame>,
+    planes: &Planes,
+) -> Result<(), ModuleError> {
+    if let Some(reply) = delivery.take(&out) {
+        record_reply(&reply.frame, pending, planes).await;
+        planes
+            .egress_deadlines
+            .send_stored(writer, reply, planes, None)
+            .await
+    } else {
+        forward_recording_reply(out, pending, writer, planes).await
+    }
 }
 
 pub(super) async fn record_reply(out: &Frame, pending: &mut PendingSettlement, planes: &Planes) {
@@ -3077,107 +3123,20 @@ pub(super) async fn handle_browser_control(
             let Some(service) = planes.launch_service.clone() else {
                 return no_launch_service_refusal(&planes.browser_choice, config);
             };
-            start_browser_launch(planes, accepted, config, &browser_session_id, service)
-                .await
-                .unwrap_or_else(|_| json!({"outcome":"internal_failure"}))
+            crate::browser_launch::start_browser_launch(
+                planes.browser.clone(),
+                planes.sessions.clone(),
+                planes.lease_clock.clone(),
+                accepted,
+                config,
+                &browser_session_id,
+                service,
+            )
+            .await
+            .unwrap_or_else(|_| json!({"outcome":"internal_failure"}))
         }
         _ => json!({"outcome": "internal_failure"}),
     }
-}
-
-fn start_browser_launch(
-    planes: &Planes,
-    accepted: &AcceptedBindFacts,
-    config: &BrowserConfig,
-    session_id: &str,
-    service: Arc<dyn browser_session::BrowserSessionLauncher>,
-) -> tokio::task::JoinHandle<Value> {
-    let invocation = crate::grant_enforcement::current_invocation();
-    let identity = accepted.identity.clone();
-    let accepted = accepted.clone();
-    let config = config.clone();
-    let worker_config = config.clone();
-    let id = session_id.to_owned();
-    let session_id = id.clone();
-    let planes = planes.clone();
-    let launch = tokio::task::spawn_blocking(move || {
-        let holder = accepted
-            .flow_id
-            .as_ref()
-            .map_or_else(cortexkit_resource_busy::Holder::head, |flow_id| {
-                cortexkit_resource_busy::Holder::flow(flow_id.clone())
-            });
-        profile_custody::with_lease_holder(holder, || {
-            service.launch_cancellable(&accepted, &id, &|| {
-                invocation
-                    .as_ref()
-                    .is_some_and(|guard| guard.check().is_err())
-            })
-        })
-        .map(|browser| browser_session::PendingBrowser::new(browser, &worker_config))
-    });
-    // Dropping the caller releases its provisional slot, not responsibility
-    // for the process the blocking launcher may still return.
-    tokio::spawn(async move {
-        match launch
-            .await
-            .unwrap_or_else(|_| Err(json!({"outcome":"internal_failure"})))
-        {
-            Ok(browser) => {
-                publish_browser_launch(&planes, &identity, &config, &session_id, browser).await
-            }
-            Err(outcome) => {
-                planes
-                    .sessions
-                    .abandon_launch_attempt(&identity.conversation_key, &session_id);
-                outcome
-            }
-        }
-    })
-}
-
-async fn publish_browser_launch(
-    planes: &Planes,
-    identity: &cerebellum_core::identity::RouteIdentity,
-    config: &BrowserConfig,
-    session_id: &str,
-    mut browser: browser_session::PendingBrowser,
-) -> Value {
-    let executable_identity_checkpoints = browser.executable_identity_checkpoints;
-    let key = &identity.conversation_key;
-    let clock = planes.lease_clock.as_ref();
-    let established = planes
-        .browser
-        .publish_session_context(identity.clone(), session_id, || {
-            browser.establish(&planes.sessions, identity, session_id, config, clock)
-        })
-        .await;
-    let (id, lease, cancelled) = match established {
-        Ok(ready) => ready,
-        Err(()) => {
-            let refusal = browser.reap().await;
-            planes.sessions.abandon_launch_attempt(key, session_id);
-            return refusal;
-        }
-    };
-    if cancelled {
-        let sessions = planes.sessions.clone();
-        let route_key = key.clone();
-        let cancelled_id = id.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            sessions.wait_for_retirement(&route_key, Some(&cancelled_id));
-        })
-        .await;
-        planes.browser.end_session_context(key, session_id).await;
-        return json!({"outcome": "launch_cancelled", "browser_session_id": id});
-    }
-    json!({
-        "outcome": "launched",
-        "browser_session_id": id,
-        "profile_disposition": identity.profile_disposition.as_str(),
-        "executable_identity_checkpoints": executable_identity_checkpoints,
-        "lease": lease.as_json(clock, std::time::SystemTime::now()),
-    })
 }
 
 pub(super) fn flow_consent_refusal(reason: &str) -> Value {

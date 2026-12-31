@@ -86,7 +86,14 @@ impl Ending {
 
 impl From<GuardRefusal> for Ending {
     fn from(reason: GuardRefusal) -> Self {
-        Self::from_code(reason.code())
+        if GuardRefusal::is_mail_code(reason.code()) {
+            Self {
+                code: reason.code(),
+                failure: reason.into(),
+            }
+        } else {
+            Self::from_code(reason.code())
+        }
     }
 }
 
@@ -289,8 +296,8 @@ pub(in crate::ability_runtime) fn failed(
     if error == InvokeError::Cancelled {
         return Failure::Stopped;
     }
-    if let Some(code) = guard.grant_loss_code() {
-        return Ending::from_code(code).failure;
+    if let Some(reason) = guard.grant_loss() {
+        return reason.into();
     }
     match error {
         InvokeError::Aborted { code } => match ending {

@@ -72,6 +72,7 @@ impl Request for ReplyRequest {
         let guard = Arc::clone(&context.guard);
         let reader = Reader {
             worker: &self.worker,
+            guard: Some(&guard),
             address: &self.address,
             grant: GrantDigest::new(guard.agent_id(), &self.address, guard.granted_at_ms()),
             call_end: context.deadline.map(Instant::into_std),
@@ -245,7 +246,13 @@ impl Kind for Reply {
             id,
             ..
         } = &self.request;
-        let found = visible::original(worker, address, id, end.into_std(), recipient);
+        let found = visible::original(
+            worker.questions(Some(&self.guard)),
+            address,
+            id,
+            end.into_std(),
+            recipient,
+        );
         let changed = || Refusal::told("original_changed", texts::ORIGINAL_CHANGED);
         let (now, recipient) = match while_permitted(&self.guard, found).await {
             Err(refusal) if refusal.code == NOT_FOUND => return Err(changed()),
@@ -325,6 +332,7 @@ impl From<ReadError> for Refusal {
     fn from(error: ReadError) -> Self {
         match error {
             ReadError::Source(error) => error.into(),
+            ReadError::Guard(reason) => Self::new(reason.code()),
             ReadError::NotFound | ReadError::InvalidCursor => Self::new(NOT_FOUND),
         }
     }
@@ -385,7 +393,7 @@ fn named(original: &Original) -> Answered<'_> {
 /// Mail is asked only while the permission is there. Dropping the question also
 /// gives up its place in front of Mail.
 async fn while_permitted<T>(
-    guard: &InvocationGuard,
+    guard: &Arc<InvocationGuard>,
     question: impl std::future::Future<Output = Result<T, ReadError>>,
 ) -> Result<T, Refusal> {
     tokio::select! {
@@ -393,6 +401,7 @@ async fn while_permitted<T>(
         reason = guard.wait_for_refusal() => Err(Refusal::new(match reason {
             GuardRefusal::Deadline => "expired",
             GuardRefusal::Ended(code) if code == "cancelled" => code,
+            GuardRefusal::MailLimited | GuardRefusal::MailLimitUnknown { .. } => reason.code(),
             _ => "withdrawn",
         })),
         answer = question => answer.map_err(Refusal::from),

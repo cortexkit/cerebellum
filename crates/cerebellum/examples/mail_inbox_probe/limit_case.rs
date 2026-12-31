@@ -7,18 +7,10 @@ use serde_json::{json, Value};
 /// The commands refuse from this number on.
 #[cfg(all(target_os = "macos", mail_address_reviewed))]
 pub const NEARLY: u32 = 48;
-/// Below this number the kit's scripts keep Mail by starting it again.
-const KIT: u32 = 40;
 
 /// The three calls that make an email, and the three that read.
 pub const EMAILS: [&str; 3] = ["create_draft", "send", "messages.reply"];
 pub const READS: [&str; 3] = ["messages.list", "messages.get", "mail_address_new"];
-
-/// Whether Mail stays far enough from its limit when a step makes this many more
-/// messages.
-pub fn has_room(messages: u32, more: u32) -> bool {
-    messages.saturating_add(more) < KIT
-}
 
 /// One call and what came of it.
 pub struct Asked {
@@ -106,6 +98,7 @@ fn wrong(asked: &Asked) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::guard::has_room;
 
     fn asked(what: &'static str) -> Asked {
         let email = EMAILS.contains(&what);
@@ -180,6 +173,7 @@ mod tests {
     #[test]
     fn mail_is_started_again_before_programs_made_forty_messages() {
         assert!(has_room(0, 2) && has_room(37, 2));
+        assert!(!has_room(NEARLY, 0));
         assert!(!has_room(38, 2) && !has_room(64, 1) && !has_room(u32::MAX, 1));
     }
 }

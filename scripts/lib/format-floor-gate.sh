@@ -37,8 +37,10 @@ fi
 versions_out="$1"
 report=$(cat)
 
-python3 - "$versions_out" "$report" <<'PY'
+python3 -I - "$versions_out" "$report" <<'PY'
 import json
+from pathlib import Path
+import stat
 import sys
 
 versions_out, report = sys.argv[1], sys.argv[2]
@@ -47,45 +49,97 @@ versions_out, report = sys.argv[1], sys.argv[2]
 # by name like any other newer record: its floors may mean something this
 # gate does not know how to compare.
 FLOOR_FILE_VERSION = 1
+FLOOR_FILE = "format-floor.json"
+MAIL_TREE = "mail-restrictions"
+MAIL_FORMAT = "mail-restriction"
+
+
+def unique_members(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON member: {key!r}")
+        result[key] = value
+    return result
+
+
+def invalid_constant(text):
+    raise ValueError(f"not a JSON value: {text}")
+
+
+strict_json = dict(object_pairs_hook=unique_members, parse_constant=invalid_constant)
+
+
+def positive_integer(value):
+    return type(value) is int and value > 0
+
+
+def floor_entries(paths):
+    journal = paths.get("journal") if isinstance(paths, dict) else None
+    if not isinstance(journal, str):
+        raise ValueError("missing journal floor path")
+    root = Path(journal).parent.parent
+    if root.parts[-2:] != ("cortexkit", "cerebellum"):
+        raise ValueError("the journal floor path has the wrong module directory")
+    # Compare paths, not their spelling: a Mac's $TMPDIR ends in a slash, and a
+    # test home below it has two in a row.
+    for tree, path in paths.items():
+        if (not tree or tree in (".", "..") or "/" in tree or "\0" in tree
+                or not isinstance(path, str) or "\0" in path
+                or not path.startswith("/") or path.startswith("//")
+                or ".." in root.parts or Path(path) != root / tree / FLOOR_FILE):
+            raise ValueError(f"invalid or conflicting floor path for {tree!r}")
+    # Older candidates do not report the tree, but their ceilings still have
+    # to cover its floor. Use the reported journal's sibling, not another home.
+    return {**paths, MAIL_TREE: str(root / MAIL_TREE / FLOOR_FILE)}
 
 try:
-    report = json.loads(report)
+    report = json.loads(report, **strict_json)
+    if not isinstance(report, dict) or set(report) != {"supported", "floor_paths"}:
+        raise ValueError("unexpected report fields")
     supported = report["supported"]
-    floor_paths = report["floor_paths"]
+    floor_paths = floor_entries(report["floor_paths"])
 except (ValueError, KeyError, TypeError) as error:
     print(f"REFUSING: format_versions printed no usable report: {error}", file=sys.stderr)
     sys.exit(2)
 if not isinstance(supported, dict) or not supported or not all(
-    isinstance(name, str) and isinstance(version, int) and version > 0
+    name and positive_integer(version)
     for name, version in supported.items()
 ):
     # An empty list would pass every floor, which is the failure this whole
     # gate exists to prevent, so it is refused rather than compared.
     print(f"REFUSING: format_versions printed no usable versions: {supported!r}", file=sys.stderr)
     sys.exit(2)
-if not isinstance(floor_paths, dict) or not floor_paths or not all(
-    isinstance(path, str) and path.startswith("/") for path in floor_paths.values()
-):
-    print(f"REFUSING: format_versions printed no usable floor paths: {floor_paths!r}", file=sys.stderr)
-    sys.exit(2)
 
-with open(versions_out, "w") as handle:
-    json.dump(supported, handle, sort_keys=True)
-    handle.write("\n")
+def mail_path_exists(path, expected_kind):
+    """Check the entry itself, including dangling links, before opening anything."""
+    try:
+        mode = path.lstat().st_mode
+        if not expected_kind(mode):
+            raise ValueError("expected a regular file or directory, not a link or special entry")
+        return True
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError) as error:
+        print(f"REFUSING: {path} cannot be checked: {error}", file=sys.stderr)
+        sys.exit(2)
 
 
-def read_floors(path):
+def read_floors(path, *, mail_tree=False):
     """The floors in one file; a missing file is floor zero."""
     try:
-        with open(path) as handle:
-            document = json.load(handle)
+        with open(path, encoding="utf-8") as handle:
+            document = json.load(handle, **strict_json)
     except FileNotFoundError:
+        if mail_tree:
+            print(f"REFUSING: the format floor {path} disappeared", file=sys.stderr)
+            sys.exit(2)
         return {}
     except (OSError, ValueError) as error:
         print(f"REFUSING: the format floor {path} cannot be read: {error}", file=sys.stderr)
         sys.exit(2)
     version = document.get("version") if isinstance(document, dict) else None
-    if not isinstance(version, int):
+    if not positive_integer(version):
         print(f"REFUSING: the format floor {path} has no version", file=sys.stderr)
         sys.exit(2)
     if version > FLOOR_FILE_VERSION:
@@ -96,8 +150,24 @@ def read_floors(path):
         )
         sys.exit(1)
     floors = document.get("floors")
-    if version != FLOOR_FILE_VERSION or not isinstance(floors, dict):
+    if (version != FLOOR_FILE_VERSION or set(document) != {"version", "floors"}
+            or not isinstance(floors, dict) or not all(map(positive_integer, floors.values()))):
         print(f"REFUSING: the format floor {path} is not a floor file", file=sys.stderr)
+        sys.exit(2)
+    return floors
+
+
+def read_mail_floors(path):
+    path = Path(path)
+    if not mail_path_exists(path.parent, stat.S_ISDIR):
+        return {}
+    has_floor = mail_path_exists(path, stat.S_ISREG)
+    has_limits = mail_path_exists(path.with_name("limits.json"), stat.S_ISREG)
+    if not has_floor and not has_limits:
+        return {}
+    floors = read_floors(path, mail_tree=True) if has_floor else {}
+    if MAIL_FORMAT not in floors:
+        print(f"REFUSING: {path} has no effective {MAIL_FORMAT} floor", file=sys.stderr)
         sys.exit(2)
     return floors
 
@@ -105,11 +175,11 @@ def read_floors(path):
 short = []
 read = 0
 for tree, path in sorted(floor_paths.items()):
-    floors = read_floors(path)
+    floors = read_mail_floors(path) if tree == MAIL_TREE else read_floors(path)
     read += len(floors)
     for name, floor in sorted(floors.items()):
         reads = supported.get(name, 0)
-        if not isinstance(floor, int) or reads < floor:
+        if reads < floor:
             short.append((tree, path, name, floor, reads))
 
 if short:
@@ -125,6 +195,10 @@ if short:
         file=sys.stderr,
     )
     sys.exit(1)
+
+with open(versions_out, "w") as handle:
+    json.dump(supported, handle, sort_keys=True)
+    handle.write("\n")
 
 paths = ", ".join(f"{tree}={path}" for tree, path in sorted(floor_paths.items()))
 print(f"format floors ok: {read} floor(s) in {paths}; build reads {json.dumps(supported, sort_keys=True)}")

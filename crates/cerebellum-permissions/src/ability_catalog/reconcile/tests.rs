@@ -180,6 +180,18 @@ impl<Q: NoticeQueue> TestHome<Q> {
         self.try_load().unwrap()
     }
 
+    /// Open a published snapshot for tests of readers that do not open package copies.
+    pub fn load_applied_fixture(
+        &self,
+        snapshot: Value,
+        grants: Arc<AbilityGrants>,
+    ) -> Installation<Q> {
+        self.records()
+            .write_applied(&serde_json::from_value(snapshot).unwrap())
+            .unwrap();
+        self.load_for(grants)
+    }
+
     fn try_load(&self) -> io::Result<Installation<Q>> {
         self.try_load_on(resolve::platform())
     }
@@ -559,6 +571,11 @@ pub async fn run(install: &Arc<Reconciler>, route: &Route, marker: &str) -> Resu
     install
         .reconcile_on(route, Some(marker), untimed_deadline())
         .await
+}
+
+pub async fn answer_empty_catalog(install: &Arc<Reconciler>, revision: u64) {
+    let empty = Route::new(view(revision, Value::Null, vec![], &[]), vec![]);
+    run(install, &empty, "empty").await.unwrap();
 }
 
 pub fn assert_no_pending(home: &TestHome<impl NoticeQueue>) {

@@ -24,7 +24,7 @@ async fn every_guest_block_checks_the_original_grant_before_dispatch() {
         let home = ScratchDir::new("packaged-block-grant-change");
         let mut planes = planes();
         let launcher = Arc::new(Launcher::default());
-        planes.launch_service = Some(Arc::new(launcher.clone()));
+        planes.launch_service = Some(Arc::new(SharedLauncher(launcher.clone())));
         let facts = attended_facts();
         planes.routes.insert(REQUEST.0, REQUEST.1, facts.clone());
         let store = Arc::new(AbilityGrants::at_data_home(
@@ -106,7 +106,7 @@ async fn every_guest_block_checks_the_original_grant_before_dispatch() {
 async fn successful_guest_output_is_withheld_after_the_last_block_loses_its_grant() {
     let mut planes = planes();
     let launcher = Arc::new(Launcher::default());
-    planes.launch_service = Some(Arc::new(launcher.clone()));
+    planes.launch_service = Some(Arc::new(SharedLauncher(launcher.clone())));
     let facts = attended_facts();
     planes.routes.insert(REQUEST.0, REQUEST.1, facts.clone());
     let (guard, store) = guard_with_store();
@@ -157,7 +157,7 @@ async fn stop_after_aborted_navigation(cause: TerminalCause, reason: &str) {
         navigation_gate: Some(navigation_gate.clone()),
         ..Launcher::default()
     });
-    planes.launch_service = Some(Arc::new(launcher.clone()));
+    planes.launch_service = Some(Arc::new(SharedLauncher(launcher.clone())));
     let terminal = Arc::new(TerminalArbiter::new(request()));
     let mut facts = attended_facts();
     facts.identity.witness = terminal.witness.clone();

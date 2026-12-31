@@ -44,10 +44,15 @@ async fn exchange(f: &Fixture, request: &str, reply: &str, body: Value) -> Value
         // This set is from before the causes. They are the only thing that came since.
         answer_body = cause_samples::without_causes(answer_body);
     }
-    sample(
-        &format!("{reply}.reply"),
-        answer_body.to_string().as_bytes(),
-    );
+    let bytes = match reply {
+        "list" => without_desktop_mail_summary(
+            std::str::from_utf8(&answer.body).unwrap(),
+            &answer_body,
+            "granted",
+        ),
+        _ => answer_body.to_string(),
+    };
+    sample(&format!("{reply}.reply"), bytes.as_bytes());
     answer_body
 }
 
@@ -60,6 +65,8 @@ fn save(f: &Fixture, agent: &str, address: &str) {
 #[tokio::test]
 async fn settings_and_automations_match_the_recorded_samples() {
     let Some(mut f) = fixture() else { return };
+    f.store().enable_unrestricted_mail_fixture(MIRA);
+    f.store().enable_unrestricted_mail_fixture(LIN);
     f.planes
         .management
         .abilities

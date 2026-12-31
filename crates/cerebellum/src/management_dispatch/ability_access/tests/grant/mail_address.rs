@@ -27,7 +27,10 @@ fn fixture() -> Option<Fixture> {
                 kind: None,
                 detail: None,
             };
-            Fixture::on(Platform::MacOs, vec![calendar])
+            let f = Fixture::on(Platform::MacOs, vec![calendar]);
+            f.store().enable_unrestricted_mail_fixture(AGENT);
+            f.store().enable_unrestricted_mail_fixture(OTHER);
+            f
         })
 }
 

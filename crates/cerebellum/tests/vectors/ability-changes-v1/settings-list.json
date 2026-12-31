@@ -58,6 +58,7 @@
             "version": "1.0.0"
           }
         ],
+        "apple_mail_access": "none",
         "grant_items": {
           "max": 16
         }
@@ -132,6 +133,7 @@
             "version": "1.0.0"
           }
         ],
+        "apple_mail_access": "none",
         "grant_items": {
           "max": 16
         }
@@ -206,6 +208,7 @@
             "version": "1.0.0"
           }
         ],
+        "apple_mail_access": "none",
         "grant_items": {
           "max": 16
         }
@@ -280,6 +283,7 @@
             "version": "1.0.0"
           }
         ],
+        "apple_mail_access": "none",
         "grant_items": {
           "max": 16
         }

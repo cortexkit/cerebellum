@@ -312,6 +312,44 @@ impl MailPermission for FakePermission {
 }
 
 impl MailSource for FakeMail {
+    #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+    fn assigned_picker(
+        &mut self,
+        _: super::assigned::accounts::Loopback,
+        _: Instant,
+    ) -> super::assigned::Result<super::assigned::accounts::Inventory> {
+        Err(super::assigned::Failure::Inventory)
+    }
+
+    #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+    fn assigned_page(
+        &mut self,
+        _: super::assigned::scan::Scan,
+        _: super::assigned::accounts::Loopback,
+        _: Instant,
+    ) -> super::assigned::Result<super::assigned::scan::ScanPage> {
+        Err(super::assigned::Failure::Inventory)
+    }
+
+    #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+    fn assigned_open(
+        &mut self,
+        _: super::assigned::open::Open,
+        _: super::assigned::accounts::Loopback,
+        _: Instant,
+    ) -> super::assigned::open::OpenResult {
+        super::assigned::open::OpenResult::Incomplete(super::assigned::Failure::Inventory)
+    }
+
+    #[cfg(test)]
+    fn assigned_check(
+        &mut self,
+        _: super::assigned::Check,
+        _: Instant,
+    ) -> super::assigned::Result<usize> {
+        Err(super::assigned::Failure::Inventory)
+    }
+
     fn start_anew(&mut self) {
         self.0.lock().unwrap().started_anew += 1;
     }

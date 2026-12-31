@@ -198,7 +198,7 @@ fn cursor_helper_mode_is_selected_before_the_runtime_is_built() {
 #[test]
 fn cursor_avatar_work_never_runs_on_the_frame_reader() {
     let startup = source_scan::shipped_code(include_str!("../../src/module_runtime.rs"));
-    let start = startup.find("pub(super) async fn run(").unwrap();
+    let start = startup.find("pub(super) async fn run<").unwrap();
     let end = startup[start..].find("fn is_draining(").unwrap() + start;
     let startup_reader = &startup[start..end];
     assert!(startup_reader.contains("Incoming::new(reader, registration::Reader::read_one)"));

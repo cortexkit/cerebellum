@@ -104,9 +104,19 @@ pub(crate) struct ReadRequest {
     pub(crate) token: Token,
     pub(crate) operation: ReadOperation,
     pub(crate) gate: Arc<dyn AbilityCall>,
+    pub(super) stage: ReadStage,
+    pub(super) _flight: Option<crate::ability_grants::mail_limit::Flight>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReadStage {
+    Complete,
+    Preflight,
+    Data,
 }
 
 pub(crate) enum ReadOperation {
+    Preflight,
     #[cfg(test)]
     Setup,
     #[cfg(test)]
@@ -185,6 +195,10 @@ pub(super) fn read_inner(source: &(impl ReadAccess + ?Sized), request: ReadReque
         return Ok(None);
     }
     let token = request.token;
+    if request.stage == ReadStage::Data {
+        return read_available(source, token, request.operation)
+            .map(|value| Some(ReadReply::Wire(value)));
+    }
     let tokens: &'static [Token] = match token {
         Token::Calendar => &[Token::Calendar],
         Token::Reminders => &[Token::Reminders],
@@ -219,7 +233,9 @@ pub(super) fn read_inner(source: &(impl ReadAccess + ?Sized), request: ReadReque
             },
         );
     }
-    if matches!(request.operation, ReadOperation::OfferReady(_)) {
+    if request.stage == ReadStage::Preflight
+        || matches!(request.operation, ReadOperation::OfferReady(_))
+    {
         return Ok(Some(ReadReply::OfferReady));
     }
     if let ReadOperation::OfferChoices { saved, .. } = &request.operation {
@@ -244,7 +260,9 @@ fn read_available(
     operation: ReadOperation,
 ) -> Result<Value, Refusal> {
     match operation {
-        ReadOperation::OfferChoices { .. } | ReadOperation::OfferReady(_) => {
+        ReadOperation::Preflight
+        | ReadOperation::OfferChoices { .. }
+        | ReadOperation::OfferReady(_) => {
             unreachable!("served separately")
         }
         #[cfg(test)]

@@ -282,7 +282,7 @@ fn login_cards() -> Vec<Sample> {
         Sample {
             name: "login-import-from-every-browser",
             kind: Some(CardKind::LoginImport),
-            body: crate::login_import::import_question(
+            body: cerebellum_browser::for_tests::import_question(
                 "https://shop.example",
                 "shop.example",
                 &browsers,
@@ -291,7 +291,7 @@ fn login_cards() -> Vec<Sample> {
         Sample {
             name: "login-import-by-hand-only",
             kind: Some(CardKind::LoginImport),
-            body: crate::login_import::import_question(
+            body: cerebellum_browser::for_tests::import_question(
                 "https://shop.example",
                 "shop.example",
                 &browsers[7..8],

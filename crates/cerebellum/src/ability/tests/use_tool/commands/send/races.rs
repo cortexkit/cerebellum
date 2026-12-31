@@ -788,6 +788,7 @@ async fn settings_withdrawal_serializes_with_each_final_issue_and_regrant_cannot
             let f = rig_for(&fake, false);
             let other = "another-fonso";
             if after_issue {
+                f.store().enable_unrestricted_mail_fixture(other);
                 let mut row = f.store().snapshot(AGENT, MAIL_DRAFTS).unwrap().row.unwrap();
                 row.agent_id = other.into();
                 let stamp = f.store().snapshot(other, MAIL_DRAFTS).unwrap().stamp;
@@ -875,7 +876,12 @@ async fn settings_withdrawal_serializes_with_each_final_issue_and_regrant_cannot
                 assert_eq!(reply["outcome"], "withdrawn");
                 assert_eq!(reply["residual_message"], true);
                 assert_eq!(snapshot(&f, "mail-issue").state, CallState::Unknown);
-                assert_eq!(fake.events().last(), Some(&(FinalSignature, Some(0))));
+                let last = if stage == FinalReadBack {
+                    FinalReadBack
+                } else {
+                    FinalSignature
+                };
+                assert_eq!(fake.events().last(), Some(&(last, Some(0))));
                 assert!(!steps.contains(&Id));
                 "withdrawn"
             };
@@ -896,8 +902,8 @@ async fn settings_withdrawal_serializes_with_each_final_issue_and_regrant_cannot
 
 #[tokio::test]
 async fn real_terminal_before_or_after_mark_does_not_replace_the_workers_end_and_audit() {
-    for after_mark in [false, true] {
-        let (fake, entering, release) = pause_at(if after_mark { FinalReadBack } else { ReadBack });
+    for (stage, after_issue) in [(ReadBack, false), (FinalReadBack, false), (Send, true)] {
+        let (fake, entering, release) = pause_adapter(stage, after_issue);
         let f = rig_for(&fake, false);
         add(&f, Effect::Allow).await;
         let (writer, mut outgoing) = start(&f, SEND).await;
@@ -906,13 +912,16 @@ async fn real_terminal_before_or_after_mark_does_not_replace_the_workers_end_and
             .unwrap();
         cancel(&f, &writer).await;
         let terminal = receive(&mut outgoing).await.1;
-        if after_mark {
+        if after_issue {
             assert_eq!(terminal["outcome"], "dispatch_outcome_unknown");
             assert_eq!(terminal["effect_status"], "effect_indeterminate");
-            assert_eq!(terminal["remedy"], "read the state before retrying");
+            assert_eq!(terminal["result"], json!({"status": "uncertain"}));
+            assert!(terminal.get("remedy").is_none());
             assert_eq!(snapshot(&f, "send-key").state, CallState::Unknown);
         } else {
             assert_eq!(terminal["outcome"], "cancelled");
+            assert_eq!(terminal["residual_message"], true);
+            assert!(terminal.get("retryable").is_none());
         }
         assert!(audit(&f).await.is_empty());
         release.send(()).unwrap();
@@ -923,8 +932,8 @@ async fn real_terminal_before_or_after_mark_does_not_replace_the_workers_end_and
         })
         .await
         .unwrap();
-        assert_audit(&f, if after_mark { "sent" } else { "cancelled" }, None).await;
-        writes(&fake, usize::from(after_mark));
+        assert_audit(&f, if after_issue { "sent" } else { "cancelled" }, None).await;
+        writes(&fake, usize::from(after_issue));
         assert!(outgoing.try_recv().is_err());
     }
 }

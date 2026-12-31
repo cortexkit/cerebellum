@@ -17,7 +17,7 @@ vault sends (`created`, `replaced`, and one per refusal code).
 request (id `cookie:example.com:ada`, consent_ref `consent-123`, cookie
 `session=abc`).
 
-Cerebellum's tests use it in `crates/cerebellum/src/login_capture/`:
+Cerebellum's tests use it in `crates/cerebellum-browser/src/login_capture/`:
 
 - `vault_wire.rs`: `the_fixture_is_the_one_claustrum_published` pins the
   digest above; `every_fixture_reply_parses_to_its_typed_result` runs

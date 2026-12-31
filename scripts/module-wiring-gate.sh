@@ -26,7 +26,7 @@ cd "$(dirname "$0")/.."
 EXPECTED_UNWIRED=(
   # Generated browser-journal names, pulled into browser_launch.rs with
   # include!() so the mint test can compare the checked-in file byte for byte.
-  "cerebellum::browser_launch::journal_vocabulary_generated"
+  "cerebellum-browser::browser_launch::journal_vocabulary_generated"
 )
 
 failed=0

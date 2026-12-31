@@ -1,3 +1,3 @@
-6477 crates/cerebellum/src/browser/mod.rs # browser dispatch and schemas; split by area when next worked on
-9493 crates/cerebellum/src/browser/navigation/mod.rs # agent-browser driver; split by action area when next worked on
-7879 crates/cerebellum/src/browser_session.rs # session lifecycle and connection worker; split when next worked on
+6477 crates/cerebellum-browser/src/browser/mod.rs # browser dispatch and schemas; split by area when next worked on
+9493 crates/cerebellum-browser/src/browser/navigation/mod.rs # agent-browser driver; split by action area when next worked on
+7879 crates/cerebellum-browser/src/browser_session.rs # session lifecycle and connection worker; split when next worked on

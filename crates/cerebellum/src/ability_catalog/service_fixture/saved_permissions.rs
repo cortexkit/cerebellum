@@ -336,7 +336,7 @@ async fn an_answered_card_removes_only_the_permissions_of_an_uninstalled_ability
             Reply::Result(json!({"elicitation_id": "el_card"})),
         );
         let filing = grant_store(&world.install)
-            .file_turn_on(&mut session, &package, offer, None)
+            .file_turn_on_with_identity(&mut session, &package, offer, None, None)
             .await
             .unwrap();
         cingulate.then(

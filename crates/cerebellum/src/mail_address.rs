@@ -10,6 +10,18 @@
 )]
 
 pub(crate) mod apple;
+#[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+mod assigned;
+#[cfg(test)]
+mod assigned_fields;
+#[cfg(test)]
+mod assigned_notice;
+#[cfg(test)]
+mod assigned_rules;
+#[cfg(test)]
+pub(crate) mod assigned_tool;
+#[cfg(test)]
+mod batches;
 pub(crate) mod cursor;
 #[cfg(any(all(feature = "desk-probe", target_os = "macos"), test))]
 pub mod desk;
@@ -20,11 +32,17 @@ mod notice_cursor;
 pub(crate) mod page;
 pub(crate) mod permission;
 pub(crate) mod reads;
+#[cfg(any(test, mail_source_reviewed))]
+pub(crate) mod source;
 pub(crate) mod tool;
 pub(crate) mod visible;
 mod worker;
 
 #[cfg(any(test, app_commands_test_support))]
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "integration tests use only a part of it")
+)]
 pub(crate) mod fake;
 #[cfg(test)]
 mod list_tests;
@@ -53,6 +71,11 @@ pub(crate) use worker::MailWorker;
 
 use crate::email_rules::mail_threads::RESTART_NEEDED;
 
+pub(crate) const ASSIGNED_READ: &str = "mail.read/v1";
+
+/// Last UTC millisecond that both the notice reader and the message reader accept.
+#[cfg(test)]
+const LAST_MAIL_MS: u64 = 253_402_300_799_999;
 /// Mail needs about 2.5 seconds for the facts of this many mails.
 pub(crate) const PAGE_SIZE: usize = 25;
 /// In practice a call mostly runs out of time first.
@@ -240,7 +263,7 @@ pub(crate) enum Lookup {
     },
 }
 
-/// The five blocking questions the worker can ask. None may launch Mail or
+/// The blocking questions the worker can ask. None may launch Mail or
 /// change read state, flags, selection, windows, or sync. Respect the deadline
 /// across the entire question, including when it spans several accounts.
 ///
@@ -254,6 +277,36 @@ pub(crate) enum Lookup {
 /// they are for, an inbox of the same account got in any second. This is a known
 /// limit.
 pub(crate) trait MailSource: Send + 'static {
+    #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+    fn assigned_picker(
+        &mut self,
+        loopback: assigned::accounts::Loopback,
+        deadline: Instant,
+    ) -> assigned::Result<assigned::accounts::Inventory>;
+
+    #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+    fn assigned_page(
+        &mut self,
+        scan: assigned::scan::Scan,
+        loopback: assigned::accounts::Loopback,
+        deadline: Instant,
+    ) -> assigned::Result<assigned::scan::ScanPage>;
+
+    #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+    fn assigned_open(
+        &mut self,
+        open: assigned::open::Open,
+        loopback: assigned::accounts::Loopback,
+        deadline: Instant,
+    ) -> assigned::open::OpenResult;
+
+    #[cfg(test)]
+    fn assigned_check(
+        &mut self,
+        check: assigned::Check,
+        deadline: Instant,
+    ) -> assigned::Result<usize>;
+
     /// Forgets everything it knows about Mail. Called after a question panicked,
     /// because that can have left anything half done.
     fn start_anew(&mut self);

@@ -1,5 +1,6 @@
 use std::future::{pending, ready};
 mod catalog;
+mod mail_limits;
 mod organizer_changes;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -47,6 +48,14 @@ fn live(scope: &str) -> LiveCall {
 }
 
 fn live_with_hold(scope: &str, hold: Arc<dyn CallHold>) -> LiveCall {
+    live_for_with_hold(scope, AGENT, hold)
+}
+
+fn live_for(scope: &str, agent: &str) -> LiveCall {
+    live_for_with_hold(scope, agent, Arc::new(Held))
+}
+
+fn live_for_with_hold(scope: &str, agent: &str, hold: Arc<dyn CallHold>) -> LiveCall {
     let stamp = ScopeStamp::new(
         Principal::Reserved {
             module_id: "prefrontal".into(),
@@ -55,7 +64,7 @@ fn live_with_hold(scope: &str, hold: Arc<dyn CallHold>) -> LiveCall {
         1,
         ScopeKind::Head,
     )
-    .with_attributes(ScopeAttributes::new().with_agent_id(Some(AGENT.into())))
+    .with_attributes(ScopeAttributes::new().with_agent_id(Some(agent.into())))
     .with_owner_authorized(true);
     LiveCall::with_hold_for_test(Some(&stamp), hold).unwrap()
 }

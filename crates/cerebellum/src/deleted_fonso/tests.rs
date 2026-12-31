@@ -867,7 +867,15 @@ async fn windows_holder_that_died_before_its_intent_does_not_keep_the_browser() 
         };
         let planes = home.start();
         let attach = |registry: &crate::profile::ProfileRegistry| {
-            Ok(registry.attach_for_test(GONE, holder.as_str(), "attempt-one", supervisor))
+            Ok(
+                cerebellum_browser::for_tests::windows::attach_before_intent(
+                    registry,
+                    GONE,
+                    holder.as_str(),
+                    "attempt-one",
+                    supervisor,
+                ),
+            )
         };
         let profiles = planes.management.profiles.with_existing_profiles(attach);
         locks

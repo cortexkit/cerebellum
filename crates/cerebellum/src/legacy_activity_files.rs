@@ -57,7 +57,7 @@ fn seed(module: &Path, export: &str) -> bool {
     {
         return true;
     }
-    let Ok(profiles) = crate::profile::legacy_activity::profiles(&browser) else {
+    let Ok(profiles) = cerebellum_browser::legacy_activity_profiles(&browser) else {
         return false;
     };
     let ended = crate::deleted_fonso::Ended::open(

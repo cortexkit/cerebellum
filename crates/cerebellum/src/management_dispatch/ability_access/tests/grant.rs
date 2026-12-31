@@ -832,7 +832,7 @@ async fn settings_grant_and_an_open_turn_on_card_only_commit_once_in_either_orde
         );
         let filed = f
             .store()
-            .file_turn_on(&mut session, &pkg, offered, None)
+            .file_turn_on_with_identity(&mut session, &pkg, offered, None, None)
             .await
             .unwrap();
         let settlement = TurnOnSettlement {

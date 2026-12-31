@@ -10,9 +10,92 @@ use std::sync::Arc;
 use subc_protocol::{Frame, FrameType};
 use tokio::{sync::mpsc, time::Instant};
 
+mod mail;
+
 pub(crate) struct StoredReply {
     pub(crate) frame: Frame,
     pub(crate) check: Disclosure,
+}
+
+/// A proxy gets an opaque marker instead of the frame it must not disclose.
+/// The marker's allocation identifies the protected frame without using its
+/// contents or trusting a frame sent by the tool.
+pub(crate) struct StoredRelay {
+    marker: usize,
+    pub(crate) reply: StoredReply,
+}
+
+impl StoredRelay {
+    pub(crate) fn new(reply: StoredReply) -> (Self, Frame) {
+        let header = &reply.frame.header;
+        let marker = Frame::build_with_version(
+            header.ver,
+            header.ty,
+            header.flags,
+            header.channel,
+            header.epoch,
+            header.corr,
+            b"{}".to_vec(),
+        )
+        .expect("stored reply marker fits");
+        (
+            Self {
+                marker: marker.body.as_ptr() as usize,
+                reply,
+            },
+            marker,
+        )
+    }
+
+    pub(crate) fn matches(&self, frame: &Frame) -> bool {
+        self.marker == frame.body.as_ptr() as usize
+    }
+}
+
+/// Keyed calls without a route arbiter still pass through the existing call
+/// record proxy before reaching the connection.
+pub(crate) struct RecordingProxy {
+    writer: mpsc::WeakSender<Frame>,
+    stored: std::sync::Mutex<Option<StoredRelay>>,
+}
+
+tokio::task_local! {
+    pub(crate) static RECORDING_PROXY: Arc<RecordingProxy>;
+}
+
+impl RecordingProxy {
+    pub(crate) fn new(writer: &mpsc::Sender<Frame>) -> Self {
+        Self {
+            writer: writer.downgrade(),
+            stored: Default::default(),
+        }
+    }
+
+    fn matches(&self, writer: &mpsc::Sender<Frame>) -> bool {
+        self.writer
+            .upgrade()
+            .is_some_and(|proxy| proxy.same_channel(writer))
+    }
+
+    async fn relay(
+        &self,
+        writer: &mpsc::Sender<Frame>,
+        reply: StoredReply,
+    ) -> Result<(), ModuleError> {
+        let place = writer.reserve().await.map_err(|_| closed())?;
+        let (relay, marker) = StoredRelay::new(reply);
+        assert!(self.stored.lock().unwrap().replace(relay).is_none());
+        place.send(marker);
+        Ok(())
+    }
+
+    pub(crate) fn take(&self, marker: &Frame) -> Option<StoredReply> {
+        let mut stored = self.stored.lock().unwrap();
+        stored
+            .as_ref()
+            .is_some_and(|relay| relay.matches(marker))
+            .then(|| stored.take().unwrap().reply)
+    }
 }
 
 pub(crate) enum Disclosure {
@@ -30,6 +113,7 @@ pub(crate) enum Disclosure {
         grant: DeliveryGrant,
         fallback: Option<Frame>,
     },
+    Mail(Box<crate::ability_use::release::mail::Delivery>),
 }
 
 impl StoredReply {
@@ -78,6 +162,15 @@ impl StoredReply {
         if let Some(terminal) = TerminalArbiter::current().filter(|t| t.is_stored_proxy(writer)) {
             return terminal.relay_stored(writer, self).await;
         }
+        if matches!(self.check, Disclosure::Mail(_)) {
+            if let Some(proxy) = RECORDING_PROXY
+                .try_with(Arc::clone)
+                .ok()
+                .filter(|p| p.matches(writer))
+            {
+                return proxy.relay(writer, self).await;
+            }
+        }
         // Direct plane callers have no route proxy: this is their final queue.
         planes
             .egress_deadlines
@@ -88,6 +181,9 @@ impl StoredReply {
 
 impl Disclosure {
     pub(crate) fn finish_arbitrated(&mut self, planes: &Planes, request: &Frame) {
+        if let Self::Mail(delivery) = self {
+            delivery.content_v1 = crate::tool_result::route_negotiates_tool_result(planes, request);
+        }
         if let Self::Single { fallback, .. }
         | Self::Image { fallback, .. }
         | Self::Ability { fallback, .. } = self
@@ -194,6 +290,9 @@ impl ConnectionDeadlines {
     ) -> Result<(), ModuleError> {
         #[cfg(test)]
         self.stored_test_barrier(false).await;
+        if let Disclosure::Mail(mail) = reply.check {
+            return Box::pin(self.send_mail(writer, reply.frame, *mail, planes, terminal)).await;
+        }
         let mut permit = Some(writer.reserve().await.map_err(|_| closed())?);
         let (id, ack, end) =
             terminal.map_or((None, None, None), |(id, ack, end)| (id, ack, Some(end)));
@@ -261,6 +360,7 @@ impl ConnectionDeadlines {
                             Some(enqueue(send.take().unwrap()))
                         }
                         Disclosure::Single { .. } => Some(enqueue(frame.take().unwrap())),
+                        Disclosure::Mail(_) => unreachable!("Mail has a separate queue cutoff"),
                     }
                 };
                 if needs_website_check {

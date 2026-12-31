@@ -7438,10 +7438,12 @@ async fn an_owner_the_daemon_does_not_authorize_may_not_withdraw() {
     assert_eq!(error_code(&refused), "withdraw_not_permitted");
 }
 
+// The daemon opens no route any more under an epoch that has ended, so a call
+// from before a Fonso's folders changed can only be withdrawn under a later one.
 #[tokio::test]
 #[cfg(any(not(windows), windows_agent_browser_reviewed))] // Drives a browser, unavailable without the Windows agent browser review.
-async fn an_owner_at_another_epoch_may_not_withdraw() {
-    let (planes, tx, mut rx, _own) = carrier_call_under_scope().await;
+async fn an_owner_at_a_later_epoch_of_the_same_scope_may_withdraw() {
+    let (planes, tx, mut rx, own) = carrier_call_under_scope().await;
     bind_route(
         &planes,
         11,
@@ -7449,7 +7451,7 @@ async fn an_owner_at_another_epoch_may_not_withdraw() {
         Some(scope_stamp(5, true)),
     )
     .await;
-    let refused = exchange(
+    let answer = exchange(
         &planes,
         &tx,
         &mut rx,
@@ -7460,7 +7462,8 @@ async fn an_owner_at_another_epoch_may_not_withdraw() {
         ),
     )
     .await;
-    assert_eq!(error_code(&refused), "withdraw_not_permitted");
+    assert_eq!(answer.header.ty, FrameType::Response);
+    assert_eq!(body(&answer), own);
 }
 
 #[tokio::test]

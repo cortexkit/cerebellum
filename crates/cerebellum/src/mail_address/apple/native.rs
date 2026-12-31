@@ -4,6 +4,15 @@ use std::time::{Duration, Instant};
 
 use cerebellum_macos::apple_mail::{MailError, MailProcess, ReceivedField, ReceivedValue};
 
+#[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+use {
+    super::super::assigned::accounts::{Account, AccountKind, Property},
+    super::raw::AccountReadError,
+    cerebellum_macos::apple_mail::{
+        AccountKind as NativeKind, AccountProperty, AssignedAccountsError, EventWindow,
+    },
+};
+
 use super::{
     super::{permission::MailPermission, State},
     raw::{EventError, Fact, Inbox, RawMail, Value},
@@ -39,6 +48,10 @@ impl From<MailError> for EventError {
 
 fn state(deadline: Instant) -> State {
     let status = MailProcess::running(deadline).and_then(|mail| mail.permission());
+    permission_state(status)
+}
+
+fn permission_state(status: Result<i32, MailError>) -> State {
     match status {
         Ok(0) => State::Ready,
         Ok(-1743) => State::Refused,
@@ -51,6 +64,14 @@ fn state(deadline: Instant) -> State {
 
 fn place(inbox: &Inbox) -> Result<i32, EventError> {
     inbox.place.try_into().map_err(|_| EventError::Gone)
+}
+
+#[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+fn property<T, U>(value: AccountProperty<T>, convert: impl FnOnce(T) -> U) -> Property<U> {
+    match value {
+        AccountProperty::Value(value) => Property::Value(convert(value)),
+        AccountProperty::Unreadable => Property::Unreadable,
+    }
 }
 
 impl RawMail for Native {
@@ -146,6 +167,88 @@ impl RawMail for Native {
 
     fn quotes_original(&self, mail: MailProcess, limit: Duration) -> Result<bool, EventError> {
         Ok(mail.quotes_original(limit)?)
+    }
+
+    #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+    fn assigned_permission(&self, mail: MailProcess) -> State {
+        permission_state(mail.permission())
+    }
+
+    #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+    fn assigned_accounts(
+        &self,
+        mail: MailProcess,
+        deadline: Instant,
+    ) -> Result<Vec<Account>, AccountReadError> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let mut window = EventWindow::new(deadline, left);
+        let inventory = mail
+            .assigned_accounts(&mut window)
+            .map_err(|error| AccountReadError {
+                error: match error {
+                    AssignedAccountsError::Deadline => EventError::TimedOut,
+                    AssignedAccountsError::Permission => EventError::Os(-1743),
+                    AssignedAccountsError::NotRunning => EventError::NotRunning,
+                    AssignedAccountsError::IdentityChanged => EventError::Restarted,
+                    AssignedAccountsError::InvalidIds
+                    | AssignedAccountsError::IdsChanged
+                    | AssignedAccountsError::Failed => EventError::Unreadable,
+                },
+                charged: left.saturating_sub(window.remaining()),
+            })?;
+        Ok(inventory
+            .accounts
+            .into_iter()
+            .map(|account| Account {
+                id: account.id,
+                name: property(account.name, std::convert::identity),
+                enabled: property(account.enabled, std::convert::identity),
+                addresses: property(account.addresses, |addresses| {
+                    addresses.into_iter().map(Some).collect()
+                }),
+                incoming_server: property(account.incoming_server, std::convert::identity),
+                kind: property(account.kind, |kind| match kind {
+                    NativeKind::Imap => AccountKind::Imap,
+                    NativeKind::Pop => AccountKind::Pop,
+                    NativeKind::ICloud => AccountKind::ICloud,
+                    NativeKind::Smtp => AccountKind::Smtp,
+                    NativeKind::Unknown => AccountKind::Unknown,
+                    NativeKind::Other => AccountKind::Other,
+                }),
+            })
+            .collect())
+    }
+
+    #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+    fn assigned_inboxes(
+        &self,
+        mail: MailProcess,
+        limit: Duration,
+    ) -> Result<Vec<Option<String>>, EventError> {
+        Ok(mail.inbox_accounts(limit)?)
+    }
+
+    #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+    fn assigned_numbers(
+        &self,
+        mail: MailProcess,
+        inbox: &Inbox,
+        limit: Duration,
+    ) -> Result<Vec<u64>, EventError> {
+        mail.inbox_numbers_strict(place(inbox)?, limit)?
+            .into_iter()
+            .map(|number| u64::try_from(number).map_err(|_| EventError::Unreadable))
+            .collect()
+    }
+
+    #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+    fn assigned_dates(
+        &self,
+        mail: MailProcess,
+        inbox: &Inbox,
+        limit: Duration,
+    ) -> Result<Vec<Option<i64>>, EventError> {
+        Ok(mail.inbox_dates_strict(place(inbox)?, limit)?)
     }
 }
 

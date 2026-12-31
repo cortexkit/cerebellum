@@ -21,11 +21,11 @@ use crate::support::source_scan;
 
 /// Production sources that build browser.launch, status, or close replies.
 const LAUNCH_PATH_FILES: &[&str] = &[
-    "src/browser_launch.rs",
-    "src/browser_launch_service.rs",
-    "src/browser_launch_readiness.rs",
-    "src/browser_executable_identity.rs",
-    "src/browser_session.rs",
+    "../cerebellum-browser/src/browser_launch.rs",
+    "../cerebellum-browser/src/browser_launch_service.rs",
+    "../cerebellum-browser/src/browser_launch_readiness.rs",
+    "../cerebellum-browser/src/browser_executable_identity.rs",
+    "../cerebellum-browser/src/browser_session.rs",
 ];
 
 /// Tool dispatch serves every plane, so only the browser control handler is read.

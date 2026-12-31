@@ -58,59 +58,31 @@ pub mod ability_source;
 mod ability_use;
 pub use cerebellum_desktop::action_result_line;
 mod agent_data;
-pub mod browser;
-mod browser_choice;
-pub mod browser_config;
+pub(crate) use cerebellum_browser::browser_choice;
+pub use cerebellum_browser::{
+    browser, browser_config, browser_crash_reports, browser_executable_identity,
+};
 mod browser_consent;
-pub mod browser_crash_reports;
-pub mod browser_executable_identity;
-#[cfg(test)]
-#[path = "windows_launch/real_browser_tests/outline_refs.rs"]
-mod browser_fixture_outline_refs;
+#[cfg(all(test, windows, windows_agent_browser_reviewed))]
+pub(crate) use cerebellum_browser::for_tests::browser_fixture_outline_refs;
 mod browser_held;
-pub mod browser_launch;
-pub mod browser_launch_readiness;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-pub mod browser_launch_service;
-#[cfg(all(windows, windows_agent_browser_reviewed))]
-#[path = "windows_launch/service.rs"]
-pub mod browser_launch_service;
 #[cfg(any(
     target_os = "macos",
     target_os = "linux",
     all(windows, windows_agent_browser_reviewed)
 ))]
-#[path = "browser_launch_service/shared.rs"]
-mod browser_launch_shared;
-#[cfg(any(test, all(windows, windows_agent_browser_reviewed)))]
-#[path = "windows_launch/image_attestation.rs"]
-mod windows_image_attestation;
-#[cfg(any(test, all(windows, windows_agent_browser_reviewed)))]
-#[path = "windows_launch/session_preflight.rs"]
-mod windows_session_preflight;
+pub use cerebellum_browser::browser_launch_service;
+#[cfg(all(windows, windows_agent_browser_reviewed))]
+pub(crate) use cerebellum_browser::browser_launch_shared;
 #[cfg(windows)]
-pub mod windows_launch {
-    pub mod data_root;
-    #[cfg(windows_agent_browser_reviewed)]
-    pub mod discovery;
-    pub mod generation;
-    #[cfg(windows_agent_browser_reviewed)]
-    pub(crate) mod launcher;
-    #[cfg(all(test, windows_agent_browser_reviewed))]
-    pub(crate) mod real_browser_tests;
-    #[cfg(windows_agent_browser_reviewed)]
-    pub(crate) mod recovery;
-    #[cfg(windows_agent_browser_reviewed)]
-    pub(crate) mod teardown;
-    #[cfg(windows_agent_browser_reviewed)]
-    pub mod writability;
-}
+pub use cerebellum_browser::windows_launch;
+pub use cerebellum_browser::{browser_launch, browser_launch_readiness};
 mod browser_queue;
-pub mod browser_session;
+pub use cerebellum_browser::browser_session;
 mod browser_startup;
 #[cfg(test)]
 mod browser_tests;
-pub mod browser_type;
+pub use cerebellum_browser::browser_type;
 pub mod budgets;
 #[cfg(test)]
 mod call_mode_tests;
@@ -119,7 +91,7 @@ pub mod capability;
 #[cfg(test)]
 mod card_recordings;
 pub use causes::printed_list as printed_causes;
-pub mod cdp;
+pub use cerebellum_browser::cdp;
 pub mod cingulate_client;
 mod cingulate_daemon;
 mod codemode;
@@ -143,10 +115,10 @@ mod broker_scopes;
 mod channel_route;
 #[cfg(all(test, unix))]
 mod content_named_fixture;
-pub mod coordinate;
+pub use cerebellum_browser::coordinate;
 #[cfg(test)]
 mod cursor_end_tests;
-pub mod custody;
+pub use cerebellum_browser::custody;
 mod deleted_fonso;
 #[cfg(all(
     any(target_os = "linux", target_os = "macos", windows),
@@ -170,12 +142,13 @@ mod image_handles;
 mod isolated_grants_tests;
 pub mod journal;
 mod launch_nonce;
-pub mod launch_recovery;
+pub use cerebellum_browser::launch_recovery;
 mod legacy_activity_files;
-pub mod login_capture;
+pub use cerebellum_browser::login_capture;
 mod login_fill_consent;
-pub mod login_import;
+pub use cerebellum_browser::login_import;
 mod mail_address;
+mod mail_restrictions;
 #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
 mod mail_rule_save;
 mod mail_threads;
@@ -186,11 +159,11 @@ pub mod manifest;
 mod model_view_tests;
 mod module_liveness;
 mod module_runtime;
-pub mod network;
+pub use cerebellum_browser::network;
 pub use cerebellum_desktop::open_app_history;
 mod open_work;
 mod organizer_wording;
-pub mod outlook_guard;
+pub use cerebellum_browser::outlook_guard;
 #[cfg(any(test, all(target_os = "macos", permission_notice_reviewed)))]
 #[cfg_attr(test, allow(dead_code, reason = "no test watches the real Mac"))]
 mod permission_notice;
@@ -214,8 +187,7 @@ mod private_content;
 #[cfg(test)]
 #[path = "../tests/support/private_content_marks.rs"]
 mod private_content_marks_tests;
-pub mod profile;
-pub mod profile_custody;
+pub use cerebellum_browser::{profile, profile_custody};
 mod registration;
 mod request_cancellations;
 pub use ability_catalog::reconcile::ABILITY_PACKAGE_HOST_REVIEW_REVISION;
@@ -227,10 +199,10 @@ mod result_negotiation_tests;
 mod route_future_size_tests;
 pub mod scope_watch;
 mod settings;
-pub mod snapshot_store;
+pub use cerebellum_browser::snapshot_store;
 mod terminal_arbiter;
-#[cfg(test)]
-mod test_browser;
+#[cfg(all(test, windows, windows_agent_browser_reviewed))]
+pub(crate) use cerebellum_browser::for_tests::test_browser;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod test_support;
@@ -250,7 +222,6 @@ mod user_browser;
 pub mod user_browser_bridge;
 #[doc(hidden)]
 pub mod vault_transport;
-mod webp;
 #[cfg(test)]
 mod website_access_tests;
 pub mod wire;
@@ -308,8 +279,6 @@ use tokio::sync::mpsc;
 
 pub use browser::{BrowserCapability, BrowserPlane};
 use browser_config::browser_build_admits;
-#[cfg(all(test, windows))]
-use browser_config::WINDOWS_AGENT_BROWSER_REVIEW;
 pub use browser_config::{BrowserConfig, BrowserConfigError, BrowserSurface};
 pub use browser_type::{
     browser_type_dispatch_eligible, browser_type_eligibility, browser_type_geometry_eligible,
@@ -321,6 +290,8 @@ pub use browser_type::{
 };
 pub use cancel_handle::{CancelHandle, CancelSignal};
 pub use capability::{handle_browser_status, handle_browser_status_for_identity};
+#[cfg(all(test, windows))]
+use cerebellum_browser::for_tests::WINDOWS_AGENT_BROWSER_REVIEW;
 pub use cerebellum_core::config::{parse_config, Config, ConfigError, HealthConfig};
 pub use cerebellum_core::health::HealthState;
 use cerebellum_core::{blocking_permits, call_context, call_queue};
@@ -1952,7 +1923,11 @@ pub async fn run_entry() -> Result<(), ModuleError> {
     cerebellum_computer::dispatch::load_needs_front_restore_predictor(
         cerebellum_core::platform_dirs::data_home().as_deref(),
     );
-    let ending = module_runtime::run(config, |_| {}, Some(calls), registration).await;
+    #[cfg(not(test))]
+    let registry = Some(module_runtime::RegistryInputs::production(&config));
+    #[cfg(test)]
+    let registry = None::<module_runtime::RegistryInputs>;
+    let ending = module_runtime::run(config, |_| {}, Some(calls), registration, registry).await;
     let _ = tokio::task::spawn_blocking(open_app_history::drain_accepted_jobs).await;
     #[cfg(target_os = "macos")]
     drop(cursor_executable);
@@ -1983,7 +1958,16 @@ pub async fn run_entry_prepared_for_test(
             choice: browser_choice::BrowserChoice::Explicit(BrowserSurface::Available(browser)),
         },
     };
-    conclude(module_runtime::run(config, prepare, None, registration).await)
+    conclude(
+        module_runtime::run(
+            config,
+            prepare,
+            None,
+            registration,
+            None::<module_runtime::RegistryInputs>,
+        )
+        .await,
+    )
 }
 
 /// How a module run ended, which decides how the process exits.
@@ -2812,6 +2796,7 @@ where
 struct Incoming<F, Next> {
     pending: std::pin::Pin<Box<F>>,
     start: Next,
+    on_end: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl<R, F, Next> Incoming<F, Next>
@@ -2823,11 +2808,17 @@ where
         Self {
             pending: Box::pin(start(reader)),
             start,
+            on_end: None,
         }
     }
 
     async fn read(&mut self) -> Result<Option<Frame>, String> {
         let (frame, reader) = self.pending.as_mut().await;
+        if !matches!(frame, Ok(Some(_))) {
+            if let Some(on_end) = self.on_end.take() {
+                on_end();
+            }
+        }
         self.pending.set((self.start)(reader));
         frame
     }

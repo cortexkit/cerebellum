@@ -1,5 +1,5 @@
 use super::*;
-use crate::browser_choice::attempt::LaunchAttempt;
+use cerebellum_browser::for_tests::resolution::LaunchAttempt;
 use std::{sync::Mutex, time::Instant};
 use tokio::{sync::oneshot, time};
 
@@ -42,19 +42,21 @@ fn applied_planes(launch_ms: Option<u64>) -> Planes {
     #[cfg(not(windows))]
     {
         let launcher =
-            crate::browser_launch_service::AutomaticHooks::report_absence_before_profile_setup();
+            cerebellum_browser::for_tests::automatic::Hooks::report_absence_before_profile_setup();
+        let mut input = PlaneInputs::new(startup.browser, true);
+        cerebellum_browser::for_tests::set_hooks(
+            &mut input,
+            cerebellum_browser::for_tests::ConstructionHooks {
+                automatic: Some(launcher),
+                ..Default::default()
+            },
+        );
         let state = Planes::with_browser_state_impl(
             Arc::new(HealthState::new()),
             JournalPersistence::Isolated,
             None,
             None,
-            PlaneInputs {
-                hooks: Some(crate::browser_choice::ConstructionHooks {
-                    automatic: Some(launcher),
-                    ..Default::default()
-                }),
-                ..PlaneInputs::new(startup.browser, true)
-            },
+            input,
         );
         state.routes.insert(CHANNEL, 1, desktop());
         state
@@ -161,22 +163,15 @@ async fn detection_timeout_and_cancel_leave_both_readers_held_and_later_calls_wa
         .unwrap();
     #[cfg(windows)]
     let launch = {
-        use crate::browser_choice::windows::tests::{automatic_choice, service_fixture, Fixture};
+        use crate::browser_tests::windows_choice::{automatic_choice, service_fixture};
+        use cerebellum_browser::for_tests::windows::{discovery_count, Fixture};
         let fixture = Fixture::new();
         let launch_reads = Arc::new(AtomicUsize::new(0));
         let (planes, _, trace) = service_fixture(
             &fixture.0,
             fixture.roots(),
             automatic_choice(),
-            crate::browser_launch_service::AutomaticHooks {
-                before_discovery: Some(Arc::new({
-                    let launch_reads = launch_reads.clone();
-                    move || {
-                        launch_reads.fetch_add(1, SeqCst);
-                    }
-                })),
-                ..Default::default()
-            },
+            discovery_count(launch_reads.clone()),
             Some(true),
         );
         let reply = planes
@@ -186,7 +181,7 @@ async fn detection_timeout_and_cancel_leave_both_readers_held_and_later_calls_wa
             .launch(&desktop(), "saturated")
             .err()
             .unwrap();
-        assert!(trace.events.lock().unwrap().is_empty());
+        assert!(trace.events().is_empty());
         assert_eq!(launch_reads.load(SeqCst), 0);
         reply
     };

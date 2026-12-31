@@ -1,7 +1,5 @@
 use super::*;
-use crate::browser_session::{
-    BrowserExitProbe, BrowserKiller, BrowserSessionLauncher, PendingBrowser,
-};
+use crate::browser_session::{BrowserExitProbe, BrowserKiller, BrowserSessionLauncher};
 use std::sync::atomic::AtomicUsize;
 use std::sync::{mpsc, Mutex};
 use tokio::sync::{oneshot, Notify};
@@ -138,7 +136,7 @@ async fn late_success_cannot_install_in_the_replacement_slot() {
     let key = &identity.conversation_key;
     let old = launch_slot(&planes, identity);
     let old_waiter = planes.sessions.guard_launch_attempt(key, &old);
-    planes.sessions.abandon_launch_attempt(key, &old);
+    cerebellum_browser::for_tests::abandon_launch_attempt(&planes.sessions, key, &old);
     let new = launch_slot(&planes, identity);
     drop(old_waiter);
     assert_pending_slot(&planes, identity, &new);
@@ -303,9 +301,11 @@ async fn an_unpublished_browser_without_exit_proof_keeps_custody() {
     let (planes, facts) = planes_and_route(&config);
     let identity = &facts.identity;
     let old = launch_slot(&planes, identity);
-    planes
-        .sessions
-        .abandon_launch_attempt(&identity.conversation_key, &old);
+    cerebellum_browser::for_tests::abandon_launch_attempt(
+        &planes.sessions,
+        &identity.conversation_key,
+        &old,
+    );
     let new = launch_slot(&planes, identity);
     let (browser, evidence) = unpublished(true);
     let pending = PendingBrowser::new(browser, &config);
@@ -314,9 +314,11 @@ async fn an_unpublished_browser_without_exit_proof_keeps_custody() {
     assert_eq!(evidence.reaps.load(Ordering::SeqCst), 1);
     assert_eq!(evidence.cleanups.load(Ordering::SeqCst), 0);
     assert_pending_slot(&planes, identity, &new);
-    planes
-        .sessions
-        .abandon_launch_attempt(&identity.conversation_key, &new);
+    cerebellum_browser::for_tests::abandon_launch_attempt(
+        &planes.sessions,
+        &identity.conversation_key,
+        &new,
+    );
 }
 
 struct GatedCleanup {

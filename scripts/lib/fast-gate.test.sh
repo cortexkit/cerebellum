@@ -117,12 +117,12 @@ PY
 browser_source_plan() {
   local metadata plan path
   metadata="$(cd "$repo_root" && cargo metadata --locked --format-version 1 --no-deps)" || return 1
-  for path in crates/cerebellum/src/browser/mod.rs \
-    crates/cerebellum/src/browser/nested/module.rs \
+  for path in crates/cerebellum-browser/src/browser/mod.rs \
+    crates/cerebellum-browser/src/browser/nested/module.rs \
     crates/cerebellum/src/user_browser.rs \
     crates/cerebellum/src/user_browser_session.rs \
-    crates/cerebellum/src/browser_session.rs \
-    crates/cerebellum/src/browser_launch_native.rs; do
+    crates/cerebellum-browser/src/browser_session.rs \
+    crates/cerebellum-browser/src/browser_launch_native.rs; do
     plan="$(cd "$repo_root" && plan_for_files "$path" "$metadata")" || return 1
     if ! grep -Fxq 'T|cerebellum|browser_session_wire' <<< "$plan"; then
       echo "$path did not select browser_session_wire"
@@ -146,16 +146,16 @@ expect_source_suites() {
 standalone_source_plans() {
   local metadata
   metadata="$(cd "$repo_root" && cargo metadata --locked --format-version 1 --no-deps)" || return 1
-  expect_source_suites crates/cerebellum/src/browser/mod.rs \
+  expect_source_suites crates/cerebellum-browser/src/browser/mod.rs \
     browser_own_golden browser_session_wire conformance flow_live it || return 1
-  expect_source_suites crates/cerebellum/src/browser_session.rs \
+  expect_source_suites crates/cerebellum-browser/src/browser_session.rs \
     browser_own_golden browser_session_wire conformance flow_live it scope_revocation_live shutdown_endings || return 1
   expect_source_suites crates/cerebellum/src/user_browser_bridge/session.rs \
     bridge_peer_ci browser_own_golden browser_session_wire conformance flow_live it scope_revocation_live shutdown_endings || return 1
   expect_source_suites crates/cerebellum/src/doctor.rs conformance doctor doctor_windows it || return 1
   expect_source_suites crates/cerebellum/src/doctor/linux/edit.rs conformance doctor it || return 1
   expect_source_suites crates/cerebellum/src/doctor/windows/manifest.rs conformance doctor_windows it || return 1
-  expect_source_suites crates/cerebellum/src/cdp/windows.rs \
+  expect_source_suites crates/cerebellum-browser/src/cdp/windows.rs \
     browser_own_golden browser_session_wire conformance flow_live it windows_chrome_devtools_pipe || return 1
   expect_source_suites crates/cerebellum-windows/src/devtools_pipe/reader.rs windows_chrome_devtools_pipe || return 1
   expect_source_suites crates/cerebellum-windows/src/writability.rs doctor_windows || return 1
@@ -184,17 +184,17 @@ standalone_source_plans() {
     browser_own_golden browser_session_wire computer_grant_store_health conformance durable_permissions flow_live format_floor hardware_observer_health it mail_privacy scope_revocation_live shutdown_endings || return 1
   expect_source_suites crates/cerebellum-permissions/src/website_grants/mod.rs \
     conformance flow_live it scope_revocation_live || return 1
-  expect_source_suites crates/cerebellum/src/profile/managed/mod.rs \
+  expect_source_suites crates/cerebellum-browser/src/profile/managed/mod.rs \
     browser_own_golden browser_session_wire conformance flow_live format_floor it scope_revocation_live || return 1
   expect_source_suites crates/cerebellum/src/ability_access/managed.rs \
     conformance flow_live it mail_privacy scope_revocation_live || return 1
   expect_source_suites crates/cerebellum/src/scope_watch.rs \
     conformance flow_live it registration_live scope_revocation_live shutdown_endings || return 1
-  expect_source_suites crates/cerebellum/src/login_capture/vault_wire.rs \
+  expect_source_suites crates/cerebellum-browser/src/login_capture/vault_wire.rs \
     browser_own_golden browser_session_wire conformance flow_live it vault_deposit_live || return 1
   expect_source_suites crates/cerebellum/src/manifest.rs \
     browser_own_golden browser_session_wire conformance flow_live it manifest_flag registration_live vault_deposit_live || return 1
-  expect_source_suites crates/cerebellum/src/profile/mod.rs \
+  expect_source_suites crates/cerebellum-browser/src/profile/mod.rs \
     browser_own_golden browser_session_wire conformance flow_live format_floor it || return 1
   expect_source_suites crates/cerebellum/src/content_named_fixture.rs \
     conformance flow_live it manifest_flag registration_live scope_revocation_live vault_deposit_live || return 1

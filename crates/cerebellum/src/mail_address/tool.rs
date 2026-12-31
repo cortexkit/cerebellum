@@ -27,7 +27,9 @@ use tokio::{
 use crate::{
     ability::{self, host_builtin, host_builtin_reviewed},
     ability_catalog::{lookup, reconcile::retryable_error},
-    ability_grants::{turn_on::AbilityVersion, GuardRefusal, InvocationGuard, StoreError},
+    ability_grants::{
+        mail_limit, turn_on::AbilityVersion, GuardRefusal, InvocationGuard, StoreError,
+    },
     ability_runtime::{refusal, Failure},
     ability_use::{self, KeptGrant},
     AcceptedBindFacts, ModuleError, Planes, TerminalArbiter,
@@ -36,7 +38,7 @@ use crate::{
 use super::{
     cursor::GrantDigest,
     notice::{self, NewMail},
-    reads::{Limits, Reader},
+    reads::{Limits, ReadError, Reader},
     SourceError,
 };
 
@@ -107,6 +109,7 @@ pub(crate) async fn handle(
 ) -> Result<(), ModuleError> {
     let h = &frame.header;
     let started = Instant::now();
+    let request_deadline = crate::call_context::CALL_DEADLINE.try_with(|end| *end).ok();
     let began_ms = crate::wall_clock_ms();
     #[cfg(test)]
     let began_ms = planes
@@ -124,13 +127,14 @@ pub(crate) async fn handle(
         planes,
         gate: TerminalArbiter::current()
             .unwrap_or_else(|| Arc::new(TerminalArbiter::new(frame.clone()))),
-        deadline: crate::call_context::CALL_DEADLINE
-            .try_with(|end| *end)
-            .unwrap_or(started + CALL_LIMIT),
+        started,
+        deadline: request_deadline.unwrap_or(started + CALL_LIMIT),
         began_second: (began_ms / 1_000).try_into().unwrap_or(i64::MAX),
     };
     let mut permission = None;
-    let result = call.run(arguments, &mut permission).await;
+    let mut admission = None;
+    let result = call.run(arguments, &mut permission, &mut admission).await;
+    let ready = Instant::now();
     if let Some(permission) = &permission {
         permission.end(if result.is_ok() { "ok" } else { "refused" });
     }
@@ -144,16 +148,12 @@ pub(crate) async fn handle(
         hook();
     }
     if call.gate.gate.stopped() || planes.routes.get(h.channel, h.epoch).is_none() {
+        if admission.is_some() {
+            record(planes, facts, &Err(Failure::Stopped));
+        }
         return Ok(());
     }
     // The address, the count and the cursor don't leave without the permission.
-    let result = match permission
-        .as_ref()
-        .map(|permission| permission.check_grant())
-    {
-        Some(Err(changed)) => Err(ended(changed)),
-        _ => result,
-    };
     // Kept with a refusal too: once the permission changes, a resend of any
     // reply that was given under it answers that the address is off.
     let kept = permission
@@ -167,11 +167,29 @@ pub(crate) async fn handle(
             kept.clone(),
         );
     }
-    record(planes, facts, &result);
+    let activity = if admission.is_some() {
+        let (outcome, count) = reading_outcome(&result);
+        Some(ability_use::release::mail::Activity::new(
+            &planes.activity,
+            ability::activity::who(facts),
+            NAME,
+            Place::ability(MAIL_ADDRESS),
+            outcome,
+            count,
+        ))
+    } else {
+        record(planes, facts, &result);
+        None
+    };
+    let mut wire_error = None;
     let reply = match result {
         Ok(new) => serde_json::to_value(new).map_err(ModuleError::Json)?,
         Err(Failure::Reply(reply)) => reply,
         Err(Failure::Stopped) => return Ok(()),
+        Err(Failure::CommitInProgress) if admission.is_some() => {
+            wire_error = Some(retryable_error());
+            Value::Null
+        }
         Err(Failure::CommitInProgress) => {
             return crate::tool_provider::send_error(
                 retryable_error(),
@@ -182,6 +200,55 @@ pub(crate) async fn handle(
         }
     };
     let address = (h.ver, h.channel, h.epoch, h.corr);
+    if let Some(mail) = admission {
+        use ability_use::release::mail;
+        let recorded = mail.recorded();
+        let policy = mail::Policy::notice().preserves_refusal(&reply);
+        let store = planes
+            .management
+            .abilities
+            .ability_grants
+            .as_ref()
+            .expect("admitted Mail store");
+        let record = key.map(|key| {
+            (
+                Arc::clone(&planes.calls),
+                (
+                    crate::journal::call_records::principal_label(facts.principal.as_ref()),
+                    key,
+                ),
+            )
+        });
+        if let Some((calls, key)) = &record {
+            calls.bind_mail_reply_policy(key, &recorded, policy.clone());
+        }
+        let frame = match wire_error {
+            Some(error) => mail::error_frame(address, error)?,
+            None => crate::tool_response_frame(h.ver, h.channel, h.epoch, h.corr, reply)?,
+        };
+        return Box::pin(
+            crate::egress::StoredReply {
+                frame,
+                check: crate::egress::Disclosure::Mail(Box::new(mail::Delivery {
+                    store: Arc::clone(store),
+                    call: recorded,
+                    cutoff: mail::cutoff(ready, request_deadline, false),
+                    policy,
+                    grant: permission
+                        .as_ref()
+                        .map(|guard| (MAIL_ADDRESS.into(), guard.stamp())),
+                    grant_precheck: None,
+                    record,
+                    activity,
+                    admission: Some(mail),
+                    replay: None,
+                    content_v1: mail::content_v1(),
+                })),
+            }
+            .send(writer, planes),
+        )
+        .await;
+    }
     send(planes, facts, writer, address, reply, kept, key).await
 }
 
@@ -252,6 +319,7 @@ struct Call<'a> {
     facts: &'a AcceptedBindFacts,
     planes: &'a Planes,
     gate: Arc<TerminalArbiter>,
+    started: Instant,
     deadline: Instant,
     /// By this computer's clock, which mail's received times are compared with.
     began_second: i64,
@@ -264,10 +332,11 @@ impl Call<'_> {
         &self,
         arguments: Option<&Value>,
         permission: &mut Option<Arc<InvocationGuard>>,
+        admission: &mut Option<Arc<mail_limit::AdmittedCall>>,
     ) -> Result<NewMail, Failure> {
         let agent = agent(self.facts).ok_or_else(|| refusal("ability_agent_required"))?;
         let cursor = cursor(arguments)?;
-        let guard = self.permission(agent)?;
+        let guard = self.permission(agent, admission).await?;
         let Some(worker) = self.planes.mail_address.as_ref() else {
             return Err(refusal("internal_error"));
         };
@@ -275,6 +344,7 @@ impl Call<'_> {
         *permission = Some(Arc::clone(&guard));
         let reader = Reader {
             worker,
+            guard: Some(&guard),
             address,
             grant: GrantDigest::new(guard.agent_id(), address, guard.granted_at_ms()),
             call_end: Some(self.deadline.into_std()),
@@ -282,17 +352,25 @@ impl Call<'_> {
         };
         // Dropping the check also gives up its place in front of Mail, so an
         // ended call or a permission taken away never starts another question.
+        let refusal = guard.wait_for_refusal();
+        tokio::pin!(refusal);
         let result = tokio::select! {
             biased;
             _ = self.gate.watch_reply() => return Err(Failure::Stopped),
-            reason = guard.wait_for_refusal() => return Err(ended(reason)),
+            reason = &mut refusal => return Err(ended(reason)),
             result = notice::check(&reader, cursor, self.began_second) => result,
         };
-        guard.check().map_err(ended)?;
+        if let Err(ReadError::Guard(reason)) = result {
+            return Err(ended(reason));
+        }
         result.map_err(|error| Failure::Reply(error.reply()))
     }
 
-    fn permission(&self, agent: &str) -> Result<Arc<InvocationGuard>, Failure> {
+    async fn permission(
+        &self,
+        agent: &str,
+        admission: &mut Option<Arc<mail_limit::AdmittedCall>>,
+    ) -> Result<Arc<InvocationGuard>, Failure> {
         let store = self
             .planes
             .management
@@ -307,20 +385,36 @@ impl Call<'_> {
         )
         .ok_or_else(|| refusal("internal_error"))?;
         let version = AbilityVersion::from_package(found.package());
+        let cutoff = mail_limit::hold_cutoff(self.started, Some(self.deadline));
+        let mail = tokio::select! {
+            biased;
+            _ = self.gate.watch_reply() => return Err(Failure::Stopped),
+            mail = store.admit_mail(agent, cutoff) => mail.map_err(ended)?,
+        };
+        if let Some(key) = crate::call_context::current_call_key() {
+            self.planes.calls.bind_mail_admission(
+                crate::journal::call_records::principal_label(self.facts.principal.as_ref()),
+                key,
+                mail.recorded(),
+            );
+        }
+        *admission = Some(Arc::clone(&mail));
         let current = store.snapshot(agent, MAIL_ADDRESS)?;
         let row = current
             .row
             .filter(|row| row.covers(&version.reach, version.acts))
             .ok_or_else(off)?;
         let h = &self.frame.header;
-        let guard = InvocationGuard::bind(
+        let guard = InvocationGuard::bind_call(
             store,
             &row,
             current.stamp,
             version,
             Some(self.deadline),
             self.planes.cancellations.get((h.channel, h.epoch, h.corr)),
+            Some(mail),
         )
+        .await
         .map_err(ended)?;
         crate::grant_enforcement::track_invocation(&guard);
         Ok(guard)
@@ -358,6 +452,18 @@ fn cursor(arguments: Option<&Value>) -> Result<Option<&str>, Failure> {
 }
 
 fn record(planes: &Planes, facts: &AcceptedBindFacts, result: &Result<NewMail, Failure>) {
+    let (outcome, count) = reading_outcome(result);
+    ability::activity::note(
+        &planes.activity,
+        facts,
+        NAME,
+        Place::ability(MAIL_ADDRESS),
+        outcome,
+        count,
+    );
+}
+
+fn reading_outcome(result: &Result<NewMail, Failure>) -> (&str, Option<usize>) {
     let outcome = match result {
         Ok(_) => "ok",
         Err(Failure::Reply(reply)) => reply["outcome"].as_str().expect("typed refusal"),
@@ -368,12 +474,5 @@ fn record(planes: &Planes, facts: &AcceptedBindFacts, result: &Result<NewMail, F
         .as_ref()
         .ok()
         .and_then(|new| usize::try_from(new.count).ok());
-    ability::activity::note(
-        &planes.activity,
-        facts,
-        NAME,
-        Place::ability(MAIL_ADDRESS),
-        outcome,
-        count,
-    );
+    (outcome, count)
 }

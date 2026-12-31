@@ -182,18 +182,29 @@ impl Coverage {
                     || path == "crates/cerebellum/examples/linux_desk_check.rs");
         }
 
-        let windows_lib = path.starts_with("crates/cerebellum/src/")
-            || path.starts_with("crates/cerebellum-windows/src/");
-        if windows_lib
-            && self.workflows.get(WINDOWS_BROWSER).is_some_and(|workflow| {
-                workflow.contains("windows-cargo-test.ps1 -Ignored")
-                    && workflow.contains("$prefixes[$phase]")
-                    && ((name.starts_with("windows_browser_real_")
-                        && workflow.contains("real = 'windows_browser_real_'"))
-                        || (name.starts_with("windows_browser_headful_")
-                            && workflow.contains("headful = 'windows_browser_headful_'")))
+        let windows_lib = path
+            .strip_prefix("crates/")
+            .and_then(|path| path.split_once("/src/"))
+            .map(|(package, _)| package)
+            .filter(|package| {
+                matches!(
+                    *package,
+                    "cerebellum" | "cerebellum-browser" | "cerebellum-windows"
+                )
+            });
+        if windows_lib.is_some_and(|package| {
+            self.workflows.get(WINDOWS_BROWSER).is_some_and(|workflow| {
+                workflow.lines().any(|line| {
+                    line.contains("windows-cargo-test.ps1 -Ignored")
+                        && line.contains("$prefixes[$phase]")
+                        && line.contains("'--lib'")
+                        && line.contains(&format!("'-p', '{package}'"))
+                }) && ((name.starts_with("windows_browser_real_")
+                    && workflow.contains("real = 'windows_browser_real_'"))
+                    || (name.starts_with("windows_browser_headful_")
+                        && workflow.contains("headful = 'windows_browser_headful_'")))
             })
-        {
+        }) {
             return true;
         }
 
@@ -360,4 +371,24 @@ fn rejects_ci_cases_that_are_only_mentioned_in_comments_or_skipped() {
     assert!(failures[0].ends_with("orphan has no CI selector"));
     assert!(failures[1].ends_with("scheduled has no CI selector"));
     assert!(failures[2].ends_with("skipped has no CI selector"));
+}
+
+#[test]
+fn windows_browser_phase_must_select_the_package_that_owns_the_test() {
+    let mut coverage = Coverage::default();
+    let source = "crates/cerebellum-browser/src/windows_launch/discovery.rs";
+    let name = "windows_browser_real_fixture";
+    for (packages, covered) in [
+        ("'-p', 'cerebellum'", false),
+        ("'-p', 'cerebellum', '-p', 'cerebellum-browser'", true),
+    ] {
+        coverage.workflows.insert(
+            WINDOWS_BROWSER.into(),
+            format!(
+                "real = 'windows_browser_real_'\n\
+                 ./scripts/windows-cargo-test.ps1 -Ignored -CargoArgs @({packages}, '--lib', $prefixes[$phase])"
+            ),
+        );
+        assert_eq!(coverage.covers(source, name, "hosted Chrome"), covered);
+    }
 }

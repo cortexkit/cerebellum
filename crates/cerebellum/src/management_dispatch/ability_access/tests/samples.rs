@@ -82,6 +82,15 @@ async fn start(f: &Fixture, writer: &mpsc::Sender<Frame>, name: &str) {
 }
 
 async fn expect_reply(outgoing: &mut mpsc::Receiver<Frame>, name: &str, ty: FrameType) -> Value {
+    expect_reply_with_desktop_summary(outgoing, name, ty, None).await
+}
+
+async fn expect_reply_with_desktop_summary(
+    outgoing: &mut mpsc::Receiver<Frame>,
+    name: &str,
+    ty: FrameType,
+    summary: Option<&str>,
+) -> Value {
     let reply = grant::recv(outgoing).await;
     assert_eq!(
         (
@@ -102,6 +111,9 @@ async fn expect_reply(outgoing: &mut mpsc::Receiver<Frame>, name: &str, ty: Fram
         body = without_causes(body);
         sent = body.to_string();
     }
+    if let Some(expected) = summary {
+        sent = without_desktop_mail_summary(&sent, &body, expected);
+    }
     let expected = vector(&format!("{name}.reply"));
     assert_eq!(sent, std::str::from_utf8(&expected).unwrap(), "{name}");
     assert!(outgoing.try_recv().is_err(), "{name}: unexpected frame");
@@ -112,6 +124,12 @@ async fn sample(f: &Fixture, request: &str, reply: &str) -> Value {
     let (writer, mut outgoing) = mpsc::channel(8);
     start(f, &writer, request).await;
     expect_reply(&mut outgoing, reply, FrameType::Response).await
+}
+
+async fn desktop_list_sample(f: &Fixture, reply: &str) -> Value {
+    let (writer, mut outgoing) = mpsc::channel(8);
+    start(f, &writer, "list").await;
+    expect_reply_with_desktop_summary(&mut outgoing, reply, FrameType::Response, Some("none")).await
 }
 
 fn assert_listed_picks(reply: Value) {
@@ -146,7 +164,7 @@ async fn settings_lifecycle_matches_the_wire_samples() {
     grant::allow(&f, corr);
     expect_reply(&mut outgoing, "grant", FrameType::Response).await;
     sample(&f, "get", "get.granted").await;
-    sample(&f, "list", "list.granted").await;
+    desktop_list_sample(&f, "list.granted").await;
     assert_listed_picks(sample(&f, "choices", "choices.granted").await);
 
     // The grant still covers, but its only picked calendar is no longer listed.
@@ -159,7 +177,7 @@ async fn settings_lifecycle_matches_the_wire_samples() {
 
     sample(&f, "revoke", "revoke").await;
     sample(&f, "get", "get.none").await;
-    sample(&f, "list", "list.none").await;
+    desktop_list_sample(&f, "list.none").await;
     assert_eq!(
         f.planes.calls.events.drain_queued_access_changes(),
         [
@@ -173,7 +191,7 @@ async fn settings_lifecycle_matches_the_wire_samples() {
 async fn a_non_covering_row_matches_the_ungranted_samples() {
     let f = Fixture::new();
     f.seed(false, &["live"]);
-    sample(&f, "list", "list.none").await;
+    desktop_list_sample(&f, "list.none").await;
     sample(&f, "get", "get.none").await;
     sample(&f, "choices", "choices.ungranted").await;
 }

@@ -11,13 +11,17 @@ pub(crate) struct Position {
 
 impl Position {
     pub(crate) fn new(key: &MailKey) -> Self {
+        Self::for_number(&key.account, key.number, key.received_second)
+    }
+
+    pub(super) fn for_number(account: &str, number: u64, received_second: i64) -> Self {
         // The fixed-width number is the last eight bytes, so unlike a joined
         // string this input can't confuse two account/number pairs.
         let mut hash = Sha256::new();
-        hash.update(key.account.as_bytes());
-        hash.update(key.number.to_be_bytes());
+        hash.update(account.as_bytes());
+        hash.update(number.to_be_bytes());
         Self {
-            received_second: key.received_second,
+            received_second,
             tie_breaker: hash.finalize().into(),
         }
     }

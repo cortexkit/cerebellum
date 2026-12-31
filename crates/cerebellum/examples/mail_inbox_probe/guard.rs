@@ -12,6 +12,12 @@ pub const ADDRESS: &str = "billing@example.com";
 pub const SMTP_HOST: &str = "127.0.0.1";
 pub const SMTP_PORT: i64 = 11025;
 
+/// Restart Mail before a step would bring the count to 40 messages. This
+/// leaves room before Mail starts refusing commands from other programs.
+pub fn has_room(messages: u32, more: u32) -> bool {
+    messages.saturating_add(more) < 40
+}
+
 /// What was read directly before the decision. `None` stands for a question
 /// that Mail didn't answer.
 pub struct Facts {
