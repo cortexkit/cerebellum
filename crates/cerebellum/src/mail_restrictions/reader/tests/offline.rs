@@ -74,7 +74,7 @@ async fn release(rig: &Rig, guard: &Arc<InvocationGuard>) -> Result<&'static str
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn w1_marked_read_works_with_open_and_closed_watch_without_waiting_for_live() {
     for closed in [false, true] {
         let desk = Desk::new();
@@ -98,7 +98,7 @@ async fn w1_marked_read_works_with_open_and_closed_watch_without_waiting_for_liv
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn w2_unmarked_and_unsettled_residence_are_unknown_and_dispatch_nothing() {
     let desk = Desk::new();
     let peer = Peer::default();
@@ -410,7 +410,7 @@ async fn w10_rejoining_the_same_group_does_not_inherit_the_previous_mark() {
     assert_eq!(std::fs::read(mark_file(&rig)).unwrap(), first);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn w13_restarting_with_the_hub_away_uses_the_durable_mark() {
     for open in [true, false] {
         let desk = Desk::new();
