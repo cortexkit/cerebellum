@@ -47,7 +47,9 @@ impl Reader {
             let stamp = *lease.borrow_and_update();
             let available = {
                 let published = self.inventory.borrow();
-                stamp.open() && published.stamp == stamp && published.inventory.is_some()
+                stamp.open()
+                    && published.stamp == stamp
+                    && published.inventory.as_ref().is_some_and(|i| !i.offline())
             };
             let mut next_retry = None;
             if available {

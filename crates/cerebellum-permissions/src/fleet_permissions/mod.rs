@@ -81,6 +81,7 @@ pub mod display_samples;
 mod email_card;
 mod health;
 mod key_book;
+pub use key_book::MailMembership;
 mod levels;
 mod mail;
 mod offer;
@@ -152,6 +153,7 @@ pub struct Fleet {
     /// A caller that would have to ask only because this start hasn't heard
     /// which group it belongs to waits briefly for the first answer.
     first_book: tokio::sync::Notify,
+    mail_membership: key_book::MailMembershipWatch,
     /// The folder of the mark. `None` for records in memory.
     mark_folder: Option<Arc<MarkFolder>>,
     /// Wakes the task that proves that the folder stays out of backups, because a mark

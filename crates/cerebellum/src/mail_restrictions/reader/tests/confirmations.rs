@@ -21,7 +21,7 @@ impl Peer {
     }
 }
 
-struct Jobs(Vec<tokio::task::JoinHandle<()>>);
+pub(super) struct Jobs(Vec<tokio::task::JoinHandle<()>>);
 
 impl Drop for Jobs {
     fn drop(&mut self) {
@@ -43,7 +43,7 @@ impl Jobs {
 }
 
 impl Rig {
-    fn background(&self) -> Jobs {
+    pub(super) fn background(&self) -> Jobs {
         let reader = Arc::clone(&self.reader);
         let writer = tokio::spawn(async move { reader.drive_writer().await });
         let reader = Arc::clone(&self.reader);
@@ -67,7 +67,7 @@ impl Rig {
 /// reader has nothing to do. A look can take the store's lock, and the reader
 /// answers a lock that is taken with a retry, which a clock that never moves
 /// would hold back for good.
-async fn reached(mut predicate: impl FnMut() -> bool) {
+pub(super) async fn reached(mut predicate: impl FnMut() -> bool) {
     let deadline = std::time::Instant::now() + crate::test_support::HANG_GUARD;
     while !predicate() {
         assert!(
@@ -637,6 +637,7 @@ async fn k5_r3_d3_a_settled_quiet_reader_only_runs_again_on_new_work() {
         &restarted,
         Arc::new(peer.clone()),
         Some("02020202020202020202020202020202"),
+        None,
         None,
     )
     .unwrap();
