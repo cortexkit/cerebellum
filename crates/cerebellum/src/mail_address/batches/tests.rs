@@ -1,5 +1,6 @@
 mod anomalies;
 mod edits;
+mod window;
 
 use super::super::PAGE_SIZE;
 use super::*;
@@ -310,6 +311,7 @@ fn same_revision_changed_batch_never_reopens_and_discard_retries_use_the_current
         h.poll(ack(1, &base), complete(START + 2, &altered), START + 2),
         changed(),
     );
+    assert!(h.state.members(&reference, START + 2).is_none());
     not_now(
         h.poll(request(1), complete(START + 3, &[]), START + 3),
         changed(),

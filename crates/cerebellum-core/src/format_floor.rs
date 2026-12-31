@@ -450,16 +450,25 @@ pub fn mail_restriction_floor_bytes(
     path: &Path,
     existing: Option<&[u8]>,
 ) -> Result<Vec<u8>, FloorError> {
+    prepare_floor_bytes(path, existing, MAIL_RESTRICTION_FORMAT)
+}
+
+/// Prepare the bytes of a checked floor snapshot without touching the filesystem.
+/// The caller serializes the writer and durably installs the floor before a record of `format`.
+pub fn prepare_floor_bytes(
+    path: &Path,
+    existing: Option<&[u8]>,
+    format: DurableFormat,
+) -> Result<Vec<u8>, FloorError> {
     let mut floors =
         existing.map_or_else(|| Ok(BTreeMap::new()), |bytes| decode_floors(path, bytes))?;
-    if let Some(version) = floors.get(MAIL_RESTRICTION_FORMAT.name) {
-        refuse_newer(path, MAIL_RESTRICTION_FORMAT, *version)?;
-        return Ok(existing.expect("an existing floor entry").to_vec());
+    if let Some(version) = floors.get(format.name) {
+        refuse_newer(path, format, *version)?;
+        if *version == format.version {
+            return Ok(existing.expect("an existing floor entry").to_vec());
+        }
     }
-    floors.insert(
-        MAIL_RESTRICTION_FORMAT.name.to_string(),
-        MAIL_RESTRICTION_FORMAT.version,
-    );
+    floors.insert(format.name.to_string(), format.version);
     serde_json::to_vec_pretty(&FloorDocument {
         version: FORMAT_FLOOR_FORMAT.version,
         floors,
