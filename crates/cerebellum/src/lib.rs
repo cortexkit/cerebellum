@@ -42,6 +42,9 @@ use tool_dispatch::*;
 use website_grants::standing_offer_agent;
 
 mod ability;
+#[cfg(any(test, notes_reviewed, all(target_os = "macos", feature = "desk-probe")))]
+#[doc(hidden)]
+pub mod notes_port;
 #[cfg(all(feature = "desk-probe", target_os = "macos"))]
 pub use ability::desk as macos_abilities_desk;
 #[cfg(all(feature = "desk-probe", target_os = "macos"))]
@@ -1936,6 +1939,8 @@ pub async fn run_entry() -> Result<(), ModuleError> {
     // Event, so keep the events closed as well.
     #[cfg(all(target_os = "macos", any_app_commands_reviewed))]
     cerebellum_macos::apple_mail::open_events_for_module();
+    #[cfg(notes_reviewed)]
+    cerebellum_macos::apple_notes::open_events_for_module();
     #[cfg(all(target_os = "macos", photoshop_export_reviewed))]
     photoshop_export::command::clean_up_at_start();
     record_private_state_tightening();

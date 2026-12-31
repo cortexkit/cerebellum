@@ -2,11 +2,14 @@
 
 mod change;
 mod desk;
+mod render;
 
 pub use change::{plan_change, AddedAs, Change, EditPlan, PlanError};
 pub use desk::{
-    change_field, read_field, ChangeResult, DeskError, NotesDesk, Position, Shown, UNNAMED_FIELD,
+    change_field, read_field, read_field_until, ChangeResult, DeskError, NotesDesk, Position,
+    Shown, UNNAMED_FIELD,
 };
+pub use render::{fold_search_text, render_field};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TextRange {

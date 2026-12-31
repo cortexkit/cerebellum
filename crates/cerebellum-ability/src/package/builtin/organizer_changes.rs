@@ -41,7 +41,7 @@ fn guide(token: Token) -> String {
         Token::Calendar => include_str!("organizer_changes/calendar.md"),
         Token::Reminders => include_str!("organizer_changes/reminders.md"),
         Token::Contacts => include_str!("organizer_changes/contacts.md"),
-        Token::Messages | Token::Mail => unreachable!("not an organizer"),
+        Token::Messages | Token::Mail | Token::Notes => unreachable!("not an organizer"),
     };
     let reader = builtin_guide(token);
     let (before, after) = reader

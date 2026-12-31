@@ -271,6 +271,7 @@ impl Code {
             Token::Contacts => "contacts",
             Token::Mail => "mail",
             Token::Messages => "messages",
+            Token::Notes => "notes",
             Token::Reminders => "reminders",
         };
         let cause = Cause::new(definition.code, definition.group);

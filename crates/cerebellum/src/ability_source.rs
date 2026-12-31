@@ -21,12 +21,19 @@ pub enum UnitKind {
     Fda,
     Outlook,
     Eds,
+    #[cfg(notes_reviewed)]
+    Notes,
 }
 
 impl UnitKind {
     pub fn for_platform(platform: Platform) -> &'static [Self] {
         match platform {
-            Platform::MacOs => &[Self::Pim, Self::Fda],
+            Platform::MacOs => &[
+                Self::Pim,
+                Self::Fda,
+                #[cfg(notes_reviewed)]
+                Self::Notes,
+            ],
             Platform::Windows => &[Self::Outlook],
             Platform::Linux => &[Self::Eds],
         }
@@ -37,6 +44,8 @@ impl UnitKind {
             Self::Pim | Self::Eds => &[Token::Calendar, Token::Reminders, Token::Contacts],
             Self::Fda => &[Token::Messages, Token::Mail],
             Self::Outlook => Platform::Windows.tokens(),
+            #[cfg(notes_reviewed)]
+            Self::Notes => &[Token::Notes],
         }
     }
 }

@@ -31,6 +31,8 @@ impl TaggedItem {
             Item::Message(v) => vec![v.conversation.clone()],
             Item::MailSummary(v) => vec![v.mailbox.clone()],
             Item::MailMessage(v) => vec![v.mailbox.clone()],
+            Item::NoteSummary(v) => vec![v.folder.clone()],
+            Item::Note(v) => vec![v.folder.clone()],
             _ => vec![item.id().to_owned()],
         };
         Self::new(item, ids)

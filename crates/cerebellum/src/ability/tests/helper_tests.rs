@@ -545,7 +545,7 @@ async fn helper_peer_verification_describe_preserves_os_unsupported() {
             .macos_14_or_newer = macos_14_or_newer(Ok(major));
         let description = body(&reserved(&planes, json!({"method":DESCRIBE})).await);
         let tokens = description["tokens"].as_array().unwrap();
-        assert_eq!(tokens.len(), 5);
+        assert_eq!(tokens.len(), Platform::MacOs.tokens().len());
         for token in [
             Token::Calendar,
             Token::Reminders,

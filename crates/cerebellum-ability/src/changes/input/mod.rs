@@ -42,7 +42,7 @@ pub(crate) fn organizer_actions(
         crate::Token::Calendar => Some(CALENDAR),
         crate::Token::Reminders => Some(REMINDERS),
         crate::Token::Contacts => Some(CONTACTS),
-        crate::Token::Mail | crate::Token::Messages => None,
+        crate::Token::Mail | crate::Token::Messages | crate::Token::Notes => None,
     };
     PAIRS
         .into_iter()

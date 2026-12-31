@@ -1,0 +1,437 @@
+{
+  "format": "ck-ability/1",
+  "name": "@cortexkit/ability-notes",
+  "namespace": "notes",
+  "operations": [
+    {
+      "acts": false,
+      "input": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "type": "string"
+          },
+          "limit": {
+            "default": 100,
+            "maximum": 200,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "name": "folders.list",
+      "output": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "account": {
+                  "anyOf": [
+                    {
+                      "maxLength": 16384,
+                      "type": "string",
+                      "x-maxSerializedBytes": 16384
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "id": {
+                  "maxLength": 2048,
+                  "minLength": 1,
+                  "type": "string",
+                  "x-maxUtf8Bytes": 2048
+                },
+                "shared": {
+                  "anyOf": [
+                    {
+                      "type": "boolean"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "title": {
+                  "anyOf": [
+                    {
+                      "maxLength": 16384,
+                      "type": "string",
+                      "x-maxSerializedBytes": 16384
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "truncated": {
+                  "items": {
+                    "enum": [
+                      "title",
+                      "account"
+                    ],
+                    "type": "string"
+                  },
+                  "maxItems": 2,
+                  "type": "array",
+                  "uniqueItems": true
+                }
+              },
+              "required": [
+                "id",
+                "title",
+                "account",
+                "shared",
+                "truncated"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "left_out": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "next_cursor": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "summary": "Lists the note folders the person picked.",
+      "title": "List note folders"
+    },
+    {
+      "acts": false,
+      "input": {
+        "additionalProperties": false,
+        "properties": {
+          "changed_since_ms": {
+            "maximum": 9007199254740991,
+            "minimum": -9007199254740991,
+            "type": "integer"
+          },
+          "cursor": {
+            "type": "string"
+          },
+          "folder": {
+            "maxLength": 2048,
+            "minLength": 1,
+            "type": "string",
+            "x-maxUtf8Bytes": 2048
+          },
+          "limit": {
+            "default": 100,
+            "maximum": 200,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "query": {
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string",
+            "x-maxUtf8Bytes": 128
+          }
+        },
+        "required": [
+          "folder"
+        ],
+        "type": "object"
+      },
+      "name": "notes.list",
+      "output": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "changed_ms": {
+                  "anyOf": [
+                    {
+                      "maximum": 9007199254740991,
+                      "minimum": -9007199254740991,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "created_ms": {
+                  "anyOf": [
+                    {
+                      "maximum": 9007199254740991,
+                      "minimum": -9007199254740991,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "folder": {
+                  "maxLength": 2048,
+                  "minLength": 1,
+                  "type": "string",
+                  "x-maxUtf8Bytes": 2048
+                },
+                "id": {
+                  "maxLength": 2048,
+                  "minLength": 1,
+                  "type": "string",
+                  "x-maxUtf8Bytes": 2048
+                },
+                "shared": {
+                  "anyOf": [
+                    {
+                      "type": "boolean"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "title": {
+                  "anyOf": [
+                    {
+                      "maxLength": 16384,
+                      "type": "string",
+                      "x-maxSerializedBytes": 16384
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "truncated": {
+                  "items": {
+                    "enum": [
+                      "title"
+                    ],
+                    "type": "string"
+                  },
+                  "maxItems": 1,
+                  "type": "array",
+                  "uniqueItems": true
+                }
+              },
+              "required": [
+                "id",
+                "folder",
+                "title",
+                "created_ms",
+                "changed_ms",
+                "shared",
+                "truncated"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "left_out": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "next_cursor": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "summary": "Lists notes in one picked folder, with optional search.",
+      "title": "List notes"
+    },
+    {
+      "acts": false,
+      "input": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "maxLength": 2048,
+            "minLength": 1,
+            "type": "string",
+            "x-maxUtf8Bytes": 2048
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      },
+      "name": "notes.get",
+      "output": {
+        "additionalProperties": false,
+        "properties": {
+          "item": {
+            "additionalProperties": false,
+            "properties": {
+              "changed_ms": {
+                "anyOf": [
+                  {
+                    "maximum": 9007199254740991,
+                    "minimum": -9007199254740991,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "contains": {
+                "items": {
+                  "enum": [
+                    "table",
+                    "attachment"
+                  ],
+                  "type": "string"
+                },
+                "maxItems": 2,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "created_ms": {
+                "anyOf": [
+                  {
+                    "maximum": 9007199254740991,
+                    "minimum": -9007199254740991,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "folder": {
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string",
+                "x-maxUtf8Bytes": 2048
+              },
+              "id": {
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string",
+                "x-maxUtf8Bytes": 2048
+              },
+              "shared": {
+                "anyOf": [
+                  {
+                    "type": "boolean"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "text": {
+                "maxLength": 262144,
+                "type": "string",
+                "x-maxSerializedBytes": 262144
+              },
+              "text_state": {
+                "enum": [
+                  "ok",
+                  "empty"
+                ],
+                "type": "string"
+              },
+              "ticks": {
+                "enum": [
+                  "read",
+                  "not_read"
+                ],
+                "type": "string"
+              },
+              "ticks_reason": {
+                "anyOf": [
+                  {
+                    "enum": [
+                      "notes_in_use",
+                      "no_control_permission",
+                      "screen_locked",
+                      "computer_use_busy",
+                      "not_shown"
+                    ],
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "title": {
+                "anyOf": [
+                  {
+                    "maxLength": 16384,
+                    "type": "string",
+                    "x-maxSerializedBytes": 16384
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "truncated": {
+                "items": {
+                  "enum": [
+                    "title",
+                    "text"
+                  ],
+                  "type": "string"
+                },
+                "maxItems": 2,
+                "type": "array",
+                "uniqueItems": true
+              }
+            },
+            "required": [
+              "id",
+              "folder",
+              "title",
+              "created_ms",
+              "changed_ms",
+              "shared",
+              "text",
+              "text_state",
+              "ticks",
+              "ticks_reason",
+              "contains",
+              "truncated"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "item"
+        ],
+        "type": "object"
+      },
+      "summary": "Reads one note by id.",
+      "title": "Get note"
+    }
+  ],
+  "platforms": [
+    "macos"
+  ],
+  "reach": {
+    "apps": [],
+    "sites": [],
+    "stores": [
+      "cap/notes.read@1"
+    ]
+  },
+  "title": "Notes",
+  "version": "1.0.0"
+}

@@ -238,6 +238,8 @@ pub struct CallWork {
     permits: Option<Arc<CallPermits>>,
     disclosures: Arc<Mutex<Vec<String>>>,
     activity: Option<Arc<super::activity::Activity>>,
+    #[cfg(notes_reviewed)]
+    _notes_turn: Option<Arc<tokio::sync::MutexGuard<'static, ()>>>,
 }
 
 tokio::task_local! {
@@ -267,7 +269,19 @@ impl CallWork {
             permits,
             disclosures: Arc::default(),
             activity: None,
+            #[cfg(notes_reviewed)]
+            _notes_turn: None,
         }
+    }
+
+    #[cfg(notes_reviewed)]
+    pub(super) fn with_notes_turn(
+        mut self,
+        turn: Option<tokio::sync::MutexGuard<'static, ()>>,
+    ) -> Self {
+        // A worker can outlive the call's reply. Keep the turn until it returns.
+        self._notes_turn = turn.map(Arc::new);
+        self
     }
 
     /// The work context of a call served outside the plane's `serve`, such

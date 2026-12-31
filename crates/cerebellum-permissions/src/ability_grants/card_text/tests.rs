@@ -1,4 +1,25 @@
 use super::*;
+
+#[cfg(notes_reviewed)]
+#[test]
+fn notes_picker_distinguishes_folders_by_their_account_path_line() {
+    let words = SectionKind::Store(Token::Notes).text();
+    assert_eq!(words.label.english(), "Note folders it may read");
+    assert_eq!(words.item_noun.english(), "note folder");
+    assert_eq!(words.item_kind, "note_folder");
+    let rows = ["iCloud › Work", "On My Mac"].map(|detail| {
+        let row = ScopeChoice {
+            id: detail.into(),
+            label: "Planning".into(),
+            account: None,
+            kind: None,
+            detail: Some(detail.into()),
+        };
+        presentable(Token::Notes, row).unwrap()
+    });
+    assert_eq!(store_options(Token::Notes, &rows), ["Planning", "Planning"]);
+    assert_eq!(rows[0].detail.as_deref(), Some("iCloud › Work"));
+}
 use cerebellum_core::peer_route::{BoxFuture, ReachError, Route};
 
 struct Entorhinal(Option<&'static [u8]>);

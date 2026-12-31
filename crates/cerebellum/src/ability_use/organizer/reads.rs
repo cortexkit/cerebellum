@@ -110,7 +110,7 @@ fn returned(ability: Token, item: &Value) -> Vec<(ReadItem, bool)> {
         Token::Calendar => std::slice::from_ref(&item["calendar"]),
         Token::Reminders => std::slice::from_ref(&item["list"]),
         Token::Contacts => item["groups"].as_array().map_or(&[][..], Vec::as_slice),
-        Token::Mail | Token::Messages => return Vec::new(),
+        Token::Mail | Token::Messages | Token::Notes => return Vec::new(),
     };
     let uncut = item["truncated"].as_array().is_some_and(Vec::is_empty);
     places

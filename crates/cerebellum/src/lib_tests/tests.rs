@@ -5,6 +5,9 @@ mod capture_cancel_tests;
 mod grant_recovery;
 #[path = "tests/management_grant_fence.rs"]
 mod management_grant_fence;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[path = "tests/reader_manifest_history.rs"]
+mod reader_manifest_history;
 #[path = "tests/scripted_consent_tests.rs"]
 mod scripted_consent_tests;
 #[cfg(takeover_timed_approval_reviewed)]
@@ -4172,12 +4175,8 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
         // Pin the one ordered addition; the previous full-byte digests still
         // pin every field of the resulting predecessor.
         let provides = manifest["capabilities"]["provides"].as_array_mut().unwrap();
-        // Only a macOS build with CEREBELLUM_MAIL_ADDRESS_REVIEW_REVISION set has
-        // the tool for new mail and its capability. Both came after the pins.
         let mail_tool = usize::from(crate::mail_address::tool::served(crate::ability::platform()));
-        let before = provides.len();
-        provides.retain(|capability| capability != "cap-mail-address/v1");
-        assert_eq!(before - provides.len(), mail_tool);
+        reader_manifest_history::remove_later_capabilities(provides, mail_tool);
         // The macOS permission guide came last, after every historical pin.
         #[cfg(target_os = "macos")]
         {

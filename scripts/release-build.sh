@@ -441,6 +441,9 @@ export CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION="windows-agent-browser-r
 #   export CEREBELLUM_ORGANIZER_CHANGES_REVIEW_REVISION=organizer-changes-review/v1@<sha>
 # Organizer changes review binding (leave unbound until reviewed).
 
+# CEREBELLUM_NOTES_REVIEW_REVISION is deliberately unset. Notes builds remain
+# for review only until their texts are in the shared vocabulary.
+
 # When a new identifier is added, leave it UNSET here until its review exists,
 # rather than filling it with a placeholder. The gate rejects "placeholder",
 # "tbd" and "unknown" outright, so a stand-in fails louder than absence -- but

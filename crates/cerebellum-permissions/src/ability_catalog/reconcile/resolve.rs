@@ -269,6 +269,9 @@ pub fn offered_builtins(
     offers
         .readers
         .iter()
+        .filter(move |&&token| {
+            token != Token::Notes || (cfg!(notes_reviewed) && offers.platform == Platform::MacOs)
+        })
         .map(move |&token| {
             (
                 reader_manifest(offers.platform, token),
@@ -303,4 +306,26 @@ pub fn reader_guide(_platform: Platform, token: Token) -> &'static str {
             .unwrap_or_else(|| builtin_guide(token));
     }
     builtin_guide(token)
+}
+
+#[cfg(test)]
+#[test]
+fn notes_is_only_in_reviewed_mac_offers_not_an_absent_package() {
+    use cerebellum_ability::package::NOTES_NAME;
+
+    let tokens = [Token::Notes];
+    for platform in [Platform::MacOs, Platform::Windows, Platform::Linux] {
+        let offers = ReadOffers::new(&tokens, platform);
+        let reviewed = cfg!(notes_reviewed) && platform == Platform::MacOs;
+        assert_eq!(
+            offered_builtins(offers).any(|(package, _)| package.manifest()["name"] == NOTES_NAME),
+            reviewed
+        );
+        let result = read_installed(None, offers, NOTES_NAME, false);
+        assert!(if reviewed {
+            matches!(result, Lookup::Available(_))
+        } else {
+            matches!(result, Lookup::NotOffered)
+        });
+    }
 }

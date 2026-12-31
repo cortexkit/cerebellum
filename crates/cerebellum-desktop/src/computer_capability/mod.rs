@@ -194,7 +194,11 @@ pub(crate) mod screen_lock;
 pub use crate::runtime::result_schema::{ResultSchemaEnforcement, ResultSchemaFinding};
 use crate::runtime::servable::Served;
 pub use crate::runtime::servable::{servable, Servable};
+#[cfg(notes_reviewed)]
+mod notes_lane;
 pub(crate) mod serialize;
+#[cfg(notes_reviewed)]
+pub use notes_lane::try_notes_field_turn;
 mod startup;
 pub mod stop_reply;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
@@ -893,6 +897,8 @@ where
         .with_screen(screen.clone())
         .with_activity(Some(activity.clone()))
         .for_expected_app(&context);
+        #[cfg(notes_reviewed)]
+        let work = work.with_notes_turn(admitted.notes_turn);
         let disclosures = work.clone();
         let _lane = admitted.lane;
         // A locked screen hides application interfaces and cannot admit a new

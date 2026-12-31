@@ -1,4 +1,4 @@
-//! How long Mail is left alone after it didn't answer in time.
+//! How long a store is left alone after it didn't answer in time.
 
 use std::{
     sync::{
@@ -11,10 +11,10 @@ use std::{
 const FIRST: Duration = Duration::from_secs(60);
 const LONGEST: Duration = Duration::from_secs(15 * 60);
 
-/// Mail goes on working on an event whose sender has stopped waiting, and
+/// An app can go on working on an event whose sender has stopped waiting, and
 /// meanwhile answers the person slowly or not at all. So after such an event
 /// nobody asks for a while, whichever Fonso the call is for.
-pub(super) struct Pause {
+pub(crate) struct Pause {
     until: Option<Instant>,
     next: Duration,
     count: Arc<AtomicU64>,
@@ -22,7 +22,7 @@ pub(super) struct Pause {
 
 impl Pause {
     /// `count` is raised by one for each pause.
-    pub(super) fn new(count: Arc<AtomicU64>) -> Self {
+    pub(crate) fn new(count: Arc<AtomicU64>) -> Self {
         Self {
             until: None,
             next: FIRST,
@@ -34,12 +34,12 @@ impl Pause {
         Arc::clone(&self.count)
     }
 
-    pub(super) fn holds(&self, now: Instant) -> bool {
+    pub(crate) fn holds(&self, now: Instant) -> bool {
         self.until.is_some_and(|until| now < until)
     }
 
     /// Each pause is longer than the one before.
-    pub(super) fn begin(&mut self, now: Instant) {
+    pub(crate) fn begin(&mut self, now: Instant) {
         self.until = Some(now + self.next);
         self.next = (self.next * 2).min(LONGEST);
         self.count.fetch_add(1, Ordering::Relaxed);
@@ -48,7 +48,7 @@ impl Pause {
     /// A whole question went through. A single answered event isn't enough: an
     /// inbox too large for Mail would else be asked for again every minute,
     /// because Mail always answers the small events in front of it.
-    pub(super) fn answered(&mut self) {
+    pub(crate) fn answered(&mut self) {
         self.until = None;
         self.next = FIRST;
     }

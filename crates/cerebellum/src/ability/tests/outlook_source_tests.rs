@@ -48,7 +48,7 @@ fn raw(token: Token, entry: &str, parent: &str) -> (Header, Fields) {
         Token::Reminders => Class::Task,
         Token::Contacts => Class::Contact,
         Token::Mail => Class::Mail,
-        Token::Messages => unreachable!(),
+        Token::Messages | Token::Notes => unreachable!(),
     };
     let fields = match token {
         Token::Calendar => Fields::Appointment(Event {
@@ -65,7 +65,7 @@ fn raw(token: Token, entry: &str, parent: &str) -> (Header, Fields) {
             },
             Body::Text("Outlook Body text from HTML message".into()),
         ),
-        Token::Messages => unreachable!(),
+        Token::Messages | Token::Notes => unreachable!(),
     };
     (
         Header {

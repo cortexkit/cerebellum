@@ -49,7 +49,12 @@ fn compare_parts(
 ) -> Ordering {
     let descending = matches!(
         kind,
-        ItemKind::Conversation | ItemKind::Message | ItemKind::MailSummary | ItemKind::MailMessage
+        ItemKind::Conversation
+            | ItemKind::Message
+            | ItemKind::MailSummary
+            | ItemKind::MailMessage
+            | ItemKind::NoteSummary
+            | ItemKind::Note
     );
     compare_optional(a_time, b_time, descending).then_with(|| a_id.as_bytes().cmp(b_id.as_bytes()))
 }
@@ -62,6 +67,8 @@ fn primary_key(item: &Item) -> Option<i64> {
         Item::Message(v) => v.sent_ms,
         Item::MailSummary(v) => v.date_ms,
         Item::MailMessage(v) => v.date_ms,
+        Item::NoteSummary(v) => v.changed_ms,
+        Item::Note(v) => v.changed_ms,
         _ => None,
     }
 }
@@ -117,6 +124,7 @@ mod tests {
                         "last_message_ms",
                         "sent_ms",
                         "date_ms",
+                        "changed_ms",
                     ] {
                         if value.get(key).is_some() {
                             value[key] = json!(time);
@@ -132,7 +140,9 @@ mod tests {
                     ItemKind::Conversation
                     | ItemKind::Message
                     | ItemKind::MailSummary
-                    | ItemKind::MailMessage => ["b", "Z", "\u{80}", "ä", "é", "a", "z", "中"],
+                    | ItemKind::MailMessage
+                    | ItemKind::NoteSummary
+                    | ItemKind::Note => ["b", "Z", "\u{80}", "ä", "é", "a", "z", "中"],
                     _ => ["Z", "a", "b", "z", "\u{80}", "ä", "é", "中"],
                 };
                 assert_eq!(

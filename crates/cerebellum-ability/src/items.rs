@@ -14,6 +14,9 @@ pub enum ItemKind {
     Message,
     MailSummary,
     MailMessage,
+    NoteFolder,
+    NoteSummary,
+    Note,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -124,6 +127,52 @@ wire_item!(MailMessage {
     to: Vec<Address>, cc: Vec<Address>, subject: Option<String>, read: Option<bool>, flagged: Option<bool>,
     body: Option<String>, body_state: BodyState,
 });
+wire_item!(NoteFolder {
+    id: String, title: Option<String>, account: Option<String>, shared: Option<bool>,
+});
+wire_item!(NoteSummary {
+    id: String, folder: String, title: Option<String>, created_ms: Option<i64>,
+    changed_ms: Option<i64>, shared: Option<bool>,
+});
+wire_item!(Note {
+    id: String, folder: String, title: Option<String>, created_ms: Option<i64>,
+    changed_ms: Option<i64>, shared: Option<bool>, text: String,
+    text_state: NoteTextState, ticks: NoteTicks, ticks_reason: Option<NoteTicksReason>,
+    contains: Vec<NoteObject>,
+});
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoteTextState {
+    Ok,
+    #[default]
+    Empty,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoteTicks {
+    #[default]
+    Read,
+    NotRead,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoteTicksReason {
+    NotesInUse,
+    NoControlPermission,
+    ScreenLocked,
+    ComputerUseBusy,
+    NotShown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoteObject {
+    Table,
+    Attachment,
+}
 
 /// The variant is local metadata, never an extra wire member.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -139,6 +188,9 @@ pub enum Item {
     Message(Message),
     MailSummary(MailSummary),
     MailMessage(MailMessage),
+    NoteFolder(NoteFolder),
+    NoteSummary(NoteSummary),
+    Note(Note),
 }
 
 impl ItemKind {
@@ -154,6 +206,9 @@ impl ItemKind {
             Self::Message => Message::MEMBERS,
             Self::MailSummary => MailSummary::MEMBERS,
             Self::MailMessage => MailMessage::MEMBERS,
+            Self::NoteFolder => NoteFolder::MEMBERS,
+            Self::NoteSummary => NoteSummary::MEMBERS,
+            Self::Note => Note::MEMBERS,
         }
     }
 }
@@ -174,6 +229,9 @@ impl Item {
             ItemKind::Message => serde_json::from_value(value).map(Self::Message),
             ItemKind::MailSummary => serde_json::from_value(value).map(Self::MailSummary),
             ItemKind::MailMessage => serde_json::from_value(value).map(Self::MailMessage),
+            ItemKind::NoteFolder => serde_json::from_value(value).map(Self::NoteFolder),
+            ItemKind::NoteSummary => serde_json::from_value(value).map(Self::NoteSummary),
+            ItemKind::Note => serde_json::from_value(value).map(Self::Note),
         };
         item.map_err(|_| ValidationError::new("item", "does not match expected item shape"))
     }
@@ -190,6 +248,9 @@ impl Item {
             Self::Message(_) => ItemKind::Message,
             Self::MailSummary(_) => ItemKind::MailSummary,
             Self::MailMessage(_) => ItemKind::MailMessage,
+            Self::NoteFolder(_) => ItemKind::NoteFolder,
+            Self::NoteSummary(_) => ItemKind::NoteSummary,
+            Self::Note(_) => ItemKind::Note,
         }
     }
 
@@ -205,6 +266,9 @@ impl Item {
             Self::Message(v) => &v.id,
             Self::MailSummary(v) => &v.id,
             Self::MailMessage(v) => &v.id,
+            Self::NoteFolder(v) => &v.id,
+            Self::NoteSummary(v) => &v.id,
+            Self::Note(v) => &v.id,
         }
     }
 
@@ -233,6 +297,8 @@ impl Item {
             Self::Message(v) => validate_id("conversation", &v.conversation)?,
             Self::MailSummary(v) => validate_id("mailbox", &v.mailbox)?,
             Self::MailMessage(v) => validate_id("mailbox", &v.mailbox)?,
+            Self::NoteSummary(v) => validate_id("folder", &v.folder)?,
+            Self::Note(v) => validate_id("folder", &v.folder)?,
             _ => {}
         }
         match self {
@@ -338,6 +404,36 @@ impl Item {
                     ],
                 )
             }
+            Self::NoteFolder(v) => mark(
+                &mut v.truncated,
+                &[
+                    ("title", caps::free_text(&mut v.title)),
+                    ("account", caps::free_text(&mut v.account)),
+                ],
+            ),
+            Self::NoteSummary(v) => mark(
+                &mut v.truncated,
+                &[("title", caps::free_text(&mut v.title))],
+            ),
+            Self::Note(v) => {
+                if (v.ticks == NoteTicks::Read) != v.ticks_reason.is_none()
+                    || (v.text_state == NoteTextState::Empty) != v.text.is_empty()
+                    || v.contains.len() > 2
+                    || v.contains
+                        .iter()
+                        .enumerate()
+                        .any(|(i, kind)| v.contains[..i].contains(kind))
+                {
+                    return Err(ValidationError::new("item", "inconsistent note content"));
+                }
+                mark(
+                    &mut v.truncated,
+                    &[
+                        ("title", caps::free_text(&mut v.title)),
+                        ("text", caps::cut_string(&mut v.text, caps::BODY_BYTES)),
+                    ],
+                )
+            }
         }
     }
 }
@@ -434,6 +530,20 @@ pub(crate) fn test_items() -> Vec<Item> {
             mailbox: "mailbox".into(),
             ..Default::default()
         }),
+        Item::NoteFolder(NoteFolder {
+            id: "id".into(),
+            ..Default::default()
+        }),
+        Item::NoteSummary(NoteSummary {
+            id: "id".into(),
+            folder: "folder".into(),
+            ..Default::default()
+        }),
+        Item::Note(Note {
+            id: "id".into(),
+            folder: "folder".into(),
+            ..Default::default()
+        }),
     ]
 }
 
@@ -525,6 +635,30 @@ mod tests {
                 "body_state",
                 "truncated",
             ],
+            &["id", "title", "account", "shared", "truncated"],
+            &[
+                "id",
+                "folder",
+                "title",
+                "created_ms",
+                "changed_ms",
+                "shared",
+                "truncated",
+            ],
+            &[
+                "id",
+                "folder",
+                "title",
+                "created_ms",
+                "changed_ms",
+                "shared",
+                "text",
+                "text_state",
+                "ticks",
+                "ticks_reason",
+                "contains",
+                "truncated",
+            ],
         ];
         for (item, expected) in test_items().into_iter().zip(expected) {
             assert_eq!(item.kind().members(), *expected);
@@ -534,8 +668,12 @@ mod tests {
                 let member = &value[name];
                 match name {
                     "id" | "calendar" | "list" | "conversation" | "mailbox" | "kind"
-                    | "text_state" | "body_state" => assert!(member.is_string()),
-                    "groups" | "emails" | "phones" | "participants" | "to" | "cc" | "truncated" => {
+                    | "text_state" | "body_state" | "folder" | "ticks" => {
+                        assert!(member.is_string())
+                    }
+                    "text" if item.kind() == ItemKind::Note => assert!(member.is_string()),
+                    "groups" | "emails" | "phones" | "participants" | "to" | "cc" | "truncated"
+                    | "contains" => {
                         assert_eq!(member, &json!([]))
                     }
                     _ => assert!(member.is_null(), "{name}"),

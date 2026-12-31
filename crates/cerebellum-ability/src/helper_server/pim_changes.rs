@@ -81,7 +81,9 @@ impl PimChangeRequest {
             Token::Calendar => "@cortexkit/ability-calendar",
             Token::Reminders => "@cortexkit/ability-reminders",
             Token::Contacts => "@cortexkit/ability-contacts",
-            Token::Mail | Token::Messages => return Err(ChangeRefusal::InvalidRequest),
+            Token::Mail | Token::Messages | Token::Notes => {
+                return Err(ChangeRefusal::InvalidRequest)
+            }
         };
         let input = serde_json::to_vec(input).map_err(|_| ChangeRefusal::InvalidRequest)?;
         let change =

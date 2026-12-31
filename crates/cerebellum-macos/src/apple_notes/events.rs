@@ -29,6 +29,7 @@ pub struct NoteFlag {
     pub id: String,
     pub password_protected: bool,
     pub shared: Option<bool>,
+    pub container: Option<Container>,
 }
 
 pub struct NoteFacts {
@@ -36,6 +37,7 @@ pub struct NoteFacts {
     pub name: String,
     pub created_unix_seconds: i64,
     pub modified_unix_seconds: i64,
+    pub shared: Option<bool>,
 }
 
 impl NotesProcess {
@@ -177,6 +179,23 @@ impl NotesProcess {
         folder: Option<&str>,
         deadline: Instant,
     ) -> Result<Vec<NoteFlag>, NotesError> {
+        self.read_note_flags(folder, false, deadline)
+    }
+
+    pub fn scoped_note_flags(
+        &self,
+        folder: &str,
+        deadline: Instant,
+    ) -> Result<Vec<NoteFlag>, NotesError> {
+        self.read_note_flags(Some(folder), true, deadline)
+    }
+
+    fn read_note_flags(
+        &self,
+        folder: Option<&str>,
+        check_container: bool,
+        deadline: Instant,
+    ) -> Result<Vec<NoteFlag>, NotesError> {
         let deadline = deadline.min(Instant::now() + FOLDER_TIME);
         let notes = || {
             all(
@@ -187,25 +206,38 @@ impl NotesProcess {
                 NOTE,
             )
         };
+        let containers = check_container
+            .then(|| self.column(notes, CONTAINER, deadline, container_value))
+            .transpose()?;
         let locked = self.column(notes, LOCKED, deadline, |d| {
             d.as_bool().ok_or(NotesError::BadReply)
         })?;
         let ids = self.text_column(notes, ID, deadline)?;
-        let shared = self.column(notes, SHARED, deadline, |d| Ok(d.as_bool()))?;
+        let shared = if check_container {
+            vec![None; ids.len()]
+        } else {
+            self.column(notes, SHARED, deadline, |d| Ok(d.as_bool()))?
+        };
         if ids.len() != locked.len()
             || ids.len() != shared.len()
+            || containers
+                .as_ref()
+                .is_some_and(|containers| ids.len() != containers.len())
             || ids != self.text_column(notes, ID, deadline)?
         {
             return Err(NotesError::BadReply);
         }
+        let containers = containers.unwrap_or_else(|| vec![None; ids.len()]);
         Ok(ids
             .into_iter()
             .zip(locked)
             .zip(shared)
-            .map(|((id, password_protected), shared)| NoteFlag {
+            .zip(containers)
+            .map(|(((id, password_protected), shared), container)| NoteFlag {
                 id,
                 password_protected,
                 shared,
+                container,
             })
             .collect())
     }
@@ -222,7 +254,8 @@ impl NotesProcess {
         let names = self.text_column(notes, NAME, deadline)?;
         let created = self.column(notes, CREATED, deadline, unix_time)?;
         let modified = self.column(notes, MODIFIED, deadline, unix_time)?;
-        if [names.len(), created.len(), modified.len()]
+        let shared = self.column(notes, SHARED, deadline, |answer| Ok(answer.as_bool()))?;
+        if [names.len(), created.len(), modified.len(), shared.len()]
             .iter()
             .any(|count| *count != ids.len())
             || ids != self.text_column(notes, ID, deadline)?
@@ -234,12 +267,14 @@ impl NotesProcess {
             .zip(names)
             .zip(created)
             .zip(modified)
+            .zip(shared)
             .map(
-                |(((id, name), created_unix_seconds), modified_unix_seconds)| NoteFacts {
+                |((((id, name), created_unix_seconds), modified_unix_seconds), shared)| NoteFacts {
                     id,
                     name,
                     created_unix_seconds,
                     modified_unix_seconds,
+                    shared,
                 },
             )
             .collect())
@@ -264,6 +299,24 @@ impl NotesProcess {
         self.note_property(id, LOCKED, deadline.min(Instant::now() + ONE_NOTE))?
             .as_bool()
             .ok_or(NotesError::BadReply)
+    }
+
+    pub fn note_facts(&self, id: &str, deadline: Instant) -> Result<NoteFacts, NotesError> {
+        let deadline = deadline.min(Instant::now() + ONE_NOTE);
+        if self.password_protected(id, deadline)? {
+            return Err(NotesError::Locked);
+        }
+        let name = desc_text(self.note_property(id, NAME, deadline)?)?;
+        let created_unix_seconds = unix_time(self.note_property(id, CREATED, deadline)?)?;
+        let modified_unix_seconds = unix_time(self.note_property(id, MODIFIED, deadline)?)?;
+        let shared = self.note_property(id, SHARED, deadline)?.as_bool();
+        Ok(NoteFacts {
+            id: id.to_owned(),
+            name,
+            created_unix_seconds,
+            modified_unix_seconds,
+            shared,
+        })
     }
 
     pub fn plaintext(&self, id: &str, deadline: Instant) -> Result<String, NotesError> {
@@ -392,24 +445,23 @@ impl NotesProcess {
     }
 
     fn exchange(&self, event: Result<Desc, i32>, deadline: Instant) -> Result<Desc, NotesError> {
-        if self.unanswered.get() {
-            return Err(NotesError::Unanswered);
+        if let Some(error) = self.send_error.get() {
+            return Err(error);
         }
         let event = event.map_err(|_| NotesError::Build)?;
         self.process.same_process()?;
         let ticks = Ticks::within(remaining(deadline)?).ok_or(NotesError::Expired)?;
-        let reply = match event.send(ticks, crate::apple_events::may_ask(), || {
-            Ok::<_, SendError>(())
-        }) {
+        let reply = match event.send(ticks, self.may_ask, || Ok::<_, SendError>(())) {
             Ok(reply) => reply,
             Err(error) => {
                 // This handle never sends again after it loses a reply.
-                self.unanswered.set(true);
-                return Err(match error {
+                let error = match error {
                     SendError::TimedOut => NotesError::Unanswered,
                     SendError::Closed => NotesError::Unavailable,
                     SendError::Status(n) => NotesError::Send(n),
-                });
+                };
+                self.send_error.set(Some(error));
+                return Err(error);
             }
         };
         native::reply_status(&reply).map_err(|error| match error {

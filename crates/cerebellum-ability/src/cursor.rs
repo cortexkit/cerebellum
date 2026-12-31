@@ -90,9 +90,15 @@ impl CursorContext {
         ids: &BTreeSet<String>,
         kind: ItemKind,
     ) -> Self {
-        let bytes =
-            serde_json::to_vec(&("ability-cursor-v1", token, surface, op_or_key, args, ids))
-                .expect("serializable cursor context");
+        let bytes = serde_json::to_vec(&(
+            "ability-cursor-v1",
+            token.as_str(),
+            surface,
+            op_or_key,
+            args,
+            ids,
+        ))
+        .expect("serializable cursor context");
         Self {
             digest: URL_SAFE_NO_PAD.encode(Sha256::digest(bytes)),
             kind,

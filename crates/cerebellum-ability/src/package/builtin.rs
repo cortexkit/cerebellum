@@ -20,6 +20,7 @@ pub fn builtin_manifest(token: Token) -> &'static [u8] {
         Token::Contacts => include_bytes!("builtin/contacts.json"),
         Token::Messages => include_bytes!("builtin/messages.json"),
         Token::Mail => include_bytes!("builtin/mail.json"),
+        Token::Notes => include_bytes!("builtin/notes.json"),
     }
 }
 
@@ -37,6 +38,7 @@ pub fn builtin_guide(token: Token) -> &'static str {
         Token::Contacts => include_str!("builtin/contacts.md"),
         Token::Messages => include_str!("builtin/messages.md"),
         Token::Mail => include_str!("builtin/mail.md"),
+        Token::Notes => include_str!("builtin/notes.md"),
     }
 }
 

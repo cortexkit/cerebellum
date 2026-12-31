@@ -154,7 +154,15 @@ async fn worker_done(unit: &SourceUnit) {
 #[test]
 fn platform_units_share_one_runner_for_all_their_tokens() {
     for (platform, expected) in [
-        (Platform::MacOs, &[UnitKind::Pim, UnitKind::Fda][..]),
+        (
+            Platform::MacOs,
+            &[
+                UnitKind::Pim,
+                UnitKind::Fda,
+                #[cfg(notes_reviewed)]
+                UnitKind::Notes,
+            ][..],
+        ),
         (Platform::Windows, &[UnitKind::Outlook][..]),
         (Platform::Linux, &[UnitKind::Eds][..]),
     ] {

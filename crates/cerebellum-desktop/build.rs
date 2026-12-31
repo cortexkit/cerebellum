@@ -11,6 +11,8 @@ mod fixture_build;
 #[allow(dead_code)]
 #[path = "../cerebellum-ability/src/package/builtin/host.rs"]
 mod host_builtins;
+#[path = "../cerebellum-ability/notes-review.rs"]
+mod notes_review;
 #[path = "../cerebellum/picture_text_review.rs"]
 mod picture_text_review;
 #[path = "../cerebellum/readers_review_binding.rs"]
@@ -59,6 +61,8 @@ const RELEASE_INPUTS: &[&str] = &[
 
 fn main() {
     use review_keys::{review_env, MacReviewRevisions};
+
+    notes_review::bind();
 
     review_keys::refuse_release_desk_probe();
     release_cargo_config::refuse_repository_cargo_config();

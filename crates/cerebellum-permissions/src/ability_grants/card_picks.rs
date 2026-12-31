@@ -84,6 +84,13 @@ impl PickError {
                 reason: "source_missing",
                 token,
             } => Token::parse(token).map(card_text::missing_source_remedy),
+            #[cfg(notes_reviewed)]
+            Self::StoreUnavailable {
+                reason: "permission_missing",
+                token,
+            } if Token::parse(token) == Some(Token::Notes) => {
+                Some(card_text::NOTES_PERMISSION_REMEDY)
+            }
             _ => None,
         }
     }
@@ -531,7 +538,7 @@ impl Sections {
         self.sections.push(Section {
             key,
             kind,
-            label: shape.label.unwrap_or(text.label).into(),
+            label: shape.label.map(Said::from).unwrap_or(text.label),
             min: shape.min,
             max,
             options,
@@ -539,7 +546,7 @@ impl Sections {
             exclusive: shape.exclusive,
             searchable: shape.searchable,
             empty: shape.empty,
-            item_noun: text.item_noun.into(),
+            item_noun: text.item_noun,
             item_kind: text.item_kind,
         });
         self.targets.insert(key, targets);

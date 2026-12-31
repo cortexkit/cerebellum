@@ -16,6 +16,7 @@ use crate::AxElementActionError;
 #[cfg(feature = "desk-probe")]
 pub use crate::apple_events::open_events_for_attended_check;
 pub use crate::apple_events::open_events_for_module;
+pub use crate::apple_events::MODULE_CAN_SEND;
 pub use events::{Account, Container, Folder, NoteFacts, NoteFlag};
 pub use field::{Attachment, Field, FieldElement, Run};
 pub use words::NotesWords;
@@ -63,14 +64,16 @@ impl From<AxElementActionError> for NotesError {
 
 pub struct NotesProcess {
     process: RunningProcess,
-    unanswered: Cell<bool>,
+    send_error: Cell<Option<NotesError>>,
+    may_ask: bool,
 }
 
 impl NotesProcess {
     pub fn running(deadline: Instant) -> Result<Self, NotesError> {
         Ok(Self {
             process: RunningProcess::verified(BUNDLE, REQUIREMENT, deadline)?,
-            unanswered: Cell::new(false),
+            send_error: Cell::new(None),
+            may_ask: crate::apple_events::may_ask(),
         })
     }
 
@@ -78,25 +81,42 @@ impl NotesProcess {
         self.process.pid() as u32
     }
 
+    /// Start a verified Notes process without requiring Accessibility or a window.
+    pub fn running_or_start_hidden(deadline: Instant) -> Result<Self, NotesError> {
+        let deadline = deadline.min(Instant::now() + WINDOW_TIME);
+        match Self::running(deadline) {
+            Err(NotesError::NotRunning) => start_hidden(deadline, &[])?,
+            result => return result,
+        }
+        loop {
+            match Self::running(deadline) {
+                Err(NotesError::NotRunning) => pause(deadline)?,
+                result => return result,
+            }
+        }
+    }
+
+    pub fn event_unanswered(&self) -> bool {
+        self.send_error.get() == Some(NotesError::Unanswered)
+    }
+
+    pub fn without_question(mut self) -> Self {
+        self.may_ask = false;
+        self
+    }
+
+    /// Ask macOS about Automation access without sending anything to Notes.
+    pub fn automation_status(&self, ask: bool) -> Result<i32, NotesError> {
+        self.process.same_process()?;
+        crate::apple_events::native::permission(self.process.pid(), ask)
+            .map_err(|_| NotesError::Unavailable)
+    }
+
     pub fn running_with_window(deadline: Instant) -> Result<Self, NotesError> {
         let deadline = deadline.min(Instant::now() + WINDOW_TIME);
         match Self::running(deadline) {
             Ok(notes) => {
-                if notes.has_window(deadline)? {
-                    return Ok(notes);
-                }
-                signed_bundle(deadline)?;
-                notes.process.same_process()?;
-                let opened = crate::request_application_reopen(Path::new(APP), false)
-                    .map_err(|_| NotesError::Unavailable)?;
-                let pid = opened
-                    .recv_timeout(remaining(deadline)?)
-                    .map_err(|_| NotesError::Expired)?
-                    .map_err(|_| NotesError::Unavailable)?;
-                if pid != notes.pid() {
-                    return Err(NotesError::ProcessChanged);
-                }
-                notes.wait_for_window(deadline)?;
+                notes.ensure_window(deadline)?;
                 Ok(notes)
             }
             Err(NotesError::NotRunning) => {
@@ -114,6 +134,26 @@ impl NotesProcess {
             }
             Err(error) => Err(error),
         }
+    }
+
+    /// Reopen only this process, without activating it.
+    pub fn ensure_window(&self, deadline: Instant) -> Result<(), NotesError> {
+        let deadline = deadline.min(Instant::now() + WINDOW_TIME);
+        if self.has_window(deadline)? {
+            return Ok(());
+        }
+        signed_bundle(deadline)?;
+        self.process.same_process()?;
+        let opened = crate::request_application_reopen(Path::new(APP), false)
+            .map_err(|_| NotesError::Unavailable)?;
+        let pid = opened
+            .recv_timeout(remaining(deadline)?)
+            .map_err(|_| NotesError::Expired)?
+            .map_err(|_| NotesError::Unavailable)?;
+        if pid != self.pid() {
+            return Err(NotesError::ProcessChanged);
+        }
+        self.wait_for_window(deadline)
     }
 
     fn wait_for_window(&self, deadline: Instant) -> Result<(), NotesError> {

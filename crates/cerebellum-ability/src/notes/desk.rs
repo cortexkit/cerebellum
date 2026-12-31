@@ -93,7 +93,24 @@ pub trait NotesDesk {
 }
 
 pub fn read_field<D: NotesDesk>(desk: &mut D, id: &str) -> Result<Field, DeskError> {
-    in_field(desk, id, |_desk, shown, _already_selected| Ok(shown.field))
+    in_field(desk, id, None, None, |_desk, shown, _already_selected| {
+        Ok(shown.field)
+    })
+}
+
+pub fn read_field_until<D: NotesDesk>(
+    desk: &mut D,
+    id: &str,
+    plaintext: &str,
+    end: Instant,
+) -> Result<Field, DeskError> {
+    in_field(
+        desk,
+        id,
+        Some(plaintext),
+        Some(end),
+        |_desk, shown, _already_selected| Ok(shown.field),
+    )
 }
 
 /// Once `commit` agrees, a failed or unanswered write is still a write attempt.
@@ -104,7 +121,7 @@ pub fn change_field<D: NotesDesk>(
     change: Change<'_>,
     commit: impl FnOnce() -> bool,
 ) -> Result<ChangeResult, DeskError> {
-    in_field(desk, id, |desk, before, already_selected| {
+    in_field(desk, id, None, None, |desk, before, already_selected| {
         let plan = plan_change(&before.field, change).map_err(DeskError::Change)?;
         let deadline = desk.now() + FIELD_TIME;
         let current = unchanged(desk, id, &before.field, deadline)?;
@@ -138,27 +155,48 @@ pub fn change_field<D: NotesDesk>(
 fn in_field<D: NotesDesk, T>(
     desk: &mut D,
     id: &str,
+    plaintext: Option<&str>,
+    end: Option<Instant>,
     work: impl FnOnce(&mut D, Shown<D::Element>, bool) -> Result<T, DeskError>,
 ) -> Result<T, DeskError> {
-    let selection = desk.selection(desk.now() + FIELD_TIME)?;
+    let remaining = |now: Instant| (now + FIELD_TIME).min(end.unwrap_or(now + FIELD_TIME));
+    // Keep part of a bounded read for the original selection and caret.
+    let read_deadline = |now: Instant| {
+        remaining(now).min(end.map_or(now + FIELD_TIME, |end| end - Duration::from_millis(500)))
+    };
+    let selection = desk.selection(read_deadline(desk.now()))?;
     let already_selected = only_id(&selection, id);
     allow_use(desk, already_selected)?;
-    let remembered = desk.position(desk.now() + FIELD_TIME)?;
-    let text = desk.plaintext(id, desk.now() + FIELD_TIME)?;
+    let remembered = desk.position(read_deadline(desk.now()))?;
+    let fetched;
+    let text = match plaintext {
+        Some(text) => text,
+        None => {
+            fetched = desk.plaintext(id, read_deadline(desk.now()))?;
+            &fetched
+        }
+    };
     allow_use(desk, already_selected && remembered.is_some())?;
     if !already_selected {
-        desk.select(&[id.to_owned()], desk.now() + FIELD_TIME)?;
+        desk.select(&[id.to_owned()], read_deadline(desk.now()))?;
     }
-    let deadline = desk.now() + FIELD_TIME;
+    let deadline = read_deadline(desk.now());
     let prior = remembered.as_ref();
-    let result = poll_field(desk, id, &text, prior, already_selected, deadline)
+    let result = poll_field(desk, id, text, prior, already_selected, deadline)
         // An answer that was still open when the time ended says nothing else.
         .map_err(|error| match error {
             DeskError::Unavailable if desk.now() >= deadline => DeskError::FieldNotFound,
             error => error,
         })
         .and_then(|shown| work(desk, shown, already_selected));
-    restore(desk, id, &selection, remembered, already_selected);
+    restore(
+        desk,
+        id,
+        &selection,
+        remembered,
+        already_selected,
+        remaining(desk.now()),
+    );
     result
 }
 
@@ -171,6 +209,7 @@ fn poll_field<D: NotesDesk>(
     deadline: Instant,
 ) -> Result<Shown<D::Element>, DeskError> {
     while desk.now() < deadline {
+        allow_use(desk, already_selected)?;
         if only_id(&desk.selection(deadline)?, id) {
             let Some(position) = desk.position(deadline)? else {
                 desk.pause(POLL.min(deadline.saturating_duration_since(desk.now())));
@@ -198,8 +237,12 @@ fn poll_field<D: NotesDesk>(
                     if shown.field.identifier == *candidate
                         && same_text(&shown.field.text, plaintext)
                         && only_id(&desk.selection(deadline)?, id)
+                        && desk.now() < deadline
                     {
-                        return Ok(shown);
+                        allow_use(desk, already_selected)?;
+                        if desk.now() < deadline {
+                            return Ok(shown);
+                        }
                     }
                 }
             }
@@ -265,15 +308,17 @@ fn restore<D: NotesDesk>(
     selection: &[String],
     remembered: Option<Position<D::Element>>,
     already_selected: bool,
+    deadline: Instant,
 ) {
-    let deadline = desk.now() + FIELD_TIME;
     // Never steal the person's new selection or move the caret while they type.
     if allow_use(desk, already_selected).is_err()
         || !desk.selection(deadline).is_ok_and(|ids| only_id(&ids, id))
     {
         return;
     }
-    if !already_selected && desk.select(selection, deadline).is_err() {
+    if !already_selected
+        && (allow_use(desk, false).is_err() || desk.select(selection, deadline).is_err())
+    {
         return;
     }
     if let Some((before, caret)) =
