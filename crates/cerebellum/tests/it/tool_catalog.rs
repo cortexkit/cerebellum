@@ -308,7 +308,7 @@ async fn tool_views_are_advertised_and_match_catalog_pins() {
         let pin = SchemaPin::new(&tool.name, &tool.schema_digest, tool.semantics)
             .encode()
             .unwrap();
-        if tool.name == "ability_use" {
+        if ["ability_use", "mail_apple"].contains(&tool.name.as_str()) {
             assert!(matches!(reply.views[&pin], ViewEntry::Unknown));
             continue;
         }
@@ -402,7 +402,7 @@ async fn catalog_matches_hello_and_digest_is_stable() {
         .filter(|tool| {
             matches!(
                 tool["name"].as_str(),
-                Some("browser_use" | "computer_use" | "ability_use")
+                Some("browser_use" | "computer_use" | "ability_use" | "mail_apple")
             )
         })
         .collect();
@@ -425,11 +425,13 @@ async fn catalog_matches_hello_and_digest_is_stable() {
         );
         assert_eq!(tool.semantics, 1);
         let every_mode = json!(["classic", "codemode", "flow"]);
+        let in_a_conversation = json!(["classic", "codemode"]);
         let (max_ms, modes) = match tool.name.as_str() {
             "computer_use" => (cerebellum::budgets::COMPUTER_REPLY_MAX_MS, every_mode),
             "browser_use" | "ability_use" => {
                 (cerebellum::budgets::BROWSER_REPLY_MAX_MS, every_mode)
             }
+            "mail_apple" => (cerebellum::budgets::BROWSER_REPLY_MAX_MS, in_a_conversation),
             _ => panic!("unexpected catalog tool: {}", tool.name),
         };
         assert_eq!(tool.reply.as_ref().unwrap().max_ms, max_ms);
@@ -471,16 +473,23 @@ async fn catalog_direct_selects_only_model_tools_and_digests_the_result() {
     let full_reply = catalog(&planes, json!({})).await;
     assert_eq!(full_reply.header.ty, FrameType::Response);
     let full = body(&full_reply);
-    assert!(full.get("capability_guides").is_none());
+    // Only the guide of the assigned mail comes without a direct selection.
+    let assigned_mail = cfg!(mail_source_reviewed);
+    let shown = full.get("capability_guides").map(|guides| {
+        let guides = guides.as_object().unwrap();
+        guides.keys().map(String::as_str).collect::<Vec<_>>()
+    });
+    assert_eq!(shown, assigned_mail.then(|| vec!["mail.read/v1"]));
     let entries = full["tools"].as_array().unwrap();
     let names: Vec<_> = entries
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
     #[cfg(any(target_os = "macos", windows))]
-    let expected = ["computer_use", "browser_use", "ability_use"];
+    let mut expected = vec!["computer_use", "browser_use", "ability_use"];
     #[cfg(not(any(target_os = "macos", windows)))]
-    let expected = ["browser_use", "ability_use"];
+    let mut expected = vec!["browser_use", "ability_use"];
+    expected.extend(assigned_mail.then_some("mail_apple"));
     assert_eq!(names, expected);
     for tool in entries {
         assert_eq!(
@@ -509,15 +518,13 @@ async fn catalog_direct_selects_only_model_tools_and_digests_the_result() {
     assert_eq!(all_direct_body["capabilities"], full["capabilities"]);
     assert_ne!(all_direct_body["catalog_digest"], full["catalog_digest"]);
     let guides = all_direct_body["capability_guides"].as_object().unwrap();
+    let mut expected = vec!["browser.use/v1"];
     #[cfg(any(target_os = "macos", windows))]
+    expected.push("computer.use/v1");
+    expected.extend(assigned_mail.then_some("mail.read/v1"));
     assert_eq!(
         guides.keys().map(String::as_str).collect::<Vec<_>>(),
-        ["browser.use/v1", "computer.use/v1"]
-    );
-    #[cfg(not(any(target_os = "macos", windows)))]
-    assert_eq!(
-        guides.keys().map(String::as_str).collect::<Vec<_>>(),
-        ["browser.use/v1"]
+        expected
     );
 
     let browser = entries
@@ -574,7 +581,7 @@ async fn catalog_direct_selects_only_model_tools_and_digests_the_result() {
 fn expected_tool_version(name: &str) -> ToolVersion {
     match name {
         "browser_use" => ToolVersion::new(1, 7, 0),
-        "computer_use" | "ability_use" => ToolVersion::new(1, 0, 0),
+        "computer_use" | "ability_use" | "mail_apple" => ToolVersion::new(1, 0, 0),
         _ => panic!("unexpected catalog tool: {name}"),
     }
 }
