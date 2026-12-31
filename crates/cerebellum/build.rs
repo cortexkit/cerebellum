@@ -12,6 +12,8 @@
 mod app_commands_review;
 #[path = "../build-provenance.rs"]
 mod build_provenance;
+#[path = "../fixture-build.rs"]
+mod fixture_build;
 // The build script reads only the keys, not the package metadata.
 #[allow(dead_code)]
 #[path = "../cerebellum-ability/src/package/builtin/host.rs"]
@@ -37,6 +39,11 @@ use cortexkit_windows_program_info::{embed, module_name, Program};
 use review_keys::{review_env, MacReviewRevisions};
 
 fn main() {
+    fixture_build::bind_fixtures(
+        "cerebellum",
+        "module_fixtures",
+        "CARGO_FEATURE_MODULE_FIXTURES",
+    );
     review_keys::refuse_release_desk_probe();
     release_cargo_config::refuse_repository_cargo_config();
     macos_program_linking::sign_on_intel();

@@ -34,6 +34,7 @@ edition = "2021"
 [features]
 desk-probe = []
 test-support = []
+module-fixtures = []
 [lib]
 path = "fixture.rs"
 [build-dependencies]
@@ -49,7 +50,7 @@ edition = "2021"
 path = "../../scripts/lib/windows-program-info-stand-in.rs"
 EOF
 cat > crates/cerebellum/fixture.rs <<'EOF'
-#[cfg(not(macos_ability_readers_reviewed))]
+#[cfg(all(not(macos_ability_readers_reviewed), not(feature = "module-fixtures")))]
 compile_error!("the fixture did not bind the reader review key");
 EOF
 cat > crates/cerebellum-permissions/Cargo.toml <<'EOF'
@@ -755,17 +756,19 @@ done
 
 # The feature only asks for the fixtures; the owning build script can refuse it.
 expect_fixtures() {
-  local wanted=$1 label=$2 cfg checker output found
+  local wanted=$1 label=$2 cfg checker feature output found
   shift 2
-  for cfg in permission_fixtures desktop_fixtures browser_fixtures chrome_fixtures; do
+  for cfg in permission_fixtures desktop_fixtures browser_fixtures chrome_fixtures module_fixtures; do
+    feature=test-support
     case $cfg in
       permission_fixtures) checker=rules_check ;;
       desktop_fixtures) checker=desktop_check ;;
       browser_fixtures) checker=browser_check ;;
       chrome_fixtures) checker=chrome_check ;;
+      module_fixtures) checker=module_check; feature=module-fixtures ;;
     esac
     found=no
-    output=$("$checker" --features test-support --message-format=json "$@")
+    output=$("$checker" --features "$feature" --message-format=json "$@")
     if jq -e --arg cfg "$cfg" 'select(.reason == "build-script-executed") | select(.cfgs | index($cfg))' \
       <<< "$output" > /dev/null; then
       found=yes

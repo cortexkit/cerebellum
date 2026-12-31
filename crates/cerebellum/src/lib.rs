@@ -104,6 +104,9 @@ pub mod consent_drain;
 mod desktop_tests;
 #[cfg(any(unix, all(windows, windows_agent_browser_reviewed)))]
 pub mod doctor;
+#[cfg(any(test, module_fixtures))]
+#[doc(hidden)]
+pub mod for_tests;
 // The doctor library is a plain Windows dependency so that the review key, an
 // environment variable read by build.rs, can switch the Windows doctor on
 // without a Cargo feature. Builds without the key compile no doctor code.
@@ -1889,6 +1892,8 @@ fn consent_context(
 /// It also decides how the process ends: a SIGTERM ending does not return at
 /// all, because the process re-raises the signal once teardown has finished.
 pub async fn run_entry() -> Result<(), ModuleError> {
+    #[cfg(module_fixtures)]
+    std::hint::black_box("CEREBELLUM_WHOLE_MODULE_FIXTURES_V1");
     // First, before anything can spawn a process: loading the browser
     // configuration can already run a browser probe, and a child started
     // before adoption would inherit the registration socket or launch-nonce pipe.
@@ -2457,11 +2462,11 @@ where
 }
 
 fn planes_cursor(planes: &Planes) -> Option<computer_capability::cursor::Coordinator> {
-    #[cfg(test)]
+    #[cfg(any(test, module_fixtures))]
     if let Some(cursor) = &planes.cursor_for_test {
         return Some(cursor.clone());
     }
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(all(any(test, module_fixtures), target_os = "macos"))]
     if let Some(plane) = &planes.computer_for_test {
         return Some(plane.cursor());
     }
@@ -2828,7 +2833,7 @@ where
 
 /// [`run_dispatch_loop_taking_replies`] for a loop with no control requests of
 /// its own: every frame goes to `handler`, in arrival order.
-#[cfg(test)]
+#[cfg(any(test, all(module_fixtures, target_os = "macos")))]
 async fn run_dispatch_loop<R, C, W, H, Fut>(
     read_half: &mut R,
     health_state: &Arc<HealthState>,
@@ -3372,7 +3377,7 @@ async fn handle_frame(
             let resumed_browser = browser_held::context();
             let worker = async move {
                 let planes = worker_planes;
-                #[cfg(test)]
+                #[cfg(any(test, module_fixtures))]
                 if let Some(handler) = &planes.route_test_handler {
                     handler().await;
                 }
@@ -4591,7 +4596,7 @@ mod sigterm_listener_tests;
 #[cfg(all(test, target_os = "macos"))]
 mod computer_consent_wire_tests;
 
-#[cfg(test)]
+#[cfg(any(test, module_fixtures))]
 #[path = "computer_consent_wire_tests/grants/mod.rs"]
 mod computer_grants_wire_tests;
 

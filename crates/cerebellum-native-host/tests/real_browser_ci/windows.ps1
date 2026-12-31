@@ -46,8 +46,7 @@ if ($StartupDiagnostics) {
     return
 }
 
-# The workspace's profile leaves the libraries under the module at level 0.
-function Get-OptimizedUnitTests([string] $Package, [string] $OptLevel) {
+function Get-OptimizedUnitTests([string] $Package) {
     # Cargo filters test names after compiling the entire unit-test crate.
     # Keep that executable separate from the server we sign below.
     $messages = @(cargo test --locked --profile test-optimized -p $Package --lib --no-run --message-format=json-render-diagnostics)
@@ -62,7 +61,7 @@ function Get-OptimizedUnitTests([string] $Package, [string] $OptLevel) {
     # profile directory. Check the profile, not Cargo's internal layout.
     $target = [System.IO.DirectoryInfo]::new($env:CARGO_TARGET_DIR)
     $relative = [System.IO.Path]::GetRelativePath($target.FullName, $path.FullName)
-    if (!$artifact.profile.test -or $artifact.profile.opt_level -cne $OptLevel -or
+    if (!$artifact.profile.test -or $artifact.profile.opt_level -cne '0' -or
         $artifact.profile.debug_assertions -ne $false -or $artifact.target.kind -cnotcontains 'lib' -or
         !$path.Exists -or !$relative.StartsWith('test-optimized\', [StringComparison]::Ordinal)) {
         throw "Not the optimized library test executable: $relative, $($artifact.profile | ConvertTo-Json -Compress)"
@@ -84,7 +83,7 @@ if ($FramePrivacy) {
             'user_browser_tests::image_frames::chromes_webp_at_quality_100_is_lossless_and_leaves_as_it_is'
         )
         # Build once. A renamed or ignored test must not turn a filter into a green no-op.
-        $unitTests = Get-OptimizedUnitTests 'cerebellum' '3'
+        $unitTests = Get-OptimizedUnitTests 'cerebellum'
         & $unitTests --exact --color never --test-threads=1 @cases |
             Tee-Object -Variable results
         if ($LASTEXITCODE -ne 0) { throw "Windows Chrome mask verification failed (exit $LASTEXITCODE)." }
@@ -192,7 +191,7 @@ try {
     & $env:CK_IMAGE_TEST_TRAILER test-key-list (Join-Path $scratch 'data')
     if ($LASTEXITCODE -ne 0) { throw "Could not store the test key list (exit $LASTEXITCODE)." }
 
-    $unitTests = Get-OptimizedUnitTests 'cerebellum-chrome' '0'
+    $unitTests = Get-OptimizedUnitTests 'cerebellum-chrome'
     $pipeSuite = 'user_browser_bridge::windows::tests::'
     & $unitTests $pipeSuite --color never | Tee-Object -Variable pipeResults
     if ($LASTEXITCODE -ne 0) { throw "Windows bridge pipe tests failed (exit $LASTEXITCODE)." }

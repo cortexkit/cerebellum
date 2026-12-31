@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 const BRIDGE_PROCESS_TEST: &str =
     "cerebellum-chrome/src/user_browser_bridge/linux/tests/process.rs";
-const WINDOWS_LAUNCH_TEST: &str = "cerebellum/src/desktop_tests/windows_app_state_tests/launch.rs";
+const WINDOWS_LAUNCH_TEST: &str = "cerebellum/tests/desktop/windows_app_state_tests/launch.rs";
 const WINDOWS_PROCESS_SECURITY_TEST: &str =
     "cerebellum/src/browser_tests/windows_launch/real_browser_tests/process_security.rs";
 const WINDOWS_INSTALL_GUARD_TEST: &str =
@@ -27,8 +27,8 @@ const WINDOWS_FIRST_START: &str = r#"
         .stderr(std::process::Stdio::null());
     let mut chrome = cerebellum_windows::spawn::spawn_command(&mut command)
 "#;
-const LINUX_DESKTOP_LAUNCH_TEST: &str = "cerebellum/src/desktop_tests/linux_launch_tests.rs";
-const LINUX_X11_PICTURE_TEST: &str = "cerebellum/src/desktop_tests/linux_picture_tests.rs";
+const LINUX_DESKTOP_LAUNCH_TEST: &str = "cerebellum/tests/desktop/linux_launch_tests.rs";
+const LINUX_X11_PICTURE_TEST: &str = "cerebellum/tests/desktop/linux_picture_tests.rs";
 const MODULE_LOCK_TEST: &str = "cerebellum/src/module_liveness.rs";
 const MODULE_LOCK_FIXTURE: &str = r#"
     const FIXTURE_PREFIX: &str = "cerebellum-module-liveness-";

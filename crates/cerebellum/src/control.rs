@@ -854,7 +854,7 @@ fn add_process_gauges(report: &mut Report) {
     event_publish::gauges().annotate_health(report);
 }
 
-#[cfg(test)]
+#[cfg(any(test, module_fixtures))]
 pub(super) fn with_process_gauges(report: ModuleControlResponse) -> ModuleControlResponse {
     let mut report = report.into();
     add_process_gauges(&mut report);

@@ -10,7 +10,8 @@ import subprocess
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURE = ROOT / "scripts/lib/x11-ignored-fixture.sh"
-PACKAGES = ("cerebellum", "cerebellum-computer", "cerebellum-linux")
+LIBRARIES = ("cerebellum-computer", "cerebellum-linux")
+DESKTOP = "desktop"
 EXAMPLE = "linux_desk_check"
 MINIMUM = {
     "plain": 40,
@@ -38,8 +39,10 @@ def reasons():
             if not function:
                 raise SystemExit(f"{path}: ci: x11 must annotate a test function")
             package, area, *rest = path.relative_to(ROOT / "crates").parts
-            if package in PACKAGES and area == "src":
+            if package in LIBRARIES and area == "src":
                 target = package.replace("-", "_")
+            elif package == "cerebellum" and area == "tests" and rest[:1] == [DESKTOP]:
+                target = DESKTOP
             elif package == "cerebellum" and area == "examples" and rest == [f"{EXAMPLE}.rs"]:
                 target = EXAMPLE
             else:
@@ -56,9 +59,11 @@ def run(*args, **kwargs):
 
 
 def binaries():
-    library_args = [arg for package in PACKAGES for arg in ("-p", package)]
+    library_args = [arg for package in LIBRARIES for arg in ("-p", package)]
+    x11_support = ["--features", "cerebellum-linux/x11-test-support"]
     for selection in (
-        [*library_args, "--lib", "--features", "cerebellum-linux/x11-test-support"],
+        [*library_args, "--lib", *x11_support],
+        ["-p", "cerebellum", "--test", DESKTOP, *x11_support],
         ["-p", "cerebellum", "--example", EXAMPLE, "--features", "desk-probe"],
     ):
         build = run("cargo", "test", "--locked", *selection, "--no-run",

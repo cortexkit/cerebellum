@@ -6,75 +6,14 @@ mod codemode;
 pub(crate) mod stack_tests;
 use super::*;
 use crate::test_support::HANG_GUARD;
-use cerebellum_computer::platform::{ProcessGrant, TargetResolution};
+use cerebellum_computer::platform::ProcessGrant;
 use cerebellum_desktop::for_tests::root::ComputerPlaneFixture;
 
-const CHANNEL: u16 = 7;
-const EPOCH: u32 = 1;
+pub(crate) use crate::for_tests::routes::consent::planes;
+use crate::for_tests::routes::consent::{planes_without_cards, Running, CHANNEL, EPOCH};
+
 const CORR: u64 = 42;
 const APP: &str = "com.example.Editor";
-
-struct Running;
-
-impl crate::computer_capability::apps::TargetResolver for Running {
-    fn resolve(&self, bundle_identity: &str) -> TargetResolution {
-        TargetResolution::Resolved(ProcessGrant {
-            pid: 4242,
-            bundle_identity: bundle_identity.to_string(),
-            process_generation_evidence: "1700000000000000".to_string(),
-        })
-    }
-
-    fn app_code(&self, _grant: &ProcessGrant) -> Arc<dyn computer_grants::AppCode> {
-        Arc::new(computer_grants::SignedByFixtureTeam)
-    }
-}
-
-/// Planes with one tool route that declares it can relay a question, and
-/// with `computer.wait` admitted.
-pub(crate) fn planes() -> Planes {
-    crate::computer_grants_wire_tests::install_cards(planes_without_cards(), CHANNEL, EPOCH)
-}
-
-fn planes_without_cards() -> Planes {
-    let mut planes = Planes::with_browser_config_journaling(
-        Arc::new(HealthState::default()),
-        None,
-        JournalPersistence::Isolated,
-    );
-    planes.management = Arc::new(ManagementPlane::new(Arc::new(Running)));
-    // The production plane reads the real screen lock, and a locked
-    // developer machine would refuse the wait before it asks anyone.
-    // These tests are about the parked question, so the screen is unlocked.
-    planes.computer = Ok(Arc::new(
-        computer_capability::ComputerPlane::with_synthetic_driver(|| {
-            computer_capability::NativeComputerPlatformDriver::default()
-                .without_expected_post_condition()
-        })
-        .with_permission_liveness(cerebellum_desktop::for_tests::permissions::live_for_test())
-        .with_session_lock_for_test(Some(false)),
-    ));
-    planes.computer_admitted = test_admitted_computer_capabilities();
-    planes.routes.insert(
-        CHANNEL,
-        EPOCH,
-        AcceptedBindFacts::from_bind(
-            &subc_protocol::BindIdentity::new("test", "test-session".to_string()),
-            session_caller_principal_for_test(),
-            Some(&json!({
-                "agentProjectId": "test-project",
-                "sessionKind": "primary",
-                "effectiveCapabilityScope": ["*"],
-            })),
-            Some(&["elicitation".to_string()]),
-            &subc_protocol::RouteTarget::ToolProvider {
-                module_id: "cerebellum".to_string(),
-            },
-        ),
-    );
-    planes
-}
-
 fn frame(ty: FrameType, channel: u16, corr: u64, body: Value) -> Frame {
     Frame::build(
         ty,

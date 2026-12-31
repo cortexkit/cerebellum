@@ -1319,7 +1319,7 @@ pub(super) struct PendingSettlement {
     pub(super) request: (u16, u32, u64),
 }
 
-#[cfg(test)]
+#[cfg(any(test, all(module_fixtures, ability_package_host_reviewed)))]
 // Direct-plane fixtures own their commitments too: a detached fixture witness
 // would make concurrently running tool tests lose their proof of no dispatch.
 pub(super) fn fixture_dispatch_witness() -> cerebellum_core::dispatch_witness::DispatchWitness {

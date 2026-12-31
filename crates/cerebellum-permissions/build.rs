@@ -39,7 +39,11 @@ use review_keys::MacReviewRevisions;
 fn main() {
     review_keys::refuse_release_desk_probe();
     release_cargo_config::refuse_repository_cargo_config();
-    fixture_build::bind_fixtures("cerebellum-permissions", "permission_fixtures");
+    fixture_build::bind_fixtures(
+        "cerebellum-permissions",
+        "permission_fixtures",
+        "CARGO_FEATURE_TEST_SUPPORT",
+    );
     let module_test_support = std::env::var_os("CARGO_FEATURE_MODULE_TEST_SUPPORT").is_some();
     bind(
         "takeover_timed_approval_reviewed",

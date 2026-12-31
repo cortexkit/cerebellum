@@ -5,9 +5,9 @@ mod fixture_request;
 
 use std::ffi::OsString;
 
-pub fn bind_fixtures(package: &str, cfg: &str) {
+pub fn bind_fixtures(package: &str, cfg: &str, feature_env: &str) {
     println!("cargo:rustc-check-cfg=cfg({cfg})");
-    if std::env::var_os("CARGO_FEATURE_TEST_SUPPORT").is_none() {
+    if std::env::var_os(feature_env).is_none() {
         return;
     }
     let script = fixture_request::REVIEW_INPUTS;

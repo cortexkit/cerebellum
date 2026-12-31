@@ -15,7 +15,11 @@ fn main() {
     };
 
     release_cargo_config::refuse_repository_cargo_config();
-    fixture_build::bind_fixtures("cerebellum-browser", "browser_fixtures");
+    fixture_build::bind_fixtures(
+        "cerebellum-browser",
+        "browser_fixtures",
+        "CARGO_FEATURE_TEST_SUPPORT",
+    );
     println!("cargo:rerun-if-env-changed={KEY}");
     println!("cargo:rustc-check-cfg=cfg(windows_agent_browser_reviewed)");
     let revision = std::env::var(KEY).unwrap_or_default();

@@ -3,8 +3,8 @@
 // inherit that alias here. Other targets resolve `cerebellum` as a dependency.
 #[allow(unused_imports)]
 use super::*;
-use cerebellum::computer_grants::QuestionCarrier;
-use cerebellum::cingulate_client::ScriptedAnswer;
+use cerebellum_permissions::cingulate_client::ScriptedAnswer;
+use cerebellum_permissions::computer_grants::QuestionCarrier;
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 #[cfg(test)]

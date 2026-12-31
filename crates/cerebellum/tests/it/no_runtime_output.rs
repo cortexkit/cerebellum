@@ -233,6 +233,8 @@ fn the_scan_skips_test_items_and_keeps_production_lines() {
                   }\n\
                   #[cfg(test)]\n\
                   mod elsewhere;\n\
+                  #[cfg(any(test, module_fixtures))]\n\
+                  fn fixture_diagnostic() { eprintln!(\"fixture only\"); }\n\
                   fn b() {\n\
                   print!(\"b\");\n\
                   outln!(\"c\");\n\
@@ -247,7 +249,7 @@ fn the_scan_skips_test_items_and_keeps_production_lines() {
 
     assert_eq!(
         kept.iter().map(|(number, _)| *number).collect::<Vec<_>>(),
-        [1, 15, 16, 17, 18, 19],
-        "the scan must keep all production prints and drop the three in test code: {kept:?}"
+        [1, 17, 18, 19, 20, 21],
+        "the scan must keep all production prints and drop those in tests and test fixtures: {kept:?}"
     );
 }

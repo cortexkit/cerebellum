@@ -7,7 +7,7 @@ use crate::management::ManagementPlane;
 
 /// A resolver that answers without consulting the machine. Tests of frame
 /// routing should not depend on which applications happen to be running.
-pub(super) struct NothingRunning;
+pub(crate) struct NothingRunning;
 
 impl TargetResolver for NothingRunning {
     fn resolve(&self, _bundle_identity: &str) -> TargetResolution {
@@ -15,13 +15,14 @@ impl TargetResolver for NothingRunning {
     }
 }
 
-pub(super) fn test_management_plane() -> Arc<ManagementPlane> {
+pub(crate) fn test_management_plane() -> Arc<ManagementPlane> {
     Arc::new(ManagementPlane::new(Arc::new(NothingRunning)))
 }
 
 /// A site permission question offers a 30-minute grant only when the
 /// requesting agent and the computer that will record it are both known.
-pub(super) async fn conversation_sites(
+#[cfg(test)]
+pub(crate) async fn conversation_sites(
     origin: &str,
     hazard: crate::authorization::HazardClass,
 ) -> crate::website_grants::Websites {

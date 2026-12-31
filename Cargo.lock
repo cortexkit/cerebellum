@@ -344,6 +344,7 @@ dependencies = [
  "async-nats",
  "async-trait",
  "base64 0.22.1",
+ "cerebellum",
  "cerebellum-ability",
  "cerebellum-ability-host",
  "cerebellum-ability-pim",

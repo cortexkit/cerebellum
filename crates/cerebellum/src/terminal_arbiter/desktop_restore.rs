@@ -1,7 +1,7 @@
 //! Desktop restore ownership and late-fronting handoff for a call.
 
 use super::{TerminalArbiter, TerminalState};
-#[cfg(any(test, all(windows, feature = "desk-probe")))]
+#[cfg(any(test, module_fixtures, all(windows, feature = "desk-probe")))]
 use crate::computer_capability::restore::LateWatchObserver;
 use crate::computer_capability::restore::{
     forgo_unhanded, handoff, Delivery, RestoreCell, RestoreObligation, RestoreRegistrationRefused,
@@ -16,7 +16,7 @@ impl TerminalArbiter {
         self.handoff_late_fronting(restore, None);
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, module_fixtures))]
     pub(crate) fn observe_late_watch_for_test(
         &self,
     ) -> tokio::sync::oneshot::Receiver<crate::computer::dispatch::LateWatchEnd> {
@@ -27,7 +27,7 @@ impl TerminalArbiter {
         result
     }
 
-    #[cfg(any(test, all(windows, feature = "desk-probe")))]
+    #[cfg(any(test, module_fixtures, all(windows, feature = "desk-probe")))]
     pub(crate) fn observe_late_watch(&self, observer: LateWatchObserver) {
         *self.late_watch_observer.lock().unwrap() = Some(observer);
     }
@@ -66,7 +66,7 @@ impl TerminalArbiter {
     }
 
     /// Isolate caller fixtures that exercise route-wide cleanup cancellation.
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(all(any(test, module_fixtures), target_os = "macos"))]
     pub(crate) fn set_late_fronting_namespace_for_test(&self, namespace: usize) {
         self.route_namespace
             .store(namespace, std::sync::atomic::Ordering::Release);

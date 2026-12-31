@@ -336,7 +336,7 @@ fn strip_inline_image(result: &mut ToolResult, reason: &str) -> Option<String> {
     Some(notice(id.as_deref(), reason))
 }
 
-pub(crate) fn encode(reply: Value) -> Result<Vec<u8>, ModuleError> {
+pub fn encode(reply: Value) -> Result<Vec<u8>, ModuleError> {
     encode_with_held(reply, None)
 }
 
@@ -722,8 +722,8 @@ pub(crate) fn encode_with_held(
 ///   is found wherever it sits in a line. One-member values are let through
 ///   because ordinary text such as `[value withheld]` or `[2]` is not JSON
 ///   worth refusing, and the replies this guards never print one.
-#[cfg(test)]
-pub(crate) fn model_view_problems(result: &Value) -> Vec<String> {
+#[cfg(any(test, module_fixtures))]
+pub fn model_view_problems(result: &Value) -> Vec<String> {
     let mut problems = Vec::new();
     let parts = result["content"].as_array().cloned().unwrap_or_default();
     let texts: Vec<&str> = parts

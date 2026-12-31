@@ -1,10 +1,12 @@
 use super::*;
-#[cfg(windows)]
 use cerebellum_computer::app_state::source::InstalledApp;
 #[cfg(windows)]
 use cerebellum_computer::platform::windows::identity::Principal;
 use cerebellum_computer::platform::{ProcessGrant, TargetResolution};
 use cerebellum_core::clock::FakeClock;
+#[cfg(any(target_os = "macos", windows))]
+use cerebellum_desktop::for_tests::root::ComputerPlaneFixture;
+use cerebellum_desktop::for_tests::root::{app_state_source, read_state_unqueued, serve_open_app};
 #[cfg(not(windows))]
 use cerebellum_permissions::ability_grants::MacosIdentity;
 #[cfg(windows)]

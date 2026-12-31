@@ -491,8 +491,7 @@ use crate::runtime::release::{release_inputs_from_build_bindings, BuildReleaseBi
 use cerebellum_computer::platform::TargetResolution;
 use subc_protocol::Principal;
 
-#[path = "frame_management_fixture.rs"]
-mod frame_management_fixture;
+use crate::for_tests::routes::frame_management_fixture;
 use frame_management_fixture::{test_management_plane, NothingRunning};
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -3779,88 +3778,11 @@ pub(super) fn bind_identity_for_test() -> subc_protocol::BindIdentity {
     subc_protocol::BindIdentity::new("test", "test-session".to_string())
 }
 
-/// Planes whose only route is bound to the management surface.
+pub(super) use crate::for_tests::management_bound_planes_with_admission_facts;
+
 pub(super) fn management_bound_planes(channel: u16, epoch: u32) -> Planes {
     management_bound_planes_with_admission_facts(channel, epoch, None)
 }
-
-pub(super) fn management_bound_planes_with_admission_facts(
-    channel: u16,
-    epoch: u32,
-    admission_facts: Option<&Value>,
-) -> Planes {
-    let planes = Planes {
-        private_content: Arc::new(private_content::PrivateContent::in_memory()),
-        agent_data: Arc::new(agent_data::Participant::in_memory()),
-        catalog: None,
-        mail_address: None,
-        image_handles: Arc::new(image_handles::ImageHandles::default()),
-        signed_in: Arc::new(browser_signed_in::SignedInDomains::default()),
-        cancellations: RequestCancellations::default(),
-        operator_confirm: Arc::default(),
-        run_calls: codemode::RunCalls::default(),
-        browser_resumes: Arc::default(),
-        browser_queue: Arc::new(call_queue::ConversationQueue::default()),
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
-        computer_admitted: test_admitted_computer_capabilities(),
-        #[cfg(target_os = "linux")]
-        computer_admitted: Arc::default(),
-        health: Arc::new(HealthState::default()),
-        routes: Arc::new(RouteBindings::new()),
-        browser: Arc::new(BrowserPlane::new()),
-        synthetic_browser_dispatch: true,
-        sessions: browser_session::BrowserSessions::default(),
-        user_browser: user_browser_bridge::UserBrowserBridge::new(),
-        lease_clock: Arc::new(cerebellum_core::clock::SystemClock::new()),
-        management: test_management_plane(),
-        consent: Arc::new(cingulate_client::desk::ConsentDesk::new(Arc::new(
-            consent_drain::UnconfiguredCingulate,
-        ))),
-        consent_drain: Arc::new(consent_drain::ConsentDrain::default()),
-        user_browser_cards: Arc::default(),
-        approvals: Arc::default(),
-        #[cfg(test)]
-        consent_test: None,
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
-        computer: Err(computer_capability::ComputerPlaneUnavailable::NoLinuxReviews),
-        #[cfg(target_os = "linux")]
-        computer: Err(computer_capability::ComputerPlaneUnavailable::NoLinuxReviews),
-        #[cfg(test)]
-        route_test_handler: None,
-        #[cfg(test)]
-        cursor_for_test: None,
-        #[cfg(all(test, target_os = "macos"))]
-        computer_for_test: None,
-        draining: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        drain_signal: Arc::new(tokio::sync::watch::channel(false).0),
-        drain_notice: Arc::new(std::sync::OnceLock::new()),
-        capture: cerebellum_browser::for_tests::capture_fixture::fixture().module,
-        calls: Arc::new(journal::call_records::CallRecords::in_memory()),
-        call_record_workers: Arc::new(CallRecordWorkers::default()),
-        egress_deadlines: Arc::new(ConnectionDeadlines::default()),
-        scopes: Arc::new(scope_watch::ScopeRevocation::default()),
-        ..Planes::with_browser_config_journaling(
-            Arc::new(HealthState::default()),
-            None,
-            JournalPersistence::Isolated,
-        )
-    };
-    planes.routes.insert(
-        channel,
-        epoch,
-        AcceptedBindFacts::from_bind(
-            &bind_identity_for_test(),
-            session_caller_principal_for_test(),
-            admission_facts,
-            None,
-            &subc_protocol::RouteTarget::ManagementSurface {
-                module_id: "cerebellum".to_string(),
-            },
-        ),
-    );
-    planes
-}
-
 #[test]
 fn parse_subc_arg_accepts_space_separated() {
     let args = vec!["--subc".to_string().into(), "/tmp/conn.json".into()];

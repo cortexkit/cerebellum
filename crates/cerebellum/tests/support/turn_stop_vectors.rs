@@ -5,6 +5,10 @@ use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use subc_protocol::{Frame, FrameType};
 
+#[path = "turn_stop_cancel.rs"]
+mod turn_stop_cancel;
+pub use turn_stop_cancel::cancel;
+
 fn directory() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/vectors/turn-stop-cancel-v1")
 }
@@ -23,19 +27,6 @@ fn frame(frame: &Frame) -> Value {
         "body_utf8": std::str::from_utf8(&frame.body).unwrap(),
         "wire_hex": hex(&bytes),
     })
-}
-
-pub fn cancel(request: &Frame) -> Frame {
-    Frame::build_with_version(
-        request.header.ver,
-        FrameType::Cancel,
-        request.header.flags,
-        request.header.channel,
-        request.header.epoch,
-        request.header.corr,
-        Vec::new(),
-    )
-    .unwrap()
 }
 
 pub fn check(case: &str, state: &str, request: &Frame, cancel: &Frame, reply: Option<&Frame>) {

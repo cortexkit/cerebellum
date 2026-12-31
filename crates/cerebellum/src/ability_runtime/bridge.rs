@@ -83,8 +83,10 @@ pub(crate) struct InvocationServices {
     pub(crate) browser: own_browser::BrowserServices,
     pub(crate) stores: Arc<crate::management::ManagementPlane>,
     pub(crate) computer: Option<Arc<crate::computer_capability::RunningComputerPlane>>,
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(all(any(test, module_fixtures), target_os = "macos"))]
     pub(crate) scripted_computer: Option<Arc<crate::computer_capability::ScriptedComputerPlane>>,
+    #[cfg(all(module_fixtures, target_os = "macos"))]
+    pub(crate) desktop_fixture: bool,
 }
 
 pub(crate) struct Invocation<'a> {
@@ -578,7 +580,7 @@ async fn plane(
             let capability_id = servable.capability().capability_id();
             let vocabulary = Vocabulary::Computer(capability_id);
             let picks = guard.reach().apps().unwrap_or_default();
-            #[cfg(all(test, target_os = "macos"))]
+            #[cfg(all(any(test, module_fixtures), target_os = "macos"))]
             let resolution = if let Some(scripted) = &services.scripted_computer {
                 scripted
                     .ability_app_target(
@@ -590,6 +592,8 @@ async fn plane(
                     )
                     .await
             } else {
+                #[cfg(module_fixtures)]
+                crate::for_tests::assert_substitute_desktop(services.desktop_fixture, plane);
                 plane
                     .ability_app_target(
                         &services.stores.apps,
@@ -600,7 +604,7 @@ async fn plane(
                     )
                     .await
             };
-            #[cfg(not(all(test, target_os = "macos")))]
+            #[cfg(not(all(any(test, module_fixtures), target_os = "macos")))]
             let resolution = plane
                 .ability_app_target(
                     &services.stores.apps,

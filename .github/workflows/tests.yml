@@ -326,7 +326,7 @@ jobs:
           cargo test --locked -p cerebellum-linux --lib identity::tests::native_snap_loop_requires_snapd_backing_and_suid_mount -- --ignored --exact
           cargo test --locked -p cerebellum-linux --lib identity::packages::tests::native_rpm_reads_real_file_digests_from_a_system_database -- --ignored --exact
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER env PATH=/mnt/ck-launch-fixture/home/.local/bin:/usr/bin:/bin" \
-            cargo test --locked -p cerebellum --lib desktop_tests::linux::launch_tests::native_open_app_checks_package_grant_scope_lock_and_release -- --ignored --exact
+            cargo test --locked -p cerebellum --test desktop linux::launch_tests::native_open_app_checks_package_grant_scope_lock_and_release -- --ignored --exact
 
       - name: Install native GTK and desktop fixture packages
         id: semantic-apt
@@ -480,7 +480,7 @@ jobs:
         run: |
           set -o pipefail
           log="$(cygpath -u "$RUNNER_TEMP")/windows-desk.log"
-          cargo test --locked -p cerebellum --lib windows_app_state_tests | tee "$log"
+          cargo test --locked -p cerebellum --test desktop windows_app_state_tests | tee "$log"
 
       - name: Windows desk focus, trace and launch cleanup tests
         if: ${{ !cancelled() && matrix.desk_phase == 'desk-x64' }}
