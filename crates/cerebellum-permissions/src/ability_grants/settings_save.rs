@@ -423,13 +423,14 @@ impl AbilityGrants {
         &self,
         agent_id: &str,
         request_live: impl Fn() -> bool,
-    ) -> Result<Vec<(GrantRow, bool)>, StoreError> {
+        relevant: Option<&dyn Fn(&GrantRow) -> bool>,
+    ) -> Result<(Vec<(GrantRow, bool)>, bool), StoreError> {
         let changes = self
             .organizer_changes
             .as_ref()
             .and_then(|store| store.load(request_live).ok());
-        let rows = self.rows_for_agent(agent_id)?;
-        Ok(rows
+        let (rows, may_miss_row) = self.rows_for_agent_checking_identity(agent_id, relevant)?;
+        let rows = rows
             .into_iter()
             .map(|row| {
                 let on = changes
@@ -437,7 +438,8 @@ impl AbilityGrants {
                     .is_some_and(|changes| opted_in(changes, Some(&row)).is_some());
                 (row, on)
             })
-            .collect())
+            .collect();
+        Ok((rows, may_miss_row))
     }
 
     /// Turn changes off for this pair, then remove its grant with `revoke`,

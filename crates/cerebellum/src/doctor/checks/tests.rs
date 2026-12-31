@@ -172,7 +172,7 @@ fn evidence<'a>(finding: &'a Finding, name: &str) -> &'a EvidenceValue {
 
 #[test]
 fn wording_is_bounded_for_the_wire_and_mainstream_display() {
-    assert_eq!(WORDING.len(), 12);
+    assert_eq!(WORDING.len(), 14);
     for wording in WORDING {
         assert!(
             (1..=200).contains(&wording.summary.chars().count()),

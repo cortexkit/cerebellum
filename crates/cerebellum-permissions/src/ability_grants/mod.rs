@@ -359,15 +359,16 @@ impl AbilityGrants {
         &self,
         agent_id: &str,
         _request_live: impl Fn() -> bool,
-    ) -> Result<Vec<(GrantRow, bool)>, StoreError> {
+        relevant: Option<&dyn Fn(&GrantRow) -> bool>,
+    ) -> Result<(Vec<(GrantRow, bool)>, bool), StoreError> {
         #[cfg(any(test, permission_fixtures, organizer_changes_reviewed))]
-        return self.rows_and_opt_ins(agent_id, _request_live);
+        return self.rows_and_opt_ins(agent_id, _request_live, relevant);
         #[cfg(not(any(test, permission_fixtures, organizer_changes_reviewed)))]
-        Ok(self
-            .rows_for_agent(agent_id)?
-            .into_iter()
-            .map(|row| (row, false))
-            .collect())
+        self.rows_for_agent_checking_identity(agent_id, relevant)
+            .map(|(rows, may_miss_row)| {
+                let rows = rows.into_iter().map(|row| (row, false)).collect();
+                (rows, may_miss_row)
+            })
     }
 
     /// Open against an explicit data home. The store does not touch the file
@@ -555,18 +556,35 @@ impl AbilityGrants {
 
     /// Rows for one agent on this machine, before checking coverage of a version.
     pub fn rows_for_agent(&self, agent_id: &str) -> Result<Vec<GrantRow>, StoreError> {
+        self.rows_for_agent_checking_identity(agent_id, None)
+            .map(|(rows, _)| rows)
+    }
+
+    /// Also report whether a matching durable row could belong to this machine
+    /// when its identity is missing. Such a row never enters the returned rows.
+    pub(crate) fn rows_for_agent_checking_identity(
+        &self,
+        agent_id: &str,
+        relevant: Option<&dyn Fn(&GrantRow) -> bool>,
+    ) -> Result<(Vec<GrantRow>, bool), StoreError> {
         let mut state = self.lock()?;
         let stored = self.load_locked(&mut state)?;
-        let rows = if self.machine_uuid.is_some() {
-            &stored
-        } else {
-            state.rows()
-        };
-        Ok(rows
+        let rows = self
+            .current_rows(&state, &stored)
             .values()
             .filter(|row| row.agent_id == agent_id && self.row_is_usable(&state, row))
             .cloned()
-            .collect())
+            .collect();
+        let may_miss_row = self.machine_uuid.is_none()
+            && relevant.is_some_and(|relevant| {
+                stored.values().any(|row| {
+                    row.agent_id == agent_id
+                        && row.durable()
+                        && state.row_counts(&Pair::from(row))
+                        && relevant(row)
+                })
+            });
+        Ok((rows, may_miss_row))
     }
 
     /// Rows for every agent on this machine whose ability is `wanted`, all from

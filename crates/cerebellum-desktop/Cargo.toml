@@ -31,7 +31,7 @@ cerebellum-computer = { path = "../cerebellum-computer" }
 cerebellum-core = { path = "../cerebellum-core" }
 cerebellum-permissions = { path = "../cerebellum-permissions" }
 cortexkit-role-tool-display = "=0.1.18"
-cortexkit-role-tool-provider = "=0.15.39"
+cortexkit-role-tool-provider = "=0.15.49"
 jpeg-encoder = "=0.6.1"
 serde = { workspace = true }
 serde_json = { workspace = true }

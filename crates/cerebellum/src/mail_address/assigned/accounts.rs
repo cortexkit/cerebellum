@@ -5,6 +5,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 #[cfg(test)]
+mod picker;
+#[cfg(test)]
 mod tests;
 
 #[derive(Clone, Copy)]

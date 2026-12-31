@@ -113,6 +113,11 @@ impl Reconciler {
         self.applied_snapshot().packages.contains_key(name)
     }
 
+    /// An empty catalog reply is being confirmed before it can replace the applied set.
+    pub fn checking_empty(&self) -> bool {
+        self.checking_empty.load(super::Acquire)
+    }
+
     pub fn unavailable(&self, entry: &InstalledPackage) -> Option<&'static str> {
         Some(if entry.unlocked {
             SelectionError::Changed.code()
@@ -130,7 +135,7 @@ impl Reconciler {
     }
 
     fn eligible_copy(&self, entry: &InstalledPackage) -> Result<LoadedCopy, SelectionError> {
-        if self.checking_empty.load(super::Acquire) {
+        if self.checking_empty() {
             return Err(SelectionError::Checking);
         }
         if entry.unlocked {
@@ -169,7 +174,7 @@ impl Reconciler {
     pub fn select(&self, name: &str) -> Result<Option<SelectedCopy>, SelectionError> {
         let applied = self.applied_snapshot();
         let Some(entry) = applied.packages.get(name) else {
-            if applied.never_refreshed() && self.checking_empty.load(super::Acquire) {
+            if applied.never_refreshed() && self.checking_empty() {
                 return Err(SelectionError::Checking);
             }
             return Ok(None);
@@ -296,7 +301,7 @@ impl Reconciler {
 }
 
 impl AppliedSnapshot {
-    pub(super) fn never_refreshed(&self) -> bool {
+    pub fn never_refreshed(&self) -> bool {
         self.revision == 0 && self.generation_id.is_none()
     }
 }

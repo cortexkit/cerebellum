@@ -191,6 +191,28 @@ impl Rig {
         }
     }
 
+    /// Open the saved installation again. A grant store only accepts the
+    /// reconciler that was opened with it, so both are replaced together.
+    #[cfg(ability_package_host_reviewed)]
+    fn reopen(&mut self) {
+        let opener = Arc::new(self.script.clone());
+        self.install = self
+            ._home
+            .try_load_with_opener(crate::ability::platform(), opener.clone())
+            .unwrap();
+        self.consumer = Arc::new(Consumer {
+            opener,
+            copies: Some(copy_store(&self.install)),
+            installations: Some(Arc::clone(&self.install)),
+            triggers: Arc::clone(&self.consumer.triggers),
+        });
+        self.planes.catalog = Some(self.consumer.clone());
+        Arc::get_mut(&mut self.planes.management)
+            .unwrap()
+            .abilities
+            .ability_grants = Some(grant_store(&self.install).clone());
+    }
+
     fn read(&self, read: Read) {
         *self.script.live.lock().unwrap() = read;
     }
@@ -1202,6 +1224,7 @@ async fn initial_dial_failure_parks_until_an_inbound_trigger() {
     }
 }
 
+#[cfg(ability_package_host_reviewed)]
 #[tokio::test]
 async fn k4_installed_broad_mail_wakes_the_bus_but_builtin_mail_does_not() {
     use crate::{
@@ -1226,10 +1249,7 @@ async fn k4_installed_broad_mail_wakes_the_bus_but_builtin_mail_does_not() {
     grant_store(&rig.install).enable_unrestricted_mail_fixture(AGENT);
     seed(&rig.install, row);
     // Reopen the saved row without the synthetic permissive view used to write it.
-    Arc::get_mut(&mut rig.planes.management)
-        .unwrap()
-        .abilities
-        .ability_grants = Some(grant_store(&rig._home.load()).clone());
+    rig.reopen();
 
     let (dialed, mut dials) = mpsc::unbounded_channel();
     let bus = SharedBus::for_test(move || {

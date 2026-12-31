@@ -1,0 +1,1 @@
+{"case":"expired-proof","request":{"method":"mail.next_batch","params":{"assignment_id":"assignment-1","revision":"9","accepted_position":null}},"response":{"result":{"outcome":"not_now","state":{"code":"position_reset"}}}}
