@@ -63,6 +63,10 @@ impl Rig {
     }
 }
 
+/// Sleeps between looks: on a paused clock the test then looks only while the
+/// reader has nothing to do. A look can take the store's lock, and the reader
+/// answers a lock that is taken with a retry, which a clock that never moves
+/// would hold back for good.
 async fn reached(mut predicate: impl FnMut() -> bool) {
     let deadline = std::time::Instant::now() + crate::test_support::HANG_GUARD;
     while !predicate() {
@@ -70,7 +74,7 @@ async fn reached(mut predicate: impl FnMut() -> bool) {
             std::time::Instant::now() < deadline,
             "Mail reader did not reach the expected state"
         );
-        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
     }
 }
 
