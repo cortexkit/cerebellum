@@ -81,11 +81,13 @@ def floor_entries(paths):
     root = Path(journal).parent.parent
     if root.parts[-2:] != ("cortexkit", "cerebellum"):
         raise ValueError("the journal floor path has the wrong module directory")
+    # Compare paths, not their spelling: a Mac's $TMPDIR ends in a slash, and a
+    # test home below it has two in a row.
     for tree, path in paths.items():
         if (not tree or tree in (".", "..") or "/" in tree or "\0" in tree
                 or not isinstance(path, str) or "\0" in path
                 or not path.startswith("/") or path.startswith("//")
-                or ".." in root.parts or path != str(root / tree / FLOOR_FILE)):
+                or ".." in root.parts or Path(path) != root / tree / FLOOR_FILE):
             raise ValueError(f"invalid or conflicting floor path for {tree!r}")
     # Older candidates do not report the tree, but their ceilings still have
     # to cover its floor. Use the reported journal's sibling, not another home.
