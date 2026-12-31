@@ -90,7 +90,7 @@ impl ConsentDrain {
         let mut answerable = Vec::new();
         let mut failed = Vec::new();
         for card in desk.all_unapplied() {
-            if card.kind == CardKind::AbilityTurnOn {
+            if card.kind == CardKind::AbilityTurnOn && !desk.is_lost_to_a_call(&card) {
                 continue;
             }
             // Whoever is filing or settling this card is done with it after this.

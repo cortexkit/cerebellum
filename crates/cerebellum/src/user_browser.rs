@@ -2420,7 +2420,7 @@ impl Context<'_> {
                     .map_err(|_| refusal("grant_storage_unavailable"))?;
                 if crate::codemode::ends_on_card() {
                     match session
-                        .detach_or_withdraw(&ask_id)
+                        .detach_or_withdraw_locked(&ask_id)
                         .await
                         .map_err(|ending| consent_unavailable(&ending))?
                     {
@@ -2491,7 +2491,9 @@ impl Context<'_> {
             }
             held
         };
-        if matches!(&ended, InCall::Cancelled | InCall::RouteClosed) {
+        if matches!(&ended, InCall::Cancelled | InCall::RouteClosed)
+            && !crate::cingulate_client::desk::program::person_stopped()
+        {
             let _settlement = serialization.lock().await;
             if !leave_to_program() {
                 self.planes.consent.void_grant_intent(ask_id);

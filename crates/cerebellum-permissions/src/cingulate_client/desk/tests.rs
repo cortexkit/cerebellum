@@ -397,8 +397,103 @@ async fn a_cancelled_call_of_a_bound_conversation_detaches_its_card() {
     assert!(desk.raised("el_1").is_some_and(|card| !card.applied));
 }
 
+#[tokio::test(start_paused = true)]
+async fn person_stop_closes_a_parked_app_card_with_or_without_the_wire_reason() {
+    for feature in [true, false] {
+        let kind = CardKind::AppControl;
+        let cingulate = ScriptedCingulate::new();
+        cingulate.report_features(Some(CingulateFeatures {
+            card_picks: true,
+            withdraw_person_stopped: feature,
+            ..Default::default()
+        }));
+        cingulate
+            .then(wire::CONSENT_REQUEST, created())
+            .then(wire::CONSENT_AWAIT, Reply::Hang)
+            .then(wire::CONSENT_WITHDRAW, Reply::Result(withdrawn()));
+        let desk = ConsentDesk::new(Arc::new(cingulate.clone()));
+        let (live, _) = live_call("sc_head_alf");
+        let mut session = desk.session(&live).await.unwrap();
+        let id = raise_fixture(&mut session, vector_card(kind), "subject")
+            .await
+            .unwrap();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ending = super::program::PERSON_STOP
+            .scope(
+                Arc::clone(&stop),
+                session.park(&id, HOLD_DEADLINE, async {
+                    let let_go = cancel_after_a_moment(LetGo::Detach).await;
+                    stop.store(true, Ordering::Release);
+                    let_go
+                }),
+            )
+            .await;
+        assert_eq!(ending, InCall::Cancelled);
+        let mut params = wire::id_params(&id);
+        if feature {
+            params["reason"] = json!("person_stopped");
+        }
+        assert_eq!(
+            cingulate.methods(),
+            [
+                wire::CONSENT_REQUEST,
+                wire::CONSENT_AWAIT,
+                wire::CONSENT_WITHDRAW
+            ]
+        );
+        assert_eq!(cingulate.calls()[2].1, params);
+        assert!(desk.raised(&id).is_none());
+
+        cingulate
+            .then(
+                wire::CONSENT_ANSWERS,
+                Reply::Result(vector_result("cerebellum-ref-answers-reply.json")),
+            )
+            .then(wire::CONSENT_ACK, Reply::Result(json!({"ok":true})))
+            .then(
+                wire::CONSENT_REQUEST,
+                Reply::Result(json!({"elicitation_id":"replacement","state":"pending"})),
+            );
+        let applied = Applied::default();
+        drain(&desk, &live, &applied).await;
+        assert!(applied.seen().is_empty());
+        assert_eq!(
+            raise_fixture(&mut session, vector_card(kind), "subject")
+                .await
+                .unwrap(),
+            "replacement"
+        );
+    }
+}
+
 /// If the route the call arrived on closes while the call waits on the card,
 /// the card is withdrawn, as on cancellation.
+#[tokio::test]
+async fn person_stop_cannot_reopen_a_taken_back_card_when_approvals_returns_the_same_id() {
+    let cingulate = ScriptedCingulate::new();
+    cingulate
+        .then(wire::CONSENT_REQUEST, created())
+        .then(wire::CONSENT_WITHDRAW, Reply::Transport)
+        .then(wire::CONSENT_REQUEST, created());
+    let desk = ConsentDesk::new(Arc::new(cingulate));
+    let (live, _) = live_call("sc_head_alf");
+    let mut session = desk.session(&live).await.unwrap();
+    let app = || vector_card(CardKind::AppControl);
+    let id = raise_fixture(&mut session, app(), "app").await.unwrap();
+    let lock = desk.settlement_lock(live.session());
+    let pass = lock.lock().await;
+    assert!(desk.mark_person_stop(live.session(), Some(&id), None, || {}));
+    assert!(session.send_person_stop(&id).await.is_err());
+    drop(pass);
+
+    assert_eq!(
+        raise_fixture(&mut session, app(), "app").await,
+        Err(Ending::DeliveryFailed)
+    );
+    assert!(desk.raised(&id).unwrap().lifecycle.taken_back);
+    assert!(desk.open_card_for(live.session(), "app").is_none());
+}
+
 #[tokio::test]
 async fn a_closed_route_withdraws_its_card() {
     let cingulate = ScriptedCingulate::new();

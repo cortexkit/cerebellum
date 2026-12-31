@@ -193,5 +193,6 @@ pub fn no_expiry_features(enabled: bool) -> CingulateFeatures {
         history_removals: None,
         history_given: None,
         card_words: false,
+        withdraw_person_stopped: false,
     }
 }

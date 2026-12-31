@@ -190,7 +190,9 @@ impl ConsentDrain {
             .map_err(|error| Ending::of_refusal(&error))?;
         let mut cards = desk.unapplied_for(live);
         if ability.is_none() {
-            cards.retain(|card| card.kind != CardKind::AbilityTurnOn);
+            cards.retain(|card| {
+                card.kind != CardKind::AbilityTurnOn || desk.is_lost_to_a_call(card)
+            });
         }
         if !has_work(desk, live, calls, ability.is_some()) {
             return Ok(DrainReport::default());
@@ -217,6 +219,10 @@ impl ConsentDrain {
         let mut answerable = Vec::new();
         let mut failed_withdrawals = Vec::new();
         for card in &cards {
+            if desk.is_lost_to_a_call(card) {
+                let _ = session.withdraw(&card.elicitation_id).await;
+                continue;
+            }
             if sweep_card(
                 &effects,
                 &mut session,
@@ -265,7 +271,7 @@ fn has_work(
 ) -> bool {
     desk.unapplied_for(live)
         .iter()
-        .any(|card| ability || card.kind != CardKind::AbilityTurnOn)
+        .any(|card| ability || card.kind != CardKind::AbilityTurnOn || desk.is_lost_to_a_call(card))
         || desk.has_pending_reports()
         || owes_look(desk, live, calls, ability)
 }

@@ -40,6 +40,41 @@ pub(crate) async fn detach_ended_programs(planes: &Planes, live: &LiveCall) {
     let _ = tokio::time::timeout(PROGRAM_DETACH_LIMIT, detach).await;
 }
 
+/// Stop the recorded call, and only take back the card it was asking about.
+/// A call still filing its card observes the stop on its running handle.
+pub(crate) async fn stop_call(planes: &Planes, live: &LiveCall, carrier: &str, key: &str) {
+    use crate::cingulate_client::desk::program::PERSON_STOP_LIMIT;
+    let mark = || {
+        let id = planes.calls.stoppable_consent(carrier, key);
+        let first = planes.consent.mark_person_stop(
+            live.session(),
+            id.as_deref(),
+            Some(planes.calls.as_ref()),
+            || {
+                let _ = planes
+                    .calls
+                    .abandon_held_call(carrier, key, crate::wall_clock_ms());
+            },
+        );
+        id.filter(|_| first)
+    };
+    let stop = async {
+        let lock = planes.consent.settlement_lock(live.session());
+        let _pass = lock.lock().await;
+        if let Some(id) = mark() {
+            if let Ok(mut session) = planes.consent.session(live).await {
+                let _ = session.send_person_stop(&id).await;
+            }
+        }
+    };
+    if tokio::time::timeout(PERSON_STOP_LIMIT, stop).await.is_err() {
+        // A pass can be waiting on Approvals while it holds the session lock.
+        // Save the mark even then, without opening a route until a later pass.
+        mark();
+    }
+    planes.consent_drain.look();
+}
+
 pub(crate) fn forget_session(planes: &Planes, session: &SessionKey) {
     let _ = planes.consent.forget_session(session);
     // Some of its cards have to be taken back.

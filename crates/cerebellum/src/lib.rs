@@ -3776,7 +3776,14 @@ async fn dispatch_resolved_route(
         None
     };
     let ability = facts.surface == RouteSurface::Tools && ability_use::is_request(&frame);
-    if !skip_sweep && !ability && !browser_held::resuming() {
+    // Process a person's Stop before any answer can resume the stopped call.
+    // The next ordinary call can still read and apply the session's answers.
+    let person_stop = facts.surface == RouteSurface::Tools
+        && serde_json::from_slice::<Value>(&frame.body).is_ok_and(|body| {
+            body["name"] == journal::call_records::WITHDRAW_OPERATION
+                && body["arguments"]["reason"] == "person_stopped"
+        });
+    if !skip_sweep && !ability && !person_stop && !browser_held::resuming() {
         let live = consent_drain::live_call(&frame, facts, planes);
         // A live management session needs a release hold for the sweep, not
         // for its management operation. Workers use the already resolved parent.
@@ -3800,17 +3807,28 @@ async fn dispatch_resolved_route(
         }
     }
 
-    let dispatch = dispatch_bound_route(frame, writer, planes, facts);
+    use cingulate_client::desk::program::{PERSON_STOP, PERSON_STOP_LIMIT};
+    let person_stop = Arc::<std::sync::atomic::AtomicBool>::default();
+    let dispatch = PERSON_STOP.scope(
+        Arc::clone(&person_stop),
+        dispatch_bound_route(frame, writer, planes, facts),
+    );
     if facts.call_mode == subc_protocol::call_mode::CallMode::Codemode {
+        let mut dispatch = std::pin::pin!(dispatch);
         let cancel = planes.cancellations.get((channel, epoch, corr));
         tokio::select! {
             biased;
             _ = planes.routes.closed(channel, epoch) => Ok(()),
             _ = async { if let Some(cancel) = cancel { cancel.cancelled().await } else { std::future::pending().await } } => {
+                if person_stop.load(std::sync::atomic::Ordering::Acquire) {
+                    // The input gate is already closed. A filing in flight
+                    // can learn its card id and take it back before unwinding.
+                    let _ = tokio::time::timeout(PERSON_STOP_LIMIT, &mut dispatch).await;
+                }
                 if planes.routes.get(channel, epoch).is_none() { return Ok(()); }
                 send_route_error(writer, ver, channel, epoch, corr, "cancelled", "the agent run call was cancelled").await
             }
-            result = dispatch => result,
+            result = &mut dispatch => result,
         }
     } else {
         dispatch.await

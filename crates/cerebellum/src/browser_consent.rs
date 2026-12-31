@@ -316,7 +316,6 @@ pub(crate) async fn raise(
         Request::Ordinary(card) if detached => session.raise_detached(card, &subject).await,
         Request::Ordinary(card) => session.raise(card, &subject).await,
     }?;
-    session.hold_for_program(&ask_id, kind).await?;
     #[cfg(windows)]
     if saved_rebind {
         // The returned id and the preview must both survive before reporting
@@ -354,6 +353,7 @@ pub(crate) async fn raise(
         #[cfg(not(windows))]
         management.record_prepared_consent(question, &ask_id);
     }
+    session.hold_for_program(&ask_id, kind).await?;
     let completion = Completion::new();
     management
         .browser_cards

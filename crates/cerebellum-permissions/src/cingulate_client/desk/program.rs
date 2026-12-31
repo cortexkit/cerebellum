@@ -18,12 +18,16 @@
 //! card that has to be withdrawn all the same settles the program's call as
 //! withdrawn at once.
 
-use super::{lock, ConsentDesk, DeskSession, Detach, Ending, RaisedCard};
+use super::{lock, ConsentDesk, DeskSession, Detach, Ending, RaisedCard, Record, SessionKey};
 use crate::cingulate_client::card::CardKind;
 use crate::cingulate_client::live_call::LiveCall;
 use crate::cingulate_client::route::BoxFuture;
 use cerebellum_core::consent_ending::ConsentEnding;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+
+pub const PERSON_STOP_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+pub(super) type Waits = std::collections::HashMap<String, Vec<Option<Arc<AtomicBool>>>>;
 
 pub trait CardRecords: Send + Sync {
     fn holds_consent(&self, id: &str) -> bool;
@@ -43,6 +47,13 @@ pub trait ProgramWait: Send + Sync {
 tokio::task_local! {
     pub static CALL_RECORDS: Arc<dyn CardRecords>;
     pub static PROGRAM_WAIT: Arc<dyn ProgramWait>;
+    pub static PERSON_STOP: Arc<AtomicBool>;
+}
+
+pub fn person_stopped() -> bool {
+    PERSON_STOP
+        .try_with(|stop| stop.load(Ordering::Acquire))
+        .unwrap_or(false)
 }
 
 pub fn active() -> bool {
@@ -89,14 +100,20 @@ pub(crate) fn end_program_holds(id: &str, ending: ConsentEnding) {
 pub(super) struct Waiting<'a> {
     desk: &'a ConsentDesk,
     id: String,
+    stop: Option<Arc<AtomicBool>>,
 }
 
 impl<'a> Waiting<'a> {
     pub(super) fn enter(desk: &'a ConsentDesk, id: &str) -> Self {
-        *lock(&desk.waiting).entry(id.to_string()).or_default() += 1;
+        let stop = PERSON_STOP.try_with(Arc::clone).ok();
+        lock(&desk.waiting)
+            .entry(id.to_string())
+            .or_default()
+            .push(stop.clone());
         Self {
             desk,
             id: id.to_string(),
+            stop,
         }
     }
 }
@@ -104,9 +121,17 @@ impl<'a> Waiting<'a> {
 impl Drop for Waiting<'_> {
     fn drop(&mut self) {
         let mut waiting = lock(&self.desk.waiting);
-        if let Some(count) = waiting.get_mut(&self.id) {
-            *count -= 1;
-            if *count == 0 {
+        if let Some(waits) = waiting.get_mut(&self.id) {
+            let index = waits
+                .iter()
+                .position(|wait| match (wait, &self.stop) {
+                    (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                    (None, None) => true,
+                    _ => false,
+                })
+                .expect("registered wait");
+            waits.swap_remove(index);
+            if waits.is_empty() {
                 waiting.remove(&self.id);
                 drop(waiting);
                 self.desk.left_waiting.notify_waiters();
@@ -115,10 +140,30 @@ impl Drop for Waiting<'_> {
     }
 }
 
+/// If the worker's cleanup budget ends before it gets the settlement lock,
+/// record the withdrawal for the reader instead of opening a route here.
+struct MarkOnDrop<'a> {
+    desk: &'a ConsentDesk,
+    session: SessionKey,
+    id: Option<&'a str>,
+    calls: Option<Arc<dyn CardRecords>>,
+}
+
+impl Drop for MarkOnDrop<'_> {
+    fn drop(&mut self) {
+        if self.id.is_some() {
+            self.desk
+                .mark_person_stop(&self.session, self.id, self.calls.as_deref(), || {});
+        }
+    }
+}
+
 /// Whether nothing resumes on, or waits in place for, a card kept for
 /// programs' calls.
 fn unheld(desk: &ConsentDesk, card: &RaisedCard, calls: Option<&dyn CardRecords>) -> bool {
     card.lifecycle.program_waits
+        && !card.lifecycle.taken_back
+        && !card.lifecycle.answered
         && !calls.is_some_and(|calls| calls.holds_consent(&card.elicitation_id))
         && !lock(&desk.waiting).contains_key(&card.elicitation_id)
 }
@@ -134,6 +179,49 @@ impl ConsentDesk {
     /// Whether a call waits in place on this card.
     pub fn waited_on(&self, id: &str) -> bool {
         lock(&self.waiting).contains_key(id)
+    }
+
+    /// End the call and check the card and remaining waiters before marking it
+    /// taken back. A stopped waiter can still be unwinding its call but no
+    /// longer needs the card kept open. Usually the caller holds the session
+    /// lock; at its deadline it can mark the card without sending a request.
+    pub fn mark_person_stop(
+        &self,
+        session: &super::SessionKey,
+        id: Option<&str>,
+        calls: Option<&dyn CardRecords>,
+        end_call: impl FnOnce(),
+    ) -> bool {
+        let marked = {
+            let mut cards = lock(&self.registry);
+            end_call();
+            id.and_then(|id| cards.get_mut(id)).is_some_and(|card| {
+                let id = &card.elicitation_id;
+                let waiting = lock(&self.waiting);
+                if card.applied
+                    || card.lifecycle.answered
+                    || card.lifecycle.ended
+                    || card.lifecycle.taken_back
+                    || card.session != *session
+                    || card.kind == CardKind::SecretUse
+                    || calls.is_some_and(|calls| calls.holds_consent(id))
+                    || waiting.get(id).is_some_and(|waits| {
+                        waits.iter().any(|stop| {
+                            stop.as_ref()
+                                .is_none_or(|stop| !stop.load(Ordering::Acquire))
+                        })
+                    })
+                {
+                    return false;
+                }
+                card.lifecycle.taken_back = true;
+                true
+            })
+        };
+        if marked {
+            let _ = self.save();
+        }
+        marked
     }
 
     pub fn owes_program_detach(&self, live: &LiveCall, calls: &dyn CardRecords) -> bool {
@@ -194,13 +282,55 @@ impl DeskSession<'_> {
         if held.is_err() {
             // The call is refused instead of suspended, so it ends here.
             let calls = CALL_RECORDS.try_with(Arc::clone).ok();
-            self.detach_unheld_program_card(id, calls.as_deref()).await;
-        } else if self.desk.raised(id).is_none() {
+            if person_stopped() && kind != CardKind::SecretUse {
+                self.stop_wait_locked(id, calls.as_deref()).await;
+            } else {
+                self.detach_unheld_program_card(id, calls.as_deref()).await;
+            }
+        } else if self
+            .desk
+            .raised(id)
+            .is_none_or(|card| self.desk.is_lost_to_a_call(&card))
+        {
             // A call that was leaving the card withdrew it before it could
             // see this hold.
             end_program_holds(id, ConsentEnding::Withdrawn);
         }
         held
+    }
+
+    /// Stop waiting, keeping the card if another call can still use it.
+    pub(super) async fn stop_wait(&mut self, id: &str) -> Option<Record> {
+        let mut fallback = MarkOnDrop {
+            desk: self.desk,
+            session: self.session_key().clone(),
+            id: Some(id),
+            calls: CALL_RECORDS.try_with(Arc::clone).ok(),
+        };
+        let settlement = self.settlement_lock();
+        let _pass = settlement.lock().await;
+        fallback.id = None;
+        self.stop_wait_locked(id, fallback.calls.as_deref()).await
+    }
+
+    pub(super) async fn stop_wait_locked(
+        &mut self,
+        id: &str,
+        calls: Option<&dyn CardRecords>,
+    ) -> Option<Record> {
+        if !self
+            .desk
+            .mark_person_stop(self.session_key(), Some(id), calls, || {})
+        {
+            return None;
+        }
+        tokio::time::timeout(PERSON_STOP_LIMIT, self.send_person_stop(id))
+            .await
+            .ok()?
+            .ok()
+            .filter(|record| {
+                record.elicitation_id == id && record.state == super::CardState::Answered
+            })
     }
 
     /// Withdraw the card a call stops waiting for, unless a program's call is
@@ -248,7 +378,7 @@ impl DeskSession<'_> {
         else {
             return;
         };
-        match self.detach_or_withdraw(id).await {
+        match self.detach_with_fallback(id).await {
             Ok(Detach::Detached(reply)) if card.kind == CardKind::UserBrowserSite => {
                 let _ = self.desk.record_website_detach(&card, &reply);
             }

@@ -46,6 +46,8 @@ pub struct CingulateFeatures {
     /// A card can carry the facts of its texts beside the English, from which the
     /// apps make the sentences in the person's language.
     pub card_words: bool,
+    /// Older Approvals reject the optional reason on consent withdrawal.
+    pub withdraw_person_stopped: bool,
 }
 
 impl CingulateFeatures {
@@ -105,6 +107,7 @@ pub fn from_catalog(body: &[u8]) -> Option<CingulateFeatures> {
         history_removals: history("history-removals/v1"),
         history_given: history("history-given/v1"),
         card_words: provides("card-words/v1"),
+        withdraw_person_stopped: provides("withdraw-person-stopped/v1"),
     })
 }
 
@@ -299,6 +302,18 @@ mod tests {
         assert!(!read("cingulate", &["card-words/v10"]));
         assert!(!read("cingulate", &["consent-card-picks/v1"]));
         assert!(!read("unrelated", &["card-words/v1"]));
+    }
+
+    #[test]
+    fn only_approvals_advertising_withdraw_person_stopped_accepts_the_reason() {
+        let read = |module, names: &[&str]| {
+            from_catalog(&catalog(module, names))
+                .unwrap()
+                .withdraw_person_stopped
+        };
+        assert!(read("cingulate", &["withdraw-person-stopped/v1"]));
+        assert!(!read("cingulate", &["withdraw-person-stopped/v10"]));
+        assert!(!read("unrelated", &["withdraw-person-stopped/v1"]));
     }
 
     #[test]

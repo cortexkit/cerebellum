@@ -9,6 +9,7 @@ use crate::{AcceptedBindFacts, RouteBindings};
 use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use subc_protocol::scope::{ParentState, ScopeKind, ScopeParent, ScopeStamp};
 use subc_protocol::Principal;
@@ -17,6 +18,7 @@ type CallKey = (String, String);
 type InFlight = (
     crate::journal::call_records::ScopeIdentity,
     CallCancellation,
+    Option<Arc<AtomicBool>>,
 );
 
 /// Live interruption is separate from durable call history. Exact carrier keys
@@ -49,7 +51,8 @@ impl RunCalls {
             return None;
         }
         let handle = cancel.handle.clone();
-        calls.insert(key.clone(), (scope, cancel));
+        let person_stop = card_program::PERSON_STOP.try_with(Arc::clone).ok();
+        calls.insert(key.clone(), (scope, cancel, person_stop));
         Some(RunCall {
             registry: self.clone(),
             key,
@@ -62,13 +65,19 @@ impl RunCalls {
         carrier: &str,
         key: &str,
         scope: Option<&crate::journal::call_records::ScopeIdentity>,
+        person_stopped: bool,
     ) -> Option<CallCancellation> {
         self.0
             .lock()
             .unwrap()
             .get(&(carrier.to_owned(), key.to_owned()))
-            .filter(|(recorded, _)| Some(recorded) == scope)
-            .map(|(_, cancel)| cancel.clone())
+            .filter(|(recorded, _, _)| Some(recorded) == scope)
+            .map(|(_, cancel, person_stop)| {
+                if let Some(person_stop) = person_stop.as_ref().filter(|_| person_stopped) {
+                    person_stop.store(true, Ordering::Release);
+                }
+                cancel.clone()
+            })
     }
 }
 
@@ -77,7 +86,7 @@ impl Drop for RunCall {
         let mut calls = self.registry.0.lock().unwrap();
         if calls
             .get(&self.key)
-            .is_some_and(|(_, cancel)| cancel.handle.same_signal(&self.handle))
+            .is_some_and(|(_, cancel, _)| cancel.handle.same_signal(&self.handle))
         {
             calls.remove(&self.key);
         }
@@ -331,12 +340,28 @@ async fn prepare_consent(
     });
     let key = crate::call_context::current_call_key().unwrap();
     let ask_id = ask_id.to_owned();
+    let person_stop = card_program::PERSON_STOP.try_with(Arc::clone).ok();
     tokio::task::spawn_blocking(move || {
-        calls.hold_consent(&principal, &key, &ask_id, crate::wall_clock_ms())
+        let stopped = || {
+            person_stop
+                .as_ref()
+                .is_some_and(|stop| stop.load(Ordering::Acquire))
+        };
+        if !stopped() {
+            calls
+                .hold_consent(&principal, &key, &ask_id, crate::wall_clock_ms())
+                .map_err(|_| Ending::DeliveryFailed)?;
+            if !stopped() {
+                return Ok(());
+            }
+            let _ = calls.abandon_held_call(&principal, &key, crate::wall_clock_ms());
+        }
+        Err(Ending::NoCard(
+            crate::cingulate_client::desk::NoCard::CallEnded,
+        ))
     })
     .await
     .map_err(|_| Ending::DeliveryFailed)?
-    .map_err(|_| Ending::DeliveryFailed)
 }
 
 /// Older carriers cannot suspend on a domain pending reply. Preserve their

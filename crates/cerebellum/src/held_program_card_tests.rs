@@ -190,6 +190,46 @@ async fn an_app_or_mouse_answer_reaches_the_program_once_and_never_the_agent() {
     }
 }
 
+#[tokio::test]
+async fn person_stop_closes_the_held_app_card_without_granting_app_access() {
+    let consent = tests::ScriptedConsent::new();
+    consent.raises(CARD);
+    let planes = plain_planes(&consent);
+    bind_held(&planes).await;
+    assert_held(&program_asks(&planes, &app(), "asked").await, "consent");
+    let yes = lasting_allow(&planes);
+    consent.script.then(
+        wire::CONSENT_WITHDRAW,
+        Reply::Result(json!({"elicitation_id":CARD,"state":"withdrawn"})),
+    );
+    let reply = decode(
+        exchange(
+            &planes,
+            9,
+            40,
+            json!({"name":"tool.withdraw","arguments":{
+                "call_key":"asked","reason":"person_stopped"
+            }}),
+        )
+        .await,
+    );
+    assert_eq!(reply, json!({"answer":"withdrawn"}));
+    assert!(planes.consent.raised(CARD).is_none());
+
+    consent.raises("new-app-card");
+    assert_held(&program_asks(&planes, &app(), "new-call").await, "consent");
+    consent.feed(json!([yes]));
+    assert_eq!(
+        only_entry(&late_key(&planes, 9, "asked").await)["detail"]["consent"],
+        "withdrawn"
+    );
+    assert_eq!(consent.cards().len(), 2);
+    assert_eq!(count(&consent, wire::CONSENT_WITHDRAW), 1);
+    assert_eq!(detaches(&consent), 0);
+    let grants = planes.management.agent_grants();
+    assert!(grants.live_rows(None, grants.now_ms()).unwrap().is_empty());
+}
+
 /// The agent may still want what the program asked for, so the card stays open
 /// and its later answer is announced and applied.
 #[tokio::test]

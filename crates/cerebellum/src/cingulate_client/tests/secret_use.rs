@@ -122,6 +122,7 @@ fn dedicated_filing_stays_closed_for_every_generic_feature_combination() {
                     history_removals: None,
                     history_given: None,
                     card_words: false,
+                    withdraw_person_stopped: false,
                 });
                 assert_eq!(serde_json::to_vec(&card.params).unwrap(), expected);
             }

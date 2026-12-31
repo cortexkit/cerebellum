@@ -930,7 +930,7 @@ pub struct ConsentDesk {
     settlements: Mutex<HashMap<SessionKey, Weak<tokio::sync::Mutex<()>>>>,
     website: Mutex<WebsiteState>,
     /// How many calls wait in place on each card right now, by elicitation id.
-    waiting: Mutex<HashMap<String, usize>>,
+    waiting: Mutex<program::Waits>,
     /// Told of each change to the registry. One of them can be the end of a card.
     changed: tokio::sync::Notify,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
@@ -2023,15 +2023,18 @@ impl DeskSession<'_> {
             .and_then(Value::as_str)
             .ok_or(Ending::DeliveryFailed)?
             .to_string();
-        if card.kind == CardKind::UserBrowserSite && !live.is_held() {
+        if card.kind == CardKind::UserBrowserSite && !live.is_held() && !program::person_stopped() {
             return Err(Ending::NoCard(NoCard::CallEnded));
         }
         {
             let mut registry = lock(&self.desk.registry);
-            if registry
-                .get(&elicitation_id)
-                .is_some_and(|existing| website_kind(card.kind) || website_kind(existing.kind))
-            {
+            if registry.get(&elicitation_id).is_some_and(|existing| {
+                // Approvals can return the same pending card until a
+                // withdrawal gets through. Never reopen it locally.
+                existing.lifecycle.taken_back
+                    || website_kind(card.kind)
+                    || website_kind(existing.kind)
+            }) {
                 return Err(Ending::DeliveryFailed);
             }
             if let Some(existing) = registry
@@ -2220,9 +2223,26 @@ impl DeskSession<'_> {
         let _ = cerebellum_core::call::CURRENT_CALL
             .try_with(|call| call.set_step(cerebellum_core::call::CallStep::Consent));
         let _waiting = Waiting::enter(self.desk, elicitation_id);
+        if self
+            .desk
+            .raised(elicitation_id)
+            .is_none_or(|card| self.desk.is_lost_to_a_call(&card))
+        {
+            return (InCall::Cancelled, None);
+        }
         // Keep the timeout and cancellation futures out of the park future's
         // inline state so nested polling uses less of the route's stack.
-        let read = match Box::pin(self.wait_on(elicitation_id, park, cancelled)).await {
+        let woke = Box::pin(self.wait_on(elicitation_id, park, cancelled)).await;
+        if program::person_stopped() && card.kind != CardKind::SecretUse {
+            let record = Box::pin(self.stop_wait(elicitation_id)).await;
+            if let Some(record) = record.filter(|record| Ending::of_record(record, &card).is_some())
+            {
+                let ending = Ending::of_record(&record, &card).unwrap();
+                return (InCall::Settled(ending), Some(record));
+            }
+            return (InCall::Cancelled, None);
+        }
+        let read = match woke {
             Woke::Read(read) => read,
             Woke::GiveUp => return self.park_detach(&card).await,
             Woke::Cancelled(LetGo::Detach) => {
@@ -2276,6 +2296,9 @@ impl DeskSession<'_> {
             }
             Ok(Detach::AlreadySettled(_)) => InCall::Settled(Ending::DeliveryFailed),
             Ok(Detach::NotDetached) => InCall::Settled(Ending::DeliveryFailed),
+            Err(Ending::NoCard(NoCard::CallEnded)) if program::person_stopped() => {
+                InCall::Cancelled
+            }
             Err(ending) => InCall::Settled(ending),
         };
         (state, None)
@@ -2308,7 +2331,7 @@ impl DeskSession<'_> {
             InCall::Settled(Ending::NoAnswer | Ending::Withdrawn) => {
                 self.desk.forget(&[elicitation_id.to_string()]);
             }
-            InCall::Cancelled | InCall::RouteClosed => {
+            InCall::Cancelled | InCall::RouteClosed if !program::person_stopped() => {
                 // This call still counts as the card's holder here, so a drain
                 // pass cannot store the answer yet. Waiting for the session's
                 // settlement lock lets a pass that read the card before it was
@@ -2332,6 +2355,25 @@ impl DeskSession<'_> {
     /// one of "settled while held" (returned here, to answer in the call) and
     /// "settled after detach" (notified to the agent) applies.
     pub async fn detach(&mut self, elicitation_id: &str) -> Result<Detach, Ending> {
+        if self.person_stop_applies(elicitation_id) {
+            return self
+                .stop_wait(elicitation_id)
+                .await
+                .map(Detach::AlreadySettled)
+                .ok_or(Ending::NoCard(NoCard::CallEnded));
+        }
+        self.send_detach(elicitation_id).await
+    }
+
+    fn person_stop_applies(&self, id: &str) -> bool {
+        program::person_stopped()
+            && self
+                .desk
+                .raised(id)
+                .is_some_and(|card| card.kind != CardKind::SecretUse)
+    }
+
+    async fn send_detach(&mut self, elicitation_id: &str) -> Result<Detach, Ending> {
         let reply = self
             .record(wire::CONSENT_DETACH, wire::id_params(elicitation_id))
             .await;
@@ -2346,7 +2388,31 @@ impl DeskSession<'_> {
     /// an open card nobody would hear the answer to must not stay on the
     /// person's phone.
     pub async fn detach_or_withdraw(&mut self, elicitation_id: &str) -> Result<Detach, Ending> {
-        let detach = self.detach(elicitation_id).await?;
+        if self.person_stop_applies(elicitation_id) {
+            return self
+                .stop_wait(elicitation_id)
+                .await
+                .map(Detach::AlreadySettled)
+                .ok_or(Ending::NoCard(NoCard::CallEnded));
+        }
+        self.detach_with_fallback(elicitation_id).await
+    }
+
+    /// The caller already holds the session's settlement lock.
+    pub async fn detach_or_withdraw_locked(&mut self, id: &str) -> Result<Detach, Ending> {
+        if self.person_stop_applies(id) {
+            let calls = program::CALL_RECORDS.try_with(Arc::clone).ok();
+            return self
+                .stop_wait_locked(id, calls.as_deref())
+                .await
+                .map(Detach::AlreadySettled)
+                .ok_or(Ending::NoCard(NoCard::CallEnded));
+        }
+        self.detach_with_fallback(id).await
+    }
+
+    async fn detach_with_fallback(&mut self, elicitation_id: &str) -> Result<Detach, Ending> {
+        let detach = self.send_detach(elicitation_id).await?;
         if matches!(detach, Detach::NotDetached) {
             let _ = self.withdraw(elicitation_id).await;
         }
@@ -2378,10 +2444,33 @@ impl DeskSession<'_> {
     /// can ever be read, so nothing else would clear it from the registry.
     pub async fn withdraw(&mut self, elicitation_id: &str) -> Result<Record, Ending> {
         self.desk.note_taken_back(elicitation_id);
-        match self
-            .record(wire::CONSENT_WITHDRAW, wire::id_params(elicitation_id))
-            .await
+        self.send_withdraw(elicitation_id, false).await
+    }
+
+    /// Send the first withdrawal for a Stop already marked under the
+    /// settlement lock. Only this reply can establish that an answer won.
+    pub async fn send_person_stop(&mut self, id: &str) -> Result<Record, Ending> {
+        let record = self.send_withdraw(id, true).await?;
+        if record.elicitation_id == id && record.state == CardState::Answered {
+            self.desk.restore_answer_before_stop(id);
+        }
+        Ok(record)
+    }
+
+    async fn send_withdraw(
+        &mut self,
+        elicitation_id: &str,
+        person_stopped: bool,
+    ) -> Result<Record, Ending> {
+        let mut params = wire::id_params(elicitation_id);
+        if person_stopped
+            && self
+                .features()
+                .is_some_and(|features| features.withdraw_person_stopped)
         {
+            params["reason"] = json!("person_stopped");
+        }
+        match self.record(wire::CONSENT_WITHDRAW, params).await {
             Ok(record) => {
                 // A withdrawal never appears in the answers feed, so nothing
                 // would ever clear it from the registry otherwise. A card that
@@ -2710,6 +2799,7 @@ impl DeskSession<'_> {
                 let website = website_kind(card.kind);
                 if turn_on
                     && !card.lifecycle.ended
+                    && !card.lifecycle.taken_back
                     && (ability.is_none()
                         || !self.live.is_some_and(|live| may_apply_from(&card, live)))
                 {
@@ -2787,6 +2877,12 @@ impl DeskSession<'_> {
                     .filter(|_| website && !void && !website_walk.duplicate(&card.elicitation_id))
                 {
                     enclosures.take_in(&card, record).await;
+                    // A Stop can mark the card while this pass holds the
+                    // settlement lock and waits for the signed permissions.
+                    void |= self
+                        .desk
+                        .raised(&card.elicitation_id)
+                        .is_some_and(|card| card.lifecycle.taken_back);
                 }
                 let record = &*record;
                 let Some(ending) = Ending::of_record(record, &card) else {

@@ -70,7 +70,16 @@ pub(super) fn ending_details(reply: &Value) -> impl Iterator<Item = Detail> {
     let reason = reply["reason"]
         .as_str()
         .filter(|reason| refusal_text::for_code(reason).is_some())
-        .map(|code| Detail::Reason(Code::new(code)));
+        .map(|code| {
+            let code = if code == "cancelled"
+                && crate::cingulate_client::desk::program::person_stopped()
+            {
+                "person_stopped"
+            } else {
+                code
+            };
+            Detail::Reason(Code::new(code))
+        });
     let cause = detail["cause"]
         .as_str()
         .filter(|_| detail["check"] == "interaction_epoch")

@@ -211,8 +211,36 @@ impl CallRecords {
         Ok(entry.browser_resume.take())
     }
 
-    /// Settle a call its caller gave up on: drop a retained browser request
-    /// and end a hold on a consent card. The card itself is left alone.
+    /// Drop the executable request before waiting for the consent session's
+    /// lock, so a concurrent answer can save a grant but cannot run the call.
+    pub(crate) fn prevent_consent_resume(&self, principal: &str, call_key: &str) {
+        if let Some(entry) = self
+            .lock()
+            .entries
+            .get_mut(&(principal.into(), call_key.into()))
+        {
+            if entry
+                .record
+                .handoff
+                .as_ref()
+                .is_some_and(|held| held.is_consent() && matches!(held.phase, Phase::Pending))
+            {
+                entry.clear_browser_request();
+            }
+        }
+    }
+
+    pub(crate) fn stoppable_consent(&self, principal: &str, call_key: &str) -> Option<String> {
+        let inner = self.lock();
+        let entry = inner.entries.get(&(principal.into(), call_key.into()))?;
+        match entry.record.handoff.as_ref() {
+            Some(held) if matches!(held.phase, Phase::Pending) => held.consent.clone(),
+            None if entry.record.state == CallState::Asked => entry.ask_id.clone(),
+            _ => None,
+        }
+    }
+
+    /// End the hold and release its request, without changing the card.
     pub(crate) fn abandon_held_call(
         &self,
         principal: &str,
