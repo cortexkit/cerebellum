@@ -1,7 +1,6 @@
 use futures_util::{future::BoxFuture, stream::FuturesUnordered, StreamExt};
 
 use super::{
-    super::index::{Index, Route},
     run::{self, Answer, Memory, UNKNOWN},
     *,
 };
@@ -52,7 +51,7 @@ fn local(route: &Route) -> bool {
     route.here && route.active
 }
 
-fn initial(route: &Route) -> State {
+pub(in crate::mail_address::source) fn initial(route: &Route) -> State {
     if route.elsewhere {
         State::FonsoElsewhere
     } else if !route.here {
@@ -122,6 +121,20 @@ pub(super) async fn run(
                             slot.state.gap = gap;
                             driver.publish(false);
                         }
+                    }
+                }
+                Some(Request::Recheck { assignment, revision, clock_reset }) => {
+                    if let Some(slot) = driver.slots.get_mut(&assignment)
+                        .filter(|slot| slot.route.revision == revision && local(&slot.route))
+                    {
+                        slot.work = None;
+                        if clock_reset {
+                            slot.memory = Memory::default();
+                        } else {
+                            slot.memory.revise();
+                        }
+                        // Keep the last published page state until the new check answers.
+                        slot.due = Some(Instant::now());
                     }
                 }
                 None => break,
@@ -394,12 +407,19 @@ impl Driver {
 
     fn publish(&self, list_changed: bool) {
         self.page.send_if_modified(|page| {
+            let complete = self.index.as_ref().is_some_and(|index| index.complete());
+            let index_changed =
+                page.index.is_some() != self.index.is_some() || page.complete != complete;
+            // Advance the authority reference even when only the registry's
+            // marker changed and the visible page should not wake.
+            page.index.clone_from(&self.index);
+            page.complete = complete;
             let states = self
                 .slots
                 .iter()
                 .map(|(id, slot)| (id.clone(), slot.state.clone()))
                 .collect();
-            if !list_changed && page.states == states {
+            if !list_changed && !index_changed && page.states == states {
                 return false;
             }
             page.states = states;

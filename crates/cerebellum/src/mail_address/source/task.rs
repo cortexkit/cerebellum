@@ -1,13 +1,14 @@
 //! Connection-owned scheduling and the page's view of checked assignments.
 
 mod drive;
-mod run;
+pub(super) use drive::initial;
+pub(super) mod run;
 #[cfg(test)]
 mod tests;
 
 use std::{
     collections::BTreeMap,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Weak,
@@ -25,7 +26,7 @@ use tokio::{
 use super::{
     super::{batches, MailWorker},
     checks::{self, Clock},
-    index::Route,
+    index::{Index, Route},
     progress::{Fault, ProgressFile},
 };
 use crate::{ability_grants::AbilityGrants, mail_restrictions};
@@ -66,6 +67,7 @@ pub(crate) enum NotChecked {
 }
 
 pub(crate) struct Complete {
+    #[cfg(test)]
     pub(in crate::mail_address) file: Arc<ProgressFile>,
     pub(in crate::mail_address) checked_at_ms: u64,
     pub(in crate::mail_address) proof_lost: bool,
@@ -110,6 +112,11 @@ enum Request {
         assignment: String,
         revision: u64,
     },
+    Recheck {
+        assignment: String,
+        revision: u64,
+        clock_reset: bool,
+    },
 }
 
 struct Services {
@@ -136,6 +143,8 @@ impl Services {
 struct Page {
     counter: u64,
     states: BTreeMap<String, PageState>,
+    index: Option<Arc<Index>>,
+    complete: bool,
 }
 
 pub(crate) struct Task {
@@ -147,23 +156,31 @@ pub(crate) struct Task {
 
 impl Drop for Task {
     fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+impl Task {
+    pub(super) fn stop(&self) {
         // A running blocking call can outlive the async task, but cannot
         // start another Mail question or publish what it read.
         self.ended.store(true, Ordering::Release);
         self.worker.abort();
     }
-}
 
-impl Task {
+    pub(super) fn open(&self) -> bool {
+        !self.ended.load(Ordering::Acquire)
+    }
+
     /// Start one reader for the restriction reader's service connection.
     /// Drop it with that connection. The publisher may enqueue without waiting.
-    #[allow(dead_code, reason = "the source does not yet have a served route")]
+    #[cfg(not(test))]
     pub(crate) fn start(
         restrictions: &Arc<mail_restrictions::Task>,
         grants: Arc<AbilityGrants>,
         mail: Arc<MailWorker>,
         machine: MachineId,
-        data_home: &Path,
+        data_home: &std::path::Path,
         publisher: impl Fn(MatchesChanged<'_>) + Send + Sync + 'static,
     ) -> Option<Self> {
         Self::spawn(
@@ -185,6 +202,8 @@ impl Task {
         let (page, view) = watch::channel(Page {
             counter,
             states: BTreeMap::new(),
+            index: None,
+            complete: false,
         });
         let (send, receive) = mpsc::channel(32);
         let ended = Arc::clone(&services.ended);
@@ -248,12 +267,31 @@ impl Task {
         .unwrap_or(Err(NotChecked::Unavailable(State::Unknown)))
     }
 
+    #[cfg(test)]
     pub(crate) fn state(&self, assignment: &str, revision: u64) -> Option<PageState> {
         let page = self.page.borrow();
         page.states
             .get(assignment)
             .filter(|state| state.revision == revision)
             .cloned()
+    }
+
+    pub(super) fn cached_page(
+        &self,
+        assignment: &str,
+        revision: u64,
+    ) -> Result<(Arc<Index>, Route, PageState), NotChecked> {
+        let page = self.page.borrow();
+        let unknown = NotChecked::Unavailable(State::Unknown);
+        let index = page.index.as_ref().ok_or(unknown)?;
+        let route = index.route(assignment, revision)?;
+        let state = page
+            .states
+            .get(assignment)
+            .filter(|state| state.revision == revision)
+            .cloned()
+            .ok_or(unknown)?;
+        Ok((Arc::clone(index), route, state))
     }
 
     pub(crate) fn watch(&self) -> StateWatch {
@@ -272,6 +310,17 @@ impl Task {
             .send(Request::ProgressChanged {
                 assignment: assignment.to_owned(),
                 revision,
+            })
+            .await;
+    }
+
+    pub(super) async fn recheck(&self, assignment: &str, revision: u64, clock_reset: bool) {
+        let _ = self
+            .send
+            .send(Request::Recheck {
+                assignment: assignment.into(),
+                revision,
+                clock_reset,
             })
             .await;
     }

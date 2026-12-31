@@ -772,6 +772,24 @@ fn visible_or_silent<R: RawMail>(
 
 impl<R: RawMail> MailSource for AppleMail<R> {
     #[cfg(any(test, mail_source_reviewed))]
+    fn source_reread(
+        &mut self,
+        query: super::source::checks::Reread,
+        deadline: Instant,
+    ) -> super::assigned::Result<Vec<super::batches::Item>> {
+        self.reread_members(query, deadline)
+    }
+
+    #[cfg(any(test, mail_source_reviewed))]
+    fn source_inventory(
+        &mut self,
+        open: super::source::checks::Gate,
+        deadline: Instant,
+    ) -> super::assigned::Result<super::assigned::accounts::Inventory> {
+        self.source_picker(open, deadline)
+    }
+
+    #[cfg(any(test, mail_source_reviewed))]
     fn source_piece(
         &mut self,
         query: super::source::checks::Question,

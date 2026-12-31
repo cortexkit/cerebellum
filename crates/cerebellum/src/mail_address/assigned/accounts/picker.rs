@@ -2,10 +2,10 @@
 //! can turn a returned identifier back into a checked account binding.
 
 use super::{same_mail_address, Binding, Inventory, Property, Row, RowReason, SelectionError};
-#[cfg(test)]
-use serde_json::{json, Value};
+#[cfg(any(test, mail_source_reviewed))]
+use serde::Serialize;
 use sha2::{Digest, Sha256};
-#[cfg(test)]
+#[cfg(any(test, mail_source_reviewed))]
 use std::collections::HashSet;
 use subc_protocol::MachineId;
 
@@ -39,9 +39,31 @@ impl Row {
     }
 }
 
+#[cfg(any(test, mail_source_reviewed))]
+#[derive(Serialize)]
+pub(in crate::mail_address) struct Picker {
+    source: &'static str,
+    addresses: Vec<PickerRow>,
+}
+
+#[cfg(any(test, mail_source_reviewed))]
+#[derive(Serialize)]
+struct PickerRow {
+    address_id: String,
+    address: String,
+    account_name: String,
+    can_assign: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    account_names: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    count: Option<usize>,
+}
+
 impl Inventory {
-    #[cfg(test)]
-    pub(crate) fn picker_reply(&self, machine: &MachineId) -> Option<Value> {
+    #[cfg(any(test, mail_source_reviewed))]
+    pub(in crate::mail_address) fn picker(&self, machine: &MachineId) -> Option<Picker> {
         let mut seen = HashSet::new();
         let mut addresses = Vec::new();
         for row in self.rows() {
@@ -50,28 +72,36 @@ impl Inventory {
                 return None;
             }
             let allowed = row.check().is_ok();
-            let mut shown = json!({
-                "address_id": id,
-                "address": row.address().unwrap_or_default(),
-                "account_name": row.name().unwrap_or_default(),
-                "can_assign": allowed,
+            let mut account_names = None;
+            let reason = (!allowed).then(|| row.reason());
+            let reason = match reason {
+                None => None,
+                Some(Some(RowReason::Google)) => Some("use_gmail"),
+                Some(Some(RowReason::Ambiguous)) => {
+                    account_names = Some(row.ambiguous_names()?.to_vec());
+                    Some("twice")
+                }
+                Some(_) => Some("not_readable"),
+            };
+            addresses.push(PickerRow {
+                address_id: id,
+                address: row.address().unwrap_or_default().into(),
+                account_name: row.name().unwrap_or_default().into(),
+                can_assign: allowed,
+                reason,
+                count: account_names.as_ref().map(Vec::len),
+                account_names,
             });
-            if !allowed {
-                let reason = match row.reason() {
-                    Some(RowReason::Google) => "use_gmail",
-                    Some(RowReason::Ambiguous) => {
-                        let names = row.ambiguous_names()?;
-                        shown["account_names"] = json!(names);
-                        shown["count"] = json!(names.len());
-                        "twice"
-                    }
-                    _ => "not_readable",
-                };
-                shown["reason"] = json!(reason);
-            }
-            addresses.push(shown);
         }
-        Some(json!({"source":"apple_mail", "addresses":addresses}))
+        Some(Picker {
+            source: "apple_mail",
+            addresses,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn picker_reply(&self, machine: &MachineId) -> Option<serde_json::Value> {
+        serde_json::to_value(self.picker(machine)?).ok()
     }
 
     #[cfg(test)]

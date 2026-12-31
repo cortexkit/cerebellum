@@ -84,6 +84,46 @@ pub(crate) struct MailWorker {
 
 impl MailWorker {
     #[cfg(any(test, mail_source_reviewed))]
+    pub(super) async fn source_inventory(
+        &self,
+        open: super::source::checks::Gate,
+        deadline: Instant,
+    ) -> super::assigned::Result<super::assigned::accounts::Inventory> {
+        self.run(deadline, true, move |source, deadline| {
+            Ok(source.source_inventory(open, deadline))
+        })
+        .await?
+    }
+
+    #[cfg(any(test, mail_source_reviewed))]
+    pub(super) async fn source_reread(
+        &self,
+        query: super::source::checks::Reread,
+        deadline: Instant,
+        authorize: impl FnOnce() -> bool + Send + 'static,
+    ) -> super::assigned::Result<Option<Vec<super::batches::Item>>> {
+        // Share admission with the background pieces so there is never a
+        // queue of notice rereads ahead of the Fonso's own Mail call.
+        let piece = timeout_at(
+            tokio::time::Instant::from_std(deadline),
+            self.source_slot.clone().acquire_owned(),
+        )
+        .await
+        .map_err(|_| SourceError::Deadline)?
+        .map_err(|_| SourceError::Internal)?;
+        self.run(deadline, true, move |source, deadline| {
+            let _piece = piece;
+            if !(query.open)() || !authorize() {
+                return Ok(None);
+            }
+            let deadline = deadline.min(Instant::now() + std::time::Duration::from_secs(10));
+            Ok(Some(source.source_reread(query, deadline)))
+        })
+        .await?
+        .transpose()
+    }
+
+    #[cfg(any(test, mail_source_reviewed))]
     pub(super) async fn source_piece(
         &self,
         query: super::source::checks::Question,

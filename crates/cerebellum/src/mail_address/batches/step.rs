@@ -89,6 +89,19 @@ impl Progress {
         self.0.checked.is_none_or(|times| times.now_ms <= now_ms)
     }
 
+    pub(in super::super) fn clock_reset_due(&self, now_ms: u64) -> bool {
+        self.0
+            .checked
+            .is_some_and(|times| times.now_ms.saturating_sub(now_ms) > 3_600_000)
+    }
+
+    pub(in super::super) fn expired_pending(&self, now_ms: u64) -> bool {
+        self.0
+            .pending
+            .as_ref()
+            .is_some_and(|batch| proof_expired(batch.checked_at_ms, now_ms))
+    }
+
     pub(in super::super) fn saved_cutoff_second(&self) -> Option<u64> {
         self.0.receipt_cutoff_second
     }
@@ -152,6 +165,68 @@ impl Progress {
         self.with_entropy(scope, request, observation, now_ms, os_nonce)
     }
 
+    /// Project the same selection as `next_batch` without minting a reference
+    /// or advancing progress. Only these members can contribute to the reply.
+    pub(in super::super) fn selection(
+        &self,
+        request: Request<'_>,
+        scan: &Scan<'_>,
+        now_ms: u64,
+    ) -> Result<Selection, Refusal> {
+        let image = &self.0;
+        if image.needs_baseline
+            || image
+                .lost_proof(&Observation::Complete(*scan), now_ms)
+                .is_some()
+        {
+            return Ok(Selection::None);
+        }
+        let intent = image.intent(request)?;
+        if matches!(
+            intent,
+            Intent::ReportOld(_) | Intent::UnknownSettlement | Intent::UnknownPosition
+        ) {
+            return Ok(Selection::None);
+        }
+        image.check_times(scan, now_ms)?;
+        let Some(items) = scanned_items(scan)? else {
+            return Ok(Selection::None);
+        };
+        if proof_expired(scan.checked_at_ms, now_ms) {
+            return Ok(Selection::None);
+        }
+        image.check_receipts(&items)?;
+        let mut next = image.clone();
+        if !next.advance(intent, scan, now_ms) {
+            return Ok(Selection::None);
+        }
+        if let Some(batch) = &next.pending {
+            if batch.changed {
+                return Ok(Selection::None);
+            }
+            let members = batch
+                .members
+                .iter()
+                .map(|member| {
+                    let admission = next
+                        .admissions
+                        .iter()
+                        .find(|item| item.identity == member.identity)?;
+                    Some(Item {
+                        identity: member.identity,
+                        evidence: member.evidence,
+                        received_at_ms: admission.received_at_ms,
+                    })
+                })
+                .collect::<Option<_>>()
+                .ok_or(Refusal::InvalidImage)?;
+            return Ok(Selection::Frozen(members));
+        }
+        Ok(Selection::Fresh(
+            next.select_members(&items).copied().collect(),
+        ))
+    }
+
     fn check_binding(&self, binding: Fingerprint) -> Result<(), Refusal> {
         if self.0.binding != binding {
             return Err(Refusal::WrongBinding);
@@ -187,6 +262,10 @@ impl Progress {
         }
         let image = &self.0;
         let mut mint = image.mint(entropy);
+
+        if matches!(observation, Observation::ClockUncertain) && self.clock_reset_due(now_ms) {
+            return self.reset(GapCause::Clock, now_ms, &mut mint);
+        }
 
         if let Observation::Reconciled(scan) = observation {
             if !image.needs_baseline || !request.is_null() {
@@ -234,14 +313,7 @@ impl Progress {
         }
         image.check_receipts(&items)?;
         let mut next = image.clone();
-        next.checked = Some(CheckTimes {
-            checked_at_ms: scan.checked_at_ms,
-            now_ms,
-        });
-        next.apply(intent, now_ms);
-        next.expire_kept(now_ms);
-        next.advance_window(scan.checked_at_ms);
-        if !next.admit(&scan) {
+        if !next.advance(intent, &scan, now_ms) {
             return self.reset(GapCause::Capacity, now_ms, &mut mint);
         }
         let reply = next.reply(&scan, &items, &mut mint)?;
@@ -267,6 +339,18 @@ impl Progress {
         mint: &mut Mint<impl FnMut() -> Result<Nonce, Refusal>>,
     ) -> Result<Handoff, Refusal> {
         let mut next = self.0.clone();
+        if cause == GapCause::Clock && self.clock_reset_due(now_ms) {
+            // Progress written far ahead of this clock cannot anchor a new
+            // baseline. Retire that history and its references with the gap.
+            next.checked = None;
+            next.receipt_cutoff_second = None;
+            next.admissions.clear();
+            next.accepted = None;
+            next.pending = None;
+            next.kept.clear();
+            next.discarded = None;
+            next.settled = None;
+        }
         next.record_gap(cause, now_ms, mint)?;
         Ok(self.propose(next, Reply::NotNow(NotNow::PositionReset)))
     }
@@ -340,7 +424,7 @@ impl Request<'_> {
         }
     }
 
-    fn is_null(&self) -> bool {
+    pub(in super::super) fn is_null(&self) -> bool {
         self.accepted_position.is_none()
             && self.discard_batch_ref.is_none()
             && self.settle_previous.is_none()
@@ -359,6 +443,17 @@ enum Intent {
 }
 
 impl Image {
+    fn advance(&mut self, intent: Intent, scan: &Scan<'_>, now_ms: u64) -> bool {
+        self.checked = Some(CheckTimes {
+            checked_at_ms: scan.checked_at_ms,
+            now_ms,
+        });
+        self.apply(intent, now_ms);
+        self.expire_kept(now_ms);
+        self.advance_window(scan.checked_at_ms);
+        self.admit(scan)
+    }
+
     fn intent(&self, request: Request<'_>) -> Result<Intent, Refusal> {
         let pending = self.pending.as_ref();
         if let Some(old) = pending.filter(|batch| batch.key.revision < self.revision) {
@@ -616,11 +711,7 @@ impl Image {
         }
 
         let members: Vec<_> = self
-            .admissions
-            .iter()
-            .filter(|item| !item.acknowledged)
-            .filter_map(|item| items.get(&item.identity))
-            .take(PAGE_SIZE)
+            .select_members(items)
             .map(|item| Member {
                 identity: item.identity,
                 evidence: item.evidence,
@@ -642,6 +733,17 @@ impl Image {
         let reply = batch.reply();
         self.pending = Some(batch);
         Ok(reply)
+    }
+
+    fn select_members<'a, 'b>(
+        &'b self,
+        items: &'b HashMap<Fingerprint, &'a Item>,
+    ) -> impl Iterator<Item = &'a Item> + 'b {
+        self.admissions
+            .iter()
+            .filter(|item| !item.acknowledged)
+            .filter_map(|item| items.get(&item.identity).copied())
+            .take(PAGE_SIZE)
     }
 
     fn nothing(&self) -> Reply {

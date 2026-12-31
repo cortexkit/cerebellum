@@ -1,9 +1,10 @@
 //! Evidence from one assignment's checked Inbox, without mail text.
 
+#[cfg(not(test))]
+use std::time::{SystemTime, UNIX_EPOCH};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 use sha2::{Digest, Sha256};
@@ -31,6 +32,15 @@ pub(crate) struct Question {
     pub(in crate::mail_address) open: Gate,
 }
 
+pub(crate) struct Reread {
+    pub(in crate::mail_address) machine: Arc<MachineId>,
+    pub(in crate::mail_address) address_id: String,
+    pub(in crate::mail_address) address: String,
+    pub(in crate::mail_address) rules: Rules,
+    pub(in crate::mail_address) members: Vec<batches::Item>,
+    pub(in crate::mail_address) open: Gate,
+}
+
 pub(crate) enum Piece {
     Learned {
         moment: u64,
@@ -46,6 +56,7 @@ pub(crate) enum Piece {
     ClockWrong,
 }
 
+#[cfg(not(test))]
 pub(super) fn clock() -> Option<u64> {
     u64::try_from(
         SystemTime::now()

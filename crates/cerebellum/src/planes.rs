@@ -72,6 +72,8 @@ pub struct Planes {
     #[cfg(any(target_os = "macos", test))]
     pub(super) permission_requests: Option<Arc<management_dispatch::permission_request::Tasks>>,
     pub(super) mail_address: Option<Arc<mail_address::MailWorker>>,
+    #[cfg(any(test, mail_source_reviewed))]
+    pub(super) mail_source: Arc<management_dispatch::mail_source::Connection>,
     #[cfg(all(permission_notice_reviewed, any(target_os = "macos", test)))]
     pub(super) permission_notices: Arc<permission_notice::PermissionNotices>,
     #[cfg(test)]
@@ -802,6 +804,8 @@ impl Planes {
             // a request on their isolated planes reach a native question.
             #[cfg(any(target_os = "macos", test))]
             permission_requests: journal.is_durable().then(Arc::default),
+            #[cfg(any(test, mail_source_reviewed))]
+            mail_source: Arc::default(),
         };
         // Queries count the labels activated moves made effective, which the
         // move checkpoint holds: read them before the first query. If the
@@ -871,6 +875,8 @@ impl Clone for Planes {
             #[cfg(any(target_os = "macos", test))]
             permission_requests: self.permission_requests.clone(),
             mail_address: self.mail_address.clone(),
+            #[cfg(any(test, mail_source_reviewed))]
+            mail_source: Arc::clone(&self.mail_source),
             #[cfg(all(permission_notice_reviewed, any(target_os = "macos", test)))]
             permission_notices: Arc::clone(&self.permission_notices),
             image_handles: Arc::clone(&self.image_handles),

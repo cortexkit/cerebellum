@@ -1,0 +1,497 @@
+//! Attested service routes for the local Mail source.
+
+use super::{ability_access, AcceptedBindFacts, ModuleError, Planes, RouteSurface};
+use crate::{
+    mail_address::source::{
+        service::{self, GapRequest, Notice, NoticeResponse, Queue, Service, StateRequest},
+        task::State,
+    },
+    CancelHandle, RouteBindings,
+};
+use serde_json::Value;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use subc_protocol::{Frame, FrameType, Principal};
+use tokio::{sync::mpsc, time::Instant};
+
+const MAX_WATCHES: usize = 4;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Operation {
+    Addresses,
+    State,
+    Watch,
+    Gap,
+    Batch,
+}
+
+impl Operation {
+    pub(super) fn named(method: &str) -> Option<Self> {
+        Some(match method {
+            "mail.source_addresses" => Self::Addresses,
+            "mail.source_state" => Self::State,
+            "mail.source_state_watch" => Self::Watch,
+            "mail.gap_seen" => Self::Gap,
+            "mail.next_batch" => Self::Batch,
+            _ => return None,
+        })
+    }
+
+    fn admits(self, facts: &AcceptedBindFacts) -> bool {
+        if facts.surface != RouteSurface::Management
+            || facts.scope.is_some()
+            || facts.paired_device.is_some()
+            || !ability_access::outside_agent_run(facts)
+        {
+            return false;
+        }
+        if ability_access::desktop_operator(facts) {
+            return self != Self::Batch;
+        }
+        if facts.operator_app.is_some() {
+            return false;
+        }
+        match (self, facts.principal.as_ref()) {
+            (Self::Addresses, Some(Principal::Reserved { module_id })) => module_id == "entorhinal",
+            (Self::Batch, Some(Principal::Reserved { module_id })) => module_id == "basal",
+            _ => false,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Connection {
+    source: Mutex<Option<Arc<Service>>>,
+    ended: tokio::sync::Notify,
+    watches: Mutex<HashMap<(u16, u32, u64), usize>>,
+    #[cfg(test)]
+    pub(crate) before_queue: service::TestPause,
+}
+
+impl Connection {
+    #[cfg(test)]
+    pub(crate) fn picker_waiters(&self) -> usize {
+        self.source
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map_or(0, |source| source.picker_waiters())
+    }
+    pub(crate) fn install(&self, source: Service) {
+        *self.source.lock().unwrap() = Some(Arc::new(source));
+    }
+
+    pub(crate) fn close(&self) {
+        if let Some(source) = self.source.lock().unwrap().take() {
+            source.close();
+        }
+        self.ended.notify_waiters();
+    }
+
+    async fn closed(&self) {
+        let ended = self.ended.notified();
+        tokio::pin!(ended);
+        ended.as_mut().enable();
+        if self.source.lock().unwrap().is_some() {
+            ended.await;
+        }
+    }
+
+    fn watch(&self, key: (u16, u32, u64)) -> Option<WatchSlot<'_>> {
+        let mut counts = self.watches.lock().unwrap();
+        let count = counts.entry(key).or_default();
+        if *count >= MAX_WATCHES {
+            return None;
+        }
+        *count += 1;
+        Some(WatchSlot {
+            connection: self,
+            key,
+        })
+    }
+}
+
+struct WatchSlot<'a> {
+    connection: &'a Connection,
+    key: (u16, u32, u64),
+}
+
+impl Drop for WatchSlot<'_> {
+    fn drop(&mut self) {
+        let mut counts = self.connection.watches.lock().unwrap();
+        if let Some(count) = counts.get_mut(&self.key) {
+            *count -= 1;
+            if *count == 0 {
+                counts.remove(&self.key);
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Route {
+    bindings: Arc<RouteBindings>,
+    channel: u16,
+    epoch: u32,
+    sequence: u64,
+    operation: Operation,
+}
+
+impl Route {
+    fn when_current<T>(&self, f: impl FnOnce() -> T) -> Option<T> {
+        // Removing the binding and enqueuing a frame must use the same lock.
+        let routes = self.bindings.inner.read().ok()?;
+        let facts = routes.get(&(self.channel, self.epoch))?;
+        if self.bindings.bind_sequence(self.channel, self.epoch) != Some(self.sequence)
+            || !self.operation.admits(facts)
+        {
+            return None;
+        }
+        Some(f())
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct Method {
+    method: String,
+}
+
+pub(super) fn identify(frame: &Frame, facts: &AcceptedBindFacts) -> Option<Operation> {
+    if facts.surface != RouteSurface::Management {
+        return None;
+    }
+    Operation::named(&serde_json::from_slice::<Method>(&frame.body).ok()?.method)
+}
+
+/// Route these services before the ordinary single-reply handler. A watch
+/// owns its stream, and a batch must check authority at the actual writer.
+pub(crate) fn dispatch(
+    frame: &Frame,
+    writer: &mpsc::Sender<Frame>,
+    planes: &Planes,
+    arrived: Instant,
+) -> bool {
+    let header = &frame.header;
+    let Some(facts) = planes.routes.get(header.channel, header.epoch) else {
+        return false;
+    };
+    let Some(operation) = identify(frame, &facts) else {
+        return false;
+    };
+    let Some(sequence) = planes.routes.bind_sequence(header.channel, header.epoch) else {
+        return true;
+    };
+    let cancellation = planes
+        .cancellations
+        .register((header.channel, header.epoch, header.corr));
+    let frame = frame.clone();
+    let writer = writer.clone();
+    let planes = planes.clone();
+    tokio::spawn(async move {
+        let _guard = planes.health.enter_request();
+        let _ = serve(
+            &frame,
+            &writer,
+            &facts,
+            &planes,
+            operation,
+            (arrived, sequence, cancellation.handle()),
+        )
+        .await;
+    });
+    true
+}
+
+enum Request<'a> {
+    Addresses,
+    State(StateRequest<'a>),
+    Watch,
+    Gap(GapRequest<'a>),
+    Batch(Notice<'a>),
+}
+
+impl<'a> Request<'a> {
+    fn parse(operation: Operation, request: &'a Value) -> Option<Self> {
+        if request.as_object()?.len() != 2 {
+            return None;
+        }
+        let params = request.get("params")?;
+        Some(match operation {
+            Operation::Addresses if params.as_object()?.is_empty() => Self::Addresses,
+            Operation::Watch if params.as_object()?.is_empty() => Self::Watch,
+            Operation::State => Self::State(StateRequest::parse(params)?),
+            Operation::Gap => Self::Gap(GapRequest::parse(params)?),
+            Operation::Batch => Self::Batch(Notice::parse(params)?),
+            _ => return None,
+        })
+    }
+}
+
+async fn serve(
+    frame: &Frame,
+    writer: &mpsc::Sender<Frame>,
+    facts: &AcceptedBindFacts,
+    planes: &Planes,
+    operation: Operation,
+    (arrived, sequence, cancel): (Instant, u64, &CancelHandle),
+) -> Result<(), ModuleError> {
+    // Neither decoding arguments nor looking up the source can distinguish an
+    // uninvited caller's guessed assignment from a nonexistent one.
+    if !operation.admits(facts) {
+        return reply(
+            frame,
+            writer,
+            service::error(
+                "principal_denied",
+                "This caller cannot use this Mail operation.",
+            ),
+        )
+        .await;
+    }
+    let json = cerebellum_ability::package::parse_json_with_unique_members(&frame.body)
+        .unwrap_or_default();
+    let Some(request) = Request::parse(operation, &json) else {
+        return reply(
+            frame,
+            writer,
+            service::error("invalid_request", "Check the mail source request."),
+        )
+        .await;
+    };
+    let connection = &planes.mail_source;
+    let source = connection.source.lock().unwrap().clone();
+    let Some(source) = source else {
+        let body = if operation == Operation::Batch {
+            service::avoided()
+        } else {
+            service::source_unavailable(State::Unknown)
+        };
+        return reply(frame, writer, body).await;
+    };
+    let channel = frame.header.channel;
+    let epoch = frame.header.epoch;
+    let route = Route {
+        bindings: Arc::clone(&planes.routes),
+        channel,
+        epoch,
+        sequence,
+        operation,
+    };
+    let end = arrived
+        + Duration::from_secs(match operation {
+            Operation::Addresses | Operation::State | Operation::Gap | Operation::Watch => 10,
+            Operation::Batch => 20,
+        });
+    if let Request::Watch = request {
+        return watch(frame, writer, connection, &source, route, cancel, end).await;
+    }
+
+    let permit_open = {
+        let route = route.clone();
+        let source = Arc::downgrade(&source);
+        let draining = Arc::clone(&planes.draining);
+        let cancel = cancel.clone();
+        Arc::new(move || {
+            Instant::now() < end
+                && !cancel.is_cancelled()
+                && !draining.load(std::sync::atomic::Ordering::Acquire)
+                && source.upgrade().is_some_and(|source| source.open())
+                && route.when_current(|| ()).is_some()
+        })
+    };
+    let unavailable = || {
+        NoticeResponse::plain(if operation == Operation::Batch {
+            service::avoided()
+        } else {
+            service::source_unavailable(State::Unknown)
+        })
+    };
+    let run = async {
+        if !permit_open() {
+            return unavailable();
+        }
+        NoticeResponse::plain(match request {
+            Request::Addresses => source.addresses(end).await,
+            Request::State(args) => source.state(args).await,
+            Request::Gap(args) => source.gap_seen(args, end, permit_open.clone()).await,
+            Request::Batch(notice) => {
+                return Box::pin(source.next_batch(notice, end, permit_open.clone())).await
+            }
+            Request::Watch => unreachable!("watch routed separately"),
+        })
+    };
+    let answer = tokio::select! {
+        biased;
+        _ = connection.closed() => return Ok(()),
+        _ = planes.routes.closed(channel, epoch) => return Ok(()),
+        _ = writer.closed() => return Ok(()),
+        _ = cancel.cancelled() => unavailable(),
+        result = tokio::time::timeout_at(end, run) => result.unwrap_or_else(|_| unavailable()),
+    };
+
+    let permit = tokio::select! {
+        biased;
+        _ = connection.closed() => return Ok(()),
+        _ = planes.routes.closed(channel, epoch) => return Ok(()),
+        ready = tokio::time::timeout_at(end, writer.reserve()) => match ready {
+            Ok(Ok(permit)) => permit,
+            _ => return Ok(()),
+        },
+    };
+    #[cfg(test)]
+    connection.before_queue.arrive().await;
+    let mut permit = Some(permit);
+    let cancelled = if operation == Operation::Batch {
+        service::avoided()
+    } else {
+        service::source_unavailable(State::Unknown)
+    };
+    answer
+        .enqueue(&source, end, |body| {
+            let Ok(live) = connection.source.try_lock() else {
+                return Queue::Busy;
+            };
+            if !live.as_ref().is_some_and(|live| Arc::ptr_eq(live, &source)) {
+                return Queue::SentOrClosed;
+            }
+            match route
+                .bindings
+                .try_at_bind((channel, epoch), sequence, |facts| {
+                    if operation.admits(facts) {
+                        let stopped = Instant::now() >= end
+                            || cancel.is_cancelled()
+                            || !source.open()
+                            || planes.draining.load(std::sync::atomic::Ordering::Acquire);
+                        let body = if stopped { &cancelled } else { body };
+                        if let Some(permit) = permit.take() {
+                            permit.send(mail_frame(frame, FrameType::Response, body.to_vec()));
+                        }
+                    }
+                }) {
+                Err(()) => Queue::Busy,
+                Ok(_) => Queue::SentOrClosed,
+            }
+        })
+        .await;
+    Ok(())
+}
+
+fn mail_frame(request: &Frame, ty: FrameType, body: Vec<u8>) -> Frame {
+    let h = &request.header;
+    Frame::build_with_version(
+        h.ver,
+        ty,
+        crate::control_flags(),
+        h.channel,
+        h.epoch,
+        h.corr,
+        body,
+    )
+    .unwrap_or_else(|_| {
+        Frame::build_with_version(
+            h.ver,
+            FrameType::Response,
+            crate::control_flags(),
+            h.channel,
+            h.epoch,
+            h.corr,
+            service::source_unavailable(State::Unknown),
+        )
+        .expect("the fixed refusal fits in a frame")
+    })
+}
+
+async fn reply(
+    request: &Frame,
+    writer: &mpsc::Sender<Frame>,
+    body: Vec<u8>,
+) -> Result<(), ModuleError> {
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        crate::send(writer, mail_frame(request, FrameType::Response, body)),
+    )
+    .await
+    .unwrap_or(Ok(()))
+}
+
+async fn watch(
+    frame: &Frame,
+    writer: &mpsc::Sender<Frame>,
+    connection: &Connection,
+    source: &Service,
+    route: Route,
+    cancel: &CancelHandle,
+    first_end: Instant,
+) -> Result<(), ModuleError> {
+    let Some(_slot) = connection.watch((route.channel, route.epoch, route.sequence)) else {
+        return reply(
+            frame,
+            writer,
+            service::error("busy", "Too many Mail watches are open on this route."),
+        )
+        .await;
+    };
+    let mut changes = source.watch();
+    let mut last = None;
+    let closed = route.bindings.closed(route.channel, route.epoch);
+    tokio::pin!(closed);
+    loop {
+        let next = async {
+            if last.is_none() {
+                tokio::time::timeout_at(first_end, writer.reserve())
+                    .await
+                    .ok()?
+                    .ok()
+            } else {
+                changes.changed().await?;
+                writer.reserve().await.ok()
+            }
+        };
+        let permit = tokio::select! {
+            biased;
+            _ = connection.closed() => return Ok(()),
+            _ = &mut closed => return Ok(()),
+            _ = cancel.cancelled() => break,
+            _ = writer.closed() => return Ok(()),
+            permit = next => match permit {
+                Some(permit) => permit,
+                None => break,
+            },
+        };
+        // Do not queue snapshots behind a stalled writer. By the time the
+        // writer can accept another frame, only the newest counter matters.
+        let digest = changes.counter();
+        if last == Some(digest) {
+            continue;
+        }
+        let body = format!("{{\"digest\":\"{digest}\"}}").into_bytes();
+        let live = connection.source.lock().unwrap();
+        if live.is_none()
+            || route
+                .when_current(|| permit.send(mail_frame(frame, FrameType::StreamData, body)))
+                .is_none()
+        {
+            return Ok(());
+        }
+        last = Some(digest);
+    }
+    // On unbind the daemon has already ended the caller's stream. When the
+    // route survives a cancellation, its peer can receive the normal terminal.
+    let permit = tokio::select! {
+        biased;
+        _ = connection.closed() => return Ok(()),
+        _ = &mut closed => return Ok(()),
+        ready = tokio::time::timeout(Duration::from_secs(1), writer.reserve()) => match ready {
+            Ok(Ok(permit)) => permit,
+            _ => return Ok(()),
+        },
+    };
+    let live = connection.source.lock().unwrap();
+    if live.is_some() {
+        route.when_current(|| permit.send(mail_frame(frame, FrameType::StreamEnd, Vec::new())));
+    }
+    Ok(())
+}
