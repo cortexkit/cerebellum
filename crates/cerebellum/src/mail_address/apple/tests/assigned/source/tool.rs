@@ -548,6 +548,30 @@ async fn exclusions_only_skip_checked_nonmatches_until_number_or_rule_changes() 
 }
 
 #[tokio::test]
+async fn a_list_slice_with_no_progress_gets_the_remaining_call_budget() {
+    let registry = first().await;
+    let fixture = Fixture::new(&registry, vec![sample("a", 1, 10)]);
+    fixture.change(|mail| {
+        mail.scan_clock = Some(Instant::now());
+        mail.hook = Some(Box::new(|event, mail| {
+            if matches!(event, Event::Dates(_)) {
+                *mail.scan_clock.as_mut().unwrap() += Duration::from_millis(3_500);
+            }
+            None
+        }));
+    });
+    assert_eq!(list_refs(&fixture.call(list_args(2)).await).len(), 1);
+    assert_eq!(
+        fixture
+            .events()
+            .iter()
+            .filter(|e| **e == Event::Fact(1, Fact::Headers))
+            .count(),
+        2
+    );
+}
+
+#[tokio::test]
 async fn unprovable_recipients_do_not_block_or_repeat_on_list() {
     let registry = first().await;
     let fixture = Fixture::new(

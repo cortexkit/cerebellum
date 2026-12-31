@@ -197,6 +197,7 @@ impl Call<'_> {
                     (Vec::new(), None)
                 } else {
                     let mut seen = Arc::new(HashSet::new());
+                    let mut full_slice = false;
                     loop {
                         if self.gate.gate.stopped() || Instant::now() >= self.end {
                             return Err(Refusal::SourceUnavailable);
@@ -211,7 +212,11 @@ impl Call<'_> {
                         };
                         // The scanner reserves two seconds for the last listing
                         // as well as time to read and recheck all 26 candidates.
-                        let slice = self.end.min(Instant::now() + Duration::from_secs(8));
+                        let slice = if full_slice {
+                            self.end
+                        } else {
+                            self.end.min(Instant::now() + Duration::from_secs(8))
+                        };
                         let answer = worker
                             .assigned_read(question(input, authority), slice.into_std())
                             .await;
@@ -231,6 +236,14 @@ impl Call<'_> {
                                     return Err(Refusal::SourceUnavailable);
                                 }
                                 authority = Arc::new(after);
+                            }
+                            Ok(Reading::Progress(_)) if slice < self.end => {
+                                // Giving the next slice the same budget would stop at the same place.
+                                full_slice = true;
+                                authority = Arc::new(
+                                    unchanged(store, self.owner, assignment, self.end, &before)
+                                        .await?,
+                                );
                             }
                             Ok(Reading::AuthorityChanged) => {
                                 authority = Arc::new(

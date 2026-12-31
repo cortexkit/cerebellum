@@ -170,6 +170,37 @@ async fn picker_coalesces_in_flight_inventory_and_never_uses_an_old_result() {
 }
 
 #[tokio::test]
+async fn filing_one_of_two_previously_checked_mails_in_the_same_second_is_not_a_gap() {
+    let registry = first().await;
+    let rig = served(
+        &registry,
+        vec![
+            sample("a", 1, 10),
+            Letter {
+                headers: "To: receipts@example.com\r\nSubject: Other",
+                ..sample("a", 2, 10)
+            },
+        ],
+        12_000,
+    );
+    let original = rig.settled_batch(Json::Null).await;
+    assert_eq!(original["result"]["count"], 1);
+    let position = original["result"]["position"].clone();
+    assert_eq!(
+        rig.settled_batch(position.clone()).await["result"]["outcome"],
+        "nothing"
+    );
+    rig.trial
+        .change(|mail| mail.letters.retain(|letter| letter.number != 1));
+    rig.now.store(13_000, Ordering::Release);
+    assert_eq!(
+        rig.settled_batch(position).await["result"]["outcome"],
+        "nothing"
+    );
+    assert!(rig.state().await["result"].get("gap").is_none());
+}
+
+#[tokio::test]
 async fn filed_away_is_not_a_gap_but_renumbering_is_acknowledgeable_elsewhere() {
     let registry = first().await;
     let rig = served(

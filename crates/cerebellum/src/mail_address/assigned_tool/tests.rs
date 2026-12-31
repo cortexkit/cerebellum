@@ -274,6 +274,17 @@ fn open_quotes_text_and_reports_both_sources_of_shortening() {
 }
 
 #[test]
+fn open_quotes_every_line_break_without_changing_the_structured_body() {
+    let body = "a\rb\r\nc\nd\u{85}e\u{2028}f\u{2029}g\u{b}h\u{c}i";
+    let reply = wire(open(header(), body, false).unwrap());
+    assert_eq!(reply["structuredContent"]["text"], body);
+    assert!(reply["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .ends_with("\n> a\n> b\n> c\n> d\n> e\n> f\n> g\n> h\n> i"));
+}
+
+#[test]
 fn refusals_have_only_fixed_text_and_a_code() {
     for (failure, code) in [
         (Refusal::InvalidRequest, "invalid_request"),

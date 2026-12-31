@@ -63,6 +63,8 @@ pub(crate) struct Question {
     pub(super) activation: u64,
     pub(super) progress: Arc<batches::Progress>,
     pub(in crate::mail_address) known: Arc<Known>,
+    pub(super) previous: Arc<Known>,
+    pub(super) previous_retries: Arc<HashMap<Key, Retry>>,
     pub(super) retries: Arc<HashMap<Key, Retry>>,
     pub(super) attempted: Arc<HashSet<Key>>,
     pub(super) wall: Clock,
@@ -173,7 +175,9 @@ impl Question {
         for key @ (_, second) in ordered {
             let identity = identity(account, key);
             present.insert(identity);
-            seconds.insert(second);
+            if !self.previous.contains_key(&key) && !self.previous_retries.contains_key(&key) {
+                seconds.insert(second);
+            }
             if let Some(Fact::Match(evidence)) = self.known.get(&key).copied() {
                 eligible.push(batches::Item {
                     identity,

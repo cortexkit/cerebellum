@@ -242,10 +242,21 @@ pub(super) fn open(
         text.push_str("\nThe message was shortened.");
     }
     text.push_str("\nMessage text:");
-    for line in prefix.split('\n') {
+    let breaks = [
+        '\n', '\r', '\u{85}', '\u{2028}', '\u{2029}', '\u{b}', '\u{c}',
+    ];
+    let mut rest = prefix;
+    while let Some(at) = rest.find(breaks) {
         text.push_str("\n> ");
-        text.push_str(line);
+        text.push_str(&rest[..at]);
+        let line_break = rest[at..].chars().next().unwrap();
+        rest = &rest[at + line_break.len_utf8()..];
+        if line_break == '\r' {
+            rest = rest.strip_prefix('\n').unwrap_or(rest);
+        }
     }
+    text.push_str("\n> ");
+    text.push_str(rest);
     checked(text, fields)
 }
 

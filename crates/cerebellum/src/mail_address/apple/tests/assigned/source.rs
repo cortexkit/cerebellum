@@ -140,6 +140,28 @@ impl Setup {
 }
 
 #[tokio::test]
+async fn an_incomplete_index_without_assignments_retries_after_a_minute() {
+    let registry = Registry::new(&[(A, 1, true)], &[]).await;
+    let before = registry.calls().1;
+    tokio::time::pause();
+    let _setup = setup(&registry, vec![], 12_000);
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert!(registry.calls().1 > before);
+    let first = registry.calls().1;
+    tokio::time::advance(Duration::from_secs(59)).await;
+    assert_eq!(registry.calls().1, first);
+    timeout(Duration::from_secs(2), async {
+        while registry.calls().1 == first {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("an incomplete index must retry without a marker or a draw");
+}
+
+#[tokio::test]
 async fn future_receipt_is_hinted_on_the_next_complete_check_and_not_repeated() {
     let registry = first().await;
     let mut setup = setup(

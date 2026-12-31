@@ -107,6 +107,8 @@ async fn observe(
         Arc::new(move || !ended.load(Ordering::Acquire) && !cancelled.load(Ordering::Acquire));
     let mut anchor: Option<Arc<AssignedMail>> = None;
     let mut prepared = None;
+    let previous = Arc::clone(&memory.known);
+    let previous_retries = Arc::clone(&memory.retries);
     let mut attempted = Arc::new(HashSet::new());
     loop {
         if !open() {
@@ -176,6 +178,8 @@ async fn observe(
             activation: *activation,
             progress: Arc::clone(progress),
             known: Arc::clone(&memory.known),
+            previous: Arc::clone(&previous),
+            previous_retries: Arc::clone(&previous_retries),
             retries: Arc::clone(&memory.retries),
             attempted: Arc::clone(&attempted),
             wall: Arc::clone(&services.wall),
