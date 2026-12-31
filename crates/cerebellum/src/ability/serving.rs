@@ -21,14 +21,14 @@ use crate::{
     ability_source::{SourceLease, SourceOutcome},
 };
 
-pub(super) enum ReadReply {
+pub(crate) enum ReadReply {
     Wire(Value),
     OfferChoices(Vec<ScopeChoice>),
     /// The store can be offered; nothing in it was read.
     OfferReady,
 }
 
-pub(super) type ReadResult = Result<Option<ReadReply>, Refusal>;
+pub(crate) type ReadResult = Result<Option<ReadReply>, Refusal>;
 
 pub(super) struct SourceRead {
     /// All currently existing containers, including empty ones. Check every
@@ -100,13 +100,13 @@ impl<S: StatusSource + ?Sized> ReadAccess for S {
     }
 }
 
-pub(super) struct ReadRequest {
-    pub(super) token: Token,
-    pub(super) operation: ReadOperation,
-    pub(super) gate: Arc<dyn AbilityCall>,
+pub(crate) struct ReadRequest {
+    pub(crate) token: Token,
+    pub(crate) operation: ReadOperation,
+    pub(crate) gate: Arc<dyn AbilityCall>,
 }
 
-pub(super) enum ReadOperation {
+pub(crate) enum ReadOperation {
     #[cfg(test)]
     Setup,
     #[cfg(test)]
@@ -151,6 +151,17 @@ impl ReadOperation {
 impl AbilityPlane {
     /// Serving uses the position already held by the caller's source lease.
     pub(super) async fn serve(&self, lease: &mut SourceLease, request: ReadRequest) -> ReadResult {
+        #[cfg(notes_reviewed)]
+        if request.token == Token::Notes {
+            let source = crate::notes_port::source()?;
+            let deadline = lease.source_deadline().into_std();
+            return match lease.request(source, (request, deadline)).await {
+                SourceOutcome::Completed(reply) => reply,
+                SourceOutcome::Discarded(_) | SourceOutcome::Stopped => Ok(None),
+                SourceOutcome::TimedOut => Err(Refusal::NotesUnresponsive),
+                SourceOutcome::WorkerFailed => Err(Refusal::SourceFailed),
+            };
+        }
         if let Some(helpers) = &self.helpers {
             return super::helper::serve(helpers, lease, request).await;
         }
@@ -180,6 +191,7 @@ pub(super) fn read_inner(source: &(impl ReadAccess + ?Sized), request: ReadReque
         Token::Contacts => &[Token::Contacts],
         Token::Messages => &[Token::Messages],
         Token::Mail => &[Token::Mail],
+        Token::Notes => &[Token::Notes],
     };
     let availability = source
         .status(tokens)

@@ -210,7 +210,15 @@ async fn readers_that_windows_does_not_offer_keep_every_saved_permission() {
 /// The packages of the readers name Windows, but no reader is connected there yet.
 #[tokio::test]
 async fn only_abilities_with_a_reader_are_offered() {
-    let on_macos = ["calendar", "contacts", "mail", "messages", "reminders"];
+    let on_macos = [
+        "calendar",
+        "contacts",
+        "mail",
+        "messages",
+        #[cfg(notes_reviewed)]
+        "notes",
+        "reminders",
+    ];
     let on_linux = ["calendar", "contacts", "reminders"];
     for (platform, readers) in [
         (Platform::MacOs, &on_macos[..]),

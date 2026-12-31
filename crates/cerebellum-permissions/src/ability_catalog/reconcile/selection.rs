@@ -63,7 +63,9 @@ impl SelectionError {
 
 pub fn builtin(name: &str) -> bool {
     // Reserve host-run names even when this build cannot list or serve them.
-    HOST_BUILTINS.iter().any(|entry| entry.name == name) || builtin_reader(name).is_some()
+    name == cerebellum_ability::package::NOTES_NAME
+        || HOST_BUILTINS.iter().any(|entry| entry.name == name)
+        || builtin_reader(name).is_some()
 }
 
 /// The personal store that the built-in ability `name` reads, whether or not

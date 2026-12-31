@@ -39,7 +39,7 @@ pub(crate) fn helper_failure_code(error: crate::ability_helper::Failure) -> &'st
 pub(crate) mod activity;
 pub(crate) mod choices;
 mod outlook;
-mod serving;
+pub(crate) mod serving;
 use serving::{ReadOperation, ReadReply, ReadRequest, ReadResult, ScopeChoice};
 
 pub(crate) use cerebellum_ability::package::{MAIL_ADDRESS, MAIL_DRAFTS};
@@ -568,8 +568,8 @@ fn check_message_scope(
     args: &ValidatedArgs,
     scope: &BoundScope,
 ) -> Result<(), Refusal> {
-    if op == "messages.list"
-        && matches!(token, Token::Messages | Token::Mail)
+    if ((op == "messages.list" && matches!(token, Token::Messages | Token::Mail))
+        || (op == "notes.list" && token == Token::Notes))
         && token.info().scope_check == ScopeCheck::Containers
     {
         let id = args.as_json()[token.info().scope_key]
@@ -583,13 +583,17 @@ fn check_message_scope(
 }
 
 #[derive(Clone, Copy, Debug)]
-enum Refusal {
+pub(crate) enum Refusal {
     ArgsInvalid,
     TokenUnknown,
     ScopeInvalid,
     OutOfScope,
     SourceFailed,
     SourceTimeout,
+    #[cfg(any(notes_reviewed, test))]
+    NotesUnresponsive,
+    #[cfg(notes_reviewed)]
+    NotesPermission,
     ScopeStale,
     ItemNotFound,
     RecurrenceUnsupported,
@@ -617,6 +621,16 @@ impl Refusal {
             Self::SourceTimeout => (
                 "ability_source_timeout",
                 "the ability source did not answer in time",
+            ),
+            #[cfg(any(notes_reviewed, test))]
+            Self::NotesUnresponsive => (
+                "ability_source_timeout",
+                "Notes didn't answer in time: try again, and if that fails too, ask the person to check Notes on your Mac.",
+            ),
+            #[cfg(notes_reviewed)]
+            Self::NotesPermission => (
+                "permission_missing",
+                card_text::NOTES_PERMISSION_REMEDY,
             ),
             Self::ScopeStale => (
                 "ability_scope_stale",

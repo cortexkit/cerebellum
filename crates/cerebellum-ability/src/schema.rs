@@ -140,6 +140,14 @@ pub fn args_schema(op: &Operation) -> Value {
             fields.extend([(key, id()), ("since_ms", integer())]);
             required.push(key);
         }
+        ArgsKind::NoteFolder => {
+            fields.extend([
+                ("folder", id()),
+                ("query", json!({"type": "string", "minLength": 1, "maxLength": 128, "x-maxUtf8Bytes": 128})),
+                ("changed_since_ms", integer()),
+            ]);
+            required.push("folder");
+        }
     }
     let mut schema = object(fields, &required);
     if op.args_kind == ArgsKind::Window {
@@ -170,12 +178,13 @@ pub fn item_schema(kind: ItemKind) -> Value {
     let mut fields = Vec::new();
     for &name in kind.members() {
         let schema = match name {
-            "id" | "calendar" | "list" | "conversation" | "mailbox" => id(),
+            "id" | "calendar" | "list" | "conversation" | "mailbox" | "folder" => id(),
+            "text" if kind == ItemKind::Note => text(caps::BODY_BYTES),
             "title" | "account" | "given_name" | "family_name" | "organization" | "location"
             | "notes" | "subject" | "text" => free_text(),
             "start_ms" | "end_ms" | "due_ms" | "completed_ms" | "last_message_ms" | "sent_ms"
-            | "date_ms" => nullable(integer()),
-            "all_day" | "recurring" | "completed" | "from_me" | "read" | "flagged" => {
+            | "date_ms" | "created_ms" | "changed_ms" => nullable(integer()),
+            "all_day" | "recurring" | "completed" | "from_me" | "read" | "flagged" | "shared" => {
                 nullable(json!({"type": "boolean"}))
             }
             "start_date" | "end_date" => date(),
@@ -186,7 +195,21 @@ pub fn item_schema(kind: ItemKind) -> Value {
             "sender" => nullable(text(caps::ENTRY_BYTES)),
             "from" => nullable(address()),
             "to" | "cc" => array(address(), caps::ADDRESS_ENTRIES),
+            "text_state" if kind == ItemKind::Note => enumeration(&["ok", "empty"]),
             "text_state" => enumeration(&["ok", "absent", "undecodable"]),
+            "ticks" => enumeration(&["read", "not_read"]),
+            "ticks_reason" => nullable(enumeration(&[
+                "notes_in_use",
+                "no_control_permission",
+                "screen_locked",
+                "computer_use_busy",
+                "not_shown",
+            ])),
+            "contains" => {
+                let mut schema = array(enumeration(&["table", "attachment"]), 2);
+                schema["uniqueItems"] = json!(true);
+                schema
+            }
             "body" => nullable(text(caps::BODY_BYTES)),
             "body_state" => {
                 enumeration(&["ok", "html", "no_text", "not_downloaded", "undecodable"])
@@ -223,6 +246,9 @@ pub fn shortenable_members(kind: ItemKind) -> &'static [&'static str] {
         ItemKind::Message => &["sender", "text"],
         ItemKind::MailSummary => &["from", "to", "cc", "subject"],
         ItemKind::MailMessage => &["from", "to", "cc", "subject", "body"],
+        ItemKind::NoteFolder => &["title", "account"],
+        ItemKind::NoteSummary => &["title"],
+        ItemKind::Note => &["title", "text"],
     }
 }
 
@@ -233,6 +259,10 @@ pub(crate) fn counts_omitted(kind: ItemKind) -> bool {
         kind,
         ItemKind::Contact | ItemKind::Event | ItemKind::Reminder
     )
+}
+
+pub(crate) fn counts_left_out(kind: ItemKind) -> bool {
+    matches!(kind, ItemKind::NoteFolder | ItemKind::NoteSummary)
 }
 
 pub fn result_schema(op: &Operation) -> Value {
@@ -246,6 +276,9 @@ pub fn result_schema(op: &Operation) -> Value {
         ];
         if counts_omitted(op.item_kind) {
             properties.push(("omitted", json!({"type": "integer", "minimum": 1})));
+        }
+        if counts_left_out(op.item_kind) {
+            properties.push(("left_out", json!({"type": "integer", "minimum": 1})));
         }
         object(properties, &["items"])
     } else {
@@ -558,6 +591,7 @@ mod tests {
             ArgsKind::Get => json!({"id": "id"}),
             ArgsKind::Conversation => json!({"conversation": "id"}),
             ArgsKind::Mailbox => json!({"mailbox": "id"}),
+            ArgsKind::NoteFolder => json!({"folder": "id"}),
             _ => json!({}),
         }
     }
@@ -708,6 +742,7 @@ mod tests {
                     ArgsKind::Get => "id",
                     ArgsKind::Conversation => "conversation",
                     ArgsKind::Mailbox => "mailbox",
+                    ArgsKind::NoteFolder => "folder",
                     _ => continue,
                 };
                 for id in [

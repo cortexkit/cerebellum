@@ -1,0 +1,14 @@
+//! One thread for Notes, shared by reads and the folder picker.
+
+#[cfg(all(target_os = "macos", any(notes_reviewed, feature = "desk-probe")))]
+#[doc(hidden)]
+pub mod desk;
+#[cfg(notes_reviewed)]
+mod native;
+#[cfg(any(notes_reviewed, test))]
+mod read;
+#[cfg(any(notes_reviewed, test))]
+mod worker;
+
+#[cfg(notes_reviewed)]
+pub(crate) use native::source;

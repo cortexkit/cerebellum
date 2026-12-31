@@ -30,6 +30,8 @@ use crate::{
 
 pub const BUSY_REMEDY: &str = "A turn-on card for this ability is already waiting. Answer it, or turn the ability on in this Fonso's settings.";
 pub const SETUP_REMEDY: &str = "Finish setting this up on the computer, then try again.";
+#[cfg(notes_reviewed)]
+pub const NOTES_PERMISSION_REMEDY: &str = "macOS doesn't let Browser and Computer Use control Notes: ask the person to allow it when macOS asks, or in System Settings if they refused before.";
 
 /// What to do when a computer has nothing that this store could read. A new
 /// computer has no mail database, for example, until Apple Mail was opened once.
@@ -42,6 +44,7 @@ pub(super) fn missing_source_remedy(token: Token) -> &'static str {
         Token::Calendar => "Install GNOME Calendar or Evolution on the computer and add a calendar. Then try again.",
         Token::Reminders => "Install Evolution on the computer and add a task list. Then try again.",
         Token::Contacts => "Install GNOME Contacts or Evolution on the computer and add an address book. Then try again.",
+        Token::Notes => "Open Notes on your Mac, then try again.",
     }
 }
 
@@ -76,9 +79,9 @@ pub enum SectionKind {
 }
 
 pub struct SectionText {
-    pub label: Phrase,
+    pub label: Said,
     /// One of the listed items, such as "calendar".
-    pub item_noun: Phrase,
+    pub item_noun: Said,
     /// A fixed name for the kind of the listed items, such as "contact_group". The
     /// settings pages choose a whole sentence by it.
     pub item_kind: &'static str,
@@ -120,10 +123,21 @@ impl SectionKind {
             Self::Store(Token::Mail) => {
                 (Phrase::MailboxesItMayRead, Phrase::NounMailbox, "mailbox")
             }
+            #[cfg(notes_reviewed)]
+            Self::Store(Token::Notes) => {
+                // These words are provisional; published vocabulary editions cannot be changed.
+                return SectionText {
+                    label: Said::as_written("Note folders it may read"),
+                    item_noun: Said::as_written("note folder"),
+                    item_kind: "note_folder",
+                };
+            }
+            #[cfg(not(notes_reviewed))]
+            Self::Store(Token::Notes) => unreachable!("unreviewed Notes cannot be offered"),
         };
         SectionText {
-            label,
-            item_noun,
+            label: label.into(),
+            item_noun: item_noun.into(),
             item_kind,
         }
     }
@@ -255,6 +269,12 @@ pub fn app_option(identity: AppIdentity<'_>, installed_name: Option<&str>) -> St
 /// would make it look like another address. It is the detail, or the label of
 /// a choice without a detail or with an empty one.
 pub(super) fn presentable(token: Token, mut choice: ScopeChoice) -> Option<ScopeChoice> {
+    #[cfg(notes_reviewed)]
+    if token == Token::Notes {
+        choice.label = clean_label(&choice.label)?;
+        choice.detail = Some(clean_label(choice.detail.as_deref()?)?);
+        return Some(choice);
+    }
     if token == Token::Mail {
         if cerebellum_ability::mailboxes::is_account_id(&choice.id) {
             let key = choice.id.strip_prefix("account:").expect("account id");
@@ -388,7 +408,7 @@ pub fn store_options(token: Token, choices: &[ScopeChoice]) -> Vec<String> {
     let details: Vec<_> = choices
         .iter()
         .map(|choice| {
-            (token == Token::Messages)
+            (matches!(token, Token::Messages | Token::Notes))
                 .then_some(choice.detail.as_deref())
                 .flatten()
                 .filter(|detail| !detail.is_empty())

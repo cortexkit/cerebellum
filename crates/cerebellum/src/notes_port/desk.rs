@@ -10,7 +10,30 @@ use cerebellum_macos::{
     EventSourceStateTable,
 };
 
-pub(super) struct NativeDesk<'a>(pub &'a NotesProcess, pub &'a NotesWords);
+pub struct NativeDesk<'a>(&'a NotesProcess, &'a NotesWords, bool);
+
+impl<'a> NativeDesk<'a> {
+    #[cfg(feature = "desk-probe")]
+    pub fn for_probe(process: &'a NotesProcess, words: &'a NotesWords) -> Self {
+        Self(process, words, false)
+    }
+
+    #[cfg(notes_reviewed)]
+    pub(super) fn reader(process: &'a NotesProcess, words: &'a NotesWords) -> Self {
+        Self(process, words, true)
+    }
+
+    fn check_field(&self) -> Result<(), DeskError> {
+        if self.2
+            && (cerebellum_macos::screen_is_locked() != Some(false)
+                || !cerebellum_macos::accessibility_is_permitted())
+        {
+            Err(DeskError::Unavailable)
+        } else {
+            Ok(())
+        }
+    }
+}
 
 impl NotesDesk for NativeDesk<'_> {
     type Element = FieldElement;
@@ -20,6 +43,7 @@ impl NotesDesk for NativeDesk<'_> {
     }
 
     fn select(&mut self, ids: &[String], deadline: Instant) -> Result<(), DeskError> {
+        self.check_field()?;
         self.0.set_selection(ids, deadline).map_err(error)
     }
 
@@ -28,6 +52,7 @@ impl NotesDesk for NativeDesk<'_> {
     }
 
     fn position(&mut self, deadline: Instant) -> Result<Option<Position<FieldElement>>, DeskError> {
+        self.check_field()?;
         let Some(element) = self.0.field_element(deadline).map_err(error)? else {
             return Ok(None);
         };
@@ -46,6 +71,7 @@ impl NotesDesk for NativeDesk<'_> {
     }
 
     fn shown(&mut self, deadline: Instant) -> Result<Option<Shown<FieldElement>>, DeskError> {
+        self.check_field()?;
         let Some(element) = self.0.field_element(deadline).map_err(error)? else {
             return Ok(None);
         };
@@ -67,11 +93,9 @@ impl NotesDesk for NativeDesk<'_> {
                         run.list_level,
                         has_button,
                     );
-                    // The checklist's button is a control for the item, not
-                    // an attachment embedded in the edited text.
-                    let is_box = list
-                        .as_ref()
-                        .is_some_and(|item| item.kind == ListKind::Checklist);
+                    // A button on a list mark controls the item. Even if its
+                    // state is unknown, it is not an embedded attachment.
+                    let is_box = list.is_some() && has_button;
                     let attachment = run.attachment.filter(|attachment| {
                         !is_box || attachment.role.as_deref() != Some("AXButton")
                     });
@@ -97,15 +121,13 @@ impl NotesDesk for NativeDesk<'_> {
     }
 
     fn front_idle(&mut self) -> Result<Option<Duration>, DeskError> {
+        self.check_field()?;
         // Either reading that names Notes counts. With no focused application,
         // as on a desktop without a window, the one in front answers alone.
         let front = frontmost_process_id();
         let focused = match focused_application_pid() {
             Ok(pid) => Some(pid),
-            Err(error) if front.is_some() => {
-                eprintln!("no focused application: {error:?}");
-                None
-            }
+            Err(_) if front.is_some() => None,
             Err(_) => return Err(DeskError::Unavailable),
         };
         let notes = i32::try_from(self.0.pid()).map_err(|_| DeskError::Unavailable)?;
@@ -126,6 +148,7 @@ impl NotesDesk for NativeDesk<'_> {
         range: TextRange,
         deadline: Instant,
     ) -> Result<(), DeskError> {
+        self.check_field()?;
         self.0
             .set_range(element, (range.start, range.len), deadline)
             .map_err(error)
@@ -137,6 +160,9 @@ impl NotesDesk for NativeDesk<'_> {
         plan: &EditPlan,
         deadline: Instant,
     ) -> Result<(), DeskError> {
+        if self.2 {
+            return Err(DeskError::NoCommit);
+        }
         self.0
             .write_selected_text(element, &plan.replacement, deadline)
             .map_err(error)
@@ -175,7 +201,6 @@ fn list(
 }
 
 fn error(error: NotesError) -> DeskError {
-    eprintln!("Notes: {error:?}");
     match error {
         NotesError::Locked => DeskError::Locked,
         NotesError::ProcessChanged => DeskError::FieldChanged,

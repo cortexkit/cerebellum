@@ -44,9 +44,10 @@ enum Phase {
 ///
 /// Mail has to run for the question. It is never started for that; if it is
 /// closed, a later save or read asks. After a "no" macOS doesn't ask again.
-pub(super) struct Question {
+pub(crate) struct Question {
     mail: Arc<dyn MailPermission>,
     phase: Arc<watch::Sender<Phase>>,
+    thread_name: &'static str,
 }
 
 /// Ends the question however its thread ends.
@@ -60,9 +61,14 @@ impl Drop for Ends {
 
 impl Question {
     pub(super) fn new(mail: Arc<dyn MailPermission>) -> Self {
+        Self::for_store(mail, "mail-permission")
+    }
+
+    pub(crate) fn for_store(mail: Arc<dyn MailPermission>, thread_name: &'static str) -> Self {
         Self {
             mail,
             phase: Arc::new(watch::Sender::new(Phase::Idle)),
+            thread_name,
         }
     }
 
@@ -70,6 +76,11 @@ impl Question {
     /// read then, because macOS may not answer that either.
     pub(super) fn is_open(&self) -> bool {
         *self.phase.borrow() == Phase::Asking
+    }
+
+    #[cfg(notes_reviewed)]
+    pub(crate) fn is_pending(&self) -> bool {
+        *self.phase.borrow() != Phase::Idle
     }
 
     /// Makes macOS ask if it never did and Mail runs. Returns at once. The
@@ -89,7 +100,7 @@ impl Question {
         let mail = Arc::clone(&self.mail);
         // If no thread can start, dropping `ends` lets a later call try again.
         let _ = thread::Builder::new()
-            .name("mail-permission".into())
+            .name(self.thread_name.into())
             .spawn(move || {
                 if mail.state() == State::NotAskedYet {
                     ends.0.send_replace(Phase::Asking);
@@ -106,7 +117,7 @@ impl Question {
 
     /// Like `ask_if_needed`, and waits until the question has an answer. False
     /// if `end` comes first; the question stays open then.
-    pub(super) async fn ask_and_wait(&self, end: Option<Instant>) -> bool {
+    pub(crate) async fn ask_and_wait(&self, end: Option<Instant>) -> bool {
         let mut phase = self.phase.subscribe();
         self.ask_if_needed();
         let answered = phase.wait_for(|phase| *phase == Phase::Idle);

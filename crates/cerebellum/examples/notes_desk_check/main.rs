@@ -1,8 +1,6 @@
 //! Attended Apple Notes check for an empty test account. See the run script.
 
 #[cfg(target_os = "macos")]
-mod desk;
-#[cfg(target_os = "macos")]
 mod run;
 
 #[cfg(target_os = "macos")]

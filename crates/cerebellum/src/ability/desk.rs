@@ -67,6 +67,7 @@ impl Arm {
                     .tokens()
                     .iter()
                     .copied()
+                    .filter(|&token| token != Token::Notes)
                     .find(|&token| name == short_name(token) || name == token.as_str())
                     .ok_or(USAGE)?;
                 match arm.to_str() {
@@ -91,6 +92,7 @@ fn short_name(token: Token) -> &'static str {
         Token::Contacts => "contacts",
         Token::Messages => "messages",
         Token::Mail => "mail",
+        Token::Notes => "notes",
     }
 }
 
@@ -723,7 +725,7 @@ impl Driver {
         let helpers = self.ability.helpers.as_ref().ok_or("helper_unverified")?;
         let mut clean = true;
         let mut status_error = false;
-        for &unit in UnitKind::for_platform(Platform::MacOs) {
+        for unit in [UnitKind::Pim, UnitKind::Fda] {
             let tokens: Vec<_> = unit
                 .tokens()
                 .iter()
@@ -1113,6 +1115,7 @@ impl Driver {
                 json!({"mailbox": id}),
                 Some("messages.get"),
             ),
+            Token::Notes => return Err("Notes has a separate desk check"),
         };
         let page = self.call(token, list, args, guard).await?;
         let items = page["items"].as_array().ok_or("invalid list reply")?;
@@ -1416,7 +1419,7 @@ pub fn run() -> std::process::ExitCode {
                 _ => run.await,
             };
             if let Some(helpers) = &driver.ability.helpers {
-                for &unit in UnitKind::for_platform(Platform::MacOs) {
+                for unit in [UnitKind::Pim, UnitKind::Fda] {
                     helpers.for_unit(unit).invalidate().await;
                 }
             }

@@ -85,7 +85,7 @@ impl Class {
             Token::Reminders => Some(Self::Task),
             Token::Contacts => Some(Self::Contact),
             Token::Mail => Some(Self::Mail),
-            Token::Messages => None,
+            Token::Messages | Token::Notes => None,
         }
     }
 }

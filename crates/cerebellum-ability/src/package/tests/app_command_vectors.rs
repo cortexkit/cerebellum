@@ -33,9 +33,9 @@ fn read_json(path: &Path) -> Value {
 }
 
 fn historical_reserved_names() -> Vec<&'static str> {
-    // App-command vectors v1 and v2 predate Mail to one address and Photoshop export.
+    // The pinned app-command vectors predate Mail to one address, Photoshop export and Notes.
     let mut reserved_names: Vec<_> = builtin_names()
-        .filter(|name| ![MAIL_ADDRESS, PHOTOSHOP_EXPORT].contains(name))
+        .filter(|name| ![MAIL_ADDRESS, PHOTOSHOP_EXPORT, crate::package::NOTES_NAME].contains(name))
         .collect();
     reserved_names.sort_unstable();
     reserved_names

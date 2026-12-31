@@ -298,12 +298,13 @@ fn difference(
                 Token::Contacts => "contact group",
                 Token::Mail if cerebellum_ability::mailboxes::is_account_id(id) => "mail account",
                 Token::Mail => "mailbox",
+                Token::Notes => "note folder",
                 Token::Messages => unreachable!("chats are counted separately"),
             });
             if let Some(removed) = &mut legacy {
                 removed.add(
                     label(&target),
-                    &SectionKind::Store(token).text().item_noun.english(),
+                    SectionKind::Store(token).text().item_noun.english(),
                 );
             }
         }

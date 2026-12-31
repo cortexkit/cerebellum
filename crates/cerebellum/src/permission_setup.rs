@@ -35,6 +35,7 @@ pub(crate) enum Feature {
     Contacts,
     Mail,
     Messages,
+    Notes,
 }
 
 impl Feature {
@@ -55,6 +56,7 @@ impl Feature {
             Self::Contacts => "contacts",
             Self::Mail => "mail",
             Self::Messages => "messages",
+            Self::Notes => "notes",
         }
     }
 
@@ -66,6 +68,7 @@ impl Feature {
             Self::Reminders => &[Reminders],
             Self::Contacts => &[Contacts],
             Self::Mail | Self::Messages => &[FullDiskAccess],
+            Self::Notes => &[],
         }
     }
 
@@ -77,6 +80,7 @@ impl Feature {
             Token::Contacts => Self::Contacts,
             Token::Mail => Self::Mail,
             Token::Messages => Self::Messages,
+            Token::Notes => Self::Notes,
         }
     }
 }
@@ -112,7 +116,7 @@ fn attended(facts: &AcceptedBindFacts) -> bool {
 }
 
 pub(crate) fn reader_observation(feature: Feature, reply: &Value) -> Option<Observation> {
-    if feature == Feature::ComputerUse {
+    if matches!(feature, Feature::ComputerUse | Feature::Notes) {
         return None;
     }
     match reply.get("outcome") {

@@ -34,18 +34,22 @@ pub use review::{review_manifest, CheckedCommand, ReviewedManifest};
 
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 const MAX_PACKAGE_BYTES: u64 = 10 * 1024 * 1024;
+pub const NOTES_NAME: &str = "@cortexkit/ability-notes";
 
-const STORE_BUILTIN_NAMES: [&str; 5] = [
+const STORE_BUILTIN_NAMES: &[&str] = &[
     "@cortexkit/ability-calendar",
     "@cortexkit/ability-reminders",
     "@cortexkit/ability-contacts",
     "@cortexkit/ability-messages",
     "@cortexkit/ability-mail",
+    #[cfg(notes_reviewed)]
+    NOTES_NAME,
 ];
 
 fn builtin_names() -> impl Iterator<Item = &'static str> {
     STORE_BUILTIN_NAMES
-        .into_iter()
+        .iter()
+        .copied()
         .chain(HOST_BUILTINS.iter().map(|builtin| builtin.name))
 }
 
@@ -384,7 +388,9 @@ fn check_manifest(
     grammar: Grammar,
 ) -> Result<members::Checked<'_>, PackageError> {
     let checked = members::check(manifest, grammar)?;
-    if !grammar.is_builtin() && builtin_names().any(|name| name == checked.name) {
+    if !grammar.is_builtin()
+        && (checked.name == NOTES_NAME || builtin_names().any(|name| name == checked.name))
+    {
         return Err(invalid("/name", PackageReason::BuiltinName));
     }
     Ok(checked)

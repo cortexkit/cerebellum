@@ -18,6 +18,8 @@ mod build_provenance;
 mod host_builtins;
 #[path = "../cerebellum-macos/program_linking.rs"]
 mod macos_program_linking;
+#[path = "../cerebellum-ability/notes-review.rs"]
+mod notes_review;
 #[path = "../cerebellum-ability/organizer-changes-review.rs"]
 mod organizer_changes_review;
 mod picture_text_review;
@@ -54,6 +56,7 @@ fn main() {
         println!("cargo:rustc-cfg=macos_picture_text_reviewed");
     }
     organizer_changes_review::bind();
+    notes_review::bind();
 
     // The name that Windows shows in its Task Manager and the firewall's question.
     embed(&Program {

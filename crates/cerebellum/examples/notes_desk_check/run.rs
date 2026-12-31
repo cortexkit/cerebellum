@@ -12,7 +12,7 @@ use cerebellum_ability::notes::{
 };
 use cerebellum_macos::apple_notes::{self, Container, NotesError, NotesProcess, NotesWords};
 
-use super::desk::NativeDesk;
+use cerebellum::notes_port::desk::NativeDesk;
 
 const CHECKLIST: &str = "cereb shopping\nmilk\napples";
 const SAME: &str = "cereb twins\nidentical";
@@ -248,7 +248,7 @@ impl Kit {
             format!("{} ms", started.elapsed().as_millis()),
         );
         let words = NotesWords::read()?;
-        let mut desk = NativeDesk(&notes, &words);
+        let mut desk = NativeDesk::for_probe(&notes, &words);
         let shown = desk.shown(wait());
         let plain = notes.plaintext(&first, wait())?;
         report.result(

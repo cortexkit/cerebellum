@@ -109,7 +109,7 @@ async fn assert_unavailable_without_members(input: GuardInput, reason: &str) {
                     Token::Reminders => "reminders.get",
                     Token::Contacts => "contacts.get",
                     Token::Mail => "messages.get",
-                    Token::Messages => unreachable!(),
+                    Token::Messages | Token::Notes => unreachable!(),
                 },
                 json!({"id":"unknown"}),
             ),

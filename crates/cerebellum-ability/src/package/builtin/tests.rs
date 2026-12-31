@@ -17,6 +17,7 @@ fn identity(token: Token) -> (&'static str, &'static str) {
         Token::Contacts => ("contacts", "Contacts"),
         Token::Messages => ("messages", "Messages"),
         Token::Mail => ("mail", "Mail"),
+        Token::Notes => ("notes", "Notes"),
     }
 }
 
@@ -53,6 +54,15 @@ fn wording(token: Token, op: &str) -> (&'static str, &'static str) {
             ("List messages", "Lists message summaries in one mailbox.")
         }
         (Token::Mail, "messages.get") => ("Get message", "Returns one mail message by id."),
+        (Token::Notes, "folders.list") => (
+            "List note folders",
+            "Lists the note folders the person picked.",
+        ),
+        (Token::Notes, "notes.list") => (
+            "List notes",
+            "Lists notes in one picked folder, with optional search.",
+        ),
+        (Token::Notes, "notes.get") => ("Get note", "Reads one note by id."),
         _ => panic!("missing title and summary for {token:?} {op}"),
     }
 }
@@ -65,7 +75,14 @@ fn generate_manifest(token: Token) -> String {
         (Platform::Linux, "linux"),
     ]
     .into_iter()
-    .filter_map(|(platform, name)| platform.tokens().contains(&token).then_some(name))
+    .filter_map(|(platform, name)| {
+        (if token == Token::Notes {
+            platform == Platform::MacOs
+        } else {
+            platform.tokens().contains(&token)
+        })
+        .then_some(name)
+    })
     .collect();
     let operations: Vec<_> = token
         .info()
@@ -162,7 +179,12 @@ fn lift_nullable_name(from: &mut Value) {
 
 #[test]
 fn included_manifests_match_the_live_schema_generator_byte_for_byte() {
-    for token in TOKENS.map(|info| info.token) {
+    for token in TOKENS
+        .map(|info| info.token)
+        .into_iter()
+        .filter(|&token| token != Token::Notes)
+        .chain([Token::Notes])
+    {
         let included = builtin_manifest(token);
         let generated = generate_manifest(token);
         if included != generated.as_bytes() {
@@ -196,6 +218,9 @@ fn included_manifests_parse_with_pinned_package_digests() {
             Token::Mail => {
                 "sha256:d5fa3b4cdf01a5e76f14a2bd619d4bb65d3c7aaa7ee4f14d38e05544d1ef07ea"
             }
+            Token::Notes => {
+                "sha256:fd0f3d1722a904ec4789dfbad21e8eab5f3f9221242343ab78813b5d2dd41848"
+            }
         };
         let package = parse_builtin(builtin_manifest(token))
             .unwrap_or_else(|err| panic!("{token:?} manifest failed to parse: {err}"));
@@ -206,6 +231,15 @@ fn included_manifests_parse_with_pinned_package_digests() {
             builtin_names().any(|reserved| reserved == name),
             "{name} must be reserved"
         );
+    }
+}
+
+#[test]
+fn notes_is_not_a_recognized_store_without_its_review() {
+    if !cfg!(notes_reviewed) {
+        assert!(parse_builtin(builtin_manifest(Token::Notes)).is_err());
+        assert!(!builtin_names().any(|name| name == "@cortexkit/ability-notes"));
+        assert!(serde_json::from_value::<Token>(json!("cap/notes.read@1")).is_err());
     }
 }
 

@@ -116,7 +116,22 @@ impl StatusSource for FakeStatus {
 impl AbilityPlane {
     async fn describe(&self, gate: Arc<TerminalArbiter>) -> Value {
         let mut checks = tokio::task::JoinSet::new();
+        let mut statuses = Vec::new();
         for unit in self.units.iter() {
+            #[cfg(notes_reviewed)]
+            if unit.kind() == UnitKind::Notes {
+                // Notes has no helper. Describing Notes must not open the app
+                // or test the person's Automation permission.
+                if !unit.quarantined() {
+                    statuses.push((
+                        Token::Notes,
+                        Availability {
+                            unavailable_reason: None,
+                        },
+                    ));
+                }
+                continue;
+            }
             let unit = unit.clone();
             let source = self.source.clone();
             let gate = gate.clone();
@@ -137,7 +152,6 @@ impl AbilityPlane {
                 }
             });
         }
-        let mut statuses = Vec::new();
         while let Some(result) = checks.join_next().await {
             if let Ok(UnitStatus::Responsive(values)) = result {
                 statuses.extend(values);
@@ -417,6 +431,8 @@ fn declared_manifest_capabilities_pass_pinned_hello_and_placement_grammar() {
             "cap-contacts-read/v1",
             "cap-messages-read/v1",
             "cap-mail-read/v1",
+            #[cfg(notes_reviewed)]
+            "cap-notes-read/v1",
         ]
     } else if cfg!(target_os = "windows") {
         // The Outlook reader isn't connected.

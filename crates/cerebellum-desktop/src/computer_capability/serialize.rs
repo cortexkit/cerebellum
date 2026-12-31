@@ -122,6 +122,8 @@ const QUARANTINE_POLL: Duration = Duration::from_millis(50);
 pub(super) struct Admitted {
     pub(super) lane: Option<LaneGuard>,
     pub(super) app: Option<String>,
+    #[cfg(notes_reviewed)]
+    pub(super) notes_turn: Option<tokio::sync::MutexGuard<'static, ()>>,
 }
 
 impl Admitted {
@@ -129,6 +131,8 @@ impl Admitted {
         Self {
             lane: None,
             app: None,
+            #[cfg(notes_reviewed)]
+            notes_turn: None,
         }
     }
 }
@@ -309,6 +313,8 @@ where
             };
             Ok(Admitted {
                 lane: Some(lane),
+                #[cfg(notes_reviewed)]
+                notes_turn: super::notes_lane::turn_for_action(capability, &app).await,
                 app: Some(app),
             })
         };

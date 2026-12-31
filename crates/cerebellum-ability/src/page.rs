@@ -9,7 +9,7 @@ use crate::{
     ids::validate_id,
     items::{GroupKind, Item},
     order::{matches_since_ms, sort_items, sort_key, SortKey},
-    schema::{counts_omitted, DEFAULT_LIMIT, MAX_LIMIT},
+    schema::{counts_left_out, counts_omitted, DEFAULT_LIMIT, MAX_LIMIT},
     tokens::{ScopeCheck, COVERING_SCOPE_MEMBER},
     BoundScope, Token, ValidatedArgs, ValidationError,
 };
@@ -67,6 +67,9 @@ pub fn validate_result(
             "items" | "next_cursor" => true,
             "omitted" => {
                 counts_omitted(operation.item_kind) && value.as_u64().is_some_and(|n| n > 0)
+            }
+            "left_out" => {
+                counts_left_out(operation.item_kind) && value.as_u64().is_some_and(|n| n > 0)
             }
             _ => false,
         };
@@ -133,7 +136,8 @@ pub fn validate_result(
         .get(token.info().scope_key)
         .and_then(Value::as_str)
         .filter(|_| {
-            token == Token::Mail || matches!(token.info().scope_check, ScopeCheck::Covering { .. })
+            matches!(token, Token::Mail | Token::Notes)
+                || matches!(token.info().scope_check, ScopeCheck::Covering { .. })
         })
     {
         if items.iter().any(|item| {
@@ -269,7 +273,7 @@ fn build_page_with_room(
     // A covering-scope source has already refused a container outside its
     // rules; its scope ids are not container ids.
     let container_keys: &[&str] = match token.info().scope_check {
-        ScopeCheck::Containers => &["conversation", "mailbox"],
+        ScopeCheck::Containers => &["conversation", "mailbox", "folder"],
         ScopeCheck::Covering { .. } => &[],
     };
     for &key in container_keys {
@@ -378,6 +382,10 @@ fn matches_args(item: &Item, args: &ValidatedArgs) -> bool {
         Item::MailSummary(message) => {
             args_json["mailbox"].as_str() == Some(message.mailbox.as_str())
                 && matches_since_ms(message.date_ms, since)
+        }
+        Item::NoteSummary(note) => {
+            args_json["folder"].as_str() == Some(note.folder.as_str())
+                && matches_since_ms(note.changed_ms, args_json["changed_since_ms"].as_i64())
         }
         _ => true,
     }

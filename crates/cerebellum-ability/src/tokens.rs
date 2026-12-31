@@ -14,6 +14,9 @@ pub enum Token {
     Messages,
     #[serde(rename = "cap/mail.read@1")]
     Mail,
+    #[serde(rename = "cap/notes.read@1")]
+    #[cfg_attr(not(notes_reviewed), serde(skip))]
+    Notes,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -32,6 +35,7 @@ pub enum ArgsKind {
     Contacts,
     Conversation,
     Mailbox,
+    NoteFolder,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -102,7 +106,7 @@ const fn get(name: &'static str, item_kind: ItemKind) -> Operation {
 }
 
 /// The order of this table is the wire order, not an alphabetic sort.
-pub const TOKENS: [TokenInfo; 5] = [
+pub const TOKENS: [TokenInfo; 5 + cfg!(notes_reviewed) as usize] = [
     TokenInfo {
         token: Token::Calendar,
         scope_key: "calendar",
@@ -158,7 +162,20 @@ pub const TOKENS: [TokenInfo; 5] = [
             get("messages.get", ItemKind::MailMessage),
         ],
     },
+    #[cfg(notes_reviewed)]
+    NOTES,
 ];
+
+const NOTES: TokenInfo = TokenInfo {
+    token: Token::Notes,
+    scope_key: "folder",
+    scope_check: ScopeCheck::Containers,
+    ops: &[
+        list("folders.list", ItemKind::NoteFolder, ArgsKind::Empty),
+        list("notes.list", ItemKind::NoteSummary, ArgsKind::NoteFolder),
+        get("notes.get", ItemKind::Note),
+    ],
+};
 
 impl Token {
     pub fn as_str(self) -> &'static str {
@@ -168,10 +185,14 @@ impl Token {
             Self::Contacts => "cap/contacts.read@1",
             Self::Messages => "cap/messages.read@1",
             Self::Mail => "cap/mail.read@1",
+            Self::Notes => "cap/notes.read@1",
         }
     }
 
     pub fn info(self) -> &'static TokenInfo {
+        if self == Self::Notes {
+            return &NOTES;
+        }
         &TOKENS[self as usize]
     }
 
@@ -197,6 +218,8 @@ impl Platform {
                 Token::Contacts,
                 Token::Messages,
                 Token::Mail,
+                #[cfg(notes_reviewed)]
+                Token::Notes,
             ],
             Self::Windows => &[
                 Token::Calendar,
@@ -223,6 +246,8 @@ mod tests {
                 ("cap/contacts.read@1", "group"),
                 ("cap/messages.read@1", "conversation"),
                 ("cap/mail.read@1", "mailbox"),
+                #[cfg(notes_reviewed)]
+                ("cap/notes.read@1", "folder"),
             ]
         );
         assert_eq!(
@@ -233,6 +258,8 @@ mod tests {
                 ScopeCheck::Containers,
                 ScopeCheck::Covering { all: "all" },
                 ScopeCheck::Containers,
+                #[cfg(notes_reviewed)]
+                ScopeCheck::Containers,
             ]
         );
         let expected: &[&[&str]] = &[
@@ -241,6 +268,8 @@ mod tests {
             &["groups.list", "contacts.list", "contacts.get"],
             &["conversations.list", "messages.list"],
             &["mailboxes.list", "messages.list", "messages.get"],
+            #[cfg(notes_reviewed)]
+            &["folders.list", "notes.list", "notes.get"],
         ];
         for (info, names) in TOKENS.iter().zip(expected) {
             assert_eq!(
@@ -256,7 +285,9 @@ mod tests {
                 Token::Reminders,
                 Token::Contacts,
                 Token::Messages,
-                Token::Mail
+                Token::Mail,
+                #[cfg(notes_reviewed)]
+                Token::Notes,
             ]
         );
         assert_eq!(
@@ -273,5 +304,9 @@ mod tests {
             &[Token::Calendar, Token::Reminders, Token::Contacts]
         );
         assert_eq!(Token::parse("unknown"), None);
+        assert_eq!(
+            Token::parse("cap/notes.read@1"),
+            cfg!(notes_reviewed).then_some(Token::Notes)
+        );
     }
 }

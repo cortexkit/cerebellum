@@ -115,6 +115,14 @@ async fn reserved(planes: &Planes, request_body: Value) -> Frame {
     exchange(planes, &route, request_body).await
 }
 
+fn fixture_tokens() -> impl Iterator<Item = Token> {
+    Platform::MacOs
+        .tokens()
+        .iter()
+        .copied()
+        .filter(|&token| token != Token::Notes)
+}
+
 fn item(token: Token, id: &str, container: &str) -> Item {
     match token {
         Token::Calendar => Item::Event(Event {
@@ -146,6 +154,7 @@ fn item(token: Token, id: &str, container: &str) -> Item {
             date_ms: Some(10),
             ..Default::default()
         }),
+        Token::Notes => unreachable!("Notes uses its own worker"),
     }
 }
 
@@ -168,12 +177,13 @@ fn list(token: Token, limit: usize) -> Value {
             "messages.list",
             json!({"mailbox":"bound","limit":limit}),
         ),
+        Token::Notes => unreachable!("Notes uses its own worker"),
     }
 }
 
 #[tokio::test]
 async fn all_tokens_filter_before_ordering_and_page_cut_using_reported_containers() {
-    for &token in Platform::MacOs.tokens() {
+    for token in fixture_tokens() {
         let mut items = vec![
             item(token, "000-outside", "outside"),
             item(token, "003-outside", "outside"),
@@ -232,7 +242,7 @@ async fn all_tokens_filter_before_ordering_and_page_cut_using_reported_container
 
 #[tokio::test]
 async fn every_get_hides_scope_misses_and_rejects_oversized_source_ids() {
-    for &token in Platform::MacOs.tokens() {
+    for token in fixture_tokens() {
         for op in token.info().ops.iter().filter(|op| !op.is_list) {
             let mut outside = item(token, "outside-item", "outside");
             if token == Token::Mail {
@@ -271,7 +281,7 @@ async fn every_get_hides_scope_misses_and_rejects_oversized_source_ids() {
 
 #[tokio::test]
 async fn choices_are_sorted_paged_capped_and_only_groups_have_kind() {
-    for &token in Platform::MacOs.tokens() {
+    for token in fixture_tokens() {
         let kind = (token == Token::Contacts).then_some(GroupKind::Account);
         let choices = ["z".into(), "é".into(), "a".into(), "x".repeat(2049)]
             .map(|id| ScopeChoice {
@@ -1055,7 +1065,7 @@ async fn stopped_status_preflight_never_starts_read_or_choices() {
 
 #[tokio::test]
 async fn stale_scope_refuses_whole_read_even_with_matching_items() {
-    for &token in Platform::MacOs.tokens() {
+    for token in fixture_tokens() {
         let (planes, _) = setup(
             Data {
                 items: vec![item(token, "one", "bound")],

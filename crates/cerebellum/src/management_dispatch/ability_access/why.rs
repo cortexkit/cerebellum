@@ -117,11 +117,13 @@ fn store_reason(store: Token, reason: &str) -> Option<Cause> {
                     Token::Calendar => Code::CalendarMissing,
                     Token::Reminders => Code::RemindersMissing,
                     Token::Contacts => Code::ContactsMissing,
+                    Token::Notes => return None,
                 }
                 .cause(),
             )
         }
         "setup_needed" => Code::StoreSetupNeeded,
+        "permission_missing" if store == Token::Notes => return None,
         "os_unsupported" | "ability_token_unknown" => Code::StoreUnsupported,
         "ability_source_timeout" | "source_unresponsive" => Code::StoreSlow,
         "helper_unverified" | "helper_revision_mismatch" => Code::ReaderUnverified,

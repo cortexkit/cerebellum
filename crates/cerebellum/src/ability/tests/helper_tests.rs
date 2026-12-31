@@ -433,11 +433,14 @@ async fn helper_first_need_revision_and_launch_failures_are_fail_closed() {
         let (planes, fake) = fixture_helper(config);
         assert_eq!(fake.starts.load(Ordering::SeqCst), 0);
         let described = body(&reserved(&planes, json!({"method":DESCRIBE})).await);
-        assert!(described["tokens"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|token| token["unavailable_reason"] == expected));
+        for token in described["tokens"].as_array().unwrap() {
+            if token["token"] == Token::Notes.as_str() {
+                assert_eq!(token["available"], true);
+                assert!(token.get("unavailable_reason").is_none());
+            } else {
+                assert_eq!(token["unavailable_reason"], expected);
+            }
+        }
         assert!(fake.frames.lock().unwrap().is_empty());
         assert_eq!(
             body(&reserved(&planes, setup_request(Token::Contacts)).await)["code"],
@@ -545,7 +548,7 @@ async fn helper_peer_verification_describe_preserves_os_unsupported() {
             .macos_14_or_newer = macos_14_or_newer(Ok(major));
         let description = body(&reserved(&planes, json!({"method":DESCRIBE})).await);
         let tokens = description["tokens"].as_array().unwrap();
-        assert_eq!(tokens.len(), 5);
+        assert_eq!(tokens.len(), Platform::MacOs.tokens().len());
         for token in [
             Token::Calendar,
             Token::Reminders,

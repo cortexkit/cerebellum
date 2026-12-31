@@ -4,7 +4,7 @@ mod asking;
 mod inbox;
 #[cfg(target_os = "macos")]
 mod native;
-mod pause;
+pub(crate) mod pause;
 pub(crate) mod raw;
 mod slow;
 #[cfg(test)]
