@@ -54,11 +54,14 @@ pub const FLOOR_TREES: &[&str] = &[
     "calls",
     ABILITY_CHANGES_TREE,
     MAIL_RESTRICTIONS_TREE,
+    MAIL_SOURCE_TREE,
 ];
 
 pub const ABILITY_CHANGES_TREE: &str = "ability-changes";
 pub const MAIL_RESTRICTIONS_TREE: &str = "mail-restrictions";
 pub const MAIL_RESTRICTION_FORMAT: DurableFormat = DurableFormat::new("mail-restriction", 1);
+pub const MAIL_SOURCE_TREE: &str = "mail-source";
+pub const MAIL_SOURCE_FORMAT: DurableFormat = DurableFormat::new(MAIL_SOURCE_TREE, 1);
 
 /// The floor file's own format. It is read by staging as well as by the
 /// module, so it is versioned and refused by name like every other record.

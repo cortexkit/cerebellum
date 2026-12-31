@@ -55,7 +55,10 @@ pub const WOULD_ASK: &str = "grants.would_ask";
 /// only. Interim: to be replaced by a subscription to the harness module's
 /// turn-ended event, after which core's direct call goes away.
 pub const SESSION_TURN_ENDED: &str = "session.turn_ended";
-pub const OPERATIONS: [&str; 29] = [
+#[cfg(mail_source_reviewed)]
+use crate::management_dispatch::mail_source as mail;
+
+pub const OPERATIONS: [&str; 29 + 5 * cfg!(mail_source_reviewed) as usize] = [
     cortexkit_role_tool_display::DISPLAY_READ,
     crate::management_dispatch::ability_access::CHOICES,
     crate::management_dispatch::ability_access::GRANT,
@@ -85,6 +88,16 @@ pub const OPERATIONS: [&str; 29] = [
     crate::fleet_permissions::operations::CAUGHT_UP,
     crate::private_content::QUERY,
     SESSION_TURN_ENDED,
+    #[cfg(mail_source_reviewed)]
+    mail::ADDRESSES,
+    #[cfg(mail_source_reviewed)]
+    mail::STATE,
+    #[cfg(mail_source_reviewed)]
+    mail::WATCH,
+    #[cfg(mail_source_reviewed)]
+    mail::GAP,
+    #[cfg(mail_source_reviewed)]
+    mail::BATCH,
 ];
 
 /// Receive-to-terminal bounds for a Management-surface method. Flat browser

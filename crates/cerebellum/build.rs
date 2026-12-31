@@ -56,6 +56,7 @@ fn main() {
     bind_permission_notice_review();
     let mac_reviews = MacReviewRevisions::read();
     bind_mail_reviews(&mac_reviews);
+    review_keys::bind_mail_source(&mac_reviews);
     println!("cargo:rustc-check-cfg=cfg(macos_ability_readers_reviewed)");
     if review_keys::check_macos_ability_readers_review(&mac_reviews) {
         println!("cargo:rustc-cfg=macos_ability_readers_reviewed");
@@ -78,7 +79,6 @@ fn main() {
 
 fn bind_mail_reviews(revisions: &MacReviewRevisions) {
     for cfg in [
-        "mail_source_reviewed",
         "mail_reviewed",
         "app_commands_reviewed",
         "app_commands_test_support",

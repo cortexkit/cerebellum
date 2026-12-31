@@ -8,7 +8,7 @@ source "$here/lib/fail-closed-exit.sh"
 trap 'fail_closed_exit rm -rf "$scratch"' EXIT
 unset CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION CEREBELLUM_MACOS_PICTURE_TEXT_REVIEW_REVISION \
   CEREBELLUM_APP_COMMANDS_REVIEW_REVISION \
-  CEREBELLUM_PHOTOSHOP_EXPORT_REVIEW_REVISION
+  CEREBELLUM_PHOTOSHOP_EXPORT_REVIEW_REVISION CEREBELLUM_MAIL_SOURCE_REVIEW_REVISION
 
 # Use the real build script in a small Cargo workspace so this checks Cargo's
 # cached build-script output, not just a fresh invocation of its stale check.
@@ -19,7 +19,7 @@ cd "$scratch/repo"
 cp -R "$here/../crates" "$here" "$here/../.github" "$here/../engram-catalog.json" .
 # A release branch may carry the binding lines of the four keys that name a
 # reviewed commit. The fixture binds its own in those places, so start without them.
-grep -v -E '^export CEREBELLUM_(MACOS_ABILITY_READERS|MACOS_PICTURE_TEXT|APP_COMMANDS|PHOTOSHOP_EXPORT)_REVIEW_REVISION=' \
+grep -v -E '^export CEREBELLUM_(MACOS_ABILITY_READERS|MACOS_PICTURE_TEXT|APP_COMMANDS|PHOTOSHOP_EXPORT|MAIL_SOURCE)_REVIEW_REVISION=' \
   "$here/release-build.sh" > scripts/release-build.sh
 cat > Cargo.toml <<'EOF'
 [workspace]
@@ -655,7 +655,7 @@ expect_refused 'the desktop in a release with the desk-probe cfg' "$desk_refusal
 key_state() {
   "$@" --message-format=json 2> "$scratch/key-state" |
     jq -r 'select(.reason == "build-script-executed") | (.cfgs[], (.env[] | join("=")))' |
-    grep -E '^(takeover_timed_approval_reviewed|ability_package_host_reviewed|windows_agent_browser_reviewed|(app_commands|any_app_commands|mail|photoshop_export)_reviewed|app_commands_test_support|mail_command_worker|CEREBELLUM_(BOUND_HOST_BUILTINS|BUILD_REV|BUILD_TREE)=.*)$' |
+    grep -E '^(takeover_timed_approval_reviewed|ability_package_host_reviewed|windows_agent_browser_reviewed|(app_commands|any_app_commands|mail|mail_source|photoshop_export)_reviewed|app_commands_test_support|mail_command_worker|CEREBELLUM_(BOUND_HOST_BUILTINS|BUILD_REV|BUILD_TREE)=.*)$' |
     LC_ALL=C sort
 }
 same_state() {
@@ -675,6 +675,20 @@ module_args=() rules_args=()
 export CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION=desk-check-only/fixture
 same_state 'no key' ''
 unkeyed=$(key_state rules_check)
+source_cfg=''
+if [[ $(uname -s) == Darwin ]]; then source_cfg=mail_source_reviewed; fi
+export CEREBELLUM_MAIL_SOURCE_REVIEW_REVISION=mail-source-ci
+same_state 'the assigned Mail key' "$source_cfg"
+if [[ -z $source_cfg && $(key_state rules_check) != "$unkeyed" ]]; then
+  printf 'FAIL a non-Mac target bound the assigned Mail key\n' >&2
+  failures=$((failures + 1))
+fi
+unset CEREBELLUM_MAIL_SOURCE_REVIEW_REVISION
+same_state 'the assigned Mail key unset again' ''
+if [[ $(key_state rules_check) != "$unkeyed" ]]; then
+  printf 'FAIL the permission rules keep something of the assigned Mail key\n' >&2
+  failures=$((failures + 1))
+fi
 for keyed in \
   'TAKEOVER_TIMED_APPROVAL takeover-timed-approval-ci takeover_timed_approval_reviewed' \
   'ABILITY_PACKAGE_HOST ability-package-host-ci ability_package_host_reviewed' \

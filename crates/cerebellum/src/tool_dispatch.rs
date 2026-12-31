@@ -307,15 +307,18 @@ pub(super) async fn handle_admitted_keyed_tool_request(
     planes: &Planes,
 ) -> Result<(), ModuleError> {
     #[cfg(any(test, mail_source_reviewed))]
-    if let Some(config) = planes.assigned_mail.as_ref().filter(|_| {
-        cerebellum_ability::app_command::raw::top_level_names(&frame.body).is_ok_and(|names| {
+    if (cfg!(mail_source_reviewed) || planes.assigned_mail.is_some())
+        && cerebellum_ability::app_command::raw::top_level_names(&frame.body).is_ok_and(|names| {
             names
                 .iter()
                 .any(|name| name.as_str() == Some(mail_address::assigned_tool::NAME))
         })
-    }) {
+    {
         return Box::pin(mail_address::source::tool::handle(
-            planes, config, &frame, writer,
+            planes,
+            planes.assigned_mail.as_ref(),
+            &frame,
+            writer,
         ))
         .await;
     }

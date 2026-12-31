@@ -372,13 +372,12 @@ fn soon() -> Instant {
     Instant::now() + HANG_GUARD
 }
 
-fn query(direction: Direction, limit: usize) -> PageQuery {
+fn query(direction: Direction) -> PageQuery {
     PageQuery {
         direction,
         oldest_second: None,
         newest_second: None,
         after: None,
-        limit,
     }
 }
 

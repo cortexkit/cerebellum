@@ -14,6 +14,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+use super::super::assigned::attended;
 use cerebellum_ability::mail_address::incoming;
 use sha2::{Digest, Sha256};
 
@@ -21,7 +23,7 @@ use super::{
     super::{
         assigned::{
             accounts::{Binding, Inventory, Loopback},
-            attended, Decide, Decision, Failure, Result,
+            Decide, Decision, Failure, Result,
         },
         SourceError, State,
     },
@@ -31,11 +33,20 @@ use super::{
 };
 
 impl<R: RawMail> AppleMail<R> {
+    #[cfg(any(test, all(feature = "desk-probe", mail_source_reviewed)))]
+    pub(in crate::mail_address) fn for_attended_pair(mut self, mail: R::Process) -> Self {
+        self.attended_process = Some(mail);
+        self.attended_pair = true;
+        self
+    }
+
+    #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
     pub(in crate::mail_address) fn for_attended_process(mut self, mail: R::Process) -> Self {
         self.attended_process = Some(mail);
         self
     }
 
+    #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
     pub(super) fn assigned_question<T>(
         &mut self,
         deadline: Instant,
@@ -45,6 +56,7 @@ impl<R: RawMail> AppleMail<R> {
         self.assigned_question_with_completion(deadline, Result::is_ok, run)
     }
 
+    #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
     fn assigned_question_with_completion<T>(
         &mut self,
         deadline: Instant,
@@ -63,7 +75,11 @@ impl<R: RawMail> AppleMail<R> {
     ) -> Result<T> {
         self.question(deadline, mode, completed, |source, asking| {
             Ok(source.assigned_ready(asking).and_then(|()| {
-                let answer = run(&Session { asking });
+                let answer = run(&Session {
+                    asking,
+                    #[cfg(any(test, all(feature = "desk-probe", mail_source_reviewed)))]
+                    attended_pair: source.attended_pair,
+                });
                 source.assigned_ready(asking)?;
                 answer
             }))
@@ -149,6 +165,8 @@ impl<R: RawMail> AppleMail<R> {
 
 pub(in crate::mail_address) struct Session<'a, R: RawMail> {
     asking: &'a Asking<'a, R>,
+    #[cfg(any(test, all(feature = "desk-probe", mail_source_reviewed)))]
+    attended_pair: bool,
 }
 
 impl<'a, R: RawMail> Session<'a, R> {
@@ -159,12 +177,22 @@ impl<'a, R: RawMail> Session<'a, R> {
             .raw
             .assigned_accounts(asking.mail, asking.deadline)
             .map_err(|error| self.event_error(error.error, error.charged, Failure::Inventory))?;
-        let attended = matches!(loopback, Loopback::AttendedFixture);
-        if attended && !attended::only_fixture(&accounts) {
+        #[cfg(any(test, all(feature = "desk-probe", mail_source_reviewed)))]
+        if self.attended_pair {
+            if !attended::only_pair(&accounts) {
+                return Err(Failure::Inventory);
+            }
+            return Inventory::new(accounts, Loopback::AttendedFixture)
+                .ok()
+                .filter(|inventory| !inventory.incomplete())
+                .ok_or(Failure::Inventory);
+        }
+        #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+        if loopback.permits() && !attended::only_fixture(&accounts) {
             return Err(Failure::Inventory);
         }
         let inventory = Inventory::new(accounts, loopback).map_err(|_| Failure::Inventory)?;
-        if attended && inventory.incomplete() {
+        if loopback.permits() && inventory.incomplete() {
             return Err(Failure::Inventory);
         }
         Ok(inventory)
@@ -448,6 +476,7 @@ impl<R: RawMail> Bound<'_, R> {
                 }
                 return Ok(None);
             }
+            #[cfg(test)]
             Decision::Undecidable => return Err(Failure::Undecidable),
             Decision::Match => {}
         }

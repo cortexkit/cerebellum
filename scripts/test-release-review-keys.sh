@@ -68,6 +68,7 @@ commands_key=CEREBELLUM_APP_COMMANDS_REVIEW_REVISION
 photoshop_key=CEREBELLUM_PHOTOSHOP_EXPORT_REVIEW_REVISION
 changes_key=CEREBELLUM_ORGANIZER_CHANGES_REVIEW_REVISION
 notes_key=CEREBELLUM_NOTES_REVIEW_REVISION
+source_key=CEREBELLUM_MAIL_SOURCE_REVIEW_REVISION
 unset "$readers_key" "$picture_key"
 set_macos_exports() {
   git show "$review_commit:scripts/release-build.sh" | awk -v readers="$1" -v picture="$2" '
@@ -518,13 +519,14 @@ if [[ $1 == run && ${10-} == what_ships ]]; then
 fi
 [[ $# == 9 && $1 == build && $2 == --release && $3 == --locked &&
    $4 == --target-dir && $6 == -p && $8 == --bin ]] || exit 1
-printf 'release-build-env %s %s %s %s %s %s %s\n' "$7" \
+printf 'release-build-env %s %s %s %s %s %s %s %s\n' "$7" \
   "${CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION-<unset>}" \
   "${CEREBELLUM_MACOS_PICTURE_TEXT_REVIEW_REVISION-<unset>}" \
   "${CEREBELLUM_APP_COMMANDS_REVIEW_REVISION-<unset>}" \
   "${CEREBELLUM_PHOTOSHOP_EXPORT_REVIEW_REVISION-<unset>}" \
   "${CEREBELLUM_ORGANIZER_CHANGES_REVIEW_REVISION-<unset>}" \
-  "${CEREBELLUM_NOTES_REVIEW_REVISION-<unset>}"
+  "${CEREBELLUM_NOTES_REVIEW_REVISION-<unset>}" \
+  "${CEREBELLUM_MAIL_SOURCE_REVIEW_REVISION-<unset>}"
 mkdir -p "$5/release"
 state=ordinary
 if [[ $7 == cerebellum && -f $program_state ]]; then state=$(<"$program_state"); fi
@@ -553,11 +555,11 @@ check_build_env() {
   observed=$(awk '/^release-build-env /' <<< "$output")
   expected=$(
     for package in cerebellum cerebellum-native-host; do
-      printf 'release-build-env %s %s %s %s %s %s %s\n' "$package" "$readers" "$picture" "$commands" "$photoshop" '<unset>' '<unset>'
+      printf 'release-build-env %s %s %s %s %s %s %s %s\n' "$package" "$readers" "$picture" "$commands" "$photoshop" '<unset>' '<unset>' "${mail_source:-<unset>}"
     done
     if [[ $readers != '<unset>' ]]; then
       for package in cerebellum-ability-pim cerebellum-ability-fda; do
-        printf 'release-build-env %s %s %s %s %s %s %s\n' "$package" "$readers" "$picture" "$commands" "$photoshop" '<unset>' '<unset>'
+        printf 'release-build-env %s %s %s %s %s %s %s %s\n' "$package" "$readers" "$picture" "$commands" "$photoshop" '<unset>' '<unset>' "${mail_source:-<unset>}"
       done
     fi
   )
@@ -578,6 +580,7 @@ ambient_commands="$commands_key=macos-app-commands-review/v1@$build_commit"
 ambient_photoshop="$photoshop_key=macos-photoshop-export-review/v1@$build_commit"
 ambient_changes="$changes_key=organizer-changes-review/v1@$build_commit"
 ambient_notes="$notes_key=notes-review/v1@$build_commit"
+ambient_source="$source_key=mail-source-review/v1@$build_commit"
 commands=$(sed -n "s/^export $commands_key=//p" scripts/release-build.sh | tr -d '"')
 commands=${commands:-<unset>}
 photoshop=$(sed -n "s/^export $photoshop_key=//p" scripts/release-build.sh | tr -d '"')
@@ -592,7 +595,7 @@ for readers in '<unset>' "$fixture_readers"; do
     check_build_env "$readers" "$picture" empty "$readers_key=" "$picture_key="
     check_build_env "$readers" "$picture" readers-only "$ambient_readers"
     check_build_env "$readers" "$picture" picture-only "$ambient_picture"
-    check_build_env "$readers" "$picture" combined "$ambient_readers" "$ambient_picture" "$ambient_commands" "$ambient_photoshop" "$ambient_changes" "$ambient_notes"
+    check_build_env "$readers" "$picture" combined "$ambient_readers" "$ambient_picture" "$ambient_commands" "$ambient_photoshop" "$ambient_changes" "$ambient_notes" "$ambient_source"
   done
 done
 set_macos_exports '' ''
@@ -607,6 +610,27 @@ bind_at() {
   git add scripts/release-build.sh
   git commit -qm 'Bind a review in the fixture'
 }
+source_anchor='# The Mail source binding line goes directly below this line.'
+for malformed_source in mail-source-ci "notes-review/v1@$review_commit"; do
+  bind_at "$source_anchor" "export $source_key=$malformed_source"
+  refuses "$source_key must have the form mail-source-review/v1@"
+  set_macos_exports '' ''
+done
+bind_at "$source_anchor" "export $source_key=mail-source-review/v1@$later_commit"
+refuses "$source_key (mail-source-review/v1@$later_commit) does not name an ancestor"
+set_macos_exports '' ''
+mail_source="mail-source-review/v1@$review_commit"
+bind_at "$source_anchor" "export $source_key=$mail_source"
+accepts 'preflight-reached (<unset>)'
+check_build_env '<unset>' '<unset>' 'Mail source' "$ambient_source"
+checks=$((checks + 1))
+if [[ $(release_build --mail-events-bound) != yes || $(release_build --app-commands-bound) != yes ]]; then
+  printf 'Expected the Mail source key to require signing for Apple Events\n' >&2
+  failures=$((failures + 1))
+fi
+mail_source=''
+set_macos_exports '' ''
+
 photoshop_anchor='# The Photoshop export binding line goes directly below this line.'
 bind_at "$photoshop_anchor" "export $photoshop_key=macos-photoshop-export-review/v1@$later_commit"
 refuses "$photoshop_key (macos-photoshop-export-review/v1@$later_commit) does not name an ancestor"
@@ -711,7 +735,7 @@ expect_release() {
   ) || status=$?
   # What ran, without repeats: a refused feature list or key leaves no build.
   seen=$(uniq "$scratch/cargo-calls" | tr '\n' ' ')
-  if [[ $status != "$wanted" || $output != *"$expected"* || $seen != "$calls " ]] ||
+  if [[ $status != "$wanted" || $output != *"$expected"* || $seen != "${calls:+$calls }" ]] ||
      { [[ $wanted != 0 ]] && [[ -n $(ls -A "$scratch/review-output") ]]; }; then
     printf 'Expected %s to end with status %s, %q and the Cargo calls [%s], got status %s, [%s]:\n%s\n' \
       "$label" "$wanted" "$expected" "$calls" "$status" "$seen" "$output" >&2
@@ -825,8 +849,8 @@ PATH="$release_path" rustc --edition=2021 "$scratch/test-inputs.rs" -o "$scratch
 test_inputs=()
 while IFS= read -r line; do test_inputs+=("$line"); done < <("$scratch/test-inputs")
 checks=$((checks + 1))
-if [[ ${#test_inputs[@]} != 20 || $(printf '%s\n' "${test_inputs[@]}" | sort -u | grep -c .) != 20 ]]; then
-  printf 'Expected the 20 approved test values of review keys, got %s:\n%s\n' \
+if [[ ${#test_inputs[@]} != 21 || $(printf '%s\n' "${test_inputs[@]}" | sort -u | grep -c .) != 21 ]]; then
+  printf 'Expected the 21 approved test values of review keys, got %s:\n%s\n' \
     "${#test_inputs[@]}" "${test_inputs[*]}" >&2
   failures=$((failures + 1))
 fi
@@ -841,7 +865,12 @@ for test_input in "${test_inputs[@]}"; do
     accepts "$unbound" LANG=POSIX "$test_input"
     set_macos_exports "export $test_input" ''
   fi
-  expect_release "the test value $test_input" 1 "$refusal" '-vV'
+  if [[ $name == "$source_key" ]]; then
+    expect_release "the test value $test_input" 1 \
+      "error: $source_key must have the form mail-source-review/v1@<7–40 lowercase hex digits>." ''
+  else
+    expect_release "the test value $test_input" 1 "$refusal" '-vV'
+  fi
   unset release_assignment
   if ! is_caller_key "$name"; then set_macos_exports '' ''; fi
 done

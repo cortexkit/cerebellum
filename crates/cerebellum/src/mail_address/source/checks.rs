@@ -103,12 +103,10 @@ impl Question {
         })
     }
 
-    pub(in crate::mail_address) fn edge(&self, moment: u64) -> u64 {
-        self.activation.max(
-            self.progress
-                .window_cutoff_second(moment)
-                .unwrap_or_default(),
-        )
+    pub(in crate::mail_address) fn edge(&self) -> u64 {
+        // Time spent away cannot prove that the intervening mail was checked.
+        self.activation
+            .max(self.progress.saved_cutoff_second().unwrap_or_default())
     }
 
     pub(in crate::mail_address) fn complete(

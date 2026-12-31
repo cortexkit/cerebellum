@@ -69,8 +69,8 @@ pub fn readable_formats() -> Vec<DurableFormat> {
         crate::journal::call_records::CALL_RECORD_FORMAT,
         // Under `mail-restrictions/`, which never comes back from a backup.
         cerebellum_core::format_floor::MAIL_RESTRICTION_FORMAT,
-        #[cfg(mail_source_reviewed)]
-        crate::mail_address::SOURCE_FORMAT,
+        // Doctor reads notice progress even when the source cannot run.
+        cerebellum_core::format_floor::MAIL_SOURCE_FORMAT,
         // In a folder of its own. It raises no floor: an older build can do without it.
         crate::permission_setup::RESTART_FORMAT,
         ABILITY_CHANGES_FORMAT,
@@ -87,10 +87,6 @@ pub fn floor_paths() -> Option<BTreeMap<&'static str, PathBuf>> {
         FLOOR_TREES
             .iter()
             .copied()
-            .chain([
-                #[cfg(mail_source_reviewed)]
-                crate::mail_address::SOURCE_TREE,
-            ])
             .map(|tree| (tree, floor_path(&data_home, tree)))
             .collect(),
     )
@@ -157,6 +153,27 @@ mod tests {
             DurableFormat::new("reader", 1),
             DurableFormat::new("reader", 2),
         ]);
+    }
+
+    #[test]
+    fn mail_source_format_and_tree_exist_even_without_the_source_key() {
+        use cerebellum_core::format_floor::{FLOOR_TREES, MAIL_SOURCE_TREE};
+
+        assert_eq!(
+            FLOOR_TREES
+                .iter()
+                .filter(|&&name| name == "mail-source")
+                .count(),
+            1
+        );
+        assert_eq!(MAIL_SOURCE_TREE, "mail-source");
+        assert_eq!(
+            readable_formats()
+                .into_iter()
+                .filter(|reader| reader.name == "mail-source")
+                .collect::<Vec<_>>(),
+            [DurableFormat::new("mail-source", 1)]
+        );
     }
 
     #[test]

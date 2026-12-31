@@ -1,14 +1,19 @@
 use std::time::Instant;
 
-use super::{AppleMail, Failure, Loopback, RawMail, Result, Session, Value};
+#[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+use super::AppleMail;
+use super::{Failure, Loopback, RawMail, Result, Session, Value};
+#[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+use crate::mail_address::assigned::{
+    open::{Open, OpenResult, Opened},
+    scan::Row,
+};
 use crate::mail_address::{
     apple::{raw::Fact, text},
-    assigned::{
-        open::{Body, Open, OpenResult, Opened},
-        scan::Row,
-    },
+    assigned::open::Body,
 };
 
+#[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
 impl<R: RawMail> AppleMail<R> {
     pub(in crate::mail_address) fn open_assigned(
         &mut self,
@@ -27,12 +32,16 @@ impl<R: RawMail> AppleMail<R> {
                 body,
             })),
             Err(Failure::MessageGone | Failure::MessageChanged) => OpenResult::Refused,
-            Err(reason) => OpenResult::Incomplete(reason),
+            Err(_reason) => OpenResult::Incomplete(
+                #[cfg(test)]
+                _reason,
+            ),
         }
     }
 }
 
 impl<R: RawMail> Session<'_, R> {
+    #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
     fn open(&self, open: &Open, loopback: Loopback) -> Result<Body> {
         let mail = &open.reference.checked;
         let bound = self.bind(&open.binding, loopback)?;

@@ -436,6 +436,12 @@ export CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION="windows-agent-browser-r
 # CEREBELLUM_NOTES_REVIEW_REVISION is deliberately unset. Notes builds remain
 # for review only until their texts are in the shared vocabulary.
 
+# Assigned Apple Mail stays compiled out until its local authority and
+# recovery checks have been reviewed. When binding the review, put exactly
+# this export directly below the anchor, with the reviewed ancestor's SHA:
+#   export CEREBELLUM_MAIL_SOURCE_REVIEW_REVISION=mail-source-review/v1@<sha>
+# The Mail source binding line goes directly below this line.
+
 # When a new identifier is added, leave it UNSET here until its review exists,
 # rather than filling it with a placeholder. The gate rejects "placeholder",
 # "tbd" and "unknown" outright, so a stand-in fails louder than absence -- but
@@ -559,6 +565,12 @@ if [[ ${CEREBELLUM_MACOS_PICTURE_TEXT_REVIEW_REVISION+x} == x &&
   exit 1
 fi
 
+if [[ ${CEREBELLUM_MAIL_SOURCE_REVIEW_REVISION+x} == x &&
+      ! ${CEREBELLUM_MAIL_SOURCE_REVIEW_REVISION:-} =~ ^mail-source-review/v1@[0123456789abcdef]{7,40}$ ]]; then
+  printf 'error: CEREBELLUM_MAIL_SOURCE_REVIEW_REVISION must have the form mail-source-review/v1@<7–40 lowercase hex digits>.\n' >&2
+  exit 1
+fi
+
 # Whether this build carries the macOS readers key, for the scripts that decide
 # whether the two reader helpers ship. A build without the key never launches
 # them, so it must not ship them either: a person would be asked to grant Full
@@ -572,7 +584,7 @@ fi
 # ck-cerebellum: only such a build is signed with the Apple Events
 # entitlement (scripts/release/signing-inputs.sh).
 if [[ $# == 1 && $1 == --mail-events-bound ]]; then
-  if [[ -n ${CEREBELLUM_APP_COMMANDS_REVIEW_REVISION:-} ]]; then
+  if [[ -n ${CEREBELLUM_APP_COMMANDS_REVIEW_REVISION:-}${CEREBELLUM_MAIL_SOURCE_REVIEW_REVISION:-} ]]; then
     echo yes
   else
     echo no
@@ -580,9 +592,9 @@ if [[ $# == 1 && $1 == --mail-events-bound ]]; then
   printf '%s\n' "$RELEASE_SUCCESS_MARKER"
   exit 0
 fi
-# The signers need Apple Events whenever an app command key is bound.
+# The signers need Apple Events for app commands and for the assigned source.
 if [[ $# == 1 && $1 == --app-commands-bound ]]; then
-  if [[ -n ${CEREBELLUM_APP_COMMANDS_REVIEW_REVISION:-}${CEREBELLUM_PHOTOSHOP_EXPORT_REVIEW_REVISION:-} ]]; then
+  if [[ -n ${CEREBELLUM_APP_COMMANDS_REVIEW_REVISION:-}${CEREBELLUM_PHOTOSHOP_EXPORT_REVIEW_REVISION:-}${CEREBELLUM_MAIL_SOURCE_REVIEW_REVISION:-} ]]; then
     echo yes
   else
     echo no

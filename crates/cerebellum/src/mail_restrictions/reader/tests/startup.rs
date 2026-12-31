@@ -150,7 +150,10 @@ impl Module {
         .unwrap();
         let hello = bounded(read_frame(&mut daemon)).await.unwrap().unwrap();
         assert_eq!(hello.header.ty, FrameType::Hello);
-        assert!(!String::from_utf8_lossy(&hello.body).contains("mail-source/v1"));
+        assert_eq!(
+            String::from_utf8_lossy(&hello.body).contains("mail-source/v1"),
+            cfg!(mail_source_reviewed)
+        );
         let mut hello_ack =
             json!({"negotiated_ver": PROTOCOL_VERSION, "subc_ops": [], "subc_capabilities": []});
         if let Some(value) = field {
@@ -234,7 +237,7 @@ impl Module {
             corr,
             json!({
                 "name": "ability_use",
-                "arguments": {"ability": MAIL, "action": "messages.list", "input": {}}
+                "arguments": {"ability": MAIL, "action": "messages.list", "input": {"mailbox": "first"}}
             }),
         )
         .await;

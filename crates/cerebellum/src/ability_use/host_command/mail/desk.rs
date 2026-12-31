@@ -16,10 +16,14 @@ use std::{env, io::Write};
 
 #[cfg(not(test))]
 mod message;
+#[cfg(all(feature = "desk-probe", target_os = "macos", not(test)))]
+mod restart;
 #[cfg(not(test))]
 pub use message::{
     made_by_programs, temporary_signatures, CommandMessage, Email, Made, SignatureNamed,
 };
+#[cfg(all(feature = "desk-probe", target_os = "macos", not(test)))]
+pub use restart::measure_restart;
 
 #[cfg(test)]
 use self::tests::{draft_probe, env, owner, scratch_root, send_probe};

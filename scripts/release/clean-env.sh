@@ -42,6 +42,7 @@ readonly ATTESTATIONS=(
   # Changes by those readers' abilities; leave unset until the review is issued.
   CEREBELLUM_ORGANIZER_CHANGES_REVIEW_REVISION
   CEREBELLUM_NOTES_REVIEW_REVISION
+  CEREBELLUM_MAIL_SOURCE_REVIEW_REVISION
   # App commands (Mail drafts and send); leave unset until the review is issued.
   CEREBELLUM_APP_COMMANDS_REVIEW_REVISION
   # Photoshop export; leave unset until the review is issued.

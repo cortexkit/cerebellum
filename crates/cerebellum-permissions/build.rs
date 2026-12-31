@@ -65,7 +65,6 @@ fn main() {
         )),
     );
     bind_mail_reviews(module_test_support);
-    println!("cargo::rustc-check-cfg=cfg(mail_source_reviewed)");
     organizer_changes_review::bind();
     notes_review::bind();
     println!("cargo:rerun-if-changed=../cerebellum-ability/organizer-changes-review.rs");
@@ -88,6 +87,7 @@ fn bind_mail_reviews(module_test_support: bool) {
     // Reads the keys of the readers and the picture text too: a reviewed Mail key
     // sets their lines in release-build.sh aside.
     let revisions = MacReviewRevisions::read();
+    review_keys::bind_mail_source(&revisions);
     let reviews = review_keys::check_command_reviews(&revisions, module_test_support);
     bind("app_commands_test_support", reviews.fixture);
     // Integration tests run the same worker against fake Mail events on any host.

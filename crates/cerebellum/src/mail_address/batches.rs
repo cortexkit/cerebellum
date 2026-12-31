@@ -1,36 +1,41 @@
 //! Provider-local progress for one checked Apple Mail assignment.
 
 mod image;
+#[cfg(any(test, mail_source_reviewed))]
 mod step;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashSet;
-
+#[cfg(any(test, mail_source_reviewed))]
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::HashSet;
 
+#[cfg(any(test, mail_source_reviewed))]
 use super::source::progress::{Fault, ProgressFile};
-pub(super) use image::MAX_IMAGE_BYTES;
+pub(super) use image::{valid_image, MAX_IMAGE_BYTES};
 
 const MAX_SEEN: usize = 20_000;
 const MAX_KEPT: usize = 40;
+#[cfg(any(test, mail_source_reviewed))]
 const WINDOW_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
 const BATCH_AGE_MS: u64 = 30 * 24 * 60 * 60 * 1_000;
 const MS_PER_SECOND: u64 = 1_000;
-pub(super) const VERSION: u32 = 1;
+pub(super) const VERSION: u32 = cerebellum_core::format_floor::MAIL_SOURCE_FORMAT.version as u32;
 
 type Fingerprint = [u8; 32];
 type Nonce = [u8; 16];
 
 /// Attested by the local service, not by the notice consumer.
 #[derive(Clone, Copy)]
+#[cfg(any(test, mail_source_reviewed))]
 pub(super) struct Scope {
     pub(super) binding: Fingerprint,
     pub(super) revision: u64,
 }
 
 #[derive(Clone, Copy)]
+#[cfg(any(test, mail_source_reviewed))]
 pub(crate) struct Item {
     pub(super) identity: Fingerprint,
     pub(super) evidence: Fingerprint,
@@ -38,11 +43,13 @@ pub(crate) struct Item {
 }
 
 #[derive(Clone, Copy)]
+#[cfg(any(test, mail_source_reviewed))]
 pub(super) struct Scan<'a> {
     pub(super) checked_at_ms: u64,
     pub(super) eligible: &'a [Item],
 }
 
+#[cfg(any(test, mail_source_reviewed))]
 pub(super) enum Observation<'a> {
     Complete(Scan<'a>),
     Unavailable,
@@ -54,6 +61,7 @@ pub(super) enum Observation<'a> {
     Reconciled(Scan<'a>),
 }
 
+#[cfg(any(test, mail_source_reviewed))]
 pub(super) enum Selection {
     None,
     Frozen(Vec<Item>),
@@ -61,6 +69,7 @@ pub(super) enum Selection {
 }
 
 #[derive(Clone, Copy)]
+#[cfg(any(test, mail_source_reviewed))]
 pub(super) struct Request<'a> {
     pub(super) revision: u64,
     pub(super) accepted_position: Option<&'a str>,
@@ -69,6 +78,7 @@ pub(super) struct Request<'a> {
 }
 
 #[derive(Clone, Copy)]
+#[cfg(any(test, mail_source_reviewed))]
 pub(super) struct SettlementRequest<'a> {
     pub(super) revision: u64,
     pub(super) position: &'a str,
@@ -83,6 +93,7 @@ pub(super) enum Disposition {
 }
 
 #[derive(PartialEq, Eq)]
+#[cfg(any(test, mail_source_reviewed))]
 pub(super) enum Reply {
     Batch {
         position: String,
@@ -98,6 +109,7 @@ pub(super) enum Reply {
 }
 
 #[derive(PartialEq, Eq)]
+#[cfg(any(test, mail_source_reviewed))]
 pub(super) enum NotNow {
     Unavailable,
     PositionReset,
@@ -109,6 +121,7 @@ pub(super) enum NotNow {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, mail_source_reviewed))]
 pub(super) enum Refusal {
     WrongBinding,
     StaleRevision,
@@ -120,23 +133,27 @@ pub(super) enum Refusal {
     InvalidImage,
 }
 
+#[cfg(any(test, mail_source_reviewed))]
 pub(super) struct Warning {
     pub(super) gap_id: String,
     pub(super) from_ms: Option<u64>,
     pub(super) to_ms: Option<u64>,
 }
 
+#[cfg(any(test, mail_source_reviewed))]
 pub(super) enum Handoff {
     Unchanged(Reply),
     Proposed(Box<Proposal<Reply>>),
 }
 
 /// A pending transition does not expose its reply until the file is durable.
+#[cfg(any(test, mail_source_reviewed))]
 pub(super) struct Proposal<T> {
     next: Progress,
     reply: T,
 }
 
+#[cfg(any(test, mail_source_reviewed))]
 impl<T> Proposal<T> {
     #[cfg(test)]
     pub(super) fn commit(self, file: &ProgressFile) -> Result<(Progress, T), Fault> {
@@ -169,6 +186,7 @@ impl<T> Proposal<T> {
 }
 
 #[derive(Clone, PartialEq, Eq)]
+#[cfg(any(test, mail_source_reviewed))]
 pub(super) struct Progress(Image);
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -291,12 +309,14 @@ enum GapCause {
     Capacity,
 }
 
+#[cfg(any(test, mail_source_reviewed))]
 enum Domain {
     Position,
     Batch,
     Gap,
 }
 
+#[cfg(any(test, mail_source_reviewed))]
 fn token(domain: Domain, nonce: Nonce) -> String {
     let prefix = match domain {
         Domain::Position => "mp-",
@@ -306,6 +326,7 @@ fn token(domain: Domain, nonce: Nonce) -> String {
     format!("{prefix}{}", URL_SAFE_NO_PAD.encode(nonce))
 }
 
+#[cfg(any(test, mail_source_reviewed))]
 impl BatchKey {
     fn position(self) -> String {
         token(Domain::Position, self.position)
@@ -330,23 +351,27 @@ impl BatchKey {
     }
 }
 
+#[cfg(any(test, mail_source_reviewed))]
 impl Gap {
     fn token(self) -> String {
         token(Domain::Gap, self.id)
     }
 }
 
+#[cfg(any(test, mail_source_reviewed))]
 fn os_nonce() -> Result<Nonce, Refusal> {
     let mut nonce = [0; 16];
     getrandom::getrandom(&mut nonce).map_err(|_| Refusal::Entropy)?;
     Ok(nonce)
 }
 
+#[cfg(any(test, mail_source_reviewed))]
 struct Mint<F> {
     occupied: HashSet<Nonce>,
     draw: F,
 }
 
+#[cfg(any(test, mail_source_reviewed))]
 impl<F: FnMut() -> Result<Nonce, Refusal>> Mint<F> {
     fn nonce(&mut self) -> Result<Nonce, Refusal> {
         let nonce = (self.draw)()?;

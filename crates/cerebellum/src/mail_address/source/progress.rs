@@ -1,6 +1,5 @@
 //! Durable notice progress for a single verified assignment.
 
-mod directory;
 #[cfg(test)]
 mod tests;
 
@@ -10,19 +9,16 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use cerebellum_core::format_floor::{self, DurableFormat, FloorError, FORMAT_FLOOR_FILE};
+use cerebellum_core::format_floor::FORMAT_FLOOR_FILE;
 use sha2::{Digest, Sha256};
 
 use crate::mail_address::{
     assigned_fields::{is_token, MAX_ASSIGNMENT},
-    batches::{self, Progress, Proposal, Refusal, Scope, MAX_IMAGE_BYTES},
+    batches::{Progress, Proposal, Refusal, Scope, MAX_IMAGE_BYTES},
+    progress_check::{self, canonical_name, tree_path, ProgressDiagnosis},
+    progress_directory::Directory,
 };
 
-use directory::Directory;
-
-pub(crate) const TREE: &str = "mail-source";
-pub(crate) const FORMAT: DurableFormat = DurableFormat::new(TREE, batches::VERSION as u64);
-const MAX_FLOOR_BYTES: usize = 64 * 1024;
 // Every assignment file shares one directory lock, which does not wait on a
 // competing writer. Serialize this process's saves and removals first.
 static WRITER: Mutex<()> = Mutex::new(());
@@ -37,6 +33,15 @@ pub(in crate::mail_address) enum Fault {
     Closed,
     Write,
     State(Refusal),
+}
+
+impl From<ProgressDiagnosis> for Fault {
+    fn from(diagnosis: ProgressDiagnosis) -> Self {
+        match diagnosis {
+            ProgressDiagnosis::Damaged => Self::Damaged,
+            ProgressDiagnosis::Newer => Self::Newer,
+        }
+    }
 }
 
 pub(in crate::mail_address) enum Loaded {
@@ -99,7 +104,7 @@ impl ProgressFile {
         let Some(tree) = Directory::open(&self.tree).map_err(|_| Fault::Damaged)? else {
             return Ok(None);
         };
-        floor(&tree)?;
+        progress_check::floor(&tree)?;
         self.read_image(&tree)
     }
 
@@ -135,14 +140,7 @@ impl ProgressFile {
             .map_err(|_| Fault::Damaged)?;
         bytes
             .map(|bytes| {
-                #[derive(serde::Deserialize)]
-                struct Version {
-                    version: u64,
-                }
-
-                let Version { version } =
-                    serde_json::from_slice(&bytes).map_err(|_| Fault::Damaged)?;
-                FORMAT.refuse_newer(version).map_err(|_| Fault::Newer)?;
+                progress_check::version(&bytes)?;
                 Progress::decode(&bytes, self.binding).map_err(|error| match error {
                     Refusal::WrongBinding => Fault::Foreign,
                     _ => Fault::Damaged,
@@ -164,7 +162,7 @@ impl ProgressFile {
         }
         let tree = Directory::ensure(&self.tree).map_err(|_| Fault::Write)?;
         let _lock = tree.lock().map_err(|_| Fault::Write)?;
-        let new_floor = floor(&tree)?;
+        let new_floor = progress_check::floor(&tree)?;
         let current = self.read_image(&tree)?;
         if current
             .as_ref()
@@ -189,6 +187,7 @@ impl ProgressFile {
 
     /// Unassignment removes only the named file, even if its contents or
     /// the floor can't be read. An inactive source need not create any files.
+    #[cfg(test)]
     pub(in crate::mail_address) fn remove(data_home: &Path, assignment: &str) -> Result<(), Fault> {
         let name = file_name(&assignment_digest(assignment)?);
         let _writer = WRITER.lock().map_err(|_| Fault::Write)?;
@@ -197,19 +196,6 @@ impl ProgressFile {
         };
         tree.remove(&name).map_err(|_| Fault::Write)
     }
-}
-
-fn canonical_name(name: &str) -> bool {
-    name.strip_suffix(".json").is_some_and(|stem| {
-        stem.len() == 64
-            && stem
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    })
-}
-
-fn tree_path(data_home: &Path) -> PathBuf {
-    format_floor::module_directory(data_home).join(TREE)
 }
 
 fn assignment_digest(assignment: &str) -> Result<[u8; 32], Fault> {
@@ -228,22 +214,4 @@ fn file_name(digest: &[u8; 32]) -> String {
     }
     name.push_str(".json");
     name
-}
-
-fn floor(tree: &Directory) -> Result<Option<Vec<u8>>, Fault> {
-    let existing = tree
-        .read(FORMAT_FLOOR_FILE, MAX_FLOOR_BYTES)
-        .map_err(|_| Fault::Damaged)?;
-    // The path is diagnostic only. Never pass an assignment name or a path
-    // from the operator's data home to the decoder.
-    let prepared = format_floor::prepare_floor_bytes(
-        Path::new(FORMAT_FLOOR_FILE),
-        existing.as_deref(),
-        FORMAT,
-    )
-    .map_err(|error| match error {
-        FloorError::NewerWriter { .. } => Fault::Newer,
-        _ => Fault::Damaged,
-    })?;
-    Ok((existing.as_deref() != Some(prepared.as_slice())).then_some(prepared))
 }

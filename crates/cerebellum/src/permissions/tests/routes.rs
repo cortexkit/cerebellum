@@ -120,6 +120,17 @@ async fn cingulate_management_route_refuses_grants_list_and_every_other_method_b
             json!({"method":method,"params":params}),
         )
         .await;
+        #[cfg(mail_source_reviewed)]
+        if method.starts_with("mail.") {
+            assert_eq!(refused.header.ty, FrameType::Response);
+            assert_eq!(
+                body(&refused)["error"]["code"],
+                "principal_denied",
+                "{method}"
+            );
+            assert_eq!(backend.load().unwrap(), before, "{method} changed grants");
+            continue;
+        }
         assert_eq!(
             refused.header.ty,
             FrameType::Error,

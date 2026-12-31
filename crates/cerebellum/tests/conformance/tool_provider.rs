@@ -451,6 +451,11 @@ impl ToolProviderSubject for Subject {
                     "ability":"@cortexkit/ability-calendar", "action":"calendars.list", "input":{}
                 }),
             ),
+            #[cfg(mail_source_reviewed)]
+            (
+                "mail_apple".into(),
+                json!({"action":"list","assignment_id":"conformance","revision":"1"}),
+            ),
         ];
         if self.computer.is_some() {
             calls.push(("computer_use".into(), computer_probe_arguments()));
@@ -694,7 +699,12 @@ async fn live_daemon_catalog_preserves_registered_flat_definition() {
     assert_eq!(response.header.ty, FrameType::Response);
     let answer: cortexkit_role_tool_provider::catalog::CatalogAnswer =
         serde_json::from_slice(&response.body).unwrap();
-    let expected = ["browser_use", "ability_use"];
+    let expected = [
+        "browser_use",
+        "ability_use",
+        #[cfg(mail_source_reviewed)]
+        "mail_apple",
+    ];
     assert_eq!(answer.tools.len(), expected.len());
     for name in expected {
         let flat = tools.iter().find(|tool| tool.name == name).unwrap();

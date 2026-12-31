@@ -37,6 +37,7 @@ pub(super) struct Route {
 }
 
 #[derive(Debug, Eq, PartialEq)]
+#[cfg(test)]
 pub(crate) enum Lookup<'a> {
     Owner(&'a str),
     NotCurrent,
@@ -96,6 +97,7 @@ impl Index {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn lookup(&self, assignment: &str) -> Lookup<'_> {
         if !self.current() {
             Lookup::Unknown

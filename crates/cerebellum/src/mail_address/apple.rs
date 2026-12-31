@@ -45,6 +45,7 @@ const ANSWER_RESERVE: Duration = Duration::from_millis(300);
 const STATE_LIMIT: Duration = Duration::from_secs(2);
 
 enum QuestionMode {
+    #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
     Assigned,
     #[cfg(any(test, mail_source_reviewed))]
     Source(super::source::checks::Gate),
@@ -67,6 +68,8 @@ pub(crate) struct AppleMail<R: RawMail> {
         all(feature = "desk-probe", target_os = "macos")
     ))]
     attended_process: Option<R::Process>,
+    #[cfg(any(test, all(feature = "desk-probe", mail_source_reviewed)))]
+    attended_pair: bool,
     /// Set by a test to let the start of every thread fail, as it does when the
     /// computer has no room for another one.
     #[cfg(test)]
@@ -95,6 +98,8 @@ impl<R: RawMail> AppleMail<R> {
                 all(feature = "desk-probe", target_os = "macos")
             ))]
             attended_process: None,
+            #[cfg(any(test, all(feature = "desk-probe", mail_source_reviewed)))]
+            attended_pair: false,
             #[cfg(test)]
             no_threads: false,
             #[cfg(test)]
@@ -131,7 +136,8 @@ impl<R: RawMail> AppleMail<R> {
         let open = match &_mode {
             QuestionMode::Source(open) if !open() => return Err(SourceError::Deadline),
             QuestionMode::Source(open) => Some(Arc::clone(open)),
-            _ => None,
+            #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+            QuestionMode::Assigned => None,
         };
         let raw = Arc::clone(&self.raw);
         let used_up = |mail: R::Process| {
@@ -278,10 +284,16 @@ impl<R: RawMail> MailSource for AppleMail<R> {
     fn start_anew(&mut self) {
         #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
         let attended_process = self.attended_process;
+        #[cfg(any(test, all(feature = "desk-probe", mail_source_reviewed)))]
+        let attended_pair = self.attended_pair;
         *self = Self::new(Arc::clone(&self.raw), self.pause.counter());
         #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
         {
             self.attended_process = attended_process;
+        }
+        #[cfg(any(test, all(feature = "desk-probe", mail_source_reviewed)))]
+        {
+            self.attended_pair = attended_pair;
         }
     }
 }

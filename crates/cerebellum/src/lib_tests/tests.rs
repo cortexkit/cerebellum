@@ -4109,8 +4109,8 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
         );
         // Pin the one ordered addition; the previous full-byte digests still
         // pin every field of the resulting predecessor.
+        reader_manifest_history::remove_later_declarations(&mut manifest);
         let provides = manifest["capabilities"]["provides"].as_array_mut().unwrap();
-        reader_manifest_history::remove_later_capabilities(provides);
         // The macOS permission guide came last, after every historical pin.
         #[cfg(target_os = "macos")]
         {

@@ -319,7 +319,34 @@ budget!(
     [("store", STORE_MS, 1)]
 );
 
-pub const MANAGEMENT_ACTIONS: [ActionBudget; 29] = [
+#[cfg(mail_source_reviewed)]
+budget!(
+    MANAGEMENT_MAIL_ADDRESSES,
+    mail::ADDRESSES,
+    [("mail", mail::PAGE_MS, 1)]
+);
+#[cfg(mail_source_reviewed)]
+budget!(
+    MANAGEMENT_MAIL_STATE,
+    mail::STATE,
+    [("mail", mail::PAGE_MS, 1)]
+);
+#[cfg(mail_source_reviewed)]
+budget!(
+    MANAGEMENT_MAIL_WATCH,
+    mail::WATCH,
+    [("mail", mail::PAGE_MS, 1)]
+);
+#[cfg(mail_source_reviewed)]
+budget!(MANAGEMENT_MAIL_GAP, mail::GAP, [("mail", mail::PAGE_MS, 1)]);
+#[cfg(mail_source_reviewed)]
+budget!(
+    MANAGEMENT_MAIL_BATCH,
+    mail::BATCH,
+    [("mail", mail::BATCH_MS, 1)]
+);
+
+pub const MANAGEMENT_ACTIONS: [ActionBudget; management::OPERATIONS.len()] = [
     MANAGEMENT_DISPLAY_READ,
     MANAGEMENT_ABILITY_ACCESS_CHOICES,
     MANAGEMENT_ABILITY_ACCESS_GRANT,
@@ -349,6 +376,16 @@ pub const MANAGEMENT_ACTIONS: [ActionBudget; 29] = [
     MANAGEMENT_SHARED_RECORDS_CAUGHT_UP,
     MANAGEMENT_PRIVATE_CONTENT_QUERY,
     MANAGEMENT_SESSION_TURN_ENDED,
+    #[cfg(mail_source_reviewed)]
+    MANAGEMENT_MAIL_ADDRESSES,
+    #[cfg(mail_source_reviewed)]
+    MANAGEMENT_MAIL_STATE,
+    #[cfg(mail_source_reviewed)]
+    MANAGEMENT_MAIL_WATCH,
+    #[cfg(mail_source_reviewed)]
+    MANAGEMENT_MAIL_GAP,
+    #[cfg(mail_source_reviewed)]
+    MANAGEMENT_MAIL_BATCH,
 ];
 const FLAT_MANAGEMENT_ACTIONS: [ActionBudget; 6] = [
     MANAGEMENT_OPEN_GRANT,
@@ -484,7 +521,7 @@ const fn management_limits(
 // answer consent or complete sign-in. OPEN_GRANT, REBIND_PROFILE_ROOT and
 // CLEAR_LAUNCH_RECOVERY ask on spawned tasks after the Management reply,
 // so those replies need no park allowance.
-pub const MANAGEMENT_LIMITS: [ManagementLimits; 29] = [
+pub const MANAGEMENT_LIMITS: [ManagementLimits; crate::management::OPERATIONS.len()] = [
     management_limits(MANAGEMENT_DISPLAY_READ, 0, 0),
     management_limits(
         MANAGEMENT_ABILITY_ACCESS_CHOICES,
@@ -534,7 +571,34 @@ pub const MANAGEMENT_LIMITS: [ManagementLimits; 29] = [
     management_limits(MANAGEMENT_SHARED_RECORDS_CAUGHT_UP, 0, 0),
     management_limits(MANAGEMENT_PRIVATE_CONTENT_QUERY, 0, 0),
     management_limits(MANAGEMENT_SESSION_TURN_ENDED, 0, 0),
+    #[cfg(mail_source_reviewed)]
+    mail_limits(mail::ADDRESSES, mail::PAGE_MS),
+    #[cfg(mail_source_reviewed)]
+    mail_limits(mail::STATE, mail::PAGE_MS),
+    #[cfg(mail_source_reviewed)]
+    mail_limits(mail::WATCH, mail::PAGE_MS),
+    #[cfg(mail_source_reviewed)]
+    mail_limits(mail::GAP, mail::PAGE_MS),
+    #[cfg(mail_source_reviewed)]
+    mail_limits(mail::BATCH, mail::BATCH_MS),
 ];
+
+#[cfg(mail_source_reviewed)]
+use crate::management_dispatch::mail_source as mail;
+
+// Mail reserves space on the actual writer within its own receive-to-reply
+// bound. It never parks for consent or enters the generic call-record path.
+#[cfg(mail_source_reviewed)]
+const fn mail_limits(method: &'static str, ms: u64) -> ManagementLimits {
+    ManagementLimits {
+        method,
+        work_ms: ms,
+        queue_wait_ms: 0,
+        park_ms: 0,
+        envelope_ms: ms,
+        reply_max_ms: ms,
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -884,6 +948,16 @@ mod tests {
             (MANAGEMENT_ABILITY_ACCESS_LIST, STORE_MS),
             (MANAGEMENT_ABILITY_ACCESS_GUIDES, STORE_MS),
             (MANAGEMENT_ABILITY_ACCESS_AUTOMATIONS, STORE_MS),
+            #[cfg(mail_source_reviewed)]
+            (MANAGEMENT_MAIL_ADDRESSES, 10_000),
+            #[cfg(mail_source_reviewed)]
+            (MANAGEMENT_MAIL_STATE, 10_000),
+            #[cfg(mail_source_reviewed)]
+            (MANAGEMENT_MAIL_WATCH, 10_000),
+            #[cfg(mail_source_reviewed)]
+            (MANAGEMENT_MAIL_GAP, 10_000),
+            #[cfg(mail_source_reviewed)]
+            (MANAGEMENT_MAIL_BATCH, 20_000),
         ];
         assert_eq!(expected.len(), MANAGEMENT_ACTIONS.len());
         for (budget, total) in expected {
@@ -1117,7 +1191,6 @@ mod tests {
             (ability_access::GUIDES, 0, 0),
             (ability_access::AUTOMATIONS, 0, 0),
         ];
-        assert_eq!(expected.len(), management::OPERATIONS.len());
         assert_eq!(
             MANAGEMENT_LIMITS.map(|limits| limits.method),
             management::OPERATIONS
@@ -1129,7 +1202,10 @@ mod tests {
                 .count(),
             1
         );
-        assert_eq!(expected.len(), MANAGEMENT_LIMITS.len());
+        assert_eq!(
+            expected.len() + 5 * cfg!(mail_source_reviewed) as usize,
+            MANAGEMENT_LIMITS.len()
+        );
         for (method, queue, park) in expected {
             let limits = management::call_limits(method).unwrap();
             assert_eq!(limits.queue_wait_ms, queue, "{method}");
@@ -1163,6 +1239,22 @@ mod tests {
             );
         }
         assert!(management::call_limits("unknown").is_none());
+    }
+
+    #[test]
+    fn mail_source_budgets_are_available_only_with_the_source() {
+        for (method, ms) in [
+            ("mail.source_addresses", 10_000),
+            ("mail.source_state", 10_000),
+            ("mail.source_state_watch", 10_000),
+            ("mail.gap_seen", 10_000),
+            ("mail.next_batch", 20_000),
+        ] {
+            assert_eq!(
+                crate::management::call_limits(method).map(|limits| limits.reply_max_ms),
+                cfg!(mail_source_reviewed).then_some(ms)
+            );
+        }
     }
 
     #[test]

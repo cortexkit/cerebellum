@@ -6,8 +6,8 @@ use super::*;
 pub(in super::super) const MAX_IMAGE_BYTES: usize = 6 * 1024 * 1024;
 const MAX_RETIRED: usize = 2 * MAX_KEPT + 10;
 
+#[cfg(any(test, mail_source_reviewed))]
 impl Progress {
-    // Private round-trip representation, not a released file format.
     pub(in super::super) fn encode(&self) -> Result<Vec<u8>, Refusal> {
         serde_json::to_vec(&self.0).map_err(|_| Refusal::InvalidImage)
     }
@@ -25,6 +25,11 @@ impl Progress {
         }
         Ok(Self(image))
     }
+}
+
+pub(in super::super) fn valid_image(bytes: &[u8]) -> bool {
+    bytes.len() <= MAX_IMAGE_BYTES
+        && serde_json::from_slice::<Image>(bytes).is_ok_and(|image| image.valid())
 }
 
 impl Image {
@@ -56,6 +61,7 @@ impl Image {
             .chain(self.gap.map(|gap| gap.id))
     }
 
+    #[cfg(any(test, mail_source_reviewed))]
     pub(super) fn mint<F>(&self, draw: F) -> Mint<F> {
         Mint {
             occupied: self
@@ -66,6 +72,7 @@ impl Image {
         }
     }
 
+    #[cfg(any(test, mail_source_reviewed))]
     pub(super) fn remember_retired(&mut self, before: &Self) {
         let live: HashSet<_> = self.live_nonces().collect();
         let retired: Vec<_> = before

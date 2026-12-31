@@ -21,7 +21,7 @@ use crate::{
     module_runtime::shared_bus::SharedBus,
 };
 
-#[cfg(test)]
+#[cfg(any(test, all(feature = "desk-probe", mail_source_reviewed)))]
 use super::watch::Update;
 use super::wire;
 
@@ -123,6 +123,39 @@ pub(crate) fn start<B: super::watch::Bus + Send + Sync + 'static>(
         #[cfg(any(test, mail_source_reviewed))]
         reader: index_reader,
     })
+}
+
+#[cfg(all(not(test), feature = "desk-probe", mail_source_reviewed))]
+pub(crate) async fn start_attended(
+    store: &Arc<AbilityGrants>,
+    route: Arc<dyn MailOpener>,
+    machine: &str,
+) -> Option<Arc<Task>> {
+    let (reader, lease, inventory) = Reader::attach(store, route, Some(machine), None)?;
+    lease.update(Update::Opened);
+    let events = Arc::clone(&lease.0);
+    let mut lease_view = lease.subscribe();
+    let stamp = *lease_view.borrow_and_update();
+    let worker = tokio::spawn({
+        let reader = Arc::clone(&reader);
+        async move {
+            let _lease = lease;
+            reader.drive_inventory(inventory).await;
+        }
+    });
+    let task = Arc::new(Task {
+        lease: events,
+        worker,
+        reader,
+    });
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        task.reader.get_inventory(stamp, None),
+    )
+    .await
+    .ok()??;
+    store.write_mail_registry_state().ok()?;
+    Some(task)
 }
 
 impl Reader {

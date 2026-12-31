@@ -67,6 +67,11 @@ elif case == "same-journal-twice":
     paths["extra-tree"] = paths["journal"]
 elif case == "boolean-ceiling":
     report["supported"]["mail-restriction"] = True
+elif case == "before-mail-source":
+    del report["supported"]["mail-source"]
+    del paths["mail-source"]
+elif case == "missing-mail-source-path":
+    del paths["mail-source"]
 encoded = json.dumps(report)
 if case == "duplicate-supported":
     encoded = encoded.replace("\"supported\": {", "\"supported\": {\"mail-restriction\": 2, ", 1)
@@ -280,6 +285,21 @@ for old_mail_report in "" 1; do
   rm "$mail_tree/limits.json"
 done
 old_mail_report=""
+
+new_data_home
+progress_tree="$home/cortexkit/cerebellum/mail-source"
+mkdir "$progress_tree"
+echo '{"version":1,"floors":{"mail-source":1}}' > "$progress_tree/format-floor.json"
+expect 'current candidate reads the Mail progress floor' 0 "$home" '"mail-source": 1'
+echo '{"version":1,"floors":{"mail-source":2}}' > "$progress_tree/format-floor.json"
+expect 'current candidate refuses a newer Mail progress floor' 1 "$home" \
+  'mail-source: on disk at version 2, this build reads up to 1'
+report_case=before-mail-source
+expect 'candidate that predates Mail progress leaves its tree alone' 0 "$home"
+report_case=missing-mail-source-path
+expect 'candidate that knows Mail progress must report its floor path' 2 "$home" \
+  'must report both the mail-source format and its floor path'
+report_case=""
 
 new_data_home
 for report_case in wrong-journal no-journal conflicting-mail same-journal-twice boolean-ceiling \

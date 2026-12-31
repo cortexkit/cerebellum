@@ -19,6 +19,14 @@ use tokio::{sync::mpsc, time::Instant};
 
 const MAX_WATCHES: usize = 4;
 
+pub(crate) const ADDRESSES: &str = "mail.source_addresses";
+pub(crate) const STATE: &str = "mail.source_state";
+pub(crate) const WATCH: &str = "mail.source_state_watch";
+pub(crate) const GAP: &str = "mail.gap_seen";
+pub(crate) const BATCH: &str = "mail.next_batch";
+pub(crate) const PAGE_MS: u64 = 10_000;
+pub(crate) const BATCH_MS: u64 = 20_000;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Operation {
     Addresses,
@@ -31,11 +39,11 @@ pub(super) enum Operation {
 impl Operation {
     pub(super) fn named(method: &str) -> Option<Self> {
         Some(match method {
-            "mail.source_addresses" => Self::Addresses,
-            "mail.source_state" => Self::State,
-            "mail.source_state_watch" => Self::Watch,
-            "mail.gap_seen" => Self::Gap,
-            "mail.next_batch" => Self::Batch,
+            ADDRESSES => Self::Addresses,
+            STATE => Self::State,
+            WATCH => Self::Watch,
+            GAP => Self::Gap,
+            BATCH => Self::Batch,
             _ => return None,
         })
     }
@@ -281,9 +289,9 @@ async fn serve(
         operation,
     };
     let end = arrived
-        + Duration::from_secs(match operation {
-            Operation::Addresses | Operation::State | Operation::Gap | Operation::Watch => 10,
-            Operation::Batch => 20,
+        + Duration::from_millis(match operation {
+            Operation::Addresses | Operation::State | Operation::Gap | Operation::Watch => PAGE_MS,
+            Operation::Batch => BATCH_MS,
         });
     if let Request::Watch = request {
         return watch(frame, writer, connection, &source, route, cancel, end).await;

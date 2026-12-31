@@ -2,7 +2,9 @@ use std::time::{Duration, Instant};
 
 #[cfg(any(test, mail_source_reviewed))]
 use super::tool::Selection;
-use super::{AppleMail, Failure, Loopback, RawMail, Result, Session, INBOX_LEAST};
+#[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+use super::AppleMail;
+use super::{Failure, Loopback, RawMail, Result, Session, INBOX_LEAST};
 use crate::mail_address::{
     assigned::scan::{Continuation, Reference, ReleasedPage, Row, Scan, ScanPage},
     page::{Direction, Position},
@@ -12,6 +14,7 @@ use crate::mail_address::{
 /// Initial estimate: about 2.5 seconds for the facts of 25 messages.
 const FIRST_FACTS_ESTIMATE: Duration = Duration::from_millis(100);
 
+#[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
 impl<R: RawMail> AppleMail<R> {
     pub(in crate::mail_address) fn scan_assigned(
         &mut self,
@@ -186,16 +189,21 @@ impl<R: RawMail> Session<'_, R> {
             .map(|checked| Row {
                 reference: Reference {
                     binding: scan.binding.clone(),
+                    #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
                     revision: scan.revision.clone(),
                     checked,
                 },
             })
             .collect();
-        let inbox_count = listing.dates.len();
+        let page = ReleasedPage {
+            rows,
+            #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+            inbox_count: listing.dates.len(),
+        };
         Ok(match end {
-            End::Complete => ScanPage::Complete(ReleasedPage { rows, inbox_count }),
-            End::More => ScanPage::More(ReleasedPage { rows, inbox_count }, resume),
-            End::Stopped(reason) => ScanPage::incomplete(reason, resume, rows),
+            End::Complete => ScanPage::Complete(page),
+            End::More => ScanPage::More(page, resume),
+            End::Stopped(reason) => ScanPage::incomplete(reason, resume, page.rows),
         })
     }
 }

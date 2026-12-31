@@ -593,7 +593,7 @@ async fn restart_reads_only_the_window_and_preserves_a_gap_while_the_fonso_is_aw
     let registry = first().await;
     let setup1 = setup(
         &registry,
-        vec![sample("a", 1, 3), sample("a", 2, (NOW / 1000 - 1) as i64)],
+        vec![sample("a", 1, 1), sample("a", 2, (NOW / 1000 - 1) as i64)],
         NOW,
     );
     let complete = setup1.task.check_now(ONE, 2, by()).await.unwrap();
@@ -614,6 +614,7 @@ async fn restart_reads_only_the_window_and_preserves_a_gap_while_the_fonso_is_aw
 
     let mut setup2 = setup(
         &registry,
+        // Receipt 3 is after the assignment's activation, but before the saved cutoff.
         vec![sample("a", 1, 3), sample("a", 2, (NOW / 1000 - 1) as i64)],
         NOW + 1000,
     );

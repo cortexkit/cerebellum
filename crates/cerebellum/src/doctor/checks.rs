@@ -20,6 +20,8 @@ use std::path::Path;
 const FORMAT_NEWER: &str = "format.newer_than_program";
 const MAIL_LIMITS_DAMAGED: &str = "mail.limits_damaged";
 const MAIL_LIMITS_NEWER: &str = "mail.limits_newer";
+const MAIL_PROGRESS_DAMAGED: &str = "mail.progress_damaged";
+const MAIL_PROGRESS_NEWER: &str = "mail.progress_newer";
 const GRANTS_PENDING: &str = "grants.change_unconfirmed";
 const PROFILE_UNIDENTIFIED: &str = "profile_folder.not_identified";
 const STORE_UNREADABLE: &str = "store.unreadable";
@@ -72,6 +74,18 @@ const WORDING: &[Wording] = &[
         cause: Sentence::MailLimitsNewer.code(),
         summary: Sentence::MailLimitsNewer.text(),
         step: None,
+    },
+    Wording {
+        id: MAIL_PROGRESS_DAMAGED,
+        cause: Code::DataUnreadable,
+        summary: "What was noted about new mail for one of your Fonsos can't be read. That Fonso gets no notices about new mail.",
+        step: Some("On this Fonso's Mail page in Alfonso, remove the address and assign it again."),
+    },
+    Wording {
+        id: MAIL_PROGRESS_NEWER,
+        cause: Code::DataNewer,
+        summary: "What was noted about new mail for one of your Fonsos comes from a newer version of Browser and Computer Use. That Fonso gets no notices about new mail.",
+        step: Some("Update Browser and Computer Use."),
     },
     Wording {
         id: GRANTS_PENDING,
@@ -182,9 +196,14 @@ fn diagnosed(id: &str, severity: Severity, evidence: Vec<Evidence>) -> Finding {
         (Some(step), MAIL_TEXT_LEFT) => {
             Fix::risky(&finding_id, false, vec![step.to_owned()], 10_000)
         }
-        (Some(step), CALL_RECORDS_MISSING | CALL_RECORDS_UNREADABLE) => {
-            // Only the person can tell whether a Fonso is waiting on an action.
-            // Doctor must not offer to delete these records itself.
+        (
+            Some(step),
+            CALL_RECORDS_MISSING
+            | CALL_RECORDS_UNREADABLE
+            | MAIL_PROGRESS_DAMAGED
+            | MAIL_PROGRESS_NEWER,
+        ) => {
+            // These instructions require the person to decide what to change.
             summary = format!("{} {step}", wording.summary).into();
             Ok(Fix::none(false))
         }
@@ -198,6 +217,18 @@ fn diagnosed(id: &str, severity: Severity, evidence: Vec<Evidence>) -> Finding {
 pub(super) fn findings(doctor: &Doctor, mode: Mode) -> io::Result<Vec<Finding>> {
     let mut output = Vec::new();
     output.extend(mail_limits_finding(doctor));
+    output.extend(
+        crate::mail_address::inspect_progress(&doctor.data_home)
+            .into_iter()
+            .map(|fault| {
+                use crate::mail_address::ProgressDiagnosis;
+                let id = match fault {
+                    ProgressDiagnosis::Damaged => MAIL_PROGRESS_DAMAGED,
+                    ProgressDiagnosis::Newer => MAIL_PROGRESS_NEWER,
+                };
+                diagnosed(id, Severity::Error, Vec::new())
+            }),
+    );
     let (newer, calls_floor_is_newer) = format_floor_finding(doctor);
     let has_newer_floor = newer.is_some();
     output.extend(newer);
@@ -334,6 +365,7 @@ fn mail_limits_finding(doctor: &Doctor) -> Option<Finding> {
 fn format_floor_finding(doctor: &Doctor) -> (Option<Finding>, bool) {
     use cerebellum_core::format_floor::{
         mail_restrictions_file_exists, MAIL_RESTRICTIONS_TREE, MAIL_RESTRICTION_FORMAT,
+        MAIL_SOURCE_FORMAT, MAIL_SOURCE_TREE,
     };
 
     let supported: std::collections::BTreeMap<_, _> = crate::durable_formats::readable_formats()
@@ -371,6 +403,9 @@ fn format_floor_finding(doctor: &Doctor) -> (Option<Finding>, bool) {
                     if tree == MAIL_RESTRICTIONS_TREE && format == MAIL_RESTRICTION_FORMAT.name {
                         continue;
                     }
+                    if tree == MAIL_SOURCE_TREE && format == MAIL_SOURCE_FORMAT.name {
+                        continue;
+                    }
                     if supported
                         .get(format.as_str())
                         .is_some_and(|supported| found > *supported)
@@ -381,7 +416,7 @@ fn format_floor_finding(doctor: &Doctor) -> (Option<Finding>, bool) {
             }
             Err(cerebellum_core::format_floor::FloorError::NewerWriter {
                 newer: writer, ..
-            }) if tree != MAIL_RESTRICTIONS_TREE => {
+            }) if !matches!(tree, MAIL_RESTRICTIONS_TREE | MAIL_SOURCE_TREE) => {
                 newer.push((writer.format.to_owned(), writer.found, path));
             }
             Err(_) => {}

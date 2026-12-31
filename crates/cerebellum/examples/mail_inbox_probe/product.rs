@@ -16,6 +16,54 @@ use crate::text_cases::{subject, RECIPIENT};
 const CASE: Duration = Duration::from_secs(120);
 
 impl Probe {
+    pub fn measure_limit(&mut self, full: bool) -> Outcome<()> {
+        use cerebellum_macos::apple_mail::EventWindow;
+
+        guard::surroundings(&self.facts(Instant::now() + CASE)).map_err(Stop::Refused)?;
+        let process = self.process.never_asking();
+        let smtp_before = mails_in("sent")?;
+        for _ in 0..64 {
+            let made = cerebellum::mail_desk::made_by_programs(&process)
+                .map_err(|_| Stop::Failed("could not count the messages made in Mail".into()))?;
+            if made.messages >= 48 || made.used_up {
+                self.check_limited_commands()?;
+                if !full || made.used_up {
+                    if smtp_before != mails_in("sent")? {
+                        return failed("sending was not expected");
+                    }
+                    return self.line(format!(
+                        "limit: made={} used_up={}",
+                        made.messages, made.used_up
+                    ));
+                }
+            }
+            let limit = Duration::from_secs(2);
+            let mut time = EventWindow::new(Instant::now() + limit, limit);
+            let _ = process.make(&mut time);
+        }
+        failed("the Mail limit was not reached")
+    }
+
+    fn check_limited_commands(&self) -> Outcome<()> {
+        for send in [false, true] {
+            let email = Email {
+                from: ADDRESS,
+                to: &[RECIPIENT.into()],
+                subject: "desk limit",
+                body: "Synthetic test message.",
+                send,
+            };
+            let mut message = CommandMessage::new(&email).map_err(Stop::Failed)?;
+            if message.build().is_ok()
+                || message.refusal().is_none()
+                || !message.events().is_empty()
+            {
+                return failed("a limited command did not refuse before asking Mail");
+            }
+        }
+        Ok(())
+    }
+
     /// Everything the commands do before they send or save. The message is also
     /// returned after a failure, because Mail has it then.
     pub fn command_message(

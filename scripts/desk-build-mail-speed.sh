@@ -26,7 +26,8 @@ target_dir="$repo_root/target/desk-mail"
 mkdir -p -- "$target_dir"
 
 probe="$target_dir/mail_inbox_probe.signed"
-desk_build_example "$repo_root" "$target_dir" mail_inbox_probe "$probe"
+CEREBELLUM_MAIL_SOURCE_REVIEW_REVISION=mail-source-ci \
+  desk_build_example "$repo_root" "$target_dir" mail_inbox_probe "$probe"
 desk_sign_and_check "$repo_root" "$probe" ckdev-cerebellum-mail-speed
 (
   cd -- "$repo_root" &&
@@ -38,6 +39,7 @@ desk_new_dir "$desk_dir"
 mv -- "$probe" "$desk_dir/mail_inbox_probe"
 cp -- "$target_dir/debug/examples/disclaim_launch" \
   "$repo_root/scripts/desk/mail-speed/mail_lab.py" \
+  "$repo_root/scripts/desk/mail-speed/mail_pair.py" \
   "$repo_root/scripts/desk/mail-speed/mail-kit.sh" \
   "$repo_root/scripts/desk/mail-speed/signature_mail.py" \
   "$repo_root/scripts/desk/mail-speed/mail_signatures.py" \
