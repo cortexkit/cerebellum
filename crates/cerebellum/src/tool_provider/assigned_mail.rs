@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::mail_address::assigned_tool::{self, CAPABILITY, NAME};
+use crate::mail_address::source::tool::caller;
 use cerebellum_core::identity::{codemode_carrier_candidate, PairedDevice};
 use subc_protocol::scope::{ParentState, ScopeAttributes, ScopeKind, ScopeParent, ScopeStamp};
 use subc_protocol::{BindIdentity, Principal, RouteTarget};
@@ -60,35 +61,6 @@ fn program(planes: &Planes, head: &AcceptedBindFacts) -> AcceptedBindFacts {
         &run.call_mode
     ));
     run.with_codemode_head(&planes.routes.run_head(&stamp).unwrap())
-}
-
-fn caller<'a>(planes: &Planes, facts: &'a AcceptedBindFacts) -> Option<&'a str> {
-    if facts.surface != RouteSurface::Tools
-        || facts.paired_device.is_some()
-        || facts.flow_id.is_some()
-    {
-        return None;
-    }
-    let scope = facts.scope.as_ref()?;
-    match facts.call_mode {
-        CallMode::Classic if facts.codemode_head.is_none() => (),
-        CallMode::Codemode
-            if codemode_carrier_candidate(scope, &facts.principal, &facts.call_mode) =>
-        {
-            codemode::live_head(planes, facts).ok()??;
-        }
-        _ => return None,
-    }
-    let head = facts.head_context();
-    let stamp = codemode::admitted_head_scope(head)?;
-    if head.paired_device.is_some()
-        || head.identity.session_kind != SessionKind::Primary
-        || planes.scopes.is_superseded(scope)
-        || planes.scopes.is_superseded(stamp)
-    {
-        return None;
-    }
-    ability_use::agent(facts)
 }
 
 fn sample(

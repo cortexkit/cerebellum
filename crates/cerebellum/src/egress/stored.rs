@@ -10,6 +10,8 @@ use std::sync::Arc;
 use subc_protocol::{Frame, FrameType};
 use tokio::{sync::mpsc, time::Instant};
 
+#[cfg(any(test, mail_source_reviewed))]
+mod assigned;
 mod mail;
 
 pub(crate) struct StoredReply {
@@ -114,6 +116,8 @@ pub(crate) enum Disclosure {
         fallback: Option<Frame>,
     },
     Mail(Box<crate::ability_use::release::mail::Delivery>),
+    #[cfg(any(test, mail_source_reviewed))]
+    AssignedMail(Box<crate::mail_address::source::tool::Delivery>),
 }
 
 impl StoredReply {
@@ -293,6 +297,11 @@ impl ConnectionDeadlines {
         if let Disclosure::Mail(mail) = reply.check {
             return Box::pin(self.send_mail(writer, reply.frame, *mail, planes, terminal)).await;
         }
+        #[cfg(any(test, mail_source_reviewed))]
+        if let Disclosure::AssignedMail(mail) = reply.check {
+            return Box::pin(self.send_assigned_mail(writer, reply.frame, *mail, planes, terminal))
+                .await;
+        }
         let mut permit = Some(writer.reserve().await.map_err(|_| closed())?);
         let (id, ack, end) =
             terminal.map_or((None, None, None), |(id, ack, end)| (id, ack, Some(end)));
@@ -361,6 +370,10 @@ impl ConnectionDeadlines {
                         }
                         Disclosure::Single { .. } => Some(enqueue(frame.take().unwrap())),
                         Disclosure::Mail(_) => unreachable!("Mail has a separate queue cutoff"),
+                        #[cfg(any(test, mail_source_reviewed))]
+                        Disclosure::AssignedMail(_) => {
+                            unreachable!("assigned Mail has its own queue check")
+                        }
                     }
                 };
                 if needs_website_check {

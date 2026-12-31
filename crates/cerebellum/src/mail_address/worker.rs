@@ -72,6 +72,8 @@ pub(crate) struct MailWorker {
     slot: Arc<Semaphore>,
     #[cfg(any(test, mail_source_reviewed))]
     source_slot: Arc<Semaphore>,
+    #[cfg(any(test, mail_source_reviewed))]
+    pub(super) assigned_reads: super::source::tool::Memory,
     /// None in tests that don't ask macOS for the permission.
     permission: Option<Question>,
     pauses: Arc<AtomicU64>,
@@ -83,6 +85,18 @@ pub(crate) struct MailWorker {
 }
 
 impl MailWorker {
+    #[cfg(any(test, mail_source_reviewed))]
+    pub(super) async fn assigned_read(
+        &self,
+        query: super::source::tool::Question,
+        deadline: Instant,
+    ) -> super::assigned::Result<super::source::tool::Reading> {
+        self.run(deadline, true, move |source, deadline| {
+            Ok(source.assigned_read(query, deadline))
+        })
+        .await?
+    }
+
     #[cfg(any(test, mail_source_reviewed))]
     pub(super) async fn source_piece(
         &self,
@@ -186,6 +200,8 @@ impl MailWorker {
             slot: Arc::new(Semaphore::new(1)),
             #[cfg(any(test, mail_source_reviewed))]
             source_slot: Arc::new(Semaphore::new(1)),
+            #[cfg(any(test, mail_source_reviewed))]
+            assigned_reads: Default::default(),
             permission: None,
             pauses: Arc::default(),
             list_cursors: ListCursors::default(),

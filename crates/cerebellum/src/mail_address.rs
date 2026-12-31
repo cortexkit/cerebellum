@@ -22,7 +22,7 @@ mod assigned_fields;
 mod assigned_notice;
 #[cfg(any(test, mail_source_reviewed))]
 mod assigned_rules;
-#[cfg(test)]
+#[cfg(any(test, mail_source_reviewed))]
 pub(crate) mod assigned_tool;
 #[cfg(any(test, mail_source_reviewed))]
 mod batches;
@@ -283,6 +283,15 @@ pub(crate) enum Lookup {
 /// they are for, an inbox of the same account got in any second. This is a known
 /// limit.
 pub(crate) trait MailSource: Send + 'static {
+    #[cfg(any(test, mail_source_reviewed))]
+    fn assigned_read(
+        &mut self,
+        _query: source::tool::Question,
+        _deadline: Instant,
+    ) -> assigned::Result<source::tool::Reading> {
+        Err(assigned::Failure::Inventory)
+    }
+
     #[cfg(any(test, mail_source_reviewed))]
     fn source_piece(
         &mut self,

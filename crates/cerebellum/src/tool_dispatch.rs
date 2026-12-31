@@ -306,6 +306,19 @@ pub(super) async fn handle_admitted_keyed_tool_request(
     writer: &mpsc::Sender<Frame>,
     planes: &Planes,
 ) -> Result<(), ModuleError> {
+    #[cfg(any(test, mail_source_reviewed))]
+    if let Some(config) = planes.assigned_mail.as_ref().filter(|_| {
+        cerebellum_ability::app_command::raw::top_level_names(&frame.body).is_ok_and(|names| {
+            names
+                .iter()
+                .any(|name| name.as_str() == Some(mail_address::assigned_tool::NAME))
+        })
+    }) {
+        return Box::pin(mail_address::source::tool::handle(
+            planes, config, &frame, writer,
+        ))
+        .await;
+    }
     let original = match original_ability_body(&frame) {
         Ok(body) => body,
         Err(()) => return refuse_ability_envelope(&frame, writer).await,

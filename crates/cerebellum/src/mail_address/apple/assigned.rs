@@ -5,6 +5,8 @@ mod open;
 #[cfg(any(test, mail_source_reviewed))]
 mod piece;
 mod scan;
+#[cfg(any(test, mail_source_reviewed))]
+mod tool;
 
 use std::{
     collections::HashMap,
@@ -380,9 +382,15 @@ impl<R: RawMail> Bound<'_, R> {
         second: i64,
         decide: &Decide,
     ) -> Result<Option<Checked>> {
-        self.read_with(inbox, number, second, decide, |property| {
-            self.fact(inbox, number, property)
-        })
+        self.read_with(
+            inbox,
+            number,
+            second,
+            decide,
+            |property| self.fact(inbox, number, property),
+            #[cfg(any(test, mail_source_reviewed))]
+            None,
+        )
     }
 
     fn read_with(
@@ -392,6 +400,7 @@ impl<R: RawMail> Bound<'_, R> {
         second: i64,
         decide: &Decide,
         read: impl Fn(Fact) -> Result<Value>,
+        #[cfg(any(test, mail_source_reviewed))] mut excluded: Option<&mut bool>,
     ) -> Result<Option<Checked>> {
         match read(Fact::Junk)? {
             Value::Flag(true) => return Ok(None),
@@ -424,10 +433,21 @@ impl<R: RawMail> Bound<'_, R> {
             Some(self.binding.address()),
         );
         if facts.recipient != incoming::Fact::Value(()) {
+            #[cfg(any(test, mail_source_reviewed))]
+            if let Some(excluded) = excluded.as_mut() {
+                **excluded = facts.recipient == incoming::Fact::Absent;
+            }
             return Ok(None);
         }
         match decide(&facts, second) {
-            Decision::NoMatch => return Ok(None),
+            Decision::NoMatch => {
+                #[cfg(any(test, mail_source_reviewed))]
+                if let Some(excluded) = excluded {
+                    *excluded = facts.sender != incoming::Fact::Unavailable
+                        && facts.subject != incoming::Fact::Unavailable;
+                }
+                return Ok(None);
+            }
             Decision::Undecidable => return Err(Failure::Undecidable),
             Decision::Match => {}
         }
