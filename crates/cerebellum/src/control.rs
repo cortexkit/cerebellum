@@ -50,7 +50,15 @@ pub(super) async fn handle_control_request(
             call_mode,
         } => {
             use cerebellum_core::identity::{PairedBind, PAIRED_DEVICE_CARRIER};
-            if scope.is_none() && wire::automations_discovery::is_basal(principal.as_ref()) {
+            #[cfg(any(test, mail_source_reviewed))]
+            let mail_source = scope.is_none()
+                && management_dispatch::mail_source::bind_admitted(principal.as_ref(), &target);
+            #[cfg(not(any(test, mail_source_reviewed)))]
+            let mail_source = false;
+            if scope.is_none()
+                && !mail_source
+                && wire::automations_discovery::is_basal(principal.as_ref())
+            {
                 if !matches!(&target, RouteTarget::ToolProvider { module_id } if module_id == "cerebellum")
                     || !matches!(call_mode, None | Some(CallMode::Classic))
                     || !admission_facts.as_ref().is_none_or(|facts| {
@@ -218,6 +226,7 @@ pub(super) async fn handle_control_request(
                 && !scope.as_ref().is_some_and(|stamp| {
                     cerebellum_core::identity::flow_carrier_admitted(stamp, &principal)
                 })
+                && !mail_source
                 && !permissions::bind_admitted(&principal, &target)
                 && !private_content::bind_admitted(&principal, &target)
                 && !crate::agent_data::bind_admitted(&principal, &target)

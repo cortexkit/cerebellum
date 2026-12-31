@@ -4,7 +4,9 @@ use crate::{
     planes::isolated_test_planes,
     AcceptedBindFacts, HealthState, Planes,
 };
-use subc_protocol::{peer::OperatorApp, BindIdentity, Frame, FrameType, Principal, RouteTarget};
+use subc_protocol::{
+    peer::OperatorApp, BindIdentity, Frame, FrameType, ModuleControlRequest, Principal, RouteTarget,
+};
 use tokio::sync::mpsc;
 
 const DESKTOP: u16 = 3;
@@ -1076,4 +1078,119 @@ async fn source_state_watch_reports_a_grant_after_the_next_check() {
     assert_eq!(after.header.ty, FrameType::StreamData);
     assert_ne!(after.body, before.body);
     assert_eq!(rig.state().await["result"]["state"], json!({"code":"ok"}));
+}
+
+/// Ask for a route the way the daemon does. The other tests here place their
+/// routes in the table, so none of them can see that a caller isn't let in.
+async fn knock(rig: &Rig, channel: u16, module: &str, target: RouteTarget) -> Frame {
+    let bind = ModuleControlRequest::RouteBind {
+        principal: Some(reserved(module)),
+        target,
+        route_channel: channel,
+        epoch: 1,
+        identity: BindIdentity::new(format!("ck-{module}"), "mail"),
+        admission_facts: None,
+        consumer_capabilities: None,
+        scope: None,
+        role_versions: None,
+        call_mode: None,
+    };
+    let body = serde_json::to_vec(&bind).unwrap();
+    let request = Frame::build(FrameType::Request, crate::control_flags(), 0, 0, 1, body).unwrap();
+    let (_writer, mut reader) = rig.start(request).await;
+    recv(&mut reader).await
+}
+
+fn management() -> RouteTarget {
+    RouteTarget::ManagementSurface {
+        module_id: "cerebellum".into(),
+    }
+}
+
+#[tokio::test]
+async fn the_registry_and_automations_are_let_in_for_their_one_mail_operation() {
+    let registry = Registry::new(&[], &[]).await;
+    let rig = served(&registry, vec![sample("a", 1, 10)], 12_000);
+    for (channel, module, own, params, other) in [
+        (
+            11,
+            "entorhinal",
+            "mail.source_addresses",
+            json!({}),
+            REQUEST,
+        ),
+        (
+            12,
+            "basal",
+            REQUEST,
+            draw(ONE, 2, Json::Null),
+            "mail.source_addresses",
+        ),
+    ] {
+        let bound = knock(&rig, channel, module, management()).await;
+        assert_eq!(bound.header.ty, FrameType::Response, "{module}");
+        let answer = decoded(rig.call(channel, own, params).await);
+        assert!(answer.get("result").is_some(), "{module}: {answer}");
+        for method in [
+            other,
+            "mail.source_state",
+            "mail.source_state_watch",
+            "mail.gap_seen",
+        ] {
+            let refused = decoded(rig.call(channel, method, json!({})).await);
+            assert_eq!(
+                refused["error"]["code"], "principal_denied",
+                "{module} {method}"
+            );
+        }
+        // Operations of other parts, and one that applies waiting consent answers.
+        for method in [
+            "permissions.list",
+            "permissions.revoke",
+            "ability_access.list",
+            "browser.open_grant",
+            "private_content.query",
+            "display.read",
+            "no_such_operation",
+        ] {
+            let refused = rig.call(channel, method, json!({})).await;
+            assert_eq!(refused.header.ty, FrameType::Error, "{module} {method}");
+            let error: Json = serde_json::from_slice(&refused.body).unwrap();
+            assert_eq!(error["code"], "principal_denied", "{module} {method}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn no_other_part_and_no_other_surface_is_let_in_for_mail() {
+    let registry = Registry::new(&[], &[]).await;
+    let rig = served(&registry, Vec::new(), 12_000);
+    let tools = RouteTarget::ToolProvider {
+        module_id: "cerebellum".into(),
+    };
+    for (channel, module, target) in [
+        (21, "plexus", management()),
+        (22, "engram", management()),
+        (23, "entorhinal", tools),
+        (
+            24,
+            "entorhinal",
+            RouteTarget::InternalService {
+                module_id: "cerebellum".into(),
+                service_id: "mail".into(),
+            },
+        ),
+        (
+            25,
+            "basal",
+            RouteTarget::InternalService {
+                module_id: "cerebellum".into(),
+                service_id: "mail".into(),
+            },
+        ),
+    ] {
+        let refused = knock(&rig, channel, module, target).await;
+        assert_eq!(refused.header.ty, FrameType::Error, "{module} {channel}");
+        assert!(rig.planes.routes.get(channel, 1).is_none(), "{module}");
+    }
 }

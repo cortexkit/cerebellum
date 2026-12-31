@@ -3497,6 +3497,19 @@ async fn handle_route_request(
     if wire::automations_discovery::applies(&facts) {
         return Box::pin(wire::automations_discovery::serve(&frame, writer, planes)).await;
     }
+    #[cfg(any(test, mail_source_reviewed))]
+    if let Some(method) = management_dispatch::mail_source::refused_method(&frame, &facts) {
+        return send_route_error(
+            writer,
+            ver,
+            channel,
+            epoch,
+            corr,
+            "principal_denied",
+            &format!("this caller may call only its own Mail operation, not '{method}'"),
+        )
+        .await;
+    }
     if ability_catalog::handles(&frame, &facts) {
         return Box::pin(ability_catalog::handle(
             &frame,

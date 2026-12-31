@@ -14,7 +14,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use subc_protocol::{Frame, FrameType, Principal};
+use subc_protocol::{Frame, FrameType, Principal, RouteTarget};
 use tokio::{sync::mpsc, time::Instant};
 
 const MAX_WATCHES: usize = 4;
@@ -39,6 +39,37 @@ pub(super) enum Operation {
 #[cfg(test)]
 pub(crate) fn is_operation(name: &str) -> bool {
     Operation::named(name).is_some()
+}
+
+/// The one Mail operation that a CortexKit part other than Alfonso may use.
+fn service_operation(principal: Option<&Principal>) -> Option<&'static str> {
+    match principal {
+        Some(Principal::Reserved { module_id }) if module_id == "entorhinal" => Some(ADDRESSES),
+        Some(Principal::Reserved { module_id }) if module_id == "basal" => Some(BATCH),
+        _ => None,
+    }
+}
+
+/// Admit Fonsos and Projects and Automations to the management surface without
+/// first-party membership, which would also open tools and sessions to them.
+/// [`refused_method`] keeps such a route to its one operation.
+pub(crate) fn bind_admitted(principal: Option<&Principal>, target: &RouteTarget) -> bool {
+    service_operation(principal).is_some()
+        && matches!(target, RouteTarget::ManagementSurface { module_id } if module_id == "cerebellum")
+}
+
+/// What such a route asked for, unless it's the operation it was admitted for.
+/// Checked before any other handler, because one of those could apply a waiting
+/// consent answer before it refuses the caller. A body that names no method
+/// counts as something else.
+pub(crate) fn refused_method(frame: &Frame, facts: &AcceptedBindFacts) -> Option<String> {
+    if facts.surface != RouteSurface::Management || facts.scope.is_some() {
+        return None;
+    }
+    let admitted = service_operation(facts.principal.as_ref())?;
+    let body: Value = serde_json::from_slice(&frame.body).unwrap_or_default();
+    let method = body["method"].as_str();
+    (method != Some(admitted)).then(|| method.unwrap_or("<request without a method>").to_owned())
 }
 
 impl Operation {
@@ -67,11 +98,7 @@ impl Operation {
         if facts.operator_app.is_some() {
             return false;
         }
-        match (self, facts.principal.as_ref()) {
-            (Self::Addresses, Some(Principal::Reserved { module_id })) => module_id == "entorhinal",
-            (Self::Batch, Some(Principal::Reserved { module_id })) => module_id == "basal",
-            _ => false,
-        }
+        service_operation(facts.principal.as_ref()).and_then(Self::named) == Some(self)
     }
 }
 
