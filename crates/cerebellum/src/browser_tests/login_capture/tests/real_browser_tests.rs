@@ -211,8 +211,12 @@ pub(crate) async fn a_page_that_never_answers_is_slow_and_not_a_hung_browser(
     // A busy machine can need the whole time only to open Chrome's first tab. Such a
     // try says nothing about a page that doesn't answer, so it doesn't count.
     let (mut outcome, mut request_lines) = (None, Vec::new());
+    let mut tries = Vec::new();
     for _ in 0..3 {
-        outcome = Some(run_approved(module, accepted, &request, || false).await);
+        let tried = run_approved(module, accepted, &request, || false).await;
+        // A later try may only say that this one left its profile behind.
+        tries.push(tried.reply.to_string());
+        outcome = Some(tried);
         request_lines = page.request_lines.lock().unwrap().clone();
         if !request_lines.is_empty() {
             break;
@@ -227,7 +231,7 @@ pub(crate) async fn a_page_that_never_answers_is_slow_and_not_a_hung_browser(
             "message": "The sign-in page on 127.0.0.1 didn't load: it didn't answer in time.",
             "remedy": "Try again later, because each try asks the person and the site or the network may be slow now. If it fails again, check login_url and tell the person.",
         }),
-        "the server saw {request_lines:?}"
+        "the server saw {request_lines:?}; the tries ended with {tries:#?}"
     );
     // The browser asked for the page, so the time ran out while the load was
     // pending and not before it began.

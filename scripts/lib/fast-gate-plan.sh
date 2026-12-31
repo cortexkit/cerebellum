@@ -387,7 +387,7 @@ core_source_origins = {
     "argument_check.rs": ("tool_provider.rs", "user_browser.rs"),
     "artifact_bytes.rs": ("custody.rs",),
     "backup_exclusion.rs": ("login_capture/mod.rs",),
-    "browser_queue_refusal.rs": ("browser_queue.rs", "user_browser.rs"),
+    "queue_refusal.rs": ("browser_queue.rs", "user_browser.rs"),
     "budgets.rs": ("budgets.rs",),
     "consent_ending.rs": ("journal/call_records/late.rs",),
     "file_replace.rs": ("private_content.rs", "private_content/format_tests.rs"),

@@ -37,6 +37,7 @@ pub mod network;
 pub mod outlook_guard;
 pub mod profile;
 pub mod profile_custody;
+pub mod queue_refusal;
 pub mod snapshot_store;
 #[doc(hidden)]
 pub mod webp;

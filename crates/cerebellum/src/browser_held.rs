@@ -65,7 +65,7 @@ pub(crate) async fn with_context<F: std::future::Future>(
                     context.ask_id.clone(),
                     RESUMING.scope(
                         context,
-                        call_context::RESUMING_BROWSER_CALL
+                        call_context::RESUMING_HELD_CALL
                             .scope((), call_context::CALL_KEY.scope(key, future)),
                     ),
                 )

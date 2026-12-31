@@ -735,7 +735,8 @@ async fn only_a_complete_index_prunes_former_assignments_and_leaves_other_entrie
     );
     timeout(crate::test_support::HANG_GUARD, async {
         loop {
-            if removed.read().unwrap().is_none() {
+            // Windows refuses to open a file whose removal is just under way.
+            if matches!(removed.read(), Ok(None)) {
                 break;
             }
             tokio::task::yield_now().await;

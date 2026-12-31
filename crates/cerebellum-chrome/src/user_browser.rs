@@ -610,7 +610,7 @@ impl UserBrowser {
         &self,
         route: Route,
         tab: Option<&str>,
-    ) -> Option<cerebellum_core::browser_queue_refusal::QueueRefusal> {
+    ) -> Option<cerebellum_browser::queue_refusal::QueueRefusal> {
         let state = self.state();
         state.executions.values().find_map(|execution| {
             // A tab is busy for whoever names it. The work of one tab doesn't
@@ -624,8 +624,8 @@ impl UserBrowser {
                 return None;
             }
             let watch = execution.state.lock().unwrap();
-            watch.quarantined.then(|| {
-                cerebellum_core::browser_queue_refusal::QueueRefusal::TargetBusy {
+            watch.quarantined.then(
+                || cerebellum_browser::queue_refusal::QueueRefusal::TargetBusy {
                     capability: BROWSER_USE,
                     remedy: Some(if tab.is_some() {
                         unproven::TAB_BUSY_REMEDY
@@ -637,8 +637,8 @@ impl UserBrowser {
                         .held
                         .then_some(cerebellum_browser::browser_session::HELD_INPUT_UNCONFIRMED),
                     call: execution.action.clone(),
-                }
-            })
+                },
+            )
         })
     }
 
@@ -2290,7 +2290,7 @@ impl Context<'_> {
             cerebellum_permissions::grant_enforcement::reply_release::untracked_permission();
             return Ok(grant);
         }
-        if self.facts.flow_id.is_some() || cerebellum_core::call_context::resuming_browser_call() {
+        if self.facts.flow_id.is_some() || cerebellum_core::call_context::resuming_held_call() {
             return Err(refusal("consent_unavailable"));
         }
         let store = self.planes.websites.unified_agent_grants().map(Arc::as_ref);

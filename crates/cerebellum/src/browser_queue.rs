@@ -36,7 +36,7 @@ const QUEUE_WAIT_LIMIT: Duration = crate::computer_grants::CONSENT_PARK_LIMIT
 /// execution quarantine; nothing announces that.
 const QUARANTINE_POLL: Duration = Duration::from_millis(50);
 
-pub(crate) use cerebellum_core::browser_queue_refusal::QueueRefusal;
+pub(crate) use cerebellum_browser::queue_refusal::QueueRefusal;
 
 /// A call on the browser plane that runs blocking work for its conversation.
 #[derive(Clone)]

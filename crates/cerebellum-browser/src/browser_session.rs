@@ -1089,7 +1089,7 @@ pub const WRITE_BACKSTOP_SLACK: Duration =
 /// The text a call refused for possibly held input carries in `detail.reason`.
 pub const HELD_INPUT_UNCONFIRMED: &str = "held_input_unconfirmed";
 
-pub use cerebellum_core::browser_queue_refusal::HELD_INPUT_REMEDY;
+pub use crate::queue_refusal::HELD_INPUT_REMEDY;
 
 /// A key or mouse-button press sent to the page whose paired release Chrome
 /// has not acknowledged. The driver records it before the press is written,

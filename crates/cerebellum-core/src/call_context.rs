@@ -31,8 +31,8 @@ tokio::task_local! {
     pub static CALL_DETAIL: RefCell<Option<serde_json::Value>>;
     /// Reads whether the current program can suspend for its pending card.
     pub static PROGRAM_ENDS_ON_CARD: fn() -> bool;
-    /// Scoped by the dispatcher when it continues a held browser call.
-    pub static RESUMING_BROWSER_CALL: ();
+    /// Scoped by the dispatcher when it continues a held call.
+    pub static RESUMING_HELD_CALL: ();
 }
 
 /// The key of the tool call this task serves, when it serves one.
@@ -58,8 +58,8 @@ pub fn program_ends_on_card() -> bool {
         .unwrap_or(false)
 }
 
-pub fn resuming_browser_call() -> bool {
-    RESUMING_BROWSER_CALL.try_with(|_| true).unwrap_or(false)
+pub fn resuming_held_call() -> bool {
+    RESUMING_HELD_CALL.try_with(|_| true).unwrap_or(false)
 }
 
 pub fn legacy_run(facts: &AcceptedBindFacts) -> bool {
