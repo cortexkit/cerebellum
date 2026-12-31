@@ -126,7 +126,7 @@ fn assert_only_measured(rig: &Rig, reply: &Value) {
 async fn the_persons_input_or_a_cancel_after_measuring_stops_the_call() {
     for cancelled in [false, true] {
         let (rig, image_id) = cold_fixture(true).await;
-        let cancel = crate::CancelHandle::pending();
+        let cancel = cerebellum::CancelHandle::pending();
         let (screen, handle) = (rig.screen.clone(), cancel.clone());
         when_restored(&rig, move || {
             if cancelled {
@@ -135,7 +135,7 @@ async fn the_persons_input_or_a_cancel_after_measuring_stops_the_call() {
                 screen.state().person_key_pending = true;
             }
         });
-        let reply = crate::terminal_arbiter::scope_call(
+        let reply = cerebellum::for_tests::with_terminal(
             under_terminal(),
             rig.serve("computer.takeover_click", click(&image_id), cancel),
         )
@@ -247,25 +247,27 @@ async fn a_timed_approval_that_ended_after_measuring_sends_nothing() {
         }
         let carrier = support::ScriptedCarrier::answering(&["allow_once"]);
         let mut consent = support::relayed(&carrier.clone().with_scope_epoch(1));
-        consent.caller.scope = Some(crate::scope_watch::ScopeKey::from_stamp(&ScopeStamp::new(
-            subc_protocol::Principal::Reserved {
-                module_id: "prefrontal".into(),
-            },
-            "computer-test",
-            1,
-            ScopeKind::Head,
-        )));
+        consent.caller.scope = Some(cerebellum::scope_watch::ScopeKey::from_stamp(
+            &ScopeStamp::new(
+                subc_protocol::Principal::Reserved {
+                    module_id: "prefrontal".into(),
+                },
+                "computer-test",
+                1,
+                ScopeKind::Head,
+            ),
+        ));
         // The answer is given at 1 ms, where the grants' own clock stands.
         let mut clock = cerebellum_core::clock::FakeClock::new();
         clock.advance(std::time::Duration::from_millis(1));
         let arguments = click(&image_id);
-        let reply = crate::terminal_arbiter::scope_call(
+        let reply = cerebellum::for_tests::with_terminal(
             under_terminal(),
             rig.plane.serve(
                 servable("computer.takeover_click").unwrap(),
                 &arguments,
                 ServeContext {
-                    cancel: crate::CancelHandle::pending(),
+                    cancel: cerebellum::CancelHandle::pending(),
                     grantee: support::GRANTEE,
                     identity: support::identity(),
                     apps: &rig.management.apps,

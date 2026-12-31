@@ -149,18 +149,21 @@ async fn native_move_and_scroll_stalled_posts_quarantine_before_terminal_restore
         rig.screen.state().pointer.native_post =
             Some(support::DeskHook(Arc::new(move || blocked.block())));
         let done = Arc::new(AtomicBool::new(false));
-        let mut planes = crate::tests::management_bound_planes(1, 1);
+        let mut planes = cerebellum::for_tests::management_bound_planes(1, 1);
         let input = StdMutex::new(Some((rig.clone(), arguments, done.clone())));
-        planes.route_test_handler = Some(Arc::new(move || {
-            let (rig, arguments, done) = input.lock().unwrap().take().unwrap();
-            Box::pin(async move {
-                let _ = rig.call(name, arguments).await;
-                done.store(true, Ordering::SeqCst);
-                std::future::pending::<()>().await;
-            })
-        }));
+        cerebellum::for_tests::script_desktop_route(
+            &mut planes,
+            Arc::new(move || {
+                let (rig, arguments, done) = input.lock().unwrap().take().unwrap();
+                Box::pin(async move {
+                    let _ = rig.call(name, arguments).await;
+                    done.store(true, Ordering::SeqCst);
+                    std::future::pending::<()>().await;
+                })
+            }),
+        );
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
-        crate::handle_frame(route_request(), &tx, &planes)
+        cerebellum::for_tests::handle_frame(route_request(), &tx, &planes)
             .await
             .unwrap();
         reached(&gate.entered).await;
@@ -169,7 +172,7 @@ async fn native_move_and_scroll_stalled_posts_quarantine_before_terminal_restore
             ["front:4242", "native-final-drain", "native-post-enter"]
         );
         assert!(held_input_for(&rig.plane).global_send_outstanding());
-        crate::handle_frame(route_cancel(), &tx, &planes)
+        cerebellum::for_tests::handle_frame(route_cancel(), &tx, &planes)
             .await
             .unwrap();
         // A live spawn_blocking post prevents Tokio's automatic clock
@@ -204,7 +207,7 @@ async fn native_move_and_scroll_stalled_posts_quarantine_before_terminal_restore
         // The stalled send settled with nothing held, so the restore that
         // terminal cleanup held back for it runs now, and only then is the
         // fronting lock released.
-        let give_up = std::time::Instant::now() + crate::test_support::HANG_GUARD;
+        let give_up = std::time::Instant::now() + HANG_GUARD;
         while rig.lock.held() && std::time::Instant::now() < give_up {
             tokio::task::yield_now().await;
             std::thread::sleep(Duration::from_millis(1));

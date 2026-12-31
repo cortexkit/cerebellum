@@ -421,7 +421,7 @@ async fn a_served_read_says_in_its_text_to_close_the_notifications() {
         "target": support::TARGET_BUNDLE_ID, "include_image": true, "bring_to_front": true,
     });
     let who = Who::fixture();
-    let encoded: Value = crate::computer_capability::picture_slot::APP_USE_NOTE
+    let encoded: Value = cerebellum::computer_capability::picture_slot::APP_USE_NOTE
         .scope(std::cell::RefCell::new(None), async {
             let serve = Box::pin(plane.serve(
                 servable("computer.read_state").unwrap(),
@@ -437,10 +437,11 @@ async fn a_served_read_says_in_its_text_to_close_the_notifications() {
                 },
                 |_| PreparedBackend(screen.clone()),
             ));
-            let reply = crate::terminal_arbiter::scope_call(under_terminal(), serve)
+            let reply = cerebellum::for_tests::with_terminal(under_terminal(), serve)
                 .await
                 .expect("the reply keeps its schema");
-            serde_json::from_slice(&crate::tool_result::encode(reply).unwrap()).unwrap()
+            serde_json::from_slice(&cerebellum::for_tests::encode_tool_result(reply).unwrap())
+                .unwrap()
         })
         .await;
     let unavailable = &encoded["structuredContent"]["image_unavailable"];

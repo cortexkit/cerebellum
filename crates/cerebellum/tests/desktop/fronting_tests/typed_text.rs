@@ -18,7 +18,7 @@ const FIELD: u64 = 20;
 const PASSWORD: u64 = 21;
 const NEXT_FIELD: u64 = 22;
 const PACE: Duration =
-    Duration::from_millis(crate::computer_capability::budgets::TYPE_CHARACTER_INTERVAL_MS);
+    Duration::from_millis(cerebellum::computer_capability::budgets::TYPE_CHARACTER_INTERVAL_MS);
 /// The time that an application gets to move its focus.
 const WAIT: Duration = Duration::from_millis(500);
 
@@ -599,14 +599,14 @@ async fn a_text_that_runs_out_of_time_during_the_wait_reports_what_was_sent() {
             let now = fronting_clock::now();
             let full_look = last_read.lock().unwrap().replace(now) == Some(now);
             if focus != DeskFocus::Unreadable || full_look {
-                stopping.stop(crate::TerminalCause::Deadline);
+                stopping.stop(cerebellum::TerminalCause::Deadline);
             }
         })));
-        crate::terminal_arbiter::scope_call(Arc::clone(&terminal), typing.text(&"a\t".repeat(60)))
+        cerebellum::for_tests::with_terminal(Arc::clone(&terminal), typing.text(&"a\t".repeat(60)))
             .await;
         assert_eq!(typing.typed(), "a\t");
         let remedy = terminal
-            .stopped_typing_remedy(crate::terminal_arbiter::HeldState::NoneHeld)
+            .stopped_typing_remedy(cerebellum::HeldState::NoneHeld)
             .expect("the count is known when the call answers");
         assert!(
             remedy.starts_with("The typing was stopped after 4 key events were sent"),
@@ -624,16 +624,16 @@ async fn a_text_with_many_tabs_ends_with_the_time_for_posting() {
     let terminal = terminal_for(json!({"name": "computer_use", "arguments": {
         "action": "type", "target": support::TARGET_BUNDLE_ID, "text": text,
     }}));
-    crate::terminal_arbiter::scope_call(Arc::clone(&terminal), typing.text(&text)).await;
+    cerebellum::for_tests::with_terminal(Arc::clone(&terminal), typing.text(&text)).await;
     let took = typing.rig.screen.state().typing.took;
-    let phase = Duration::from_millis(crate::computer_capability::budgets::TYPE_POST_PHASE_MS);
+    let phase = Duration::from_millis(cerebellum::computer_capability::budgets::TYPE_POST_PHASE_MS);
     assert!(
         (phase - PACE..=phase + PACE).contains(&took),
         "{took:?} for {} characters",
         typing.typed().len()
     );
     let remedy = terminal
-        .stopped_typing_remedy(crate::terminal_arbiter::HeldState::NoneHeld)
+        .stopped_typing_remedy(cerebellum::HeldState::NoneHeld)
         .unwrap();
     let sent = format!("after {} key events were sent", 2 * typing.typed().len());
     assert!(remedy.contains(&sent), "{remedy}");
@@ -645,11 +645,11 @@ async fn a_text_with_many_tabs_ends_with_the_time_for_posting() {
 async fn a_long_text_of_lines_is_not_cut_off() {
     let typing = Typing::into("AXTextArea").await;
     typing.rig.screen.state().typing.slow = Duration::from_millis(5);
-    let text = "a\n".repeat(crate::computer_capability::budgets::TYPE_MAX_CHARACTERS / 2);
+    let text = "a\n".repeat(cerebellum::computer_capability::budgets::TYPE_MAX_CHARACTERS / 2);
     let terminal = terminal_for(json!({"name": "computer_use", "arguments": {
         "action": "type", "target": support::TARGET_BUNDLE_ID, "text": text,
     }}));
-    crate::terminal_arbiter::scope_call(terminal, typing.text(&text)).await;
+    cerebellum::for_tests::with_terminal(terminal, typing.text(&text)).await;
     assert_eq!(typing.typed(), text);
 }
 
@@ -658,7 +658,7 @@ async fn a_long_text_of_lines_is_not_cut_off() {
 #[cfg(target_os = "macos")]
 #[tokio::test(start_paused = true)]
 async fn a_call_whose_time_ends_during_the_wait_says_how_much_was_typed() {
-    let mut planes = crate::computer_consent_wire_tests::planes();
+    let mut planes = cerebellum::for_tests::consent_planes();
     Arc::make_mut(&mut planes.computer_admitted).insert("computer.type".into());
     let desk = form("AXTextArea");
     let screen = Screen::new(&desk);
@@ -671,24 +671,27 @@ async fn a_call_whose_time_ends_during_the_wait_says_how_much_was_typed() {
         }
     })));
     let driver_screen = screen.clone();
-    planes.computer_for_test = Some(Arc::new(
-        ComputerPlane::with_synthetic_driver(move || {
-            turn_stop_driver::Driver::fronted(Box::new(FakeDriver {
-                screen: driver_screen.clone(),
-                hooks: None,
-                pointer_guard: None,
-                typed_text_guard: None,
-            }))
-        })
-        .with_permission_liveness(support::live_permissions())
-        .with_session_lock_for_test(Some(false))
-        .with_app_state_source(desk.source()),
-    ));
+    cerebellum::for_tests::script_desktop(
+        &mut planes,
+        Arc::new(
+            ComputerPlane::with_synthetic_driver(move || {
+                turn_stop_driver::Driver::fronted(Box::new(FakeDriver {
+                    screen: driver_screen.clone(),
+                    hooks: None,
+                    pointer_guard: None,
+                    typed_text_guard: None,
+                }))
+            })
+            .with_permission_liveness(support::live_permissions())
+            .with_session_lock_for_test(Some(false))
+            .with_app_state_source(desk.source()),
+        ),
+    );
     let (tx, mut rx) = tokio::sync::mpsc::channel(8);
     let request = subc_protocol::Frame::build_with_version(
-        crate::PROTOCOL_VERSION,
+        subc_protocol::PROTOCOL_VERSION,
         subc_protocol::FrameType::Request,
-        crate::wire::control_flags(),
+        cerebellum::wire::control_flags(),
         7,
         1,
         821,
@@ -699,14 +702,14 @@ async fn a_call_whose_time_ends_during_the_wait_says_how_much_was_typed() {
         .unwrap(),
     )
     .unwrap();
-    crate::handle_frame_for_test(request, &tx, &planes)
+    cerebellum::handle_frame_for_test(request, &tx, &planes)
         .await
         .unwrap();
-    let service = planes.consent_test.as_ref().unwrap();
+    let service = cerebellum::for_tests::consent_service(&planes).unwrap();
     let question = service.card(7, 1).await;
     assert!(service.answer(
         question.header.corr,
-        crate::cingulate_client::ScriptedAnswer::Answered(json!({"decision":"allow_30m"}))
+        cerebellum::cingulate_client::ScriptedAnswer::Answered(json!({"decision":"allow_30m"}))
     ));
     tokio::select! {
         () = waiting.notified() => {}
@@ -717,7 +720,10 @@ async fn a_call_whose_time_ends_during_the_wait_says_how_much_was_typed() {
     }
     // The call's timer counts from its arrival and includes the longest wait in
     // the queue and for the person, not only the work.
-    tokio::time::advance(Duration::from_millis(crate::budgets::COMPUTER_ENVELOPE_MS)).await;
+    tokio::time::advance(Duration::from_millis(
+        cerebellum::budgets::COMPUTER_ENVELOPE_MS,
+    ))
+    .await;
     let reply = rx.recv().await.unwrap();
     let body = String::from_utf8_lossy(&reply.body).into_owned();
     assert!(

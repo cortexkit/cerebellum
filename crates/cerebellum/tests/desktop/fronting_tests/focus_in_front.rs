@@ -125,7 +125,7 @@ async fn an_answer_that_takes_too_long_sends_nothing() {
     for (takes_ms, posts) in [
         (5, 1),
         (
-            crate::computer_capability::budgets::FRONTING_BRACKET_MS + 1,
+            cerebellum::computer_capability::budgets::FRONTING_BRACKET_MS + 1,
             0,
         ),
     ] {

@@ -19,11 +19,11 @@ enum Caller {
 
 const CALLERS: [Caller; 2] = [Caller::Chord, Caller::SystemChord];
 
-fn namespace(terminal: &Arc<crate::TerminalArbiter>) -> usize {
+fn namespace(terminal: &Arc<cerebellum::TerminalArbiter>) -> usize {
     Arc::as_ptr(terminal) as usize
 }
 
-fn under_terminal() -> Arc<crate::TerminalArbiter> {
+fn under_terminal() -> Arc<cerebellum::TerminalArbiter> {
     let terminal = super::under_terminal();
     terminal.set_late_fronting_namespace_for_test(namespace(&terminal));
     terminal
@@ -55,7 +55,7 @@ impl Caller {
         rig
     }
 
-    async fn call(self, rig: &Rig, terminal: &Arc<crate::TerminalArbiter>) -> Value {
+    async fn call(self, rig: &Rig, terminal: &Arc<cerebellum::TerminalArbiter>) -> Value {
         let (name, args) = self.request();
         rig.call_under(terminal, name, args).await
     }
@@ -73,7 +73,7 @@ impl Caller {
 async fn cleanup(
     finished: tokio::sync::oneshot::Receiver<cerebellum_computer::dispatch::LateWatchEnd>,
 ) -> cerebellum_computer::dispatch::LateWatchEnd {
-    tokio::time::timeout(crate::test_support::HANG_GUARD, finished)
+    tokio::time::timeout(HANG_GUARD, finished)
         .await
         .expect("the caller must hand its pending activation to late cleanup")
         .expect("the late watch must finish")
@@ -164,7 +164,7 @@ async fn legacy_fronting_waits_for_focus_ownership_before_snapshot_or_request() 
         let rig = caller.rig().await;
         let held = rig
             .lock
-            .take(&crate::CancelHandle::pending())
+            .take(&cerebellum::CancelHandle::pending())
             .await
             .unwrap();
         let terminal = under_terminal();
@@ -214,7 +214,7 @@ async fn legacy_takeover_still_checks_an_existing_baseline_after_the_lock_wait()
         rig.read().await;
         let held = rig
             .lock
-            .take(&crate::CancelHandle::pending())
+            .take(&cerebellum::CancelHandle::pending())
             .await
             .unwrap();
         let terminal = under_terminal();
@@ -243,16 +243,16 @@ async fn legacy_lock_busy_or_cancel_stops_before_activation() {
             let rig = caller.rig().await;
             let held = rig
                 .lock
-                .take(&crate::CancelHandle::pending())
+                .take(&cerebellum::CancelHandle::pending())
                 .await
                 .unwrap();
-            let cancel = crate::CancelHandle::pending();
+            let cancel = cerebellum::CancelHandle::pending();
             let terminal = under_terminal();
             let task = {
                 let (rig, cancel) = (rig.clone(), cancel.clone());
                 tokio::spawn(async move {
                     let (name, args) = caller.request();
-                    crate::terminal_arbiter::scope_call(terminal, rig.serve(name, args, cancel))
+                    cerebellum::for_tests::with_terminal(terminal, rig.serve(name, args, cancel))
                         .await
                 })
             };
@@ -284,7 +284,7 @@ async fn legacy_admission_is_rechecked_after_waiting_for_the_lock() {
             let rig = caller.rig().await;
             let held = rig
                 .lock
-                .take(&crate::CancelHandle::pending())
+                .take(&cerebellum::CancelHandle::pending())
                 .await
                 .unwrap();
             let terminal = under_terminal();
@@ -301,7 +301,7 @@ async fn legacy_admission_is_rechecked_after_waiting_for_the_lock() {
                         .revoke_matching(store.now_ms(), |row| {
                             let is_takeover = matches!(
                                 row.subject,
-                                crate::agent_grants::GrantSubject::WholeComputer
+                                cerebellum::agent_grants::GrantSubject::WholeComputer
                             );
                             is_takeover == (lost == "takeover")
                         })
@@ -309,7 +309,7 @@ async fn legacy_admission_is_rechecked_after_waiting_for_the_lock() {
                     assert!(!revoked.is_empty());
                 }
                 "terminal" => {
-                    terminal.stop(crate::TerminalCause::Deadline);
+                    terminal.stop(cerebellum::TerminalCause::Deadline);
                 }
                 "held_input" => rig.leave_held_input_unconfirmed(),
                 _ => unreachable!(),
@@ -369,9 +369,9 @@ async fn legacy_pending_cancel_and_new_call_outrank_route_close() {
             let terminal = under_terminal();
             let reply = caller.call(&rig, &terminal).await;
             caller.assert_failed(&reply);
-            terminal.stop(crate::TerminalCause::RouteClosed);
+            terminal.stop(cerebellum::TerminalCause::RouteClosed);
             if stop == "cancel" {
-                crate::computer_capability::restore::cancel_late_fronting_request(
+                cerebellum::computer_capability::restore::cancel_late_fronting_request(
                     namespace(&terminal),
                     (1, 1, 1),
                 );
@@ -421,7 +421,7 @@ async fn legacy_route_close_only_restores_an_already_landed_quiet_target() {
                 rig.desk.state().frontmost =
                     Some(if evidence == "third_app" { 999 } else { TARGET });
             }
-            crate::computer_capability::restore::cancel_late_fronting_route(
+            cerebellum::computer_capability::restore::cancel_late_fronting_route(
                 namespace(&terminal),
                 1,
                 1,
@@ -511,12 +511,12 @@ async fn legacy_running_watch_cancel_and_route_close_reach_the_same_obligation()
             let finished = terminal.observe_late_watch_for_test();
             terminal.start_late_fronting(None);
             if stop == "cancel" {
-                crate::computer_capability::restore::cancel_late_fronting_request(
+                cerebellum::computer_capability::restore::cancel_late_fronting_request(
                     namespace(&terminal),
                     (1, 1, 1),
                 );
             } else {
-                crate::computer_capability::restore::cancel_late_fronting_route(
+                cerebellum::computer_capability::restore::cancel_late_fronting_route(
                     namespace(&terminal),
                     1,
                     1,
@@ -550,7 +550,7 @@ async fn legacy_new_call_waits_for_an_in_flight_restore_without_blocking_tokio()
         }
         let finished = terminal.observe_late_watch_for_test();
         terminal.start_late_fronting(None);
-        tokio::time::timeout(crate::test_support::HANG_GUARD, started.notified())
+        tokio::time::timeout(HANG_GUARD, started.notified())
             .await
             .unwrap();
         let next_terminal = under_terminal();

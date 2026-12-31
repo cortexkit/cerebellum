@@ -7,9 +7,9 @@ const CONTENT: u16 = 7;
 
 fn chord(channel: u16, corr: u64) -> subc_protocol::Frame {
     subc_protocol::Frame::build_with_version(
-        crate::PROTOCOL_VERSION,
+        subc_protocol::PROTOCOL_VERSION,
         subc_protocol::FrameType::Request,
-        crate::wire::control_flags(),
+        cerebellum::wire::control_flags(),
         channel,
         1,
         corr,
@@ -30,32 +30,37 @@ fn chord(channel: u16, corr: u64) -> subc_protocol::Frame {
 /// must not call it an error, or the agent sends the keys a second time.
 #[tokio::test]
 async fn a_repeated_chord_still_says_its_keys_were_sent_in_the_other_reply_format() {
-    let mut planes = crate::computer_consent_wire_tests::planes();
-    crate::model_view_tests::bind_content_reader(&planes);
-    let mut facts = planes.routes.get(CONTENT, 1).unwrap();
+    let mut planes = cerebellum::for_tests::consent_planes();
+    cerebellum::for_tests::bind_content_reader(&planes);
+    let mut facts = cerebellum::for_tests::route_facts(&planes, CONTENT, 1).unwrap();
     facts.consumer_capabilities = vec!["elicitation".into()];
-    planes.routes.insert(PLAIN, 1, facts.clone());
+    planes.routes.insert_for_test(PLAIN, 1, facts.clone());
     let desk = mail_desk();
     let screen = Screen::new(&desk);
     let driver_screen = screen.clone();
-    planes.computer_for_test = Some(Arc::new(
-        ComputerPlane::with_synthetic_driver(move || {
-            turn_stop_driver::Driver::fronted(Box::new(FakeDriver {
-                screen: driver_screen.clone(),
-                hooks: None,
-                pointer_guard: None,
-                typed_text_guard: None,
-            }))
-        })
-        .with_permission_liveness(support::live_permissions())
-        .with_session_lock_for_test(Some(false))
-        .with_app_state_source(desk.source())
-        .with_app_use(super::super::app_use::LiveAppUse::approved_for_test(
-            AppUse::Background,
-        ))
-        .with_fronting_lock(FrontingLock::isolated())
-        .with_fronting_bracket_admitted(true),
-    ));
+    cerebellum::for_tests::script_desktop(
+        &mut planes,
+        Arc::new(
+            ComputerPlane::with_synthetic_driver(move || {
+                turn_stop_driver::Driver::fronted(Box::new(FakeDriver {
+                    screen: driver_screen.clone(),
+                    hooks: None,
+                    pointer_guard: None,
+                    typed_text_guard: None,
+                }))
+            })
+            .with_permission_liveness(support::live_permissions())
+            .with_session_lock_for_test(Some(false))
+            .with_app_state_source(desk.source())
+            .with_app_use(
+                cerebellum_desktop::for_tests::app_use::LiveAppUse::approved_for_test(
+                    AppUse::Background,
+                ),
+            )
+            .with_fronting_lock(FrontingLock::isolated())
+            .with_fronting_bracket_admitted(true),
+        ),
+    );
     Arc::make_mut(&mut planes.computer_admitted).insert("computer.keys".into());
     let carrier = support::ScriptedCarrier::answering(&["computer_30m"]);
     let mut consent = support::relayed(&carrier);
@@ -79,10 +84,10 @@ async fn a_repeated_chord_still_says_its_keys_were_sent_in_the_other_reply_forma
     let (tx, mut rx) = tokio::sync::mpsc::channel(8);
     let mut replies = Vec::new();
     for (channel, corr) in [(PLAIN, 821), (CONTENT, 822)] {
-        crate::handle_frame_for_test(chord(channel, corr), &tx, &planes)
+        cerebellum::handle_frame_for_test(chord(channel, corr), &tx, &planes)
             .await
             .unwrap();
-        let reply = tokio::time::timeout(crate::test_support::HANG_GUARD, rx.recv())
+        let reply = tokio::time::timeout(HANG_GUARD, rx.recv())
             .await
             .unwrap()
             .unwrap();

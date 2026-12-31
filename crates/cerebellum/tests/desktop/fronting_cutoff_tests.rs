@@ -10,7 +10,7 @@ use cerebellum_computer::fronting_clock::{advance, now, FakeClock};
 use std::time::Instant;
 
 /// The production bracket bound, in milliseconds.
-const BOUND_MS: u64 = crate::computer_capability::budgets::FRONTING_BRACKET_MS;
+const BOUND_MS: u64 = cerebellum::computer_capability::budgets::FRONTING_BRACKET_MS;
 
 fn cutoff_screen() -> Screen {
     Screen {
@@ -24,14 +24,14 @@ fn app_use_hooks() -> (CellHooks, Arc<std::sync::atomic::AtomicUsize>) {
 }
 
 fn app_use_hooks_under(
-    terminal: Arc<crate::TerminalArbiter>,
+    terminal: Arc<cerebellum::TerminalArbiter>,
 ) -> (CellHooks, Arc<std::sync::atomic::AtomicUsize>) {
     let releases = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let hooks = CellHooks::new(scripted_background_obligation(
         terminal,
         Some(Box::new(CountedLock(Arc::clone(&releases)))),
         "Mail".into(),
-        crate::computer_capability::restore::FrontingPurpose::NeedsFront,
+        cerebellum::computer_capability::restore::FrontingPurpose::NeedsFront,
         true,
     ));
     (hooks, releases)
@@ -261,7 +261,7 @@ fn a_front_write_stalled_past_the_deadline_hands_the_restore_to_the_late_watch()
     let terminal = under_terminal();
     let (hooks, releases) = app_use_hooks_under(Arc::clone(&terminal));
     let mut boxed = boxed_hooks(&hooks);
-    let expired = crate::computer_capability::restore::restore_preparation::expired_writes();
+    let expired = cerebellum::computer_capability::restore::restore_preparation::expired_writes();
     let outcome = FakeClock::frozen().run(|| {
         cerebellum_computer::platform::run_hooked_fronted(
             &mut FakeBracket(screen.clone()),
@@ -282,7 +282,9 @@ fn a_front_write_stalled_past_the_deadline_hands_the_restore_to_the_late_watch()
         outcome.report.restore,
         RestoreStatus::Failed { .. }
     ));
-    assert!(crate::computer_capability::restore::restore_preparation::expired_writes() > expired);
+    assert!(
+        cerebellum::computer_capability::restore::restore_preparation::expired_writes() > expired
+    );
     assert!(outcome.report.restore_started_by_cutoff);
     assert_eq!(outcome.report.units_posted, 0);
     // The late watch is owed the restore, and keeps the fronting lock until
@@ -298,7 +300,7 @@ fn a_front_write_stalled_past_the_deadline_hands_the_restore_to_the_late_watch()
     // before the front, never a fresh lookup.
     screen.state().restore_needs_remembered_previous = true;
     terminal.start_late_fronting(Some(&cell));
-    let give_up = Instant::now() + crate::test_support::HANG_GUARD;
+    let give_up = Instant::now() + HANG_GUARD;
     while lock_releases(&releases) == 0 && Instant::now() < give_up {
         std::thread::sleep(Duration::from_millis(1));
     }

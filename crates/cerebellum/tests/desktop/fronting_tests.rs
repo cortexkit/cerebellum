@@ -4,14 +4,31 @@
 
 use super::fronting::*;
 use super::*;
+use cerebellum::for_tests::TerminalFixture;
+use cerebellum_computer::app_state::source::AppStateSource;
+use cerebellum_computer::capture::CaptureBackend;
 use cerebellum_computer::dispatch::{
     FrontingBracketHost, FrontingStop, HardwareInputSnapshot, HeartbeatMarker,
-    HeartbeatObservation, HeartbeatProbe, IdleGateRefusal, NotFrontedReason, RestoreStatus,
-    SeizeWatcher, SourcedInputEvent, UnitPosted, UserIdleEstimator, OBSERVED_DISPATCH_IDLE_MS,
+    HeartbeatObservation, HeartbeatProbe, NotFrontedReason, RestoreStatus, SeizeWatcher,
+    SourcedInputEvent, UnitPosted, UserIdleEstimator, OBSERVED_DISPATCH_IDLE_MS,
 };
 use cerebellum_computer::fronting_clock::{self, FakeClock};
 use cerebellum_computer::platform::IdleReading;
+use cerebellum_computer::platform::{SyntheticAction, SyntheticKeyModifiers};
+use cerebellum_core::activity::ActivityLog;
 use cerebellum_core::config::AppUse;
+use cerebellum_desktop::computer_capability::*;
+use cerebellum_desktop::for_tests;
+use cerebellum_permissions::test_support::HANG_GUARD;
+use for_tests::app_use::LiveAppUseFixture;
+use for_tests::held_input::*;
+use for_tests::keystrokes::FocusRefusalFixture;
+use for_tests::quarantine::CallWorkFixture;
+use for_tests::read_image_background::PicturePlanFixture;
+use for_tests::restore::{ReadHoldFixture, RestoreFixture};
+use for_tests::root::*;
+use serde_json::{json, Value};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 // ---------------------------------------------------------------------------
@@ -23,7 +40,7 @@ use std::time::Duration;
 async fn a_global_drag_starting_after_guard_zero_waits_until_the_front_finishes() {
     use super::held_input::{HeldInput, HeldPress};
     let lock = FrontingLock::isolated();
-    let cancel = crate::CancelHandle::pending();
+    let cancel = cerebellum::CancelHandle::pending();
     let held = Arc::new(HeldInput::default());
     let screen = Screen::new(&mail_desk());
     let front = lock.take(&cancel).await.unwrap();
@@ -81,7 +98,6 @@ async fn a_global_drag_starting_after_guard_zero_waits_until_the_front_finishes(
 
 #[allow(dead_code)]
 pub(super) mod support {
-    use crate as cerebellum;
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/tests/it/support/computer.rs"
@@ -192,17 +208,17 @@ struct ScreenState {
     focus_on_front: Option<(usize, support::DeskFocus)>,
     /// A chord's post stays in flight, with its keys down, until this call's
     /// terminal is chosen, and then fails with them possibly held.
-    hold_until_stopped: Option<Arc<crate::TerminalArbiter>>,
+    hold_until_stopped: Option<Arc<cerebellum::TerminalArbiter>>,
     /// Told when the chord's post begins.
     posting: Option<Arc<tokio::sync::Notify>>,
     /// Told when a paired release of held keys begins.
     releasing: Option<Arc<tokio::sync::Notify>>,
     /// The release, once begun, chooses this call's terminal with this
     /// cause, as the work deadline passing during it would.
-    release_ends_call: Option<(Arc<crate::TerminalArbiter>, crate::TerminalCause)>,
+    release_ends_call: Option<(Arc<cerebellum::TerminalArbiter>, cerebellum::TerminalCause)>,
     /// The release, once begun, stays in flight until this call's terminal
     /// is chosen.
-    release_until_stopped: Option<Arc<crate::TerminalArbiter>>,
+    release_until_stopped: Option<Arc<cerebellum::TerminalArbiter>>,
     /// The release, once begun, stays in flight until this is set.
     release_until: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// Log `released` after the release gate opens, just before returning.
@@ -261,7 +277,7 @@ impl Screen {
                 front_delay_ms: None,
                 pending_front_at: None,
                 late_watch_gate: None,
-                late_watch_after_ms: crate::computer_capability::budgets::FRONTING_BRACKET_MS
+                late_watch_after_ms: cerebellum::computer_capability::budgets::FRONTING_BRACKET_MS
                     + cerebellum_computer::dispatch::RESTORE_WAIT_MS,
                 coverage_start_ms: 0,
                 restore_started: None,
@@ -368,7 +384,7 @@ impl Screen {
                 .flatten()
         };
         if let Some(gate) = gate {
-            let end = std::time::Instant::now() + crate::test_support::HANG_GUARD;
+            let end = std::time::Instant::now() + HANG_GUARD;
             while !gate.load(std::sync::atomic::Ordering::Acquire) {
                 assert!(
                     std::time::Instant::now() < end,
@@ -446,7 +462,7 @@ impl FrontingRestoreHost for FakeRestore {
             started.notify_one();
         }
         if let Some(until) = until {
-            let end = std::time::Instant::now() + crate::test_support::HANG_GUARD;
+            let end = std::time::Instant::now() + HANG_GUARD;
             while !until.load(std::sync::atomic::Ordering::Acquire) {
                 assert!(std::time::Instant::now() < end, "restore gate timed out");
                 std::thread::sleep(Duration::from_millis(1));
@@ -739,7 +755,7 @@ impl FrontingBracketHost for FakeBracket {
             posting.notify_one();
         }
         if let Some(terminal) = hold {
-            let give_up = std::time::Instant::now() + crate::test_support::HANG_GUARD;
+            let give_up = std::time::Instant::now() + HANG_GUARD;
             while !terminal.gate.stopped() && std::time::Instant::now() < give_up {
                 std::thread::yield_now();
             }
@@ -866,7 +882,7 @@ impl PlatformDriver for FakeDriver {
         if let Some((terminal, cause)) = ends_call {
             terminal.stop(cause);
         }
-        let give_up = std::time::Instant::now() + crate::test_support::HANG_GUARD;
+        let give_up = std::time::Instant::now() + HANG_GUARD;
         if let Some(terminal) = until_stopped {
             while !terminal.gate.stopped() {
                 assert!(
@@ -1113,7 +1129,7 @@ struct Rig {
     plane: Arc<Plane>,
     screen: Screen,
     desk: support::Desk,
-    management: Arc<crate::management::ManagementPlane>,
+    management: Arc<cerebellum::management::ManagementPlane>,
     lock: FrontingLock,
 }
 
@@ -1124,7 +1140,7 @@ async fn rig(mode: AppUse, desk: support::Desk) -> Rig {
 fn rig_with(
     mode: AppUse,
     desk: support::Desk,
-    management: Arc<crate::management::ManagementPlane>,
+    management: Arc<cerebellum::management::ManagementPlane>,
 ) -> Rig {
     rig_admitting(mode, desk, management, true, true)
 }
@@ -1135,7 +1151,7 @@ fn rig_with(
 fn rig_admitting(
     mode: AppUse,
     desk: support::Desk,
-    management: Arc<crate::management::ManagementPlane>,
+    management: Arc<cerebellum::management::ManagementPlane>,
     app_use: bool,
     bracket: bool,
 ) -> Rig {
@@ -1182,8 +1198,8 @@ impl Who {
     }
 
     /// A consent context that can ask nobody, for this conversation.
-    fn consent(&self) -> crate::computer_grants::ConsentContext {
-        crate::computer_grants::ConsentContext::without_carrier(Self::caller(
+    fn consent(&self) -> cerebellum::computer_grants::ConsentContext {
+        cerebellum::computer_grants::ConsentContext::without_carrier(Self::caller(
             &self.identity.conversation_key,
         ))
     }
@@ -1195,26 +1211,30 @@ impl Who {
         Self { identity }
     }
 
-    fn caller(key: &str) -> crate::computer_grants::GrantCaller {
-        crate::computer_grants::GrantCaller::new(key.to_owned(), support::GRANTEE.to_owned(), false)
+    fn caller(key: &str) -> cerebellum::computer_grants::GrantCaller {
+        cerebellum::computer_grants::GrantCaller::new(
+            key.to_owned(),
+            support::GRANTEE.to_owned(),
+            false,
+        )
     }
 
     /// Hold the app grant for `bundle` for this conversation, answering its
     /// question "allow for 30 minutes".
-    async fn grant(&self, management: &crate::management::ManagementPlane, bundle: &str) {
+    async fn grant(&self, management: &cerebellum::management::ManagementPlane, bundle: &str) {
         let carrier = support::ScriptedCarrier::answering(&["allow_30m"]);
         let (_drain, drain) = tokio::sync::watch::channel(false);
         std::mem::forget(_drain);
-        let consent = crate::computer_grants::ConsentContext::new(
+        let consent = cerebellum::computer_grants::ConsentContext::new(
             Self::caller(&self.identity.conversation_key),
-            Some(Arc::new(carrier.clone()) as Arc<dyn crate::computer_grants::QuestionCarrier>),
-            Arc::new(crate::computer_grants::AlwaysOpenRoute),
+            Some(Arc::new(carrier.clone()) as Arc<dyn cerebellum::computer_grants::QuestionCarrier>),
+            Arc::new(cerebellum::computer_grants::AlwaysOpenRoute),
             drain,
             None,
         );
         management
             .apps
-            .admit_app(bundle, &consent, &crate::CancelHandle::pending())
+            .admit_app(bundle, &consent, &cerebellum::CancelHandle::pending())
             .await
             .expect("the fixture grant is answered allow_30m");
     }
@@ -1224,7 +1244,7 @@ impl Who {
 /// the application a pid belongs to.
 struct Apps(Vec<ProcessGrant>);
 
-impl crate::computer_capability::apps::TargetResolver for Apps {
+impl cerebellum::computer_capability::apps::TargetResolver for Apps {
     fn resolve(&self, bundle_identity: &str) -> cerebellum_computer::platform::TargetResolution {
         self.0
             .iter()
@@ -1237,7 +1257,7 @@ impl crate::computer_capability::apps::TargetResolver for Apps {
     fn process_for_pid(&self, pid: u32) -> Option<ProcessGrant> {
         self.0.iter().find(|grant| grant.pid == pid).cloned()
     }
-    fn app_code(&self, _grant: &ProcessGrant) -> Arc<dyn crate::computer_grants::AppCode> {
+    fn app_code(&self, _grant: &ProcessGrant) -> Arc<dyn cerebellum::computer_grants::AppCode> {
         Arc::new(support::InjectedCode::default())
     }
 }
@@ -1251,10 +1271,10 @@ fn other_app() -> ProcessGrant {
     }
 }
 
-fn apps_management() -> Arc<crate::management::ManagementPlane> {
-    Arc::new(crate::management::ManagementPlane::new(Arc::new(Apps(
-        vec![support::grant(), other_app()],
-    ))))
+fn apps_management() -> Arc<cerebellum::management::ManagementPlane> {
+    Arc::new(cerebellum::management::ManagementPlane::new(Arc::new(
+        Apps(vec![support::grant(), other_app()]),
+    )))
 }
 
 impl Rig {
@@ -1271,7 +1291,7 @@ impl Rig {
         }
     }
 
-    async fn serve(&self, name: &str, arguments: Value, cancel: crate::CancelHandle) -> Value {
+    async fn serve(&self, name: &str, arguments: Value, cancel: cerebellum::CancelHandle) -> Value {
         self.serve_as(&Who::fixture(), name, arguments, cancel)
             .await
     }
@@ -1281,7 +1301,7 @@ impl Rig {
         who: &Who,
         name: &str,
         arguments: Value,
-        cancel: crate::CancelHandle,
+        cancel: cerebellum::CancelHandle,
     ) -> Value {
         let clock = cerebellum_core::clock::FakeClock::new();
         self.plane
@@ -1307,15 +1327,15 @@ impl Rig {
     /// temporary front has somewhere to register its restore obligation.
     async fn call_under(
         &self,
-        terminal: &Arc<crate::TerminalArbiter>,
+        terminal: &Arc<cerebellum::TerminalArbiter>,
         name: &str,
         arguments: Value,
     ) -> Value {
-        crate::terminal_arbiter::scope_call(Arc::clone(terminal), self.call(name, arguments)).await
+        cerebellum::for_tests::with_terminal(Arc::clone(terminal), self.call(name, arguments)).await
     }
 
     async fn call(&self, name: &str, arguments: Value) -> Value {
-        self.serve(name, arguments, crate::CancelHandle::pending())
+        self.serve(name, arguments, cerebellum::CancelHandle::pending())
             .await
     }
 
@@ -1367,32 +1387,34 @@ impl Rig {
     }
 }
 
-fn under_terminal() -> Arc<crate::TerminalArbiter> {
+fn under_terminal() -> Arc<cerebellum::TerminalArbiter> {
     terminal_for(json!({"name":"computer_use"}))
 }
 
-fn terminal_for(request: Value) -> Arc<crate::TerminalArbiter> {
+fn terminal_for(request: Value) -> Arc<cerebellum::TerminalArbiter> {
     use subc_protocol::{Frame, FrameType, PROTOCOL_VERSION};
-    Arc::new(crate::TerminalArbiter::new(
+    cerebellum::for_tests::route_terminal(
         Frame::build_with_version(
             PROTOCOL_VERSION,
             FrameType::Request,
-            crate::wire::control_flags(),
+            cerebellum::wire::control_flags(),
             1,
             1,
             1,
             serde_json::to_vec(&request).unwrap(),
         )
         .unwrap(),
-    ))
+    )
 }
 
 async fn restore_parts(lock: &FrontingLock) -> ObligationParts {
-    use crate::computer_capability::restore::FrontingPurpose;
+    use cerebellum::computer_capability::restore::FrontingPurpose;
     scripted_background_obligation(
         under_terminal(),
         Some(Box::new(
-            lock.take(&crate::CancelHandle::pending()).await.unwrap(),
+            lock.take(&cerebellum::CancelHandle::pending())
+                .await
+                .unwrap(),
         )),
         "Mail".into(),
         FrontingPurpose::NeedsFront,
@@ -1403,7 +1425,7 @@ async fn restore_parts(lock: &FrontingLock) -> ObligationParts {
 async fn generic_restore_cell(
     lock: &FrontingLock,
     screen: &Screen,
-) -> Arc<crate::computer_capability::restore::RestoreCell> {
+) -> Arc<cerebellum::computer_capability::restore::RestoreCell> {
     let (cell, bound) = register_scripted_obligation(
         &mut restore_parts(lock).await,
         PREVIOUS,
@@ -1554,10 +1576,10 @@ async fn a_cancel_while_waiting_for_the_lock_reads_nothing() {
     let rig = rig(AppUse::Foreground, mail_desk()).await;
     let held = rig
         .lock
-        .take(&crate::CancelHandle::pending())
+        .take(&cerebellum::CancelHandle::pending())
         .await
         .unwrap();
-    let cancel = crate::CancelHandle::pending();
+    let cancel = cerebellum::CancelHandle::pending();
     let call = {
         let (rig, cancel) = (rig.clone(), cancel.clone());
         tokio::spawn(async move {
@@ -1589,7 +1611,7 @@ async fn a_busy_lock_stops_a_front_at_its_limit_and_never_holds_an_ordinary_pres
     let rig = rig(AppUse::Foreground, mail_desk()).await;
     let held = rig
         .lock
-        .take(&crate::CancelHandle::pending())
+        .take(&cerebellum::CancelHandle::pending())
         .await
         .unwrap();
     let started = tokio::time::Instant::now();
@@ -1597,7 +1619,7 @@ async fn a_busy_lock_stops_a_front_at_its_limit_and_never_holds_an_ordinary_pres
     assert_eq!(reply["fronting"]["not_fronted_reason"], "fronting_busy");
     assert_eq!(
         started.elapsed(),
-        Duration::from_millis(crate::computer_capability::budgets::FRONTING_LOCK_WAIT_MS)
+        Duration::from_millis(cerebellum::computer_capability::budgets::FRONTING_LOCK_WAIT_MS)
     );
 
     let rig = rig.with_mode(AppUse::Background);
@@ -1625,35 +1647,38 @@ fn command_chord() -> Value {
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn frame_loop_takeover_chord_registers_cleanup_and_posts_through_the_bracket() {
-    let mut planes = crate::computer_consent_wire_tests::planes();
-    crate::model_view_tests::bind_content_reader(&planes);
+    let mut planes = cerebellum::for_tests::consent_planes();
+    cerebellum::for_tests::bind_content_reader(&planes);
     let desk = mail_desk();
     let screen = Screen::new(&desk);
     let driver_screen = screen.clone();
-    planes.computer_for_test = Some(Arc::new(
-        ComputerPlane::with_synthetic_driver(move || {
-            turn_stop_driver::Driver::fronted(Box::new(FakeDriver {
-                screen: driver_screen.clone(),
-                hooks: None,
-                pointer_guard: None,
-                typed_text_guard: None,
-            }))
-        })
-        .with_permission_liveness(support::live_permissions())
-        .with_session_lock_for_test(Some(false))
-        .with_app_state_source(desk.source())
-        .with_app_use(super::app_use::LiveAppUse::approved_for_test(
-            AppUse::Background,
-        ))
-        .with_fronting_lock(FrontingLock::isolated())
-        .with_fronting_bracket_admitted(true),
-    ));
+    cerebellum::for_tests::script_desktop(
+        &mut planes,
+        Arc::new(
+            ComputerPlane::with_synthetic_driver(move || {
+                turn_stop_driver::Driver::fronted(Box::new(FakeDriver {
+                    screen: driver_screen.clone(),
+                    hooks: None,
+                    pointer_guard: None,
+                    typed_text_guard: None,
+                }))
+            })
+            .with_permission_liveness(support::live_permissions())
+            .with_session_lock_for_test(Some(false))
+            .with_app_state_source(desk.source())
+            .with_app_use(super::app_use::LiveAppUse::approved_for_test(
+                AppUse::Background,
+            ))
+            .with_fronting_lock(FrontingLock::isolated())
+            .with_fronting_bracket_admitted(true),
+        ),
+    );
     Arc::make_mut(&mut planes.computer_admitted).insert("computer.keys".into());
     let (tx, mut rx) = tokio::sync::mpsc::channel(8);
-    let facts = planes.routes.get(7, 1).unwrap();
+    let facts = cerebellum::for_tests::route_facts(&planes, 7, 1).unwrap();
     let carrier = support::ScriptedCarrier::answering(&["computer_30m"]);
     let mut consent = support::relayed(&carrier);
-    consent.caller = crate::computer_grants::GrantCaller::new(
+    consent.caller = cerebellum::computer_grants::GrantCaller::new(
         facts.identity.conversation_key.clone(),
         facts.identity.agent_project_id.clone(),
         false,
@@ -1663,17 +1688,17 @@ async fn frame_loop_takeover_chord_registers_cleanup_and_posts_through_the_brack
         .apps
         .computer_grants()
         .require(
-            &crate::computer_grants::GrantNeed::Takeover,
+            &cerebellum::computer_grants::GrantNeed::Takeover,
             &consent,
-            &crate::CancelHandle::pending(),
+            &cerebellum::CancelHandle::pending(),
         )
         .await
         .unwrap();
     let request = |corr, keys: &[&str]| {
         subc_protocol::Frame::build_with_version(
-            crate::PROTOCOL_VERSION,
+            subc_protocol::PROTOCOL_VERSION,
             subc_protocol::FrameType::Request,
-            crate::wire::control_flags(),
+            cerebellum::wire::control_flags(),
             7,
             1,
             corr,
@@ -1683,10 +1708,10 @@ async fn frame_loop_takeover_chord_registers_cleanup_and_posts_through_the_brack
         )
         .unwrap()
     };
-    crate::handle_frame_for_test(request(809, &["command", "c"]), &tx, &planes)
+    cerebellum::handle_frame_for_test(request(809, &["command", "c"]), &tx, &planes)
         .await
         .unwrap();
-    let reply = tokio::time::timeout(crate::test_support::HANG_GUARD, rx.recv())
+    let reply = tokio::time::timeout(HANG_GUARD, rx.recv())
         .await
         .unwrap()
         .unwrap();
@@ -1704,10 +1729,10 @@ async fn frame_loop_takeover_chord_registers_cleanup_and_posts_through_the_brack
     }), "{reply}");
     assert_eq!(screen.log(), ["front:4242", "post", "restore:100"]);
 
-    crate::handle_frame_for_test(request(810, &[]), &tx, &planes)
+    cerebellum::handle_frame_for_test(request(810, &[]), &tx, &planes)
         .await
         .unwrap();
-    let refused = tokio::time::timeout(crate::test_support::HANG_GUARD, rx.recv())
+    let refused = tokio::time::timeout(HANG_GUARD, rx.recv())
         .await
         .unwrap()
         .unwrap();
@@ -2031,7 +2056,7 @@ impl Drop for CountedLock {
 
 #[test]
 fn only_app_use_needs_front_hooks_opt_into_restore_calibration() {
-    use crate::computer_capability::restore::FrontingPurpose;
+    use cerebellum::computer_capability::restore::FrontingPurpose;
     for (purpose, restore_fallback, expected) in [
         (FrontingPurpose::NeedsFront, true, true),
         (FrontingPurpose::NeedsFront, false, false),
@@ -2059,7 +2084,7 @@ fn cleanup_before_the_front_leaves_the_worker_unfronted() {
         under_terminal(),
         Some(Box::new(CountedLock(Arc::clone(&releases)))),
         "Mail".into(),
-        crate::computer_capability::restore::FrontingPurpose::NeedsFront,
+        cerebellum::computer_capability::restore::FrontingPurpose::NeedsFront,
         true,
     ));
     let mut cleanup_first = CleanupFirst(hooks.clone());
@@ -2083,7 +2108,7 @@ fn cleanup_before_the_front_leaves_the_worker_unfronted() {
     assert_eq!(outcome.report.units_posted, 0);
     let end = hooks.end();
     assert_eq!(
-        fronting::refusal_reason(&hooked_fronting(
+        super::fronting::refusal_reason(&hooked_fronting(
             AppUse::Background,
             Purpose::NeedsFront,
             &end
@@ -2108,7 +2133,7 @@ fn a_front_refused_while_the_person_is_active_says_so() {
         under_terminal(),
         None,
         "Mail".into(),
-        crate::computer_capability::restore::FrontingPurpose::NeedsFront,
+        cerebellum::computer_capability::restore::FrontingPurpose::NeedsFront,
         true,
     ));
     let outcome = FakeClock::frozen().run(|| {
@@ -2143,14 +2168,14 @@ fn a_front_refused_while_the_person_is_active_says_so() {
 
 fn route_request() -> subc_protocol::Frame {
     subc_protocol::Frame::build_with_version(
-        crate::PROTOCOL_VERSION,
+        subc_protocol::PROTOCOL_VERSION,
         subc_protocol::FrameType::Request,
-        crate::wire::control_flags(),
+        cerebellum::wire::control_flags(),
         1,
         1,
         1,
         serde_json::to_vec(&json!({
-            "method": crate::management::OPEN_TARGET,
+            "method": cerebellum::management::OPEN_TARGET,
             "params": {"bundle_identity": "com.example.Nothing"},
         }))
         .unwrap(),
@@ -2160,9 +2185,9 @@ fn route_request() -> subc_protocol::Frame {
 
 fn route_cancel() -> subc_protocol::Frame {
     subc_protocol::Frame::build_with_version(
-        crate::PROTOCOL_VERSION,
+        subc_protocol::PROTOCOL_VERSION,
         subc_protocol::FrameType::Cancel,
-        crate::wire::control_flags(),
+        cerebellum::wire::control_flags(),
         1,
         1,
         1,
@@ -2188,10 +2213,10 @@ async fn routed(
     rig: &Rig,
     name: &'static str,
     arguments: Value,
-    prepare: impl FnOnce(&Rig, Arc<crate::TerminalArbiter>) + Send + 'static,
+    prepare: impl FnOnce(&Rig, Arc<cerebellum::TerminalArbiter>) + Send + 'static,
     cancel_at: Option<Arc<tokio::sync::Notify>>,
 ) -> Routed {
-    let mut planes = crate::tests::management_bound_planes(1, 1);
+    let mut planes = cerebellum::for_tests::management_bound_planes(1, 1);
     let worker_done = Arc::new(tokio::sync::Notify::new());
     let input = StdMutex::new(Some((
         rig.clone(),
@@ -2199,28 +2224,31 @@ async fn routed(
         Arc::clone(&worker_done),
         arguments,
     )));
-    planes.route_test_handler = Some(Arc::new(move || {
-        let (rig, prepare, done, arguments) = input.lock().unwrap().take().unwrap();
-        Box::pin(async move {
-            prepare(&rig, crate::TerminalArbiter::current().unwrap());
-            let _ = rig.call(name, arguments).await;
-            done.notify_one();
-            std::future::pending::<()>().await;
-        })
-    }));
+    cerebellum::for_tests::script_desktop_route(
+        &mut planes,
+        Arc::new(move || {
+            let (rig, prepare, done, arguments) = input.lock().unwrap().take().unwrap();
+            Box::pin(async move {
+                prepare(&rig, cerebellum::TerminalArbiter::current().unwrap());
+                let _ = rig.call(name, arguments).await;
+                done.notify_one();
+                std::future::pending::<()>().await;
+            })
+        }),
+    );
     let (tx, mut rx) = tokio::sync::mpsc::channel(8);
-    crate::handle_frame(route_request(), &tx, &planes)
+    cerebellum::for_tests::handle_frame(route_request(), &tx, &planes)
         .await
         .unwrap();
     if let Some(stage) = cancel_at {
-        tokio::time::timeout(crate::test_support::HANG_GUARD, stage.notified())
+        tokio::time::timeout(HANG_GUARD, stage.notified())
             .await
             .expect("the worker never reached the moment to cancel at");
-        crate::handle_frame(route_cancel(), &tx, &planes)
+        cerebellum::for_tests::handle_frame(route_cancel(), &tx, &planes)
             .await
             .unwrap();
     }
-    let reply = tokio::time::timeout(crate::test_support::HANG_GUARD, rx.recv())
+    let reply = tokio::time::timeout(HANG_GUARD, rx.recv())
         .await
         .expect("the route never replied")
         .unwrap();
@@ -2235,7 +2263,7 @@ impl Routed {
     /// Wait for the worker's own call to return, then check the route sent
     /// nothing after its one reply.
     async fn worker_finished_silently(&mut self) {
-        tokio::time::timeout(crate::test_support::HANG_GUARD, self.worker_done.notified())
+        tokio::time::timeout(HANG_GUARD, self.worker_done.notified())
             .await
             .expect("the worker never returned");
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -2366,10 +2394,10 @@ async fn chord_cancelled_mid_post(rig: &Rig) -> Value {
 }
 
 fn fronting_health() -> Value {
-    let crate::ModuleControlResponse::HealthCheck {
+    let subc_protocol::session::ModuleControlResponse::HealthCheck {
         metrics: Some(metrics),
         ..
-    } = crate::with_process_gauges(crate::HealthState::new().report())
+    } = cerebellum::for_tests::with_process_gauges(cerebellum::HealthState::new().report())
     else {
         panic!("expected a health report with metrics");
     };
@@ -2568,7 +2596,9 @@ async fn cancelled_open_app_reports_an_admitted_focus_write_without_launch() {
 #[tokio::test]
 async fn cancelled_open_app_block_reports_an_admitted_focus_write_without_launch() {
     let terminal = under_terminal();
-    assert!(terminal.begin_ability_block(crate::fixture_dispatch_witness()));
+    assert!(cerebellum::for_tests::begin_scripted_ability_block(
+        &terminal
+    ));
     cancelled_focus_reports_possible_dispatch(terminal).await;
 }
 
@@ -2587,7 +2617,7 @@ fn running_second_copy() -> support::Desk {
     desk
 }
 
-async fn cancelled_focus_reports_possible_dispatch(terminal: Arc<crate::TerminalArbiter>) {
+async fn cancelled_focus_reports_possible_dispatch(terminal: Arc<cerebellum::TerminalArbiter>) {
     let management = apps_management();
     Who::fixture()
         .grant(&management, support::TARGET_BUNDLE_ID)
@@ -2595,7 +2625,7 @@ async fn cancelled_focus_reports_possible_dispatch(terminal: Arc<crate::Terminal
     let rig = rig_with(AppUse::Foreground, running_second_copy(), management);
     let stopping = terminal.clone();
     rig.screen.state().after_granted_front = Some(support::DeskHook(Arc::new(move || {
-        assert!(stopping.stop(crate::TerminalCause::Cancelled));
+        assert!(stopping.stop(cerebellum::TerminalCause::Cancelled));
     })));
     let work_reply = rig
         .call_under(&terminal, "computer.open_app", json!({"target":"Safari"}))
@@ -2623,7 +2653,7 @@ async fn cancelled_open_app_before_admission_sends_neither_request() {
         let stopping = terminal.clone();
         let work_reply = BEFORE_OPEN_APP_EFFECT
             .scope(
-                Arc::new(move || assert!(stopping.stop(crate::TerminalCause::Cancelled))),
+                Arc::new(move || assert!(stopping.stop(cerebellum::TerminalCause::Cancelled))),
                 rig.call_under(&terminal, "computer.open_app", json!({"target":"Safari"})),
             )
             .await;
@@ -2670,7 +2700,7 @@ async fn a_background_app_grant_image_read_owns_and_restores_a_late_activation()
     let finished = terminal.observe_late_watch_for_test();
     terminal.start_late_fronting(None);
     gate.store(true, std::sync::atomic::Ordering::Release);
-    let record = tokio::time::timeout(crate::test_support::HANG_GUARD, finished)
+    let record = tokio::time::timeout(HANG_GUARD, finished)
         .await
         .unwrap()
         .unwrap();
@@ -2749,7 +2779,7 @@ async fn a_bring_to_front_read_overrun_names_the_app_grants_200_ms_bound() {
     assert_eq!(rig.screen.log(), ["front:4242", "read", "restore:100"]);
 
     let encoded: Value =
-        serde_json::from_slice(&crate::tool_result::encode(reply).unwrap()).unwrap();
+        serde_json::from_slice(&cerebellum::for_tests::encode_tool_result(reply).unwrap()).unwrap();
     assert!(
         encoded["content"]
             .as_array()
@@ -2849,7 +2879,7 @@ async fn a_press_left_held_by_another_conversation_on_another_app_blocks_every_f
             &b,
             "computer.read_state",
             json!({"target": other_app().bundle_identity}),
-            crate::CancelHandle::pending(),
+            cerebellum::CancelHandle::pending(),
         )
         .await;
     assert_eq!(reply["outcome"], "completed", "{reply}");
@@ -2892,7 +2922,7 @@ async fn lost_authorization_while_waiting_for_the_lock_reads_nothing() {
         let reads = rig.desk.state().focus_reads;
         let held = rig
             .lock
-            .take(&crate::CancelHandle::pending())
+            .take(&cerebellum::CancelHandle::pending())
             .await
             .unwrap();
         let terminal = under_terminal();
@@ -2912,7 +2942,7 @@ async fn lost_authorization_while_waiting_for_the_lock_reads_nothing() {
             // The dispatch gate closes with no cancel at all, as when the
             // call's deadline passes. It is caught the moment the lock is
             // taken.
-            terminal.stop(crate::TerminalCause::Deadline);
+            terminal.stop(cerebellum::TerminalCause::Deadline);
         }
         drop(held);
         let reply = call.await.unwrap();
@@ -2971,7 +3001,7 @@ async fn the_deadline_passing_during_the_release_restores_only_after_it() {
             command_chord(),
             |rig, terminal| {
                 rig.screen.state().release_ends_call =
-                    Some((terminal, crate::TerminalCause::Deadline));
+                    Some((terminal, cerebellum::TerminalCause::Deadline));
             },
             None,
         )
@@ -2998,7 +3028,7 @@ async fn the_deadline_passing_during_the_release_restores_only_after_it() {
         }
         // A release that settles unconfirmed after the reply releases the
         // lock once it has settled, not when the reply is sent.
-        let give_up = std::time::Instant::now() + crate::test_support::HANG_GUARD;
+        let give_up = std::time::Instant::now() + HANG_GUARD;
         while rig.lock.held() && std::time::Instant::now() < give_up {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
@@ -3029,7 +3059,8 @@ async fn a_release_that_settles_after_the_reply_still_restores() {
         "computer.keys",
         command_chord(),
         |rig, terminal| {
-            rig.screen.state().release_ends_call = Some((terminal, crate::TerminalCause::Deadline));
+            rig.screen.state().release_ends_call =
+                Some((terminal, cerebellum::TerminalCause::Deadline));
         },
         None,
     )
@@ -3040,14 +3071,14 @@ async fn a_release_that_settles_after_the_reply_still_restores() {
     assert_eq!(rig.screen.log(), ["front:4242", "post", "release"]);
     assert!(rig.lock.held(), "kept while the release may still settle");
     let (held_for_releases, oldest, _) =
-        crate::computer_capability::restore::unsettled_release_fronting_locks();
+        cerebellum::computer_capability::restore::unsettled_release_fronting_locks();
     assert!(
         held_for_releases >= 1 && oldest.is_some(),
         "module health shows the lock kept for the unsettled release"
     );
     finish_release.store(true, std::sync::atomic::Ordering::SeqCst);
     routed.worker_finished_silently().await;
-    let give_up = std::time::Instant::now() + crate::test_support::HANG_GUARD;
+    let give_up = std::time::Instant::now() + HANG_GUARD;
     while rig.lock.held() && std::time::Instant::now() < give_up {
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
@@ -3108,7 +3139,7 @@ async fn press_cancelled_while_blocked(switch: bool, input: bool) -> (Rig, Route
     rig.desk.state().elements.get_mut(&10).unwrap().enabled = Some(false);
     rig.screen.state().enable_on_front = vec![10];
     let pressing = Arc::new(tokio::sync::Notify::new());
-    let terminal_slot: Arc<StdMutex<Option<Arc<crate::TerminalArbiter>>>> = Arc::default();
+    let terminal_slot: Arc<StdMutex<Option<Arc<cerebellum::TerminalArbiter>>>> = Arc::default();
     {
         let (desk, screen, pressing, slot) = (
             rig.desk.clone(),
@@ -3127,7 +3158,7 @@ async fn press_cancelled_while_blocked(switch: bool, input: bool) -> (Rig, Route
             }
             pressing.notify_one();
             let terminal = slot.lock().unwrap().clone().unwrap();
-            let give_up = std::time::Instant::now() + crate::test_support::HANG_GUARD;
+            let give_up = std::time::Instant::now() + HANG_GUARD;
             while !terminal.gate.stopped() && std::time::Instant::now() < give_up {
                 std::thread::yield_now();
             }
@@ -3326,7 +3357,7 @@ async fn a_disabled_press_on_a_frontmost_app_never_waits_on_the_lock() {
     rig.desk.state().frontmost = Some(TARGET);
     let held = rig
         .lock
-        .take(&crate::CancelHandle::pending())
+        .take(&cerebellum::CancelHandle::pending())
         .await
         .unwrap();
     let started = tokio::time::Instant::now();
@@ -3527,7 +3558,7 @@ async fn a_foreground_press_logs_the_front_and_press_separately() {
     assert_eq!(reply["fronting"]["restore"], "left_in_front", "{reply}");
     assert_eq!(rig.screen.log(), ["front:4242"]);
     assert_eq!(rig.desk.state().presses, [10]);
-    assert!(log.flush(crate::test_support::HANG_GUARD));
+    assert!(log.flush(HANG_GUARD));
     let lines = log.lines();
     let entries: Vec<Value> = lines
         .lines()
@@ -3552,7 +3583,7 @@ async fn a_stop_during_native_preparation_prevents_the_foreground_request() {
     let terminal = under_terminal();
     let stop = terminal.clone();
     rig.screen.state().before_granted_front = Some(support::DeskHook(Arc::new(move || {
-        stop.stop(crate::terminal_arbiter::TerminalCause::Cancelled);
+        stop.stop(cerebellum::TerminalCause::Cancelled);
     })));
     let reply = rig
         .call_under(
@@ -3565,7 +3596,7 @@ async fn a_stop_during_native_preparation_prevents_the_foreground_request() {
     assert_eq!(reply["fronting"]["fronted"], false, "{reply}");
     assert!(rig.screen.log().is_empty(), "{:?}", rig.screen.log());
     assert!(rig.desk.state().presses.is_empty());
-    assert!(!terminal.witness.committed());
+    assert!(!terminal.dispatch_was_committed());
 }
 #[tokio::test]
 async fn served_keyboard_stop_does_not_confuse_a_front_with_a_post() {
@@ -3587,7 +3618,7 @@ async fn served_keyboard_stop_does_not_confuse_a_front_with_a_post() {
             let terminal = under_terminal();
             let stop = terminal.clone();
             let hook = support::DeskHook(Arc::new(move || {
-                stop.stop(crate::terminal_arbiter::TerminalCause::Cancelled);
+                stop.stop(cerebellum::TerminalCause::Cancelled);
             }));
             if front_sent {
                 rig.screen.state().after_granted_front = Some(hook);
@@ -3829,9 +3860,6 @@ mod pointer_tests;
 #[path = "fronting_cutoff_tests.rs"]
 mod cutoff;
 
-#[path = "one_way_marker_tests.rs"]
-mod one_way_marker;
-
 #[tokio::test]
 async fn a_pending_chord_landing_after_its_reply_only_restores_and_never_posts() {
     for evidence in ["quiet", "input", "unreadable"] {
@@ -3864,7 +3892,7 @@ async fn a_pending_chord_landing_after_its_reply_only_restores_and_never_posts()
             }
         }
         gate.store(true, std::sync::atomic::Ordering::Release);
-        let record = tokio::time::timeout(crate::test_support::HANG_GUARD, finished)
+        let record = tokio::time::timeout(HANG_GUARD, finished)
             .await
             .unwrap()
             .unwrap();
@@ -3911,10 +3939,10 @@ async fn late_fronting_route_close_restores_only_with_quiet_known_input_coverage
             }
         }
         rig.desk.state().frontmost = Some(TARGET);
-        terminal.stop(crate::terminal_arbiter::TerminalCause::RouteClosed);
+        terminal.stop(cerebellum::TerminalCause::RouteClosed);
         let finished = terminal.observe_late_watch_for_test();
         terminal.start_late_fronting(None);
-        let record = tokio::time::timeout(crate::test_support::HANG_GUARD, finished)
+        let record = tokio::time::timeout(HANG_GUARD, finished)
             .await
             .unwrap()
             .unwrap();
@@ -3949,7 +3977,7 @@ async fn a_new_app_call_before_watcher_start_still_ends_the_pending_watch() {
         TARGET
     ));
     terminal.start_late_fronting(None);
-    let record = tokio::time::timeout(crate::test_support::HANG_GUARD, finished)
+    let record = tokio::time::timeout(HANG_GUARD, finished)
         .await
         .unwrap()
         .unwrap();
@@ -3957,7 +3985,7 @@ async fn a_new_app_call_before_watcher_start_still_ends_the_pending_watch() {
     assert_eq!(rig.screen.log(), ["front:4242"]);
     assert_eq!(
         rig.screen.state().now,
-        crate::computer_capability::budgets::FRONTING_BRACKET_MS
+        cerebellum::computer_capability::budgets::FRONTING_BRACKET_MS
             + cerebellum_computer::dispatch::RESTORE_WAIT_MS
     );
 }
@@ -3972,7 +4000,8 @@ async fn chord_landing_after_its_bound(
     rig.read().await;
     {
         let mut state = rig.screen.state();
-        state.front_delay_ms = Some(crate::computer_capability::budgets::FRONTING_BRACKET_MS + 9);
+        state.front_delay_ms =
+            Some(cerebellum::computer_capability::budgets::FRONTING_BRACKET_MS + 9);
         configure(&mut state);
     }
     let terminal = under_terminal();
@@ -3981,7 +4010,7 @@ async fn chord_landing_after_its_bound(
         .await;
     let finished = terminal.observe_late_watch_for_test();
     terminal.start_late_fronting(None);
-    let record = tokio::time::timeout(crate::test_support::HANG_GUARD, finished)
+    let record = tokio::time::timeout(HANG_GUARD, finished)
         .await
         .expect("a late watch follows a landing the call never confirmed")
         .unwrap();

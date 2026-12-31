@@ -280,11 +280,11 @@ struct Served {
     reply: Value,
     constructions: usize,
     attempts: usize,
-    management: Arc<crate::management::ManagementPlane>,
+    management: Arc<cerebellum::management::ManagementPlane>,
     observed_numbers: usize,
     jobs: usize,
     supplemented: bool,
-    restore: Option<crate::computer_capability::restore::RestoreDecided>,
+    restore: Option<cerebellum::computer_capability::restore::RestoreDecided>,
 }
 
 #[tokio::test]
@@ -493,9 +493,9 @@ async fn recognize_in_read_scope<T>(
     T,
     usize,
     bool,
-    Option<crate::computer_capability::restore::RestoreDecided>,
+    Option<cerebellum::computer_capability::restore::RestoreDecided>,
 ) {
-    use crate::computer_capability::picture_slot::{
+    use cerebellum::computer_capability::picture_slot::{
         PictureTextSlot, PICTURE_TEXT, PICTURE_TEXT_TEST,
     };
     use cerebellum_core::reply_notes::RESULT_BIND;
@@ -503,16 +503,16 @@ async fn recognize_in_read_scope<T>(
 
     let request = Frame::build(
         FrameType::Request,
-        crate::wire::control_flags(),
+        cerebellum::wire::control_flags(),
         1,
         1,
         1,
         br#"{"name":"computer_use","arguments":{"action":"read_state"}}"#.to_vec(),
     )
     .unwrap();
-    let bind = crate::AcceptedBindFacts::from_bind(
+    let bind = cerebellum::AcceptedBindFacts::from_bind(
         &BindIdentity::new("test", "background-picture"),
-        crate::session_caller_principal_for_test(),
+        cerebellum::session_caller_principal_for_test(),
         None,
         Some(&[cortexkit_role_tool_provider::TOOL_RESULT_V1_CAPABILITY.into()]),
         &RouteTarget::ToolProvider {
@@ -537,30 +537,32 @@ async fn recognize_in_read_scope<T>(
     fixture.job.passes = Some(passes.clone());
     let recorder = fixture.job.recorder.clone();
     let (reply, supplemented, restore) = Box::pin(RESULT_BIND.scope(
-        Some((crate::flat_tools::COMPUTER_USE.into(), bind)),
+        Some((cerebellum::flat_tools::COMPUTER_USE.into(), bind)),
         PICTURE_TEXT_TEST.scope(fixture, async {
-            Box::pin(crate::TerminalArbiter::scope_for_test(request, async {
-                let (reply, supplemented) = if scoped {
-                    PICTURE_TEXT
-                        .scope(PictureTextSlot::default(), async {
-                            let reply = serve.await;
-                            let supplemented =
-                                PICTURE_TEXT.with(for_tests::picture_slot::supplement_pending);
-                            (reply, supplemented)
-                        })
-                        .await
-                } else {
-                    (serve.await, false)
-                };
-                let restore = crate::TerminalArbiter::current()
-                    .unwrap()
-                    .registered_restore_for_test()
-                    .map(|cell| {
-                        cell.decided()
-                            .expect("registered picture must finish its restore decision")
-                    });
-                (reply, supplemented, restore)
-            }))
+            Box::pin(cerebellum::TerminalArbiter::scope_for_test(
+                request,
+                async {
+                    let (reply, supplemented) = if scoped {
+                        PICTURE_TEXT
+                            .scope(PictureTextSlot::default(), async {
+                                let reply = serve.await;
+                                let supplemented =
+                                    PICTURE_TEXT.with(for_tests::picture_slot::supplement_pending);
+                                (reply, supplemented)
+                            })
+                            .await
+                    } else {
+                        (serve.await, false)
+                    };
+                    let restore = cerebellum::TerminalArbiter::current()
+                        .unwrap()
+                        .registered_restore_decision()
+                        .map(|decided| {
+                            decided.expect("registered picture must finish its restore decision")
+                        });
+                    (reply, supplemented, restore)
+                },
+            ))
             .await
         }),
     ))
@@ -741,7 +743,7 @@ async fn each_restore_veto_skips_recognition_without_waiting() {
         read_image_background::{capture, PicturePlan},
         PictureTextWorkerTest,
     };
-    use crate::computer_capability::picture_slot::{PictureTextSlot, PICTURE_TEXT};
+    use cerebellum::computer_capability::picture_slot::{PictureTextSlot, PICTURE_TEXT};
     use cerebellum_computer::app_state::image::{ImageMapping, ReleasedImage};
     use cerebellum_computer::dispatch::{DeferredRestore, FrontingStop, RestoreStatus};
     use cerebellum_desktop::for_tests::picture_text::{
@@ -907,7 +909,8 @@ async fn administrator_foreground_picture_reply_names_the_refusal_and_keeps_the_
         "administrator_window_in_front"
     );
     let encoded: Value =
-        serde_json::from_slice(&crate::tool_result::encode(served.reply).unwrap()).unwrap();
+        serde_json::from_slice(&cerebellum::for_tests::encode_tool_result(served.reply).unwrap())
+            .unwrap();
     let remedy = "A window with administrator rights is in front, for example Task Manager. Windows hides what the person types there, so nothing was sent and no app was brought forward. Ask the person to minimize it or click another window, then try again.";
     assert!(
         encoded["content"]
@@ -1020,7 +1023,8 @@ async fn a_picture_without_an_observer_explains_the_stop_without_guessing_a_perm
         "observer_unavailable"
     );
     let encoded: Value =
-        serde_json::from_slice(&crate::tool_result::encode(served.reply).unwrap()).unwrap();
+        serde_json::from_slice(&cerebellum::for_tests::encode_tool_result(served.reply).unwrap())
+            .unwrap();
     let text = encoded["content"]
         .as_array()
         .unwrap()

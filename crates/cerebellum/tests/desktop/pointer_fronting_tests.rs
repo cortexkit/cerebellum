@@ -32,7 +32,7 @@ pub(super) struct Script {
     pub held: Option<Arc<super::super::held_input::HeldInput>>,
     pub input_on_front: bool,
     pub input_before: Option<usize>,
-    pub cancel_before: Option<(usize, crate::CancelHandle)>,
+    pub cancel_before: Option<(usize, cerebellum::CancelHandle)>,
     pub wrong_window_before: Option<usize>,
     pub switch_after: bool,
     pub checks: usize,
@@ -369,9 +369,9 @@ async fn fixture_with_grants(takeover: bool, app: bool) -> (Rig, String) {
             .apps
             .computer_grants()
             .require(
-                &crate::computer_grants::GrantNeed::Takeover,
+                &cerebellum::computer_grants::GrantNeed::Takeover,
                 &support::relayed(&carrier),
-                &crate::CancelHandle::pending(),
+                &cerebellum::CancelHandle::pending(),
             )
             .await
             .unwrap();
@@ -615,7 +615,7 @@ async fn every_pointer_action_prewarms_before_placement_with_only_the_existing_c
             rig.desk.state().real_cursor = None;
             let arguments = unplaceable(action, &image_id);
             let end = tokio::time::Instant::now() + Duration::from_millis(100);
-            let _ = crate::call_context::CALL_DEADLINE
+            let _ = cerebellum_core::call_context::CALL_DEADLINE
                 .scope(
                     end,
                     rig.call_under(&under_terminal(), &format!("computer.{action}"), arguments),
@@ -657,14 +657,14 @@ async fn stalled_prewarm_reaches_placement(action: &'static str) {
     let before = std::time::Instant::now();
     let worker_rig = rig.clone();
     let mut call = tokio::spawn(async move {
-        crate::call_context::CALL_DEADLINE
+        cerebellum_core::call_context::CALL_DEADLINE
             .scope(
                 end,
                 worker_rig.call_under(&under_terminal(), &format!("computer.{action}"), arguments),
             )
             .await
     });
-    tokio::time::timeout(crate::test_support::HANG_GUARD, started.notified())
+    tokio::time::timeout(HANG_GUARD, started.notified())
         .await
         .expect("preparation never started");
     let deadline = rig.desk.state().pointer_prewarm_deadlines[0];
@@ -718,14 +718,14 @@ async fn input_during_the_pointer_front_posts_nothing_and_restores() {
 async fn pointer_cancel_and_seize_release_the_button_before_restoring() {
     for seized in [false, true] {
         let (rig, image_id) = fixture().await;
-        let cancel = crate::CancelHandle::pending();
+        let cancel = cerebellum::CancelHandle::pending();
         if seized {
             rig.screen.state().pointer.input_before = Some(1);
         } else {
             rig.screen.state().pointer.cancel_before = Some((1, cancel.clone()));
         }
         let terminal = under_terminal();
-        let reply = crate::terminal_arbiter::scope_call(
+        let reply = cerebellum::for_tests::with_terminal(
             terminal,
             rig.serve(
                 "computer.takeover_drag",
@@ -754,10 +754,10 @@ async fn pointer_cancel_and_seize_release_the_button_before_restoring() {
 #[tokio::test]
 async fn a_pointer_release_that_is_unknown_never_restores_or_allows_another_front() {
     let (rig, image_id) = fixture().await;
-    let cancel = crate::CancelHandle::pending();
+    let cancel = cerebellum::CancelHandle::pending();
     rig.screen.state().pointer.cancel_before = Some((1, cancel.clone()));
     rig.screen.state().release_ok = false;
-    let reply = crate::terminal_arbiter::scope_call(
+    let reply = cerebellum::for_tests::with_terminal(
         under_terminal(),
         rig.serve(
             "computer.takeover_click",
@@ -916,8 +916,8 @@ async fn a_scroll_allowed_once_posts_nothing_after_its_fonso_was_deleted() {
         let terminal = under_terminal();
         let clock = cerebellum_core::clock::FakeClock::new();
         // The call gets its answer and then has to wait for this.
-        let front = rig.lock.take(&crate::CancelHandle::pending()).await;
-        let cancel = crate::CancelHandle::pending();
+        let front = rig.lock.take(&cerebellum::CancelHandle::pending()).await;
+        let cancel = cerebellum::CancelHandle::pending();
         let arguments =
             json!({"target":support::TARGET_BUNDLE_ID,"axis":"vertical","amount_lines":2});
         let call = rig.plane.serve(
@@ -934,9 +934,9 @@ async fn a_scroll_allowed_once_posts_nothing_after_its_fonso_was_deleted() {
             },
             |_| InMemoryCaptureBackend::default(),
         );
-        let call = crate::terminal_arbiter::scope_call(
+        let call = cerebellum::for_tests::with_terminal(
             terminal.clone(),
-            crate::grant_enforcement::scope(cancel, call),
+            cerebellum_permissions::grant_enforcement::scope(cancel, call),
         );
         let deletion = async {
             rig.lock.wait_until_contended().await;
@@ -1002,7 +1002,7 @@ async fn pointer_fronting_lock_timeout_posts_nothing() {
     let (rig, image_id) = fixture().await;
     let held = rig
         .lock
-        .take(&crate::CancelHandle::pending())
+        .take(&cerebellum::CancelHandle::pending())
         .await
         .unwrap();
     let reply = rig
@@ -1044,14 +1044,14 @@ async fn pointer_cancelled_lock_wait_posts_nothing() {
     let (rig, image_id) = fixture().await;
     let lock = rig
         .lock
-        .take(&crate::CancelHandle::pending())
+        .take(&cerebellum::CancelHandle::pending())
         .await
         .unwrap();
-    let cancel = crate::CancelHandle::pending();
+    let cancel = cerebellum::CancelHandle::pending();
     let worker_rig = rig.clone();
     let signal = cancel.clone();
     let worker = tokio::spawn(async move {
-        crate::terminal_arbiter::scope_call(
+        cerebellum::for_tests::with_terminal(
             under_terminal(),
             worker_rig.serve(
                 "computer.takeover_click",
@@ -1077,7 +1077,7 @@ async fn pointer_held_input_after_lock_wait_prevents_posts() {
     let (rig, image_id) = fixture().await;
     let lock = rig
         .lock
-        .take(&crate::CancelHandle::pending())
+        .take(&cerebellum::CancelHandle::pending())
         .await
         .unwrap();
     let worker_rig = rig.clone();

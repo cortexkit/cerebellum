@@ -48,9 +48,9 @@ async fn grant_takeover(rig: &Rig) {
         .apps
         .computer_grants()
         .require(
-            &crate::computer_grants::GrantNeed::Takeover,
+            &cerebellum::computer_grants::GrantNeed::Takeover,
             &support::relayed(&carrier),
-            &crate::CancelHandle::pending(),
+            &cerebellum::CancelHandle::pending(),
         )
         .await
         .unwrap();
@@ -259,7 +259,7 @@ async fn without_the_review_a_background_chord_is_refused_without_waiting_on_the
     rig.read().await;
     let held = rig
         .lock
-        .take(&crate::CancelHandle::pending())
+        .take(&cerebellum::CancelHandle::pending())
         .await
         .unwrap();
     let started = tokio::time::Instant::now();
@@ -272,7 +272,9 @@ async fn without_the_review_a_background_chord_is_refused_without_waiting_on_the
     );
     assert!(
         started.elapsed()
-            < Duration::from_millis(crate::computer_capability::budgets::FRONTING_LOCK_WAIT_MS),
+            < Duration::from_millis(
+                cerebellum::computer_capability::budgets::FRONTING_LOCK_WAIT_MS
+            ),
         "the chord waited on the fronting lock: {:?}",
         started.elapsed()
     );
@@ -310,7 +312,7 @@ async fn without_the_app_use_review_a_bring_to_front_read_requests_no_front() {
     grant_takeover(&rig).await;
     let held = rig
         .lock
-        .take(&crate::CancelHandle::pending())
+        .take(&cerebellum::CancelHandle::pending())
         .await
         .unwrap();
     let started = tokio::time::Instant::now();
@@ -324,7 +326,9 @@ async fn without_the_app_use_review_a_bring_to_front_read_requests_no_front() {
     assert_eq!(reply["outcome"], "completed", "{reply}");
     assert!(
         started.elapsed()
-            < Duration::from_millis(crate::computer_capability::budgets::FRONTING_LOCK_WAIT_MS),
+            < Duration::from_millis(
+                cerebellum::computer_capability::budgets::FRONTING_LOCK_WAIT_MS
+            ),
         "the read waited for focus ownership: {:?}",
         started.elapsed()
     );
@@ -345,13 +349,13 @@ async fn an_older_agent_run_with_a_standing_app_grant_never_fronts_a_picture() {
     consent.agent_run = true;
     assert!(!consent.unattended, "not a flow");
     let clock = cerebellum_core::clock::FakeClock::new();
-    let reply = crate::terminal_arbiter::scope_call(under_terminal(), async {
+    let reply = cerebellum::for_tests::with_terminal(under_terminal(), async {
         rig.plane
             .serve(
                 servable("computer.read_state").expect("served"),
                 &bring_to_front_read(),
                 ServeContext {
-                    cancel: crate::CancelHandle::pending(),
+                    cancel: cerebellum::CancelHandle::pending(),
                     grantee: support::GRANTEE,
                     identity: who.identity.clone(),
                     apps: &rig.management.apps,
@@ -386,11 +390,11 @@ mod legacy;
 async fn prepare(rig: &Rig) -> Result<(), PrepareStop> {
     let who = Who::fixture();
     let consent = who.consent();
-    let cancel = crate::CancelHandle::pending();
+    let cancel = cerebellum::CancelHandle::pending();
     let grant = support::grant();
     let work = super::super::quarantine::CallWork::new(
         Some(under_terminal()),
-        Duration::from_millis(crate::budgets::MAX_ACTION_WORK_MS),
+        Duration::from_millis(cerebellum::budgets::MAX_ACTION_WORK_MS),
         None,
         None,
     );
@@ -405,7 +409,7 @@ async fn prepare(rig: &Rig) -> Result<(), PrepareStop> {
                     &who.identity.conversation_key,
                     false,
                 ),
-                crate::computer_capability::restore::FrontingPurpose::BringToFront,
+                cerebellum::computer_capability::restore::FrontingPurpose::BringToFront,
                 true,
             )
             .await

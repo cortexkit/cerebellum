@@ -243,7 +243,7 @@ async fn a_command_that_stays_disabled_has_its_menu_closed_without_delaying_the_
         let menus = &mut rig.desk.state().menus;
         menus.enabled_by_opening.clear();
         menus.on_cancel = Some(support::DeskHook(Arc::new(move || {
-            let end = std::time::Instant::now() + crate::test_support::HANG_GUARD;
+            let end = std::time::Instant::now() + HANG_GUARD;
             while !screen.log().contains(&"restore:100".to_owned()) {
                 assert!(
                     std::time::Instant::now() < end,
@@ -293,7 +293,7 @@ async fn a_panic_while_the_menu_is_open_closes_it() {
         .await;
     assert_eq!(reply["outcome"], "dispatch_outcome_unknown", "{reply}");
     // The panicking worker doesn't wait for the close it started.
-    let end = std::time::Instant::now() + crate::test_support::HANG_GUARD;
+    let end = std::time::Instant::now() + HANG_GUARD;
     while !rig.desk.state().menus.open.is_empty() {
         assert!(std::time::Instant::now() < end, "the menu stayed open");
         tokio::time::sleep(Duration::from_millis(1)).await;
@@ -679,7 +679,7 @@ async fn a_cancel_after_the_return_ends_the_wait() {
         }
     })
     .await;
-    let reply = crate::terminal_arbiter::scope_call(
+    let reply = cerebellum::for_tests::with_terminal(
         under_terminal(),
         rig.serve(
             "computer.press_element",
