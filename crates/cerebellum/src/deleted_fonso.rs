@@ -489,7 +489,7 @@ async fn remove(planes: &Planes, agent: &str) {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, module_fixtures))]
 pub(crate) async fn remove_for_test(planes: &Planes, agent: &str) {
     remove(planes, agent).await;
 }

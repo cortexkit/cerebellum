@@ -9,6 +9,23 @@ pub(crate) struct ChosenLaunchService {
     pub(crate) choice: BrowserChoice,
     #[cfg(any(test, browser_fixtures))]
     pub(crate) hooks: Option<automatic::Hooks>,
+    #[cfg(any(test, browser_fixtures))]
+    pub(crate) block_native_launch: bool,
+}
+
+#[cfg(any(test, browser_fixtures))]
+impl ChosenLaunchService {
+    pub(super) fn assert_fixture_launcher(&self) {
+        assert!(
+            !self.block_native_launch
+                || (matches!(self.choice, BrowserChoice::Automatic { .. })
+                    && self
+                        .hooks
+                        .as_ref()
+                        .is_some_and(automatic::Hooks::substitutes_launcher)),
+            "a browser fixture must substitute the native launcher",
+        );
+    }
 }
 
 impl BrowserSessionLauncher for ChosenLaunchService {
@@ -26,6 +43,8 @@ impl BrowserSessionLauncher for ChosenLaunchService {
         browser_session_id: &str,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<LaunchedBrowser, Value> {
+        #[cfg(any(test, browser_fixtures))]
+        self.assert_fixture_launcher();
         self.service
             .launch(
                 &self.choice,

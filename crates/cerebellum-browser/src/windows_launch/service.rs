@@ -78,6 +78,8 @@ pub struct ProductionLaunchService {
     roots: DiscoveryRoots,
     environment: Vec<(OsString, OsString)>,
     capture_root: Option<PathBuf>,
+    #[cfg(any(test, browser_fixtures))]
+    block_native_launch: std::sync::atomic::AtomicBool,
 }
 
 pub(crate) struct ChosenLaunchService {
@@ -214,6 +216,8 @@ impl ProductionLaunchService {
             roots,
             environment,
             capture_root,
+            #[cfg(any(test, browser_fixtures))]
+            block_native_launch: std::sync::atomic::AtomicBool::new(false),
         };
         service.publish_recovery(registry);
         service
@@ -255,7 +259,13 @@ impl ProductionLaunchService {
             roots,
             environment,
             capture_root,
+            block_native_launch: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    #[cfg(any(test, browser_fixtures))]
+    pub(crate) fn block_native_launch(&self) {
+        self.block_native_launch.store(true, Ordering::Relaxed);
     }
 
     #[cfg(test)]
@@ -313,7 +323,11 @@ impl ProductionLaunchService {
     ) -> Result<PreparedWindowsLaunch, PlatformLaunchError> {
         let environment = LaunchEnvironment::from_source(self.environment.iter().cloned())
             .map_err(|_| PlatformLaunchError::Spawn)?;
-        PreparedWindowsLaunch::prepare(executable, input, environment)
+        let prepared = PreparedWindowsLaunch::prepare(executable, input, environment)?;
+        #[cfg(any(test, browser_fixtures))]
+        let prepared =
+            prepared.block_native_launch(self.block_native_launch.load(Ordering::Relaxed));
+        Ok(prepared)
     }
 
     pub(crate) fn launch_prepared(

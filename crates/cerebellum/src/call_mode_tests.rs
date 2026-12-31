@@ -8,20 +8,11 @@ pub(crate) mod classic_stop;
 #[path = "held_reply_tests.rs"]
 pub(crate) mod held_reply_tests;
 use subc_protocol::call_mode::CallMode;
-use subc_protocol::scope::{ParentState, ScopeAttributes, ScopeKind, ScopeParent, ScopeStamp};
+use subc_protocol::scope::{ParentState, ScopeAttributes, ScopeKind, ScopeStamp};
 
-fn request(channel: u16, corr: u64, body: Value) -> Frame {
-    Frame::build_with_version(
-        PROTOCOL_VERSION,
-        FrameType::Request,
-        Flags::new(false, Priority::Interactive, false),
-        channel,
-        if channel == 0 { 0 } else { 3 },
-        corr,
-        serde_json::to_vec(&body).unwrap(),
-    )
-    .unwrap()
-}
+use crate::for_tests::held_browser::{
+    attach_consent, bind_head, exchange, request, run_bind, run_stamp,
+};
 
 #[tokio::test]
 async fn ending_a_run_cancels_its_queued_call_without_ending_the_head() {
@@ -87,59 +78,6 @@ async fn ending_a_run_cancels_its_queued_call_without_ending_the_head() {
     assert!(planes.browser_queue.is_empty());
 }
 
-fn run_stamp() -> ScopeStamp {
-    ScopeStamp::new(
-        session_caller_principal_for_test().unwrap(),
-        "run",
-        1,
-        ScopeKind::Ephemeral,
-    )
-    .with_attributes(
-        ScopeAttributes::new()
-            .with_agent_id(Some("test-project".into()))
-            .with_run_id(Some("run-test".into())),
-    )
-    .with_owner_authorized(true)
-    .with_parent(Some(ScopeParent::new(
-        session_caller_principal_for_test().unwrap(),
-        "head",
-        7,
-    )))
-    .with_parent_state(Some(ParentState::Linked))
-}
-
-fn run_bind(scope: ScopeStamp) -> ModuleControlRequest {
-    ModuleControlRequest::RouteBind {
-        route_channel: 9,
-        epoch: 3,
-        principal: Some(subc_protocol::Principal::Reserved {
-            module_id: "basal".into(),
-        }),
-        identity: subc_protocol::BindIdentity::new("run", "misleading-session"),
-        admission_facts: None,
-        consumer_capabilities: Some(vec![
-            cortexkit_role_tool_provider::TOOL_RESULT_V1_CAPABILITY.into(),
-        ]),
-        target: subc_protocol::RouteTarget::ToolProvider {
-            module_id: "cerebellum".into(),
-        },
-        scope: Some(scope),
-        role_versions: None,
-        call_mode: Some(CallMode::Codemode),
-    }
-}
-
-async fn exchange(planes: &Planes, channel: u16, corr: u64, body: Value) -> Frame {
-    let (tx, mut rx) = mpsc::channel(16);
-    handle_frame_for_test(request(channel, corr, body), &tx, planes)
-        .await
-        .unwrap();
-    tokio::time::timeout(HANG_GUARD, rx.recv())
-        .await
-        .unwrap()
-        .unwrap()
-}
-
 fn with_program_detail<F: std::future::Future>(
     planes: &Planes,
     detail: Option<Value>,
@@ -149,42 +87,6 @@ fn with_program_detail<F: std::future::Future>(
         std::cell::RefCell::new(detail),
         codemode::with_program_wait(Arc::clone(&planes.calls), request),
     )
-}
-
-async fn bind_head(planes: &Planes) {
-    let scope = ScopeStamp::new(
-        session_caller_principal_for_test().unwrap(),
-        "head",
-        7,
-        ScopeKind::Head,
-    )
-    .with_attributes(
-        ScopeAttributes::new()
-            .with_agent_id(Some("test-project".into()))
-            .with_delegates(true),
-    )
-    .with_owner_authorized(true);
-    let bind = ModuleControlRequest::RouteBind {
-        route_channel: 8,
-        epoch: 3,
-        principal: session_caller_principal_for_test(),
-        identity: subc_protocol::BindIdentity::new("test", "head-conversation"),
-        admission_facts: None,
-        consumer_capabilities: Some(vec!["elicitation".into()]),
-        target: subc_protocol::RouteTarget::ToolProvider {
-            module_id: "cerebellum".into(),
-        },
-        scope: Some(scope),
-        role_versions: None,
-        call_mode: None,
-    };
-    assert_eq!(
-        exchange(planes, 0, 1, serde_json::to_value(bind).unwrap())
-            .await
-            .header
-            .ty,
-        FrameType::Response
-    );
 }
 
 async fn refused_run(planes: &Planes, bind: ModuleControlRequest, code: &str) {
@@ -295,22 +197,6 @@ async fn run_ignores_bind_session_and_borrows_head_authority() {
         serde_json::from_slice::<Value>(&reply.body).unwrap()["code"],
         "run_parent_unavailable"
     );
-}
-
-fn attach_consent(mut planes: Planes, consent: &tests::ScriptedConsent) -> Planes {
-    planes.management = Arc::new(
-        ManagementPlane::new(Arc::new(
-            crate::computer_capability::apps::PlatformResolver::new(),
-        ))
-        .with_agent_grants(Arc::new(
-            agent_grants::AgentGrants::in_memory(Some("test-machine".into()))
-                .with_lease_clock(planes.lease_clock.clone()),
-        )),
-    );
-    planes.with_synthetic_browser_dispatch().with_cingulate(
-        Arc::new(Arc::clone(&consent.script)),
-        Arc::new(consent.store()),
-    )
 }
 
 pub(crate) fn detach(consent: &tests::ScriptedConsent, id: &str) {

@@ -717,12 +717,13 @@ pub(crate) async fn remove_local_rule(planes: &Planes, id: &str) {
     );
 }
 
-#[cfg(test)]
+#[cfg(any(test, module_fixtures))]
 pub(crate) async fn revoke_without_device_check(
     planes: &Planes,
     id: &str,
     requested_at_ms: Option<u64>,
 ) -> Result<(crate::permission_revoke::RevokeOutcome, bool), StoreError> {
+    #[cfg(any(test, organizer_changes_reviewed))]
     if standing_rules::is_rule_id(id) {
         return standing_rules::revoke(planes, id)
             .await

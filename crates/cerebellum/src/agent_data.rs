@@ -621,5 +621,7 @@ pub(crate) async fn handle(
     crate::send(writer, response).await
 }
 
+#[cfg(any(test, module_fixtures))]
+pub(crate) mod test_fixture;
 #[cfg(test)]
 pub(crate) mod tests;

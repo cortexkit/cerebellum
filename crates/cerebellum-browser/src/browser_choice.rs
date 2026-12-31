@@ -119,6 +119,8 @@ pub struct PlaneInputs {
     pub real_module: bool,
     #[cfg(any(test, browser_fixtures))]
     pub(crate) hooks: Option<ConstructionHooks>,
+    #[cfg(any(test, browser_fixtures))]
+    block_native_launch: bool,
 }
 
 #[doc(hidden)]
@@ -179,6 +181,11 @@ pub struct BrowserConstruction {
     pub config: Option<BrowserConfig>,
     #[doc(hidden)]
     pub runtime_browser: Option<BrowserSurface>,
+    #[cfg(all(
+        any(test, browser_fixtures),
+        not(all(windows, windows_agent_browser_reviewed))
+    ))]
+    block_native_launch: bool,
     #[cfg(any(
         target_os = "macos",
         target_os = "linux",
@@ -205,6 +212,7 @@ pub(crate) fn construct(
     real_module: bool,
     session: SessionInputs<'_>,
     #[cfg(any(test, browser_fixtures))] hooks: Option<ConstructionHooks>,
+    #[cfg(any(test, browser_fixtures))] block_native_launch: bool,
 ) -> BrowserConstruction {
     let surface = match &choice {
         BrowserChoice::Disabled => BrowserSurface::NotConfigured,
@@ -313,6 +321,11 @@ pub(crate) fn construct(
         })
     });
 
+    #[cfg(all(any(test, browser_fixtures), windows, windows_agent_browser_reviewed))]
+    if let Some(service) = service.as_ref().filter(|_| block_native_launch) {
+        service.block_native_launch();
+    }
+
     #[cfg(all(
         any(test, browser_fixtures),
         any(target_os = "macos", target_os = "linux")
@@ -326,6 +339,11 @@ pub(crate) fn construct(
         choice,
         config,
         runtime_browser: real_module.then_some(surface),
+        #[cfg(all(
+            any(test, browser_fixtures),
+            not(all(windows, windows_agent_browser_reviewed))
+        ))]
+        block_native_launch,
         #[cfg(any(
             target_os = "macos",
             target_os = "linux",
@@ -379,6 +397,17 @@ impl BrowserConstruction {
             .config
             .as_ref()
             .map_or(30_000, |config| config.navigation_settle_deadline_ms);
+        #[cfg(all(
+            any(test, browser_fixtures),
+            not(all(windows, windows_agent_browser_reviewed))
+        ))]
+        if self.block_native_launch {
+            // A capture with no substitute environment must not open the
+            // operator's capture scratch, even if it never reaches launch.
+            return capture(login_capture::CaptureEnv::production_with_root(
+                deadline, None,
+            ));
+        }
         #[cfg(all(windows, windows_agent_browser_reviewed))]
         let env = crate::browser_launch_service::capture::capture_env(
             deadline,
@@ -403,6 +432,8 @@ impl BrowserConstruction {
                 choice: self.choice.clone(),
                 #[cfg(any(test, browser_fixtures))]
                 hooks: self.automatic_hooks.clone(),
+                #[cfg(any(test, browser_fixtures))]
+                block_native_launch: self.block_native_launch,
             });
             capture.set_scratch_evidence(service.capture_scratch_evidence());
             capture.set_launcher(chosen.clone());
@@ -440,6 +471,8 @@ impl PlaneInputs {
             real_module,
             #[cfg(any(test, browser_fixtures))]
             hooks: None,
+            #[cfg(any(test, browser_fixtures))]
+            block_native_launch: false,
         }
     }
 
@@ -452,6 +485,8 @@ impl PlaneInputs {
             session,
             #[cfg(any(test, browser_fixtures))]
             self.hooks,
+            #[cfg(any(test, browser_fixtures))]
+            self.block_native_launch,
         )
     }
 }
@@ -462,5 +497,11 @@ pub(crate) mod fixtures {
 
     pub fn set_hooks(input: &mut PlaneInputs, hooks: ConstructionHooks) {
         input.hooks = Some(hooks);
+    }
+
+    /// Fixture construction may open a service over an isolated journal to
+    /// exercise recovery and admission, but must never spawn a native child.
+    pub fn block_native_launch(input: &mut PlaneInputs) {
+        input.block_native_launch = true;
     }
 }

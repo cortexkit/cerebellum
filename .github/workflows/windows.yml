@@ -240,6 +240,8 @@ jobs:
                 # cerebellum-windows holds the installed-Chrome signature readings.
                 ./scripts/windows-cargo-test.ps1 -Ignored -ShowOutput:($phase -eq 'real') -CargoArgs @('--locked', '-p', 'cerebellum', '-p', 'cerebellum-browser', '-p', 'cerebellum-windows', '--lib', $prefixes[$phase]) | Tee-Object $log
                 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                ./scripts/windows-cargo-test.ps1 -Ignored -ShowOutput:($phase -eq 'real') -CargoArgs @('--locked', '-p', 'cerebellum', '--test', 'browsers', $prefixes[$phase]) | Tee-Object -FilePath $log -Append
+                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
               } finally {
                 if ($null -ne $captureFixture) { Remove-Job -Job $captureFixture -Force }
                 $env:CK_WINDOWS_CAPTURE_SIGN_IN = $null
@@ -374,12 +376,13 @@ jobs:
         run: |
           $cases = @(
             'windows_withheld::tests::windows_user_browser_flat_admission_matches_build_reviews_and_key',
-            'browser_tests::browser_choice::real_module_advertises_the_build_not_the_choice'
+            'own::browser_choice::real_module_advertises_the_build_not_the_choice'
           )
           function Test-Handoff([string]$expected) {
             $env:EXPECT_CHROME_TOOL_ADMISSION = $expected
             foreach ($case in $cases) {
-              $lines = cargo test --locked -p cerebellum --no-default-features --lib $case -- --exact --color never
+              $selector = if ($case.StartsWith('own::', [StringComparison]::Ordinal)) { @('--test', 'browsers') } else { @('--lib') }
+              $lines = cargo test --locked -p cerebellum --no-default-features @selector $case -- --exact --color never
               $lines | Write-Host
               if ($LASTEXITCODE -ne 0 -or $lines -cnotcontains "test $case ... ok") {
                 throw "Missing or failed browser_use handoff check ($expected): $case"

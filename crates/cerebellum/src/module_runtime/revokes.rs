@@ -35,18 +35,19 @@ pub(super) fn start(bus: Arc<super::shared_bus::SharedBus>, planes: &Planes) -> 
     }))
 }
 
-#[cfg(test)]
+#[cfg(any(test, module_fixtures))]
 pub(crate) mod test_feed {
     use super::{stores, Arc, Planes};
     use crate::grant_revokes::tests::{self as feed, FakeBus};
+    #[cfg(test)]
     use serde_json::Value;
     use tokio::task::JoinHandle;
 
-    pub(crate) fn offline(planes: &Planes) -> JoinHandle<()> {
+    pub fn offline(planes: &Planes) -> JoinHandle<()> {
         startup(planes, false)
     }
 
-    pub(crate) fn recovering(planes: &Planes) -> JoinHandle<()> {
+    pub fn recovering(planes: &Planes) -> JoinHandle<()> {
         startup(planes, true)
     }
 
@@ -56,6 +57,7 @@ pub(crate) mod test_feed {
         spawn(planes, bus, recover)
     }
 
+    #[cfg(test)]
     pub(crate) fn running(planes: &Planes) -> (FakeBus, JoinHandle<()>) {
         let bus = FakeBus::default();
         let reader = spawn(planes, bus.clone(), false);
@@ -71,6 +73,7 @@ pub(crate) mod test_feed {
         })
     }
 
+    #[cfg(test)]
     pub(crate) async fn confirmed(planes: &Planes, grant_id: &str, fleet: Option<Value>) -> Value {
         feed::confirmed(
             stores(&planes.management, &planes.lease_clock),
@@ -80,6 +83,7 @@ pub(crate) mod test_feed {
         .await
     }
 
+    #[cfg(test)]
     pub(crate) async fn comes_again(planes: &Planes, grant_id: &str, fleet: Option<Value>) {
         feed::comes_again(
             stores(&planes.management, &planes.lease_clock),
@@ -89,6 +93,7 @@ pub(crate) mod test_feed {
         .await;
     }
 
+    #[cfg(test)]
     pub(crate) async fn put_aside(planes: &Planes, grant_id: &str, fleet: Option<Value>) {
         feed::put_aside(
             stores(&planes.management, &planes.lease_clock),
@@ -98,6 +103,7 @@ pub(crate) mod test_feed {
         .await;
     }
 
+    #[cfg(test)]
     pub(crate) async fn confirmed_by_itself(planes: &Planes) -> Vec<Value> {
         feed::confirmed_by_itself(stores(&planes.management, &planes.lease_clock)).await
     }

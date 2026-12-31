@@ -10,9 +10,9 @@ const BRIDGE_PROCESS_TEST: &str =
     "cerebellum-chrome/src/user_browser_bridge/linux/tests/process.rs";
 const WINDOWS_LAUNCH_TEST: &str = "cerebellum/tests/desktop/windows_app_state_tests/launch.rs";
 const WINDOWS_PROCESS_SECURITY_TEST: &str =
-    "cerebellum/src/browser_tests/windows_launch/real_browser_tests/process_security.rs";
+    "cerebellum/tests/browsers/own/windows_launch/real_browser_tests/process_security.rs";
 const WINDOWS_INSTALL_GUARD_TEST: &str =
-    "cerebellum/src/browser_tests/windows_launch/real_browser_tests/guard_tests.rs";
+    "cerebellum/tests/browsers/own/windows_launch/real_browser_tests/guard_tests.rs";
 const WINDOWS_FIRST_START_SIGNATURE: &str = r#"
     fn first_start(image: &Path, profile: &Path) {
         let mut command = std::process::
@@ -922,8 +922,7 @@ fn macos_barred_stand_in_approval_is_tied_to_its_own_compiled_fixture() {
 
 #[test]
 fn windows_install_guard_first_start_is_headless_and_uses_its_own_copy() {
-    let source =
-        include_str!("../../src/browser_tests/windows_launch/real_browser_tests/guard_tests.rs");
+    let source = include_str!("../browsers/own/windows_launch/real_browser_tests/guard_tests.rs");
     assert!(violations(WINDOWS_INSTALL_GUARD_TEST, source).is_empty());
     for (own, other) in [
         ("--headless=new", "--disable-gpu"),

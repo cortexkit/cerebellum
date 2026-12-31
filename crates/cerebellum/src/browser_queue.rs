@@ -36,7 +36,7 @@ const QUEUE_WAIT_LIMIT: Duration = crate::computer_grants::CONSENT_PARK_LIMIT
 /// execution quarantine; nothing announces that.
 const QUARANTINE_POLL: Duration = Duration::from_millis(50);
 
-pub(crate) use cerebellum_browser::queue_refusal::QueueRefusal;
+pub use cerebellum_browser::queue_refusal::QueueRefusal;
 
 /// A call on the browser plane that runs blocking work for its conversation.
 #[derive(Clone)]
@@ -95,17 +95,17 @@ fn plane_capability(name: &str) -> Option<(&'static str, bool)> {
         })
 }
 
-#[cfg(test)]
+#[cfg(any(test, module_fixtures))]
 thread_local! { static TEXTS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
 /// The call texts that this queue read on this thread since the last call.
-#[cfg(test)]
-pub(crate) fn take_texts_read() -> usize {
+#[cfg(any(test, module_fixtures))]
+pub fn take_texts_read() -> usize {
     TEXTS_READ.with(std::cell::Cell::take)
 }
 
 fn read_text(frame: &Frame) -> Option<Value> {
-    #[cfg(test)]
+    #[cfg(any(test, module_fixtures))]
     TEXTS_READ.with(|read| read.set(read.get() + 1));
     serde_json::from_slice(&frame.body).ok()
 }
@@ -240,7 +240,7 @@ fn quarantine(call: &QueuedCall, route: (u16, u32), planes: &Planes) -> Option<Q
         })
 }
 
-pub(crate) struct Arrival {
+pub struct Arrival {
     position: RefCell<Option<ConversationPosition>>,
     call: QueuedCall,
     may_cold_navigate: bool,
@@ -250,7 +250,7 @@ tokio::task_local! {
     static ARRIVAL: Option<Arrival>;
 }
 
-pub(crate) async fn scope<T>(arrival: Option<Arrival>, future: impl Future<Output = T>) -> T {
+pub async fn scope<T>(arrival: Option<Arrival>, future: impl Future<Output = T>) -> T {
     ARRIVAL.scope(arrival, future).await
 }
 

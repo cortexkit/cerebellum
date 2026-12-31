@@ -163,7 +163,7 @@ async fn detection_timeout_and_cancel_leave_both_readers_held_and_later_calls_wa
         .unwrap();
     #[cfg(windows)]
     let launch = {
-        use crate::browser_tests::windows_choice::{automatic_choice, service_fixture};
+        use crate::for_tests::browsers::windows::{automatic_choice, service_fixture};
         use cerebellum_browser::for_tests::windows::{discovery_count, Fixture};
         let fixture = Fixture::new();
         let launch_reads = Arc::new(AtomicUsize::new(0));
@@ -173,6 +173,7 @@ async fn detection_timeout_and_cancel_leave_both_readers_held_and_later_calls_wa
             automatic_choice(),
             discovery_count(launch_reads.clone()),
             Some(true),
+            false,
         );
         let reply = planes
             .launch_service

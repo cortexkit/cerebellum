@@ -70,36 +70,8 @@ pub(crate) fn install_cards_in(
     planes
 }
 
-/// Trigger the production next-call drain without taking a login approval.
 #[cfg(test)]
-pub(crate) async fn drain_call(planes: &Planes, channel: u16, epoch: u32) {
-    let mut facts = planes.routes.get(channel, epoch).unwrap();
-    facts.surface = cerebellum_core::identity::RouteSurface::Management;
-    let drain_channel = channel + 100;
-    planes.routes.insert(drain_channel, epoch, facts);
-    let request = Frame::build_with_version(
-        PROTOCOL_VERSION,
-        FrameType::Request,
-        Flags::new(false, Priority::Interactive, false),
-        drain_channel,
-        epoch,
-        9876,
-        serde_json::to_vec(&json!({"method":"test.unknown","params":{}})).unwrap(),
-    )
-    .unwrap();
-    let (writer, mut rx) = tokio::sync::mpsc::channel(8);
-    crate::handle_frame(request, &writer, planes).await.unwrap();
-    let reply = tokio::time::timeout(HANG_GUARD, rx.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(reply.header.ty, FrameType::Error);
-    let body: Value = serde_json::from_slice(&reply.body).unwrap();
-    assert_eq!(body["code"], "unknown_method");
-    assert_eq!(reply.header.corr, 9876);
-    assert!(rx.try_recv().is_err(), "a drain sent a reverse-lane frame");
-    planes.routes.remove(drain_channel, epoch);
-}
+pub(crate) use crate::for_tests::browser_consent::drain_call;
 
 #[cfg(test)]
 pub(crate) struct Running;

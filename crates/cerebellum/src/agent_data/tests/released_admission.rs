@@ -7,7 +7,7 @@ use crate::cingulate_client::{
     worker_vectors::worker_stamp,
     Reply, ScriptedCingulate,
 };
-use crate::permission_scope_dispatch::test_support::{describe, live_head};
+use crate::permission_scope_dispatch::test_support::describe;
 use crate::private_content_marks_tests::{bind_tool_scope, head_stamp};
 use crate::test_support::HANG_GUARD;
 #[cfg(target_os = "macos")]
@@ -43,19 +43,8 @@ fn classic_fonso() -> AcceptedBindFacts {
     facts
 }
 
-pub(crate) fn worker() -> AcceptedBindFacts {
-    let stamp = worker_stamp();
-    let facts = bind_tool_scope(&stamp);
-    assert!(stamp.attributes.agent_id.is_none());
-    assert!(!facts.agent_project_id_attested);
-    facts
-}
-
-pub(crate) fn worker_head() -> Value {
-    let mut head = live_head();
-    head["scope"]["attributes"]["agent_id"] = json!(AGENT);
-    head
-}
+use super::super::test_fixture::{prepare_export, release};
+pub(crate) use super::super::test_fixture::{release_fixture_agent, worker, worker_head};
 
 fn request(corr: u64, body: Value) -> Frame {
     Frame::build(
@@ -88,26 +77,6 @@ async fn invoke(planes: &Planes, corr: u64, body: Value) -> (FrameType, Value) {
 /// A reply's frame type and its `reason`.
 fn reason((ty, reply): (FrameType, Value)) -> (FrameType, Value) {
     (ty, reply["reason"].clone())
-}
-
-async fn prepare_export(planes: &Planes) {
-    call(planes, "agent_data.prepare", params()).await;
-    call(planes, "agent_data.export", params()).await;
-}
-
-async fn release(planes: &Planes) {
-    let mut release = params();
-    release["archive"] = json!("0123456789abcdef0123456789abcdef");
-    assert_eq!(
-        call(planes, "agent_data.release", release).await,
-        json!({"enforced":true})
-    );
-}
-
-pub(crate) async fn release_fixture_agent(planes: &Planes) {
-    planes.agent_data.set_door(Arc::new(FakeDoor::default()));
-    prepare_export(planes).await;
-    release(planes).await;
 }
 
 fn assert_moved(reply: (FrameType, Value)) {

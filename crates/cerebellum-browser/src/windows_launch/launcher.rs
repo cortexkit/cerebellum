@@ -168,6 +168,8 @@ impl PreparedWindowsLaunch {
         Ok(Self {
             request,
             launcher: WindowsLauncher {
+                #[cfg(any(test, browser_fixtures))]
+                block_native_launch: false,
                 prepared: Some(Prepared {
                     spawn,
                     pipe,
@@ -179,6 +181,12 @@ impl PreparedWindowsLaunch {
                 quarantined: exact_text,
             },
         })
+    }
+
+    #[cfg(any(test, browser_fixtures))]
+    pub(crate) fn block_native_launch(mut self, blocked: bool) -> Self {
+        self.launcher.block_native_launch = blocked;
+        self
     }
 
     #[allow(
@@ -348,6 +356,8 @@ struct Prepared {
 }
 
 struct WindowsLauncher {
+    #[cfg(any(test, browser_fixtures))]
+    block_native_launch: bool,
     prepared: Option<Prepared>,
     #[cfg(any(test, browser_fixtures))]
     headful_ci: bool,
@@ -423,6 +433,12 @@ impl WindowsLauncher {
         let spawn_result = spawn.spawn(pipe, attempt);
         #[cfg(any(test, browser_fixtures))]
         let spawn_result = {
+            // Refusal fixtures still exercise preparation and cancellation,
+            // but only hosted tests may cross the native creation boundary.
+            assert!(
+                !self.block_native_launch,
+                "a browser fixture may not start native Chrome"
+            );
             SPAWN_ATTEMPTS.with(|count| count.set(count.get() + 1));
             crate::test_browser::spawn_windows_barred(
                 spawn,

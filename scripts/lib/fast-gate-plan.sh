@@ -221,6 +221,11 @@ standalone_sources = {
     "bridge_peer_ci": ("lib.rs", "main.rs", "user_browser_bridge*"),
     "browser_own_golden": browser_sources + dispatch_sources,
     "browser_session_wire": browser_sources + dispatch_sources,
+    "browsers": browser_sources + dispatch_sources + (
+        "for_tests/browser*", "for_tests/held_browser.rs", "isolated_grants_tests.rs",
+        "management.rs", "management_dispatch/browser_detect*", "scope_watch.rs", "website_grants/*",
+        "settings.rs", "egress*", "tool_dispatch.rs", "codemode*", "deleted_fonso*", "agent_data*",
+    ),
     "computer_grant_store_health": ("lib.rs", "planes.rs", "computer_grants*", "durable_formats.rs"),
     # Conformance spans HELLO, manifests, binds, health, dispatch and live daemon
     # registration, so it has no single narrow source area. Its Linux run takes
@@ -363,7 +368,7 @@ if core_sources & (core_dispatch | {"thread_entry.rs"}):
         selected_suites.add(("cerebellum", "conformance"))
 if core_sources & core_dispatch:
     selected_suites.update(("cerebellum", suite) for suite in (
-        "browser_own_golden", "browser_session_wire", "flow_live",
+        "browser_own_golden", "browser_session_wire", "browsers", "flow_live",
     ) if suite in cerebellum_tests)
 if core_sources & core_lifecycle:
     selected_suites.update(("cerebellum", suite) for suite in (
@@ -387,6 +392,14 @@ module_sources.update({
 })
 module_sources.update({path.replace("desktop_tests/", "computer_capability/", 1)
                        for path in module_sources if path.startswith("desktop_tests/")})
+module_sources.update({
+    path.replace("crates/cerebellum/tests/browsers/person/", "user_browser_tests/", 1)
+    for path in files if path.startswith("crates/cerebellum/tests/browsers/person/")
+})
+module_sources.update({
+    path.replace("crates/cerebellum/tests/browsers/own/", "browser_tests/", 1)
+    for path in files if path.startswith("crates/cerebellum/tests/browsers/own/")
+})
 if "browser_tests/launch_nonce.rs" in module_sources:
     module_sources.add("launch_nonce.rs")
 # A change at an extracted path must still exercise the suites of its former
