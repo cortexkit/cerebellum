@@ -11,6 +11,7 @@ pub(crate) const WORKSPACE_CRATES: &[&str] = &[
     "crates/cerebellum-ability-fda",
     "crates/cerebellum-ability-host",
     "crates/cerebellum-ability-pim",
+    "crates/cerebellum-ability-service",
     "crates/cerebellum-bridge-protocol",
     "crates/cerebellum-browser",
     "crates/cerebellum-chrome",

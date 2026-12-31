@@ -1,0 +1,19 @@
+[package]
+name = "cerebellum-ability-service"
+version = "0.4.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/cortexkit/cerebellum"
+publish = false
+description = "Serve abilities and Mail for ck-cerebellum."
+
+[features]
+test-support = []
+module-test-support = []
+
+[dependencies]
+serde_json = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+cerebellum-macos = { path = "../cerebellum-macos" }
+cerebellum-permissions = { path = "../cerebellum-permissions" }

@@ -23,7 +23,7 @@ grep -v -E '^export CEREBELLUM_(MACOS_ABILITY_READERS|MACOS_PICTURE_TEXT|APP_COM
   "$here/release-build.sh" > scripts/release-build.sh
 cat > Cargo.toml <<'EOF'
 [workspace]
-members = ["crates/cerebellum", "crates/cerebellum-ability-fda", "crates/cerebellum-ability-pim", "crates/cerebellum-browser", "crates/cerebellum-chrome", "crates/cerebellum-desktop", "crates/cerebellum-permissions"]
+members = ["crates/cerebellum", "crates/cerebellum-ability-fda", "crates/cerebellum-ability-pim", "crates/cerebellum-ability-service", "crates/cerebellum-browser", "crates/cerebellum-chrome", "crates/cerebellum-desktop", "crates/cerebellum-permissions"]
 resolver = "2"
 EOF
 cat > crates/cerebellum/Cargo.toml <<'EOF'
@@ -35,8 +35,11 @@ edition = "2021"
 desk-probe = []
 test-support = []
 module-fixtures = []
+ability-agreement = ["dep:cerebellum-ability-service"]
 [lib]
 path = "fixture.rs"
+[dependencies]
+cerebellum-ability-service = { path = "../cerebellum-ability-service", optional = true }
 [build-dependencies]
 cortexkit-windows-program-info = { path = "../program-info-stand-in" }
 EOF
@@ -52,7 +55,22 @@ EOF
 cat > crates/cerebellum/fixture.rs <<'EOF'
 #[cfg(all(not(macos_ability_readers_reviewed), not(feature = "module-fixtures")))]
 compile_error!("the fixture did not bind the reader review key");
+#[cfg(feature = "ability-agreement")]
+mod ability_review_agreement;
 EOF
+cat > crates/cerebellum-ability-service/Cargo.toml <<'EOF'
+[package]
+name = "cerebellum-ability-service"
+version = "0.0.0"
+edition = "2021"
+autotests = false
+[features]
+test-support = []
+module-test-support = []
+[lib]
+path = "fixture.rs"
+EOF
+printf '#[path = "src/review_flags.rs"]\npub mod review_flags;\n' > crates/cerebellum-ability-service/fixture.rs
 cat > crates/cerebellum-permissions/Cargo.toml <<'EOF'
 [package]
 name = "cerebellum-permissions"
@@ -568,6 +586,10 @@ chrome_check() {
   CARGO_BUILD_BUILD_DIR="$build_output" \
     cargo check --color never --target-dir "$build_output" -p cerebellum-chrome --lib --offline --locked --verbose "$@"
 }
+ability_check() {
+  CARGO_BUILD_BUILD_DIR="$build_output" \
+    cargo check --color never --target-dir "$build_output" -p cerebellum-ability-service --lib --offline --locked --verbose "$@"
+}
 expect_fresh() {
   local label=$1 output
   shift
@@ -716,17 +738,54 @@ for package in "module_check --features test-support" "rules_check --features mo
     'test-support cannot be combined with a reviewed ability package host' $package
 done
 
+# Force a cfg only on the module's rustc command, not on its dependencies or
+# build script. This checks the same compile-time comparison as the real module.
+agreement() {
+  CARGO_BUILD_BUILD_DIR="$build_output" cargo rustc --color never --target-dir "$build_output" \
+    -p reader-key-fixture --lib --offline --locked --features ability-agreement "$@"
+}
+agreement
+expect_refused 'ability review switches that differ across the crate boundary' \
+  'ability review switches disagree' agreement -- --cfg ability_package_host_reviewed
+
+for input in \
+  'APP_COMMANDS app-commands-ci' \
+  'ABILITY_PACKAGE_HOST ability-package-host-ci' \
+  'ORGANIZER_CHANGES organizer-changes-ci' \
+  'NOTES desk-check-only/ci' \
+  'MACOS_ABILITY_READERS desk-check-only/ci' \
+  'PHOTOSHOP_EXPORT photoshop-export-ci' \
+  'MAIL_SOURCE mail-source-ci'; do
+  read -r name value <<< "$input"
+  input="CEREBELLUM_${name}_REVIEW_REVISION"
+  expect_fresh "ability service build before $input changes" ability_check
+  assert_revision_change=$(export "$input=$value"; ability_check 2>&1)
+  if [[ $assert_revision_change == *"the env variable $input changed"* ]]; then
+    printf 'ok   ability service rebuilds when %s changes\n' "$input"
+  else
+    printf 'FAIL ability service did not notice %s:\n%s\n' "$input" "$assert_revision_change" >&2
+    failures=$((failures + 1))
+  fi
+  ability_check > /dev/null 2>&1
+done
+# Picture text accepts only a commit-bound key. A malformed key must rerun the
+# warm build script and fail, on Mac and non-Mac targets alike.
+CEREBELLUM_MACOS_PICTURE_TEXT_REVIEW_REVISION=invalid \
+  expect_refused 'a new malformed picture-text key for the ability service' \
+    'CEREBELLUM_MACOS_PICTURE_TEXT_REVIEW_REVISION: must have the form' ability_check
+
 # The feature only asks for the fixtures; the owning build script can refuse it.
 expect_fixtures() {
   local wanted=$1 label=$2 cfg checker feature output found
   shift 2
-  for cfg in permission_fixtures desktop_fixtures browser_fixtures chrome_fixtures module_fixtures; do
+  for cfg in permission_fixtures desktop_fixtures browser_fixtures chrome_fixtures ability_fixtures module_fixtures; do
     feature=test-support
     case $cfg in
       permission_fixtures) checker=rules_check ;;
       desktop_fixtures) checker=desktop_check ;;
       browser_fixtures) checker=browser_check ;;
       chrome_fixtures) checker=chrome_check ;;
+      ability_fixtures) checker=ability_check ;;
       module_fixtures) checker=module_check; feature=module-fixtures ;;
     esac
     found=no

@@ -373,11 +373,12 @@ edition = "2021"
 members = ["native-host", "crates/cerebellum-*"]
 
 [features]
-test-support = ["cerebellum-desktop/module-test-support", "cerebellum-permissions/module-test-support"]
+test-support = ["cerebellum-ability-service/module-test-support", "cerebellum-desktop/module-test-support", "cerebellum-permissions/module-test-support"]
 module-fixtures = []
 test-observer = []
 
 [dependencies]
+cerebellum-ability-service = { path = "crates/cerebellum-ability-service" }
 cerebellum-computer = { path = "crates/cerebellum-computer" }
 cerebellum-core = { path = "crates/cerebellum-core" }
 cerebellum-desktop = { path = "crates/cerebellum-desktop" }
@@ -396,6 +397,7 @@ cerebellum-windows = { path = "crates/cerebellum-windows" }
 
 [dev-dependencies]
 cerebellum = { path = ".", features = ["module-fixtures"] }
+cerebellum-ability-service = { path = "crates/cerebellum-ability-service", features = ["test-support"] }
 cerebellum-computer = { path = "crates/cerebellum-computer", features = ["test-support"] }
 cerebellum-core = { path = "crates/cerebellum-core", features = ["test-support"] }
 cerebellum-desktop = { path = "crates/cerebellum-desktop", features = ["test-support"] }
@@ -411,6 +413,7 @@ write_crate() {
     > "crates/$1/Cargo.toml"
 }
 write_module_manifest
+write_crate cerebellum-ability-service $'[features]\ntest-support = []\nmodule-test-support = []'
 write_crate cerebellum-core $'[features]\ntest-support = []\ntest-support-notes = []'
 write_crate cerebellum-computer $'[features]\ntest-support = []\n\n[dependencies]\ncerebellum-core = { path = "../cerebellum-core" }'
 write_crate cerebellum-desktop $'[features]\ntest-support = []\nmodule-test-support = []\ndesk-probe = []\n\n[dependencies]\ncerebellum-core = { path = "../cerebellum-core" }'
@@ -781,7 +784,8 @@ normal_dependency='/^\[dependencies\]/,/^\[dev-dependencies\]/'
 for planted in 'cerebellum-permissions test-support' 'cerebellum-permissions module-test-support' \
   'cerebellum-permissions desk-probe' 'cerebellum-core test-support' 'cerebellum-computer test-support' \
   'cerebellum-desktop test-support' 'cerebellum-desktop module-test-support' 'cerebellum-desktop desk-probe' \
-  'cerebellum-browser test-support' 'cerebellum-chrome test-support'; do
+  'cerebellum-browser test-support' 'cerebellum-chrome test-support' \
+  'cerebellum-ability-service test-support' 'cerebellum-ability-service module-test-support'; do
   read -r package feature <<< "$planted"
   plant "${normal_dependency}s|\"crates/$package\"|&, features = [\"$feature\"]|"
   expected="$package has the feature $feature, which must not ship"
@@ -831,6 +835,9 @@ expect_release 'a release without the browser library' 1 'cerebellum-browser is 
 unplant
 plant '/^cerebellum-chrome = /d'
 expect_release 'a release without the Chrome library' 1 'cerebellum-chrome is not among the packages of the release' '-vV tree'
+unplant
+plant '/^cerebellum-ability-service = /d;s|^test-support = .*|test-support = []|'
+expect_release 'a release without the ability service' 1 'cerebellum-ability-service is not among the packages of the release' '-vV tree'
 unplant
 expect_release 'the feature check of a clean workspace' 0 'no test feature is on in the release' '-vV tree'
 

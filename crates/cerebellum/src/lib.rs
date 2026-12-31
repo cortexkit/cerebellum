@@ -42,6 +42,8 @@ use tool_dispatch::*;
 use website_grants::standing_offer_agent;
 
 mod ability;
+#[path = "../ability_review_agreement.rs"]
+mod ability_review_agreement;
 #[cfg(all(feature = "desk-probe", any(target_os = "macos", all(test, unix))))]
 pub mod macos_abilities_desk;
 #[cfg(any(test, notes_reviewed, all(target_os = "macos", feature = "desk-probe")))]
@@ -150,8 +152,9 @@ pub use cerebellum_browser::login_import;
 mod mail_address;
 mod mail_restrictions;
 #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
-mod mail_rule_save;
-mod mail_threads;
+use cerebellum_ability_service::mail_rule_save;
+#[cfg(target_os = "macos")]
+use cerebellum_ability_service::mail_threads;
 pub mod management;
 mod management_bounds;
 pub mod manifest;

@@ -348,6 +348,7 @@ dependencies = [
  "cerebellum-ability",
  "cerebellum-ability-host",
  "cerebellum-ability-pim",
+ "cerebellum-ability-service",
  "cerebellum-bridge-protocol",
  "cerebellum-browser",
  "cerebellum-chrome",
@@ -451,6 +452,15 @@ dependencies = [
  "cerebellum-macos",
  "chrono",
  "cortexkit-cli-output",
+ "serde_json",
+]
+
+[[package]]
+name = "cerebellum-ability-service"
+version = "0.4.0"
+dependencies = [
+ "cerebellum-macos",
+ "cerebellum-permissions",
  "serde_json",
 ]
 

@@ -11,18 +11,18 @@ use serde_json::{json, Value};
 
 const SAVED_NOT_SENT: &str = "The rule was saved, but the email wasn't sent.";
 const SAVED_UNCERTAIN: &str = "The rule was saved, but it isn't certain that the email was sent.";
-pub(crate) const NOT_SAVED: &str = "Not sent. The rule couldn't be saved.";
-pub(crate) const UNCONFIRMED: &str =
+pub const NOT_SAVED: &str = "Not sent. The rule couldn't be saved.";
+pub const UNCONFIRMED: &str =
     "Not sent. It isn't certain that the rule was saved. Check Permissions before trying again.";
 /// Added to the reason why an email wasn't sent.
 const SIGNED: &str =
     "The person's lasting permission for this address was signed and still counts.";
 /// The start of the refusal that says a draft may be left. The rule's own
 /// sentence replaces it.
-pub(crate) const NO_EMAIL: &str = "No email was sent. ";
+pub const NO_EMAIL: &str = "No email was sent. ";
 /// What the Mail worker says about a send that may have happened. The rule's own
 /// sentence replaces it.
-pub(crate) const MAY_HAVE_GONE: &str = "The email may have gone out from Apple Mail.";
+pub const MAY_HAVE_GONE: &str = "The email may have gone out from Apple Mail.";
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum State {
@@ -40,10 +40,10 @@ enum State {
 }
 
 #[derive(Default)]
-pub(crate) struct RuleSave(Mutex<State>);
+pub struct RuleSave(Mutex<State>);
 
 #[derive(Clone, Copy)]
-pub(crate) struct RuleDisclosure(State);
+pub struct RuleDisclosure(State);
 
 impl RuleSave {
     fn set(&self, state: State) {
@@ -51,42 +51,42 @@ impl RuleSave {
     }
 
     /// Call right before the last check and the write.
-    pub(crate) fn begin(&self) {
+    pub fn begin(&self) {
         self.set(State::Unconfirmed);
     }
 
     /// The rule isn't there.
-    pub(crate) fn failed(&self) {
+    pub fn failed(&self) {
         self.set(State::None);
     }
 
-    pub(crate) fn saved(&self) {
+    pub fn saved(&self) {
         self.set(State::Saved);
     }
 
-    pub(crate) fn pending(&self) {
+    pub fn pending(&self) {
         self.set(State::Pending);
     }
 
-    pub(crate) fn signed(&self) {
+    pub fn signed(&self) {
         self.set(State::Signed);
     }
 
     /// The person took the permission back before it could count.
-    pub(crate) fn taken_back(&self) {
+    pub fn taken_back(&self) {
         let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if *state == State::Pending {
             *state = State::None;
         }
     }
 
-    pub(crate) fn disclosure(&self) -> RuleDisclosure {
+    pub fn disclosure(&self) -> RuleDisclosure {
         RuleDisclosure(*self.0.lock().unwrap_or_else(PoisonError::into_inner))
     }
 }
 
 impl RuleDisclosure {
-    pub(crate) fn disclose(self, reply: &mut Value) {
+    pub fn disclose(self, reply: &mut Value) {
         let uncertain = reply["effect_status"] == "effect_indeterminate";
         match self.0 {
             State::None => {}
