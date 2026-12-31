@@ -5,6 +5,8 @@
 //! no journal and no daemon. So only a program that has made sure that all mail
 //! on the computer is made up may use this.
 
+pub mod assigned;
+
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -100,6 +102,7 @@ impl MailOfAddress {
     fn reader(&self, envelope_ms: u64, limits: Limits) -> Reader<'_> {
         Reader {
             worker: &self.worker,
+            guard: None,
             address: &self.address,
             grant: self.grant.clone(),
             call_end: Some(Instant::now() + Duration::from_millis(envelope_ms)),

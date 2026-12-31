@@ -659,11 +659,17 @@ async fn dispatch_keyed_tool_request(
         })
         .await
     };
-    if let Begin::Replay(reply) | Begin::AbilityReplay(reply, ..) = &begun {
+    let replay_action = match &begun {
+        Begin::Replay(reply) | Begin::AbilityReplay(reply, ..) => {
+            Some(reply.action().expect("recorded action"))
+        }
+        Begin::MailReplay(replay) => Some(&replay.action),
+        _ => None,
+    };
+    if let Some(action) = replay_action {
         // The journal only returns a cached reply with matching caller facts
         // and a remembered original action.
         let name = name.expect("a replay has a recorded tool name");
-        let action = reply.action().expect("a replay has a recorded action");
         let Some(capability) =
             admitted_capability(name, planes, planes.browser_dispatch_admitted())
         else {
@@ -739,6 +745,17 @@ async fn dispatch_keyed_tool_request(
     }
     let ticket = match begun {
         Begin::Execute(ticket) => ticket,
+        Begin::MailReplay(replay) => {
+            return Box::pin(ability_calls::send_mail_replay(
+                planes,
+                &facts,
+                writer,
+                (ver, channel, epoch, corr),
+                *replay,
+                call_key,
+            ))
+            .await;
+        }
         Begin::AbilityReplay(reply, state, kept) => {
             let agent = crate::ability_use::agent(&facts).expect("replay admission checked agent");
             #[cfg(any(test, organizer_changes_reviewed))]
@@ -1018,6 +1035,7 @@ async fn dispatch_keyed_tool_request(
     // finishes within the settlement budget. Every other frame (a consent
     // question, say) is forwarded untouched.
     let (proxy, mut outgoing) = mpsc::channel::<Frame>(16);
+    let delivery = Arc::new(crate::egress::RecordingProxy::new(&proxy));
     let mut pending = PendingSettlement {
         ticket: Some(ticket),
         observation: CallObservation::new()
@@ -1029,22 +1047,25 @@ async fn dispatch_keyed_tool_request(
     };
     let result = {
         let observation = pending.observation.clone();
-        let call = call_context::CALL_KEY.scope(
-            call_key,
-            Box::pin(handle_tool_request(
-                call,
-                &proxy,
-                planes,
-                &observation,
-                ingress.admitted(&observation),
-            )),
+        let call = crate::egress::RECORDING_PROXY.scope(
+            Arc::clone(&delivery),
+            call_context::CALL_KEY.scope(
+                call_key,
+                Box::pin(handle_tool_request(
+                    call,
+                    &proxy,
+                    planes,
+                    &observation,
+                    ingress.admitted(&observation),
+                )),
+            ),
         );
         tokio::pin!(call);
         loop {
             tokio::select! {
                 biased;
                 Some(out) = outgoing.recv() => {
-                    forward_recording_reply(out, &mut pending, writer, planes).await?;
+                    Box::pin(forward_from_recording_proxy(out, &delivery, &mut pending, writer, planes)).await?;
                 }
                 result = &mut call => break result,
             }
@@ -1052,7 +1073,14 @@ async fn dispatch_keyed_tool_request(
     };
     drop(proxy);
     while let Ok(out) = outgoing.try_recv() {
-        forward_recording_reply(out, &mut pending, writer, planes).await?;
+        Box::pin(forward_from_recording_proxy(
+            out,
+            &delivery,
+            &mut pending,
+            writer,
+            planes,
+        ))
+        .await?;
     }
     // No reply: the route closed while the call ran, so nobody is owed one.
     // The call may have acted, which is what the record now says.
@@ -1349,6 +1377,24 @@ pub(super) async fn forward_recording_reply(
 ) -> Result<(), ModuleError> {
     record_reply(&out, pending, planes).await;
     send(writer, out).await
+}
+
+async fn forward_from_recording_proxy(
+    out: Frame,
+    delivery: &crate::egress::RecordingProxy,
+    pending: &mut PendingSettlement,
+    writer: &mpsc::Sender<Frame>,
+    planes: &Planes,
+) -> Result<(), ModuleError> {
+    if let Some(reply) = delivery.take(&out) {
+        record_reply(&reply.frame, pending, planes).await;
+        planes
+            .egress_deadlines
+            .send_stored(writer, reply, planes, None)
+            .await
+    } else {
+        forward_recording_reply(out, pending, writer, planes).await
+    }
 }
 
 pub(super) async fn record_reply(out: &Frame, pending: &mut PendingSettlement, planes: &Planes) {

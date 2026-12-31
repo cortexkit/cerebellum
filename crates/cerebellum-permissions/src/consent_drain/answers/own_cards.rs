@@ -105,7 +105,12 @@ impl ConsentDrain {
             if desk.is_lost_to_a_call(&card) {
                 // An earlier withdrawal didn't get through. An answer that came
                 // before it is acknowledged below.
-                let _ = session.withdraw(id).await;
+                if card.kind != CardKind::AbilityTurnOn || !card.lifecycle.answered {
+                    let _ = session.withdraw(id).await;
+                }
+                continue;
+            }
+            if card.kind == CardKind::AbilityTurnOn {
                 continue;
             }
             if super::sweep_card(&effects, &mut session, desk, calls, &card, &mut failed)
@@ -142,5 +147,15 @@ impl ConsentDrain {
             self.look();
         }
         Ok(Some(report))
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn card_look_for_test(&self) {
+        self.wait_for_look().await;
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn sweep_cards_for_test(&self, desk: &ConsentDesk) -> DrainReport {
+        self.run_own(desk, None, None, None).await.unwrap().unwrap()
     }
 }

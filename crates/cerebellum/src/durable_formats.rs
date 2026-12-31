@@ -65,6 +65,8 @@ pub fn readable_formats() -> Vec<DurableFormat> {
         cerebellum_computer::dispatch::RESTORE_LATENCY_FORMAT,
         // Under `calls/`, outside the backup.
         crate::journal::call_records::CALL_RECORD_FORMAT,
+        // Under `mail-restrictions/`, which never comes back from a backup.
+        cerebellum_core::format_floor::MAIL_RESTRICTION_FORMAT,
         // In a folder of its own. It raises no floor: an older build can do without it.
         crate::permission_setup::RESTART_FORMAT,
         ABILITY_CHANGES_FORMAT,

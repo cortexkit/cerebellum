@@ -176,6 +176,7 @@ pub mod login_capture;
 mod login_fill_consent;
 pub mod login_import;
 mod mail_address;
+mod mail_restrictions;
 #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
 mod mail_rule_save;
 mod mail_threads;
@@ -1952,7 +1953,11 @@ pub async fn run_entry() -> Result<(), ModuleError> {
     cerebellum_computer::dispatch::load_needs_front_restore_predictor(
         cerebellum_core::platform_dirs::data_home().as_deref(),
     );
-    let ending = module_runtime::run(config, |_| {}, Some(calls), registration).await;
+    #[cfg(not(test))]
+    let registry = Some(module_runtime::RegistryInputs::production(&config));
+    #[cfg(test)]
+    let registry = None::<module_runtime::RegistryInputs>;
+    let ending = module_runtime::run(config, |_| {}, Some(calls), registration, registry).await;
     let _ = tokio::task::spawn_blocking(open_app_history::drain_accepted_jobs).await;
     #[cfg(target_os = "macos")]
     drop(cursor_executable);
@@ -1983,7 +1988,16 @@ pub async fn run_entry_prepared_for_test(
             choice: browser_choice::BrowserChoice::Explicit(BrowserSurface::Available(browser)),
         },
     };
-    conclude(module_runtime::run(config, prepare, None, registration).await)
+    conclude(
+        module_runtime::run(
+            config,
+            prepare,
+            None,
+            registration,
+            None::<module_runtime::RegistryInputs>,
+        )
+        .await,
+    )
 }
 
 /// How a module run ended, which decides how the process exits.
@@ -2812,6 +2826,7 @@ where
 struct Incoming<F, Next> {
     pending: std::pin::Pin<Box<F>>,
     start: Next,
+    on_end: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl<R, F, Next> Incoming<F, Next>
@@ -2823,11 +2838,17 @@ where
         Self {
             pending: Box::pin(start(reader)),
             start,
+            on_end: None,
         }
     }
 
     async fn read(&mut self) -> Result<Option<Frame>, String> {
         let (frame, reader) = self.pending.as_mut().await;
+        if !matches!(frame, Ok(Some(_))) {
+            if let Some(on_end) = self.on_end.take() {
+                on_end();
+            }
+        }
         self.pending.set((self.start)(reader));
         frame
     }

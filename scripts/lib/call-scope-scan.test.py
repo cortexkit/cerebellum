@@ -18,6 +18,15 @@ MODE = "crates/cerebellum-core/src/call_context.rs"
 MODE_DISPATCH = "crates/cerebellum/src/lib.rs"
 MODE_BRIDGE = "crates/cerebellum/src/ability_runtime/bridge.rs"
 MODE_SCOPE = "fn install() { CALL_MODE.scope(facts.call_mode.clone(), work); }\n"
+FILING_OWNER = "crates/cerebellum/src/ability_use/filing_scope.rs"
+FILING_MODE = """\
+fn inherit_mode(task: BoxFuture<'static, ()>) -> BoxFuture<'static, ()> {
+    match CALL_MODE.try_with(Clone::clone) {
+        Ok(mode) => Box::pin(CALL_MODE.scope(mode, task)),
+        Err(_) => task,
+    }
+}
+"""
 
 OWNER_SOURCE = """\
 use cerebellum_core::call::CURRENT_CALL;
@@ -82,6 +91,7 @@ class CallScopeScanTests(unittest.TestCase):
             self.write(path, f"::tokio::task_local! {{ pub(crate) static {name}: usize; }}\n")
         self.write(MODE_DISPATCH, MODE_SCOPE)
         self.write(MODE_BRIDGE, MODE_SCOPE)
+        self.write(FILING_OWNER, FILING_MODE)
 
     def scan(self):
         return subprocess.run([sys.executable, str(SCANNER), str(self.root)],
@@ -111,7 +121,7 @@ mod tests {
 ''')
         result = self.scan()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("7 slots, 2 arbiter installers, 2 mode installers, 10 Rust source files", result.stdout)
+        self.assertIn("7 slots, 2 arbiter installers, 3 mode installers, 11 Rust source files", result.stdout)
 
     def test_only_the_two_mode_installers_can_scope_the_accepted_mode(self):
         self.complete_tree()
@@ -123,6 +133,27 @@ mod tests {
                 self.write(path, MODE_SCOPE.replace("facts.call_mode.clone()", "default_mode()"))
                 self.assert_rejected(f"{path}:1: expected one CALL_MODE scope using the accepted call mode")
                 self.write(path, MODE_SCOPE)
+
+    def test_filing_can_only_scope_the_mode_it_read(self):
+        self.complete_tree()
+        for source in [
+            FILING_MODE.replace("scope(mode, task)", "scope(CallMode::Classic, task)"),
+            FILING_MODE.replace("inherit_mode(task:", "inherit_mode(mode: CallMode, task:")
+            .replace("Ok(mode)", "Ok(_)"),
+            FILING_MODE.replace("try_with(Clone::clone)", "try_with(|_| CallMode::Classic)"),
+            FILING_MODE.replace("Err(_) => task", "Err(_) => Box::pin(CALL_MODE.scope(fallback, task))"),
+        ]:
+            with self.subTest(source=source):
+                self.write(FILING_OWNER, source)
+                self.assert_rejected("expected inherit_mode to scope only the inherited CALL_MODE")
+
+    def test_the_filing_form_cannot_be_a_second_installer(self):
+        self.complete_tree()
+        self.write(READER, FILING_MODE)
+        self.assert_rejected(f"{READER}:3: unexpected use of CALL_MODE")
+        self.write(READER, "")
+        self.write(FILING_OWNER, FILING_MODE + FILING_MODE.replace("inherit_mode", "other"))
+        self.assert_rejected(f"{FILING_OWNER}:9: unexpected use of CALL_MODE")
 
     def test_empty_tree_fails(self):
         self.assert_rejected("crates:1: no Rust source found")

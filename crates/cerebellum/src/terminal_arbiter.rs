@@ -227,6 +227,8 @@ pub(crate) struct TerminalState {
     on_terminal: Vec<TerminalHook>,
     /// Told, when the terminal is chosen, whether a stop chose it.
     reply_watchers: Vec<tokio::sync::oneshot::Sender<bool>>,
+    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    mail_draft_possible: bool,
 }
 
 impl TerminalState {
@@ -282,6 +284,7 @@ pub struct TerminalArbiter {
     pub(crate) fronting_domain: std::sync::atomic::AtomicUsize,
     pub(crate) route_namespace: std::sync::atomic::AtomicUsize,
     host_command: std::sync::atomic::AtomicBool,
+    admitted_mail_command: std::sync::Mutex<Option<stored::AdmittedCommand>>,
     /// Whether this call's Mail card saved a rule, which its reply must say.
     #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
     pub(crate) rule_save: crate::mail_rule_save::RuleSave,
@@ -434,6 +437,8 @@ impl TerminalArbiter {
                 picture_text_receipt: None,
                 on_terminal: Vec::new(),
                 reply_watchers: Vec::new(),
+                #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+                mail_draft_possible: false,
             }),
             request,
             delivery: None,
@@ -447,7 +452,8 @@ impl TerminalArbiter {
             fronting_domain: std::sync::atomic::AtomicUsize::new(0),
             route_namespace: std::sync::atomic::AtomicUsize::new(0),
             host_command: std::sync::atomic::AtomicBool::new(false),
-            #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
+            admitted_mail_command: Default::default(),
+            #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
             rule_save: Default::default(),
             #[cfg(test)]
             picture_text_boundary_bytes_for_test: std::sync::OnceLock::new(),
@@ -704,6 +710,15 @@ impl TerminalArbiter {
             .ability_blocks
             .as_ref()
             .map_or(possible, |blocks| blocks.may_have_acted(&state, &self.gate));
+        let command = self.admitted_mail_command.lock().unwrap();
+        if let Some(command) = command.as_ref() {
+            command.freeze_reply_watch();
+        }
+        let possible = if command.is_some() {
+            committed
+        } else {
+            possible
+        };
         state.possibly_dispatched = possible;
         state.chosen = Some(result.unwrap_or_else(|| {
             #[cfg(any(windows, test))]
@@ -714,7 +729,15 @@ impl TerminalArbiter {
             .flatten();
             #[cfg(not(any(windows, test)))]
             let launch_refusal: Option<Value> = None;
-            let mut body = if let Some(refusal) = launch_refusal {
+            #[cfg(ability_package_host_reviewed)]
+            let mail_deadline = state
+                .ability_blocks
+                .as_ref()
+                .filter(|_| matches!(cause, TerminalCause::Deadline))
+                .and_then(|blocks| blocks.mail_deadline(possible));
+            #[cfg(not(ability_package_host_reviewed))]
+            let mail_deadline: Option<Value> = None;
+            let mut body = if let Some(refusal) = mail_deadline.or(launch_refusal) {
                 refusal
             } else if possible {
                 // Consent can be the last checkpoint even after its approval
@@ -722,12 +745,24 @@ impl TerminalArbiter {
                 // never describe a possibly dispatched action as still queued
                 // or waiting for permission.
                 let mut reply = state.unknown_stop_dispatch_reply(cause);
+                if command.is_some() {
+                    reply["result"] = json!({"status": "uncertain"});
+                }
                 if self.is_user_browser() {
                     reply["remedy"] = json!(crate::user_browser::UNKNOWN_DISPATCH_REMEDY);
                 }
                 if browser_release_possible == Some(true) {
                     reply["remedy"] = json!(crate::user_browser::RELEASE_TAB_STATUS_REMEDY);
                 }
+                reply
+            } else if let Some(command) = command.as_ref() {
+                let code = if matches!(cause, TerminalCause::Deadline) {
+                    crate::ability_grants::GuardRefusal::Deadline.code()
+                } else {
+                    cause.name()
+                };
+                let mut reply = json!({"outcome":code});
+                command.note_possible_draft(&state, &mut reply);
                 reply
             } else if matches!(cause, TerminalCause::Deadline) {
                 json!({"outcome":"action_deadline_exceeded",
@@ -1170,6 +1205,9 @@ pub(crate) async fn run_arbitrated_route(
             };
             let _ = tokio::time::timeout_at(cleanup_end, cleanup).await;
         }
+        // A stop can select a Mail command's reply before the worker hands its
+        // reply to the proxy. The stop still has the original call identity.
+        let mail_command = terminal.admitted_mail_command.lock().unwrap().take();
         while let Ok(out) = outgoing.try_recv() {
             if terminal_frame(&out, request) {
                 terminal.preserve_stop_refusal(out);
@@ -1225,12 +1263,6 @@ pub(crate) async fn run_arbitrated_route(
                     body["detail"]["dispatched"] = json!(false);
                 }
             });
-        }
-        // The Mail worker says it in its own reply. A stop chose this one
-        // without knowing about the rule.
-        #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
-        if terminal.state.lock().unwrap().cause.is_some() {
-            chosen = rebuild_body(chosen, |body| terminal.rule_save.disclose(body));
         }
         // Held-input release first, then the restore, within one shared
         // RELEASE_BUDGET_MS: restoring while a key may still be held would
@@ -1326,6 +1358,17 @@ pub(crate) async fn run_arbitrated_route(
                 }
             }
         } else {
+            if disclosure.is_none() {
+                if let Some(admission) = mail_command {
+                    disclosure = terminal.stopped_mail_reply(
+                        &planes,
+                        &mut chosen,
+                        admission,
+                        envelope_end,
+                        pending.as_ref(),
+                    );
+                }
+            }
             #[cfg(test)]
             terminal
                 .picture_text_boundary_bytes_for_test

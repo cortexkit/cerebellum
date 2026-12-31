@@ -83,12 +83,15 @@ impl Checks {
     async fn ask(&self, cursor: Option<&str>, at: i64) -> Result<NewMail, SourceError> {
         let reader = Reader {
             worker: &self.worker,
+            guard: None,
             address: ADDRESS,
             grant: self.grant.clone(),
             call_end: self.call_end,
             limits: self.limits,
         };
-        check(&reader, cursor, at).await
+        check(&reader, cursor, at)
+            .await
+            .map_err(super::visible::ReadError::unguarded_source_error)
     }
 
     /// The next check of an automation that keeps its cursor.

@@ -89,6 +89,10 @@ impl Consumer {
         self.opener.as_ref()
     }
 
+    pub(crate) fn triggers(&self) -> &marker_watch::Triggers {
+        &self.triggers
+    }
+
     /// Changes when a Fonso may have been deleted, see [`crate::deleted_fonso`].
     pub(crate) fn registry_changes(&self) -> tokio::sync::watch::Receiver<()> {
         self.triggers.registry_changes()

@@ -181,7 +181,9 @@ impl Replies {
         );
         let management = Arc::get_mut(&mut planes.management).ok_or("the planes are shared")?;
         management.abilities.email_rules = Arc::new(rules);
-        management.abilities.ability_grants = Some(Arc::new(AbilityGrants::in_memory()));
+        let grants = AbilityGrants::in_memory();
+        grants.enable_unrestricted_mail_fixture(AGENT);
+        management.abilities.ability_grants = Some(Arc::new(grants));
         let decider = Arc::<Decider>::default();
         let opener = ToDecider(Arc::clone(&decider));
         planes.consent = Arc::new(ConsentDesk::new(Arc::new(opener)));
@@ -284,6 +286,10 @@ impl Replies {
             cancel: None,
         };
         let mut audit = Audit::default();
+        audit.command_activity = Some(host_command::HandlerActivity::new(
+            audit.call_log(&call),
+            Arc::clone(&call.gate),
+        ));
         let counted = Arc::new(self.planes.health.enter_request());
         let run = move |context| run(context, request);
         let command = host_command::start(&call, true, false, &guard, &mut audit, run);

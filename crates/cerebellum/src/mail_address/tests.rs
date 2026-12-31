@@ -262,6 +262,7 @@ async fn details_and_one_return_the_fresh_facts_with_their_own_content() {
 
     let keys = vec![missing_id.key().clone(), original.key().clone()];
     let details = worker
+        .questions(None)
         .details(keys, ADDRESS.into(), deadline())
         .await
         .unwrap();
@@ -279,7 +280,9 @@ async fn details_and_one_return_the_fresh_facts_with_their_own_content() {
             message_id: key.message_id.clone().unwrap(),
             received_second: key.received_second,
         };
-        worker.one(lookup, ADDRESS.into(), deadline())
+        worker
+            .questions(None)
+            .one(lookup, ADDRESS.into(), deadline())
     };
     assert!(one().await.unwrap().is_none());
     let mut renumbered = original.clone();

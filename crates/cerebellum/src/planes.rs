@@ -459,6 +459,47 @@ impl Planes {
         browser: PlaneInputs,
         calls: Option<journal::call_records::CallRecords>,
     ) -> Self {
+        Self::with_browser_state_and_records(health, journal, standing, signed_in, browser, |_| {
+            calls.unwrap_or_else(|| match journal {
+                JournalPersistence::Durable => {
+                    journal::call_records::CallRecords::without_startup_location()
+                }
+                JournalPersistence::Isolated => journal::call_records::CallRecords::in_memory(),
+            })
+        })
+    }
+
+    #[cfg(all(test, app_commands_reviewed, mail_reviewed))]
+    pub(crate) fn with_mail_records_at_for_test(
+        store: Arc<crate::ability_grants::AbilityGrants>,
+        records: std::path::PathBuf,
+    ) -> Self {
+        Self::with_browser_state_and_records(
+            Arc::new(HealthState::default()),
+            JournalPersistence::Isolated,
+            None,
+            None,
+            PlaneInputs::new(BrowserSettings::default(), false),
+            |management| {
+                management.abilities.ability_grants = Some(store);
+                journal::call_records::CallRecords::open(
+                    Box::new(journal::call_records::FilesystemCallRecordStorage::new(
+                        records,
+                    )),
+                    wall_clock_ms(),
+                )
+            },
+        )
+    }
+
+    fn with_browser_state_and_records(
+        health: Arc<HealthState>,
+        journal: JournalPersistence,
+        standing: Option<Arc<browser_standing_grants::StandingBrowserGrants>>,
+        signed_in: Option<Arc<browser_signed_in::SignedInDomains>>,
+        browser: PlaneInputs,
+        open_records: impl FnOnce(&mut ManagementPlane) -> journal::call_records::CallRecords,
+    ) -> Self {
         // Built before the launch service, which publishes what its startup
         // recovery kept into this plane's registry.
         // Both modes use the unified grant path. Isolation changes storage,
@@ -533,6 +574,10 @@ impl Planes {
                     .ok()
                     .map(|grants| Arc::new(grants.with_ended_agents(deleted_fonsos.agents())));
         }
+        let calls = Arc::new(open_records(&mut management));
+        if let Some(grants) = &management.abilities.ability_grants {
+            let _ = grants.mail_call_records_opened(calls.opened_without_error());
+        }
         let management = Arc::new(management.with_agent_grants(agent_grants));
         let browser_timing = browser.timing;
         let construction = browser.build(SessionInputs {
@@ -584,12 +629,6 @@ impl Planes {
                     .with_activity(activity.clone()),
             )
         };
-        let calls = Arc::new(calls.unwrap_or_else(|| match journal {
-            JournalPersistence::Durable => {
-                journal::call_records::CallRecords::without_startup_location()
-            }
-            JournalPersistence::Isolated => journal::call_records::CallRecords::in_memory(),
-        }));
         let routes = Arc::new(RouteBindings {
             display: Arc::new(tool_display::Records::with_events(Arc::clone(
                 &calls.events,

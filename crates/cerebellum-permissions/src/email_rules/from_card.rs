@@ -153,10 +153,13 @@ impl Store {
         live: impl FnOnce() -> bool,
     ) -> Result<(), NotSaved> {
         rules.accept(scope, evaluation, current_self, drain)?;
+        if !drain.ready() || !live() {
+            return Err(NotSaved::Stopped);
+        }
         if let (Path::Review(review), Some(permission)) = (&evaluation.path, permission) {
             rules.state.tie(review.id(), permission);
         }
-        live().then_some(()).ok_or(NotSaved::Stopped)
+        Ok(())
     }
 
     /// Save the rule and accept the card's answer in the same lock hold.

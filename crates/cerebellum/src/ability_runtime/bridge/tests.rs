@@ -99,6 +99,7 @@ async fn bridge_jobs_start_fresh_commit_blocks_and_only_own_browser_reenters_wor
                                 },
                                 &browser.0,
                             )
+                            .await
                             .unwrap_or_else(|(_, reason)| panic!("job did not start: {reason:?}"));
                         let reply = (&mut job.task).await.unwrap();
                         job.record_result(

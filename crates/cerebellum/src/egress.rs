@@ -20,7 +20,9 @@ mod attachment;
 mod stored;
 use attachment::{Attachments, TerminalDelivery};
 pub(crate) use cerebellum_core::flush_receipt::{flush_receipt, FlushAck};
-pub(crate) use stored::{LatePage, StoredReply};
+pub(crate) use stored::{
+    Disclosure, LatePage, RecordingProxy, StoredRelay, StoredReply, RECORDING_PROXY,
+};
 
 pub(crate) use cerebellum_core::call::RequestId;
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -70,11 +72,21 @@ pub(crate) struct ConnectionDeadlines {
     attachments: Attachments,
     #[cfg(test)]
     pub(crate) stored_test_barrier: std::sync::Mutex<Option<StoredTestBarrier>>,
+    #[cfg(test)]
+    pub(crate) mail_before_queue: std::sync::Mutex<Option<MailBeforeQueue>>,
 }
 
 #[cfg(test)]
 pub(crate) type StoredTestBarrier = Arc<
     dyn Fn(bool) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync,
+>;
+
+#[cfg(test)]
+pub(crate) type MailBeforeQueue = Box<
+    dyn FnOnce(
+            crate::ability_grants::mail_limit::RecordedMail,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        + Send,
 >;
 
 pub(crate) struct PendingDelivery {

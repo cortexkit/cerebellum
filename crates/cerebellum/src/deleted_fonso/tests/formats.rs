@@ -79,6 +79,10 @@ const FORMATS: &[(&str, Then)] = &[
         Kept("it says that Apple Mail has to be opened again, not for whom"),
     ),
     (
+        "mail-restriction",
+        Kept("the limit must outlive the Fonso"),
+    ),
+    (
         "mail-temporary-signature",
         Kept("it names a signature that Apple Mail may still have, not a Fonso"),
     ),
@@ -130,4 +134,25 @@ fn every_saved_format_says_what_a_deletion_does_to_it() {
         let (Removed(why) | Kept(why)) = then;
         assert!(!why.is_empty(), "{name}");
     }
+}
+
+#[tokio::test]
+async fn deleting_a_fonso_keeps_its_mail_restriction_row() {
+    use super::{sweep, Entorhinal, Home, GONE};
+    use cerebellum_core::format_floor::{confirm_mail_restriction_floor, module_directory};
+    use std::fs;
+
+    let home = Home::new().await;
+    confirm_mail_restriction_floor(&home.0).unwrap();
+    let path = module_directory(&home.0)
+        .join("mail-restrictions")
+        .join("limits.json");
+    let bytes = br#"{"version":1,"decisions":[{"agent_id":"agent_00000000000000aa","restriction_revision":"2","restricted":true}],"sha256":"309f5610268d4ac16fd627f42328619c80159e609c6d20fb0fc5ecfa42d658d7"}"#;
+    fs::write(&path, bytes).unwrap();
+    let planes = home.start();
+
+    sweep(&planes, &Entorhinal::with_gone(false)).await;
+
+    assert_eq!(home.files_naming(GONE), ["limits.json"]);
+    assert_eq!(fs::read(path).unwrap(), bytes);
 }

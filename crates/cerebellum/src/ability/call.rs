@@ -12,6 +12,13 @@ tokio::task_local! {
 pub(crate) type BlockFuture =
     std::pin::Pin<Box<dyn std::future::Future<Output = crate::ability_runtime::BlockReply> + Send>>;
 
+#[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+pub(crate) enum MailReservation {
+    Make,
+    Final,
+    Rule,
+}
+
 pub(crate) trait AbilityCall: Call {
     fn answered_by_cancel(&self) -> bool;
     fn begin_own_browser_startup(&self) -> bool;
@@ -50,7 +57,16 @@ pub(crate) trait AbilityCall: Call {
     ) -> crate::terminal_arbiter::CheckedMutation;
     #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
     fn ordinary_grants_live(&self) -> bool;
-    #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
+    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    fn reserve_mail_event(
+        &self,
+        cutoff: tokio::time::Instant,
+        kind: MailReservation,
+        reserve: &mut dyn FnMut() -> Result<(), crate::ability_grants::GuardRefusal>,
+    ) -> Result<Result<(), crate::ability_grants::GuardRefusal>, cerebellum_core::call::TerminalCause>;
+    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    fn mail_make_did_not_reach(&self);
+    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
     fn rule_save(&self) -> &crate::mail_rule_save::RuleSave;
     #[cfg(all(test, mail_reviewed))]
     fn mail_evidence_for_test(&self) -> (bool, bool);

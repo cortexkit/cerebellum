@@ -101,6 +101,7 @@ fn the_format_falls_back_without_the_address_row_but_the_floor_stays() {
         let home = DataHome::new();
         seed(&home, 3, &json!([kept, address_row()]));
         let store = home.store(Some(MACHINE));
+        store.enable_unrestricted_mail_fixture(AGENT);
         save(&store, kept.clone());
         assert_eq!((saved(&home).1, floor(&home)), (3, 3));
         let removed = store.revoke(AGENT, MAIL_ADDRESS).unwrap().unwrap();
@@ -206,6 +207,8 @@ fn writing_checks_this_computers_rows_including_memory_only_grants() {
     let bytes = seed(&home, 3, &json!([foreign]));
     for machine in [None, Some(MACHINE)] {
         let store = home.store(machine);
+        store.enable_unrestricted_mail_fixture(AGENT);
+        store.enable_unrestricted_mail_fixture("other");
         assert!(store
             .snapshot("foreign", MAIL_ADDRESS)
             .unwrap()
@@ -241,6 +244,7 @@ fn writing_checks_this_computers_rows_including_memory_only_grants() {
 #[test]
 fn an_address_is_reserved_even_when_the_row_is_hidden_by_pending_cleanup() {
     let store = AbilityGrants::in_memory();
+    store.enable_unrestricted_mail_fixture(AGENT);
     save(&store, address_row());
     {
         let mut state = store.lock().unwrap();
@@ -266,6 +270,7 @@ fn a_row_from_another_ability_cannot_make_the_next_write_unreadable() {
     unexpected.ability = ABILITY.into();
     let original = seed(&home, 3, &json!([unexpected]));
     let store = home.store(Some(MACHINE));
+    store.enable_unrestricted_mail_fixture(AGENT);
     let stamp = store.snapshot(AGENT, MAIL_ADDRESS).unwrap().stamp;
     assert!(matches!(
         store.compare_and_write(address_row(), stamp),

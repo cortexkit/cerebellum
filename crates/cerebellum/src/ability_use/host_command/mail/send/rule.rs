@@ -190,7 +190,10 @@ impl Answer {
         }
         context.terminal.rule_save().signed();
         let _ = self.applied.send(());
-        why
+        Refusal {
+            retryable: false,
+            ..why
+        }
     }
 }
 
@@ -213,7 +216,15 @@ fn not_saved(why: Refusal) -> Refusal {
 }
 
 fn says_what_to_do(why: &Refusal) -> bool {
+    use crate::ability_grants::GuardRefusal;
     matches!(why.code, "expired" | RESTART_NEEDED)
+        || [
+            GuardRefusal::Deadline,
+            GuardRefusal::MailLimited,
+            GuardRefusal::MailLimitUnknown { retryable: false },
+        ]
+        .iter()
+        .any(|reason| why.code == reason.code())
 }
 
 /// What Mail said when it was asked for its accounts once more.
@@ -293,6 +304,7 @@ impl Save {
         services: &Services,
         evaluation: &mut Evaluation,
         cutoff: Instant,
+        wait: &super::super::TextWait,
     ) -> Saved {
         let Self {
             sender,
@@ -313,19 +325,38 @@ impl Save {
         let mut checked = accounts
             .and_then(|accounts| check_accounts(&sender, &accounts))
             .map_err(|why| (why, not_saved as WithoutOne));
-        if let (Ok(()), Some(signed)) = (&checked, &answer.signed) {
-            checked = accept(context, services, scope, evaluation, cutoff, signed).await;
+        if checked.is_ok() {
+            checked = wait
+                .prepare(context, cutoff, true)
+                .await
+                .map_err(|why| (why, as_it_is as WithoutOne));
         }
-        if let Err((why, without_one)) = checked {
-            // The other thread has nothing to wait for, and it holds Mail's signatures.
-            drop(may_make);
-            let answer = answer.without_the_email(context, services, why, without_one);
-            return Saved::Refused(answer.await);
-        }
+        let reservation = match (checked, &answer.signed) {
+            (Ok(()), Some(signed)) => {
+                accept(context, services, scope, evaluation, cutoff, signed).await
+            }
+            (Ok(()), None) => Ok(None),
+            (Err(why), _) => Err(why),
+        };
+        let reservation = match reservation {
+            Ok(reservation) => reservation,
+            Err((why, without_one)) => {
+                // The other thread has nothing to wait for, and it holds Mail's signatures.
+                drop(may_make);
+                let answer = answer.without_the_email(context, services, why, without_one);
+                return Saved::Refused(answer.await);
+            }
+        };
         let Answer { signed, applied } = answer;
         let saved = match &signed {
             None => save(context, services, scope, evaluation, cutoff).await,
-            Some(signed) => take_in(context, services, evaluation, signed).await,
+            Some(signed) => {
+                let result = take_in(context, services, evaluation, signed).await;
+                // The rules lock was released after acceptance. The reserved
+                // work ends when taking in this choice has reported its result.
+                context.native_returned(reservation);
+                result
+            }
         };
         if let Err(refusal) = saved {
             return Saved::Refused(refusal);
@@ -359,6 +390,7 @@ async fn save(
     let rule_save = context.terminal.rule_save();
     let (rules, current_self) = services.lock_rules(context, cutoff).await?;
     let mut refused = None;
+    let mut reservation = None;
     let saved = services
         .rules
         .save_from_card(
@@ -371,20 +403,35 @@ async fn save(
                 // Before the check: a stop that arrives between the two then
                 // answers that the rule may be saved, never that it isn't.
                 rule_save.begin();
-                refused = still_live(context, cutoff).err();
-                refused.is_none()
+                match reserve_rule(context, cutoff) {
+                    Ok(reserved) => {
+                        reservation = reserved;
+                        true
+                    }
+                    Err(why) => {
+                        refused = Some(Refusal {
+                            retryable: false,
+                            ..why
+                        });
+                        false
+                    }
+                }
             },
         )
         .await;
     let rule = match saved {
-        Ok(rule) => rule,
-        Err(NotSaved::Unconfirmed) => return Err(Refusal::new("save_unconfirmed")),
+        Ok(rule) => {
+            rule_save.saved();
+            Ok(rule)
+        }
+        Err(NotSaved::Unconfirmed) => Err(Refusal::new("save_unconfirmed")),
         Err(why) => {
             rule_save.failed();
-            return Err(why_not(why, refused));
+            Err(why_not(why, refused))
         }
     };
-    rule_save.saved();
+    context.native_returned(reservation);
+    let rule = rule?;
     if rule.counts {
         rely_on(evaluation, vec![rule.id]);
     }
@@ -426,11 +473,12 @@ async fn accept(
     evaluation: &mut Evaluation,
     cutoff: Instant,
     signed: &Signed,
-) -> Result<(), (Refusal, WithoutOne)> {
+) -> Result<Option<crate::ability_grants::mail_limit::CommandReservation>, (Refusal, WithoutOne)> {
     let rule_save = context.terminal.rule_save();
     let locked = services.lock_rules(context, cutoff).await;
     let (rules, current_self) = locked.map_err(|why| (why, as_it_is as WithoutOne))?;
     let mut refused = None;
+    let mut reservation = None;
     let grants = &services.grants;
     let accepted = Store::accept_signed_from_card(
         rules,
@@ -442,11 +490,22 @@ async fn accept(
         || {
             // Before the check, as in `save`.
             rule_save.begin();
-            refused = still_live(context, cutoff).err();
-            refused.is_none()
+            match reserve_rule(context, cutoff) {
+                Ok(reserved) => {
+                    reservation = reserved;
+                    true
+                }
+                Err(why) => {
+                    refused = Some(Refusal {
+                        retryable: false,
+                        ..why
+                    });
+                    false
+                }
+            }
         },
     );
-    accepted.map_err(|why| {
+    accepted.map(|()| reservation).map_err(|why| {
         rule_save.failed();
         if why == NotSaved::Failed {
             // The rules of this computer can't be read. What was signed isn't one of them.
@@ -455,6 +514,22 @@ async fn accept(
         }
         (why_not(why, refused), as_it_is)
     })
+}
+
+fn reserve_rule(
+    context: &Context,
+    cutoff: Instant,
+) -> Result<Option<crate::ability_grants::mail_limit::CommandReservation>, Refusal> {
+    #[cfg(all(test, mail_reviewed))]
+    if let Some(before) = &context.test_checks.before_rule_reservation {
+        before();
+    }
+    let reservation = context.reserve_rule(cutoff)?;
+    #[cfg(all(test, mail_reviewed))]
+    if let Some(after) = &context.test_checks.after_rule_reservation {
+        after();
+    }
+    Ok(reservation)
 }
 
 /// Take in what the person's device signed, in place of saving a rule.

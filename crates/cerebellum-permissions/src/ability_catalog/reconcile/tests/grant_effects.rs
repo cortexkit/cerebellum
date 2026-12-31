@@ -82,6 +82,7 @@ async fn covered_update_intersects_the_row_and_invalidates_the_old_invocation() 
         .await
         .unwrap();
     let (old_row, version) = row(&install, "agent");
+    install.grants.enable_unrestricted_mail_fixture("agent");
     seed(&install, old_row);
     let before = install.grants.snapshot("agent", ROOT).unwrap();
     let guard = InvocationGuard::bind(

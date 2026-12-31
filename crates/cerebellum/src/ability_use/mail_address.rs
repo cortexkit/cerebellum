@@ -46,6 +46,7 @@ async fn guarded(
     }
     let reader = Reader {
         worker,
+        guard: Some(guard),
         address,
         grant: GrantDigest::new(guard.agent_id(), address, guard.granted_at_ms()),
         call_end: call.deadline.map(tokio::time::Instant::into_std),
@@ -53,12 +54,26 @@ async fn guarded(
     };
     // Dropping the read also gives up its place in front of Mail, so an ended
     // call or a permission taken away never starts another question.
+    let refusal = guard.wait_for_refusal();
+    tokio::pin!(refusal);
     let result = tokio::select! {
         biased;
         _ = call.gate.watch_reply() => return Err(Failure::Stopped),
-        reason = guard.wait_for_refusal() => return Err(reason.into()),
+        reason = &mut refusal => return Err(reason.into()),
         result = request.run(&reader) => result,
     };
-    guard.check()?;
-    result.map_err(|error| Failure::Reply(error.reply()))
+    match result {
+        Err(crate::mail_address::reads::ReadError::Guard(reason)) => Err(reason.into()),
+        result => {
+            // A refresh begun while waiting for Mail still serves the check
+            // after the answer. Don't cancel it and ask the registry twice.
+            tokio::select! {
+                biased;
+                _ = call.gate.watch_reply() => return Err(Failure::Stopped),
+                reason = &mut refusal => return Err(reason.into()),
+                check = guard.check_read() => check?,
+            }
+            result.map_err(|error| Failure::Reply(error.reply()))
+        }
+    }
 }

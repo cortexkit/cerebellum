@@ -16,8 +16,14 @@ use cerebellum_ability::{
 use tokio::sync::mpsc;
 
 mod automations_discovery;
+#[cfg(mail_address_reviewed)]
+mod incoming_mail;
+#[cfg(mail_address_reviewed)]
+pub(crate) use incoming_mail::IncomingMail;
 #[cfg(any_app_commands_reviewed)]
 mod commands;
+#[cfg(all(app_commands_reviewed, mail_reviewed))]
+pub(crate) use commands::CommandHarness;
 mod mail_address;
 mod native;
 mod organizer_changes;
@@ -62,7 +68,7 @@ impl StatusSource for FakeStore {
     }
 
     fn choices(&self, token: Token) -> Result<Vec<ScopeChoice>, Refusal> {
-        assert_eq!(token, Token::Calendar);
+        assert!(matches!(token, Token::Calendar | Token::Mail), "{token:?}");
         self.steps.lock().unwrap().push("choices");
         Ok(["first", "second"]
             .map(|id| ScopeChoice {
@@ -173,6 +179,9 @@ impl Fixture {
     }
 
     fn seed_picks(&self, agent: &str, token: Token, ids: &[&str]) {
+        if token == Token::Mail {
+            self.store().enable_unrestricted_mail_fixture(agent);
+        }
         let version =
             AbilityVersion::from_package(&parse_builtin(builtin_manifest(token)).unwrap());
         let snapshot = self.store().snapshot(agent, &version.ability).unwrap();
@@ -210,7 +219,7 @@ impl Fixture {
                 .unwrap();
             assert!(matches!(
                 self.store()
-                    .commit_settings_save(captured, || true, |_| true, None)
+                    .commit_settings_save(captured, None, || true, |_, _| true, None)
                     .unwrap(),
                 Some(crate::ability_grants::settings_save::SettingsSave::Saved(_))
             ));
@@ -502,6 +511,8 @@ async fn mail_address_miss_on_an_attended_route_points_to_settings_without_a_car
         return;
     }
     let fixture = Fixture::with_source(Platform::MacOs, FakeStore::default());
+    // The registry knows of no limit, so what's missing is the permission.
+    fixture.store().enable_unrestricted_mail_fixture(AGENT);
     fixture.head();
     let (kind, reply) = fixture
         .call(
@@ -726,6 +737,111 @@ async fn classic_person_stop_closes_the_ability_card_in_both_frame_orders() {
             .unwrap()
             .row
             .is_none());
+        assert!(fixture.source.scopes.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn classic_person_stop_closes_a_mail_turn_on_while_filing_or_awaiting() {
+    use crate::{call_mode_tests::classic_stop as classic, test_support::HANG_GUARD};
+    use tokio::sync::oneshot;
+
+    const MAIL: &str = "@cortexkit/ability-mail";
+    for while_filing in [false, true] {
+        let fixture = Fixture::with_source(Platform::MacOs, FakeStore::default());
+        fixture.head();
+        fixture.service.report_features(Some(CingulateFeatures {
+            card_picks: true,
+            card_presence: true,
+            withdraw_person_stopped: true,
+            ..Default::default()
+        }));
+        fixture.store().enable_unrestricted_mail_fixture(AGENT);
+        let call = Frame::build(
+            FrameType::Request,
+            crate::control_flags(),
+            CHANNEL,
+            1,
+            7,
+            serde_json::to_vec(
+                &json!({"name":ABILITY_USE,"call_key":classic::CALL_KEY,"arguments":{
+                    "ability":MAIL,"action":"mailboxes.list","input":{}
+                }}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let raised = json!({"elicitation_id":ASK,"state":"pending"});
+        if while_filing {
+            let (called, started) = oneshot::channel();
+            let (give_id, reply) = oneshot::channel();
+            fixture
+                .service
+                .then(wire::CONSENT_REQUEST, Reply::Controlled { called, reply });
+            let (called, withdrawing) = oneshot::channel();
+            let (withdrawn, reply) = oneshot::channel();
+            fixture
+                .service
+                .then(wire::CONSENT_WITHDRAW, Reply::Controlled { called, reply });
+            let (writer, mut outgoing) = mpsc::channel(8);
+            crate::handle_frame_for_test(call.clone(), &writer, &fixture.planes)
+                .await
+                .unwrap();
+            tokio::time::timeout(HANG_GUARD, async {
+                started.await.unwrap();
+                let stop = classic::withdraw(&fixture.planes, &call, true);
+                let finish_filing = async {
+                    assert_eq!(
+                        classic::next_reply(&mut outgoing).await.header.corr,
+                        call.header.corr
+                    );
+                    give_id.send(raised).unwrap();
+                    withdrawing.await.unwrap();
+                    withdrawn
+                        .send(json!({"elicitation_id":ASK,"state":"withdrawn"}))
+                        .unwrap();
+                };
+                let (answer, ()) = tokio::join!(stop, finish_filing);
+                assert_eq!(answer["answer"], "already_started");
+                classic::stopped(&fixture.planes, &call).await;
+                while fixture.planes.consent.raised(ASK).is_some() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("stopped Mail filing is taken back");
+        } else {
+            fixture
+                .service
+                .then(wire::CONSENT_REQUEST, Reply::Result(raised));
+            classic::check_both_stop_frames(&fixture.planes, &fixture.service, call, ASK, false)
+                .await;
+        }
+        let calls = fixture.service.calls();
+        let withdrawals: Vec<_> = calls
+            .iter()
+            .filter(|(method, _)| method == wire::CONSENT_WITHDRAW)
+            .map(|(_, params)| params)
+            .collect();
+        assert_eq!(
+            withdrawals,
+            [&json!({"elicitation_id":ASK,"reason":"person_stopped"})]
+        );
+        assert!(!calls
+            .iter()
+            .any(|(method, _)| method == wire::CONSENT_DETACH));
+        let (_, request) = calls
+            .iter()
+            .find(|(method, _)| method == wire::CONSENT_REQUEST)
+            .unwrap();
+        let section = &request["card_picks"]["sections"][0];
+        let key = section["key"].as_str().unwrap();
+        let yes = json!({"elicitation_id":ASK,"state":"answered","answered_choice_id":"allow",
+            "picks_digest":request["picks_digest"],"presence":"verified",
+            "selections":{key:[section["options"][1]["id"]]}});
+        classic::check_late_answer_ignored(&fixture.planes, &fixture.service, (CHANNEL, 1), yes)
+            .await;
+        assert!(fixture.store().snapshot(AGENT, MAIL).unwrap().row.is_none());
         assert!(fixture.source.scopes.lock().unwrap().is_empty());
     }
 }

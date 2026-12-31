@@ -201,26 +201,63 @@ async fn request(
     route: &mut dyn CingulateRoute,
     mut body: Value,
     expires: Instant,
-) -> Result<Value, CallError> {
+    authority: CardAuthority<'_>,
+    answer: &mut oneshot::Sender<Result<Granted, Refusal>>,
+) -> Result<Value, Refusal> {
     let mut params = body["params"].take();
     let takes_words = route.features().is_some_and(|features| features.card_words);
     let words = body.get_mut("words").filter(|_| takes_words);
     let Some(words) = words.map(Value::take) else {
-        return route.call(wire::CONSENT_REQUEST, params).await;
+        return request_once(route, params, expires, authority, answer)
+            .await?
+            .map_err(call_failure);
     };
     let mut with_words = params.clone();
     with_words["words"] = words;
-    let filed = route.call(wire::CONSENT_REQUEST, with_words).await;
+    let filed = request_once(route, with_words, expires, authority, answer).await?;
     let left = expires
         .saturating_duration_since(Instant::now())
         .as_millis() as u64;
     match filed {
         Err(CallError::Refused(refusal)) if refusal.words_incomplete() && left > 0 => {
             params["expires_in_ms"] = json!(left);
-            route.call(wire::CONSENT_REQUEST, params).await
+            request_once(route, params, expires, authority, answer)
+                .await?
+                .map_err(call_failure)
         }
-        filed => filed,
+        filed => filed.map_err(call_failure),
     }
+}
+
+#[derive(Clone, Copy)]
+enum CardAuthority<'a> {
+    Call(&'a Arc<crate::ability_grants::InvocationGuard>),
+    #[cfg(test)]
+    WordingFixture,
+}
+
+async fn request_once(
+    route: &mut dyn CingulateRoute,
+    params: Value,
+    expires: Instant,
+    authority: CardAuthority<'_>,
+    answer: &mut oneshot::Sender<Result<Granted, Refusal>>,
+) -> Result<Result<Value, CallError>, Refusal> {
+    let _reservation = match authority {
+        CardAuthority::Call(guard) => tokio::select! {
+            biased;
+            () = answer.closed() => return Err(Refusal::new("withdrawn")),
+            reserved = guard.reserve_read(Some(expires)) => reserved.map_err(super::super::authority::grant_refusal)?,
+        },
+        #[cfg(test)]
+        CardAuthority::WordingFixture => None,
+    };
+    if Instant::now() >= expires {
+        return Err(Refusal::new("expired"));
+    }
+    tokio::time::timeout_at(expires, route.call(wire::CONSENT_REQUEST, params))
+        .await
+        .map_err(|_| Refusal::new("expired"))
 }
 
 pub(super) async fn open(
@@ -345,6 +382,7 @@ pub(super) fn file(
     card: Card,
     preview: Preview,
     cutoff: Instant,
+    guard: Arc<crate::ability_grants::InvocationGuard>,
 ) -> Result<(Decision, Instant), Refusal> {
     let now = Instant::now();
     let remaining = cutoff.saturating_duration_since(now).min(card.lifetime);
@@ -353,7 +391,7 @@ pub(super) fn file(
         return Err(Refusal::new("expired"));
     }
     let expires = now + Duration::from_millis(millis);
-    let (answer, received) = oneshot::channel();
+    let (mut answer, received) = oneshot::channel();
     // Keep ownership of any in-flight filing on the opened route. If the
     // invocation stops first, the review and guard can end immediately and
     // this task can withdraw the card as soon as its id comes back.
@@ -364,7 +402,14 @@ pub(super) fn file(
         }
         let review_id = preview.review_id.clone();
         let always_offered = preview.always.is_some();
-        let filed = request(&mut *route, preview.render(&card, millis), expires).await;
+        let filed = request(
+            &mut *route,
+            preview.render(&card, millis),
+            expires,
+            CardAuthority::Call(&guard),
+            &mut answer,
+        )
+        .await;
         let id = match filed {
             Ok(value) => match value["elicitation_id"].as_str().filter(|id| !id.is_empty()) {
                 Some(id) => id.to_owned(),
@@ -374,19 +419,32 @@ pub(super) fn file(
                 }
             },
             Err(error) => {
-                let _ = answer.send(Err(call_failure(error)));
+                let _ = answer.send(Err(error));
                 return;
             }
         };
-        let left = wait(
-            &mut *route,
-            &id,
-            &review_id,
-            always_offered,
-            expires,
-            answer,
-        )
-        .await;
+        let established = tokio::select! {
+            biased;
+            () = answer.closed() => Err(Refusal::new("withdrawn")),
+            checked = guard.prepare_mail_command(expires, false, false) => checked.map_err(super::super::authority::grant_refusal),
+        };
+        // The outstanding request owns the filing hold, not the withdrawal
+        // or delivery of an already signed rule. The command has its own count.
+        drop(guard);
+        let left = if let Err(refusal) = established {
+            let _ = answer.send(Err(refusal));
+            Some(None)
+        } else {
+            wait(
+                &mut *route,
+                &id,
+                &review_id,
+                always_offered,
+                expires,
+                answer,
+            )
+            .await
+        };
         let Some(unused) = left else {
             return;
         };
@@ -635,7 +693,15 @@ async fn an_email_with_incomplete_facts_is_filed_once_more_in_english() {
             sent: Vec::new(),
         };
         let expires = Instant::now() + Duration::from_secs(60);
-        let filed = request(&mut peer, body.clone(), expires).await;
+        let (mut answer, _received) = oneshot::channel();
+        let filed = request(
+            &mut peer,
+            body.clone(),
+            expires,
+            CardAuthority::WordingFixture,
+            &mut answer,
+        )
+        .await;
         (peer.sent, filed.is_ok())
     };
 

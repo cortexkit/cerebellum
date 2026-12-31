@@ -1,7 +1,13 @@
 //! Owns the guarded worker and activity log lifetime for a host application
 //! command or an organizer change.
 
-use std::{future::Future, sync::Arc};
+use std::{
+    future::Future,
+    sync::{
+        atomic::{AtomicU8, Ordering},
+        Arc,
+    },
+};
 
 use cerebellum_ability::{app_command::CommandArgs, package::CheckedCommand};
 use cerebellum_core::activity::Code;
@@ -13,7 +19,77 @@ use crate::{ability_grants::InvocationGuard, call_context, CancelHandle};
 
 use super::{refusal, Audit, Call, Failure};
 
-#[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
+const HANDLER: u8 = 0;
+const WORKER: u8 = 1;
+const LOGGED: u8 = 2;
+
+struct CommandActivity {
+    owner: AtomicU8,
+    log: cerebellum_core::activity::CallLog,
+}
+
+impl CommandActivity {
+    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    fn take_over(&self) -> bool {
+        matches!(
+            self.owner
+                .compare_exchange(HANDLER, WORKER, Ordering::AcqRel, Ordering::Acquire),
+            Ok(_) | Err(WORKER)
+        )
+    }
+
+    fn finish(&self, owner: u8, outcome: &str) {
+        if self
+            .owner
+            .compare_exchange(owner, LOGGED, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            self.log.finish(Code::new(outcome), &[]);
+        }
+    }
+}
+
+pub(super) struct HandlerActivity {
+    activity: Arc<CommandActivity>,
+    terminal: Arc<dyn AbilityCall>,
+}
+
+impl HandlerActivity {
+    pub(super) fn new(
+        log: cerebellum_core::activity::CallLog,
+        terminal: Arc<dyn AbilityCall>,
+    ) -> Self {
+        Self {
+            activity: Arc::new(CommandActivity {
+                owner: AtomicU8::new(HANDLER),
+                log,
+            }),
+            terminal,
+        }
+    }
+
+    pub(super) fn finish(&self, outcome: &str) {
+        #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+        let outcome = if self.terminal.stop_cause().is_some() {
+            "stopped"
+        } else {
+            outcome
+        };
+        self.activity.finish(HANDLER, outcome);
+    }
+}
+
+impl Drop for HandlerActivity {
+    fn drop(&mut self) {
+        // A terminal can drop the handler while the native worker is still
+        // returning. Its row then belongs to that worker, not to the stop.
+        if !self.terminal.witness().committed() {
+            self.activity.finish(HANDLER, "stopped");
+        }
+    }
+}
+
+#[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
 #[cfg_attr(
     all(test, not(app_commands_reviewed)),
     allow(dead_code, reason = "the tests of drafts and sends need their own key")
@@ -41,9 +117,10 @@ pub(crate) struct Context {
     pub(crate) request: (u16, u32, u64),
     pub(crate) terminal: Arc<dyn AbilityCall>,
     pub(crate) guard: Arc<InvocationGuard>,
-    #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
-    activity: Arc<cerebellum_core::activity::CallLog>,
-    #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
+    _mail_lifetime: Option<crate::ability_grants::invocation::CommandMailLifetime>,
+    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    activity: Arc<CommandActivity>,
+    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
     bind: mail::Bind,
     #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
     commit: mail::Commit,
@@ -96,6 +173,13 @@ impl Context {
             return Err("internal_error");
         }
         self.check_pre_make().map_err(|refusal| refusal.code)
+    }
+}
+
+#[cfg(all(test, app_commands_reviewed, mail_reviewed))]
+impl Context {
+    pub(crate) fn take_over_activity_for_test(&self) {
+        assert!(self.activity.take_over());
     }
 }
 
@@ -165,6 +249,41 @@ pub(crate) enum Outcome {
 }
 
 impl Outcome {
+    fn disclosure_text(&self, sends: bool) -> crate::ability_use::release::mail::CommandText {
+        use crate::ability_use::release::mail::CommandText;
+        match self {
+            #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+            Self::TextMayRemain { outcome, .. } => CommandText {
+                signature_may_remain: true,
+                ..outcome.disclosure_text(sends)
+            },
+            #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+            Self::AfterRestart(outcome) | Self::Copied { outcome, .. } => {
+                outcome.disclosure_text(sends)
+            }
+            Self::Created => CommandText {
+                sentence: Some("The draft was created."),
+                ..Default::default()
+            },
+            Self::Sent => CommandText {
+                sentence: Some("The email was sent."),
+                ..Default::default()
+            },
+            Self::Uncertain => CommandText::uncertain(sends),
+            #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+            Self::DraftUncertain => CommandText::uncertain(false),
+            #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+            Self::SendUncertain => CommandText::uncertain(true),
+            #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+            Self::MailRefused(refusal) => CommandText {
+                sentence: refusal.disclosure_sentence(),
+                residual_warning: refusal.residual_warning(),
+                ..Default::default()
+            },
+            _ => CommandText::default(),
+        }
+    }
+
     pub(super) fn code(&self) -> &'static str {
         match self {
             Self::Created => "created",
@@ -273,7 +392,7 @@ pub(super) async fn invoke(
         guard.end("ability_unknown");
         return Err(refusal("ability_unknown"));
     }
-    if let Err(reason) = guard.check() {
+    if let Err(reason) = guard.check_read().await {
         guard.end(reason.code());
         return Err(reason.into());
     }
@@ -324,7 +443,7 @@ pub(super) async fn reply(
         guard.end(code);
         refusal(code)
     };
-    if let Err(reason) = guard.check() {
+    if let Err(reason) = guard.check_read().await {
         guard.end(reason.code());
         return Err(reason.into());
     }
@@ -406,7 +525,21 @@ where
     let temporary = Arc::new(mail::Temporary::new(Arc::clone(
         &call.planes.lookup.abilities.email_rules.leftovers,
     )));
-    let activity = Arc::new(audit.call_log(call));
+    let activity = Arc::clone(
+        &audit
+            .command_activity
+            .as_ref()
+            .expect("recognized Mail command")
+            .activity,
+    );
+    let is_mail = audit.mail.is_some();
+    if !is_mail {
+        // The worker continues logging dispatched non-Mail work after a terminal reply.
+        let _ =
+            activity
+                .owner
+                .compare_exchange(HANDLER, WORKER, Ordering::AcqRel, Ordering::Acquire);
+    }
     let context = Context {
         key: call.ingress.key.map(str::to_owned),
         deadline: call.deadline,
@@ -415,7 +548,8 @@ where
         request: (h.channel, h.epoch, h.corr),
         terminal: Arc::clone(&call.gate),
         guard: Arc::clone(guard),
-        #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
+        _mail_lifetime: audit.command_mail_lifetime.take(),
+        #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
         activity: Arc::clone(&activity),
         #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
         bind: mail::Bind::new(call),
@@ -449,16 +583,17 @@ where
     ))]
     let mark_right = Arc::clone(&context.mark_right);
     let guard = Arc::clone(guard);
-    // Nothing awaitable separates the ownership transfer from spawning. Dropping
-    // the join handle then leaves the worker responsible for ending the call.
-    audit.worker_owns = true;
+    let terminal = Arc::clone(&context.terminal);
     let copy_hold = audit._copy_hold.take();
     let reply = runtime
         .spawn(async move {
             let _copy_hold = copy_hold;
             let outcome = run(context).await;
             #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
-            let outcome = temporary.end(outcome);
+            let outcome = temporary.end(
+                outcome,
+                is_mail && activity.owner.load(Ordering::Acquire) == WORKER,
+            );
             let mut code = outcome.code();
             if only_reads && code == "ok" {
                 // Reads are withheld if their permission ended before delivery.
@@ -467,13 +602,25 @@ where
                 }
             }
             guard.end(code);
-            activity.finish(Code::new(code), &[]);
-            outcome.reply()
+            #[cfg(test)]
+            if terminal.witness().committed() {
+                let _ = activity.owner.compare_exchange(
+                    HANDLER,
+                    WORKER,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+            }
+            let _ = terminal;
+            activity.finish(WORKER, code);
+            (outcome.disclosure_text(sends), outcome.reply())
         })
         .await;
-    #[allow(unused_mut, reason = "only a build with the Mail worker changes it")]
-    let mut reply = match reply {
-        Ok(reply) => reply,
+    match reply {
+        Ok((text, reply)) => {
+            audit.command_text = text;
+            reply
+        }
         // The thread that saves a picture can outlive the worker. If it hasn't
         // committed yet, this keeps it from ever doing so. No other command
         // uses this right, so taking it away changes nothing for them.
@@ -486,14 +633,12 @@ where
         }
         // A failed worker cannot say a write never happened after it marked
         // the witness. Report the unknown effect.
-        Err(_) if call.gate.witness().committed() => Outcome::Uncertain.reply(),
+        Err(_) if call.gate.witness().committed() => {
+            audit.command_text = Outcome::Uncertain.disclosure_text(sends);
+            Outcome::Uncertain.reply()
+        }
         Err(_) => Err(refusal("internal_error")),
-    };
-    #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
-    if let Ok(body) | Err(Failure::Reply(body)) = &mut reply {
-        call.gate.rule_save().disclose(body);
     }
-    reply
 }
 
 /// A dispatched change can finish after the caller received its terminal reply.

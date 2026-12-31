@@ -224,7 +224,7 @@ async fn store_scope_can_only_narrow_and_invalid_requests_never_touch_the_source
     .unwrap();
     async fn read(
         fixture: &Fixture,
-        guard: &InvocationGuard,
+        guard: &Arc<InvocationGuard>,
         call: StoreCall<'_>,
     ) -> Result<Option<Value>, (&'static str, &'static str)> {
         fixture
@@ -639,6 +639,7 @@ async fn an_earlier_macos_messages_grant_must_be_picked_again_and_a_mail_grant_k
     )));
     std::fs::create_dir_all(home.grants_path().parent().unwrap()).unwrap();
     std::fs::write(home.grants_path(), earlier_macos_grants()).unwrap();
+    fixture.store().enable_unrestricted_mail_fixture(AGENT);
     fixture.flow();
     let (messages, mail) = (BUILTINS[3], BUILTINS[4]);
     let ran = |(_, ability, action): (Token, &str, &str)| json!({"ability":ability, "version":"1.0.0", "action":action, "result":{"items":[]}});
