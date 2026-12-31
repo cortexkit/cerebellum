@@ -216,6 +216,36 @@ fn the_list_has_neither_message_text_nor_hidden_totals() {
 }
 
 #[test]
+fn a_full_page_of_maximal_served_headers_fits_with_a_cursor() {
+    let subject = "\\".repeat(caps::FREE_TEXT_BYTES / 2);
+    let sender = Address {
+        address: format!("{}@a.test", "a".repeat(93)),
+        name: None,
+    };
+    let refs: Vec<_> = (0..super::super::PAGE_SIZE)
+        .map(|id| format!("{id:048x}"))
+        .collect();
+    let headers: Vec<_> = refs
+        .iter()
+        .map(|message_ref| Header {
+            message_ref,
+            from: Some(&sender),
+            subject: &subject,
+            received_at_ms: super::super::LAST_MAIL_MS,
+        })
+        .collect();
+    let reply = wire(list(&headers, Some(&"c".repeat(48))).unwrap());
+    assert_eq!(
+        reply["structuredContent"]["messages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        headers.len()
+    );
+    assert_eq!(reply["structuredContent"]["next_cursor"], "c".repeat(48));
+}
+
+#[test]
 fn open_quotes_text_and_reports_both_sources_of_shortening() {
     let sender = Address {
         name: None,

@@ -563,6 +563,38 @@ async fn changing_junk_status_does_not_need_a_new_number_or_rule() {
 }
 
 #[tokio::test]
+async fn list_matches_the_full_subject_but_shows_only_a_bounded_prefix() {
+    let subject = format!("{}needle", "ñ".repeat(9_000));
+    let headers = Box::leak(
+        format!("From: ada@example.com\r\nTo: billing@example.com\r\nSubject: {subject}")
+            .into_boxed_str(),
+    );
+    let mut assignment = row(A, ONE, "a", ADDRESS, 2);
+    assignment["rule"] = json!({"subject_contains":"needle"});
+    let registry = Registry::new(&[(A, 1, true)], &[(A, reply(1, assignment))]).await;
+    let fixture = Fixture::new(
+        &registry,
+        vec![Letter {
+            headers,
+            ..sample("a", 1, 10)
+        }],
+    );
+    fixture.change(|mail| {
+        mail.fact_overrides
+            .insert((1, Fact::Subject), Value::Text(Some(subject.clone())));
+    });
+    let page = fixture.call(list_args(2)).await;
+    assert_eq!(list_refs(&page).len(), 1);
+    let shown = page["structuredContent"]["messages"][0]["subject"]
+        .as_str()
+        .unwrap();
+    let prefix = shown.strip_suffix('…').unwrap();
+    assert!(subject.starts_with(prefix));
+    assert!(shown.len() <= cerebellum_ability::caps::FREE_TEXT_BYTES);
+    assert!(!shown.contains("needle"));
+}
+
+#[tokio::test]
 async fn open_caps_a_megabyte_and_decodes_non_utf8_message_source() {
     static LARGE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     let big = LARGE.get_or_init(|| "ñ".repeat(512 * 1_024));
