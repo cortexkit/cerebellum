@@ -3,7 +3,9 @@
 use cerebellum_permissions::ability_grants::card_picks::PickError;
 use serde_json::{json, Value};
 
-use crate::ability_catalog::{lookup::ResolutionError, wording::refusal_text};
+pub(crate) use cerebellum_permissions::ability_catalog::{
+    reconcile::resolve::resolution_reply, wording::catalog_refusal,
+};
 
 pub const ABILITY_USE: &str = "ability_use";
 pub const ABILITY_USE_CAPABILITY: &str = "ability.use/v1";
@@ -34,29 +36,6 @@ pub(crate) fn pick_refusal(error: PickError) -> Option<Value> {
         reply["detail"] = json!({"token": token, "reason": reason});
     }
     Some(reply)
-}
-
-pub(crate) fn resolution_reply(error: ResolutionError) -> Value {
-    match error {
-        ResolutionError::Applied(crate::ability_catalog::reconcile::SelectionError::Checking) => {
-            json!({
-                "outcome": "unavailable",
-                "remedy": "The list of installed abilities is being checked. Try again in a minute.",
-            })
-        }
-        ResolutionError::Applied(error) => catalog_refusal(error.code()),
-        #[cfg(feature = "test-support")]
-        ResolutionError::Local(error) => json!({"outcome": error.code(), "detail": {
-            "field": error.field, "reason": error.reason.as_str(),
-        }}),
-    }
-}
-
-pub(crate) fn catalog_refusal(code: &str) -> Value {
-    refusal_text(code).map_or_else(
-        || refusal(code),
-        |text| json!({"outcome": code, "message": text.message, "remedy": text.remedy}),
-    )
 }
 
 pub(crate) fn refusal(outcome: &str) -> Value {
