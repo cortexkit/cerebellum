@@ -6,13 +6,28 @@ use std::io;
 use std::time::Duration;
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-pub struct ListenerTask(tokio::task::JoinHandle<()>);
+pub struct ListenerTask {
+    listener: tokio::task::JoinHandle<()>,
+    #[cfg(target_os = "macos")]
+    _registration: Option<super::native_host_registration::RegistrationTask>,
+}
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 impl ListenerTask {
     pub fn start(bridge: UserBrowserBridge) -> Option<Self> {
         // A build without native messaging has no listener to recover.
-        build_enabled().then(|| Self::with_bind(bridge, BridgeListener::bind))
+        build_enabled().then(|| {
+            #[cfg(target_os = "macos")]
+            let registration = installed_host_registration(&bridge);
+            let task = Self::with_bind(bridge, BridgeListener::bind);
+            #[cfg(target_os = "macos")]
+            let task = {
+                let mut task = task;
+                task._registration = registration;
+                task
+            };
+            task
+        })
     }
 
     fn with_bind<T: Send + 'static>(
@@ -21,7 +36,7 @@ impl ListenerTask {
     ) -> Self {
         *bridge.0.listener_state.lock().unwrap() =
             ListenerState::Starting(tokio::time::Instant::now());
-        Self(tokio::spawn(async move {
+        let listener = tokio::spawn(async move {
             let mut delay = Duration::from_secs(3);
             let _listener = loop {
                 match bind(bridge.clone()) {
@@ -40,8 +55,31 @@ impl ListenerTask {
             };
             // Owning the listener keeps its accept loop running without a retry timer.
             std::future::pending::<()>().await;
-        }))
+        });
+        Self {
+            listener,
+            #[cfg(target_os = "macos")]
+            _registration: None,
+        }
     }
+}
+
+#[cfg(target_os = "macos")]
+fn installed_host_registration(
+    bridge: &UserBrowserBridge,
+) -> Option<super::native_host_registration::RegistrationTask> {
+    let home = std::path::PathBuf::from(std::env::var_os("HOME")?);
+    if !home.is_absolute() {
+        return None;
+    }
+    let host = cerebellum_core::platform_dirs::data_home()?
+        .join("cortexkit/bin/ck-cerebellum-native-host");
+    Some(super::native_host_registration::RegistrationTask::start(
+        bridge,
+        home,
+        host,
+        tokio::time::Instant::now,
+    ))
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
@@ -57,7 +95,7 @@ fn build_enabled() -> bool {
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 impl Drop for ListenerTask {
     fn drop(&mut self) {
-        self.0.abort();
+        self.listener.abort();
     }
 }
 
@@ -177,7 +215,7 @@ mod tests {
         );
         tokio::time::advance(Duration::from_secs(300)).await;
         assert_eq!(bridge.listener_health_message(), None);
-        assert!(task.0.is_finished());
+        assert!(task.listener.is_finished());
         assert_eq!(observed.recv().await, None);
     }
 }

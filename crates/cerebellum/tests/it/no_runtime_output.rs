@@ -94,6 +94,11 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ),
     (
         "crates/cerebellum-native-host/src/main.rs",
+        "outln!(\"Google Chrome wasn't opened yet. Open it once; Browser and Computer Use connects to it by itself afterwards.\");",
+        "exact `--register` explains a deferred registration before the relay starts",
+    ),
+    (
+        "crates/cerebellum-native-host/src/main.rs",
         "errln!(\"ck-cerebellum-native-host --unregister: {reason}\");",
         "exact `--unregister` reports each failed removal before the relay starts",
     ),
