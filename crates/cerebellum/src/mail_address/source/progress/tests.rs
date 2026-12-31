@@ -5,6 +5,8 @@ use std::{
 
 use super::*;
 use crate::mail_address::batches::{Handoff, Item, NotNow, Observation, Reply, Request, Scan};
+use crate::mail_address::progress_directory;
+use cerebellum_core::format_floor::{self, MAIL_SOURCE_FORMAT};
 
 const NOW: u64 = 20_000;
 const ASSIGNMENT: &str = "group-1";
@@ -267,7 +269,7 @@ fn a_failed_replacement_never_returns_a_proposed_reply_or_destroys_the_old_image
         ))
     };
 
-    directory::FAIL_REPLACE.set(true);
+    progress_directory::FAIL_REPLACE.set(true);
     assert!(matches!(proposal().commit(&file), Err(Fault::Write)));
     assert_eq!(fs::read(file.tree.join(&file.name)).unwrap(), bytes);
     assert!(home.file().read().unwrap().unwrap() == before);
@@ -328,7 +330,9 @@ fn missing_floor_is_raised_again_but_a_damaged_or_newer_floor_closes_every_image
     let path = file.tree.join(FORMAT_FLOOR_FILE);
     let floor_bytes = fs::read(&path).unwrap();
     assert_eq!(
-        format_floor::read_floors(&path).unwrap().get(FORMAT.name),
+        format_floor::read_floors(&path)
+            .unwrap()
+            .get(MAIL_SOURCE_FORMAT.name),
         Some(&1)
     );
     fs::remove_file(&path).unwrap();

@@ -77,8 +77,16 @@ fn property<T, U>(value: AccountProperty<T>, convert: impl FnOnce(T) -> U) -> Pr
 impl RawMail for Native {
     type Process = MailProcess;
 
+    #[cfg(not(test))]
     fn process(&self, deadline: Instant) -> Result<MailProcess, EventError> {
         Ok(MailProcess::running(deadline)?)
+    }
+
+    // Unit tests must not inspect the operator's running Mail, even when
+    // the platform crate was built as an ordinary dependency.
+    #[cfg(test)]
+    fn process(&self, _: Instant) -> Result<MailProcess, EventError> {
+        Err(EventError::NotRunning)
     }
 
     fn worker_threads(&self, mail: MailProcess, deadline: Instant) -> Option<Threads> {

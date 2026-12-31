@@ -1259,6 +1259,10 @@ pub fn capability_withheld(name: &str, browser_configured: bool) -> Option<Capab
 }
 
 fn dispatchable_tool_with_browser(name: &str, browser_configured: bool) -> Option<&str> {
+    #[cfg(mail_source_reviewed)]
+    if name == mail_address::assigned_tool::NAME {
+        return Some(name);
+    }
     let browser = browser_configured
         && (name == flat_tools::BROWSER_USE
             || browser_session::CONTROL_TOOLS.contains(&name)

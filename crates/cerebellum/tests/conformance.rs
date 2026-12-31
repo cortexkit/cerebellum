@@ -135,7 +135,11 @@ async fn manifest_omits_browser_capabilities_without_browser_configuration() {
 /// What the manifest lists, in order, when neither a browser nor a computer
 /// tool is on offer.
 fn tools_without_a_browser() -> Vec<&'static str> {
-    vec!["ability_use"]
+    vec![
+        "ability_use",
+        #[cfg(mail_source_reviewed)]
+        "mail_apple",
+    ]
 }
 
 /// A first-party route.bind (Direct principal) is acked with a RouteBindAck
@@ -1024,6 +1028,16 @@ async fn live_daemon_declares_browser_controls_without_an_executable() {
         "fleet.records_caught_up",
         "private_content.query",
         "session.turn_ended",
+        #[cfg(mail_source_reviewed)]
+        "mail.source_addresses",
+        #[cfg(mail_source_reviewed)]
+        "mail.source_state",
+        #[cfg(mail_source_reviewed)]
+        "mail.source_state_watch",
+        #[cfg(mail_source_reviewed)]
+        "mail.gap_seen",
+        #[cfg(mail_source_reviewed)]
+        "mail.next_batch",
     ];
     assert_eq!(
         operations

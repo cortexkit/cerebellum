@@ -73,7 +73,8 @@ impl Progress {
         self.0.needs_baseline
     }
 
-    /// Exclusive receipt second for a new check. A pending group pins the edge.
+    /// The receipt cutoff a completed check could save, not the cutoff it scans from.
+    #[cfg(test)]
     pub(in super::super) fn window_cutoff_second(&self, checked_at_ms: u64) -> Option<u64> {
         self.0.window_cutoff_second(checked_at_ms)
     }
@@ -450,8 +451,11 @@ impl Image {
         });
         self.apply(intent, now_ms);
         self.expire_kept(now_ms);
+        // Admit against the previous receipt cutoff. Newly found mail prevents
+        // that cutoff from passing it until Automations confirms its position.
+        self.admit(scan);
         self.advance_window(scan.checked_at_ms);
-        self.admit(scan)
+        self.admissions.len() <= MAX_SEEN
     }
 
     fn intent(&self, request: Request<'_>) -> Result<Intent, Refusal> {
@@ -608,7 +612,7 @@ impl Image {
         }
     }
 
-    fn admit(&mut self, scan: &Scan<'_>) -> bool {
+    fn admit(&mut self, scan: &Scan<'_>) {
         let mut known: HashSet<_> = self.admissions.iter().map(|item| item.identity).collect();
         // Walk the supplied order, not the lookup index. Previously admitted
         // items keep their original slots even if temporarily ineligible.
@@ -620,16 +624,12 @@ impl Image {
             {
                 continue;
             }
-            if self.admissions.len() == MAX_SEEN {
-                return false;
-            }
             self.admissions.push(Admission {
                 identity: item.identity,
                 received_at_ms: item.received_at_ms,
                 acknowledged: false,
             });
         }
-        true
     }
 
     fn expire_kept(&mut self, now_ms: u64) {

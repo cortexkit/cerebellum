@@ -361,6 +361,82 @@ impl Rig {
     }
 }
 
+#[cfg(mail_source_reviewed)]
+#[tokio::test]
+async fn recorded_mail_picker_requests_reach_the_service() {
+    let id = "assignment-1";
+    let registry = Registry::new(
+        &[(A, 1, true)],
+        &[(A, reply(1, row(A, id, "a", ADDRESS, 7)))],
+    )
+    .await;
+    let rig = served(
+        &registry,
+        vec![sample("a", 1, 10), sample("a", 2, 11)],
+        12_000,
+    );
+    let captures = include_str!("source-picker-after.jsonl");
+    assert_eq!(captures.lines().count(), 20);
+    for (index, line) in captures.lines().enumerate() {
+        let capture: Json = serde_json::from_str(line).unwrap();
+        let case = capture["case"].as_str().unwrap();
+        let (route, method) = (
+            match capture["caller"].as_str().unwrap() {
+                "desktop" => DESKTOP,
+                "registry" => REGISTRY,
+                "automations" => BASAL,
+                caller => panic!("unexpected caller: {caller}"),
+            },
+            capture["request"]["method"].as_str().unwrap(),
+        );
+        match case {
+            "picker-incomplete" | "closed-after-gap" | "mail-closed" => {
+                rig.trial.change(|m| m.process = 0)
+            }
+            "ready" | "first" => rig.trial.change(|m| m.process = 1),
+            _ => (),
+        }
+        let (writer, mut reader) = mpsc::channel(16);
+        let request = frame(
+            route,
+            100 + index as u64,
+            method,
+            capture["request"]["params"].clone(),
+        );
+        rig.dispatch(request, &writer).await;
+        let response = recv(&mut reader).await;
+        assert_eq!(response.header.corr, 100 + index as u64, "{case}");
+        if case == "invalidation" {
+            // The request starts a stream directly. A terminal response would
+            // close it before the caller could see a later change.
+            assert_eq!(response.header.ty, FrameType::StreamData);
+            assert!(serde_json::from_slice::<Json>(&response.body).unwrap()["digest"].is_string());
+            continue;
+        }
+        assert_eq!(response.header.ty, FrameType::Response, "{case}");
+        let body: Json = serde_json::from_slice(&response.body).unwrap();
+        assert!(
+            body.get("result").is_some()
+                || body["error"]["code"].as_str().is_some_and(|code| {
+                    // This capture names a batch from a different run. The
+                    // service must not allow that literal to discard ours.
+                    !matches!(code, "unknown_method" | "principal_denied")
+                        && (code != "invalid_request" || case == "closed-without-acceptance")
+                }),
+            "{case}: {body}"
+        );
+        match case {
+            "picker" | "picker-repeat" | "picker-duplicate" | "picker-renamed" => {
+                assert_eq!(body["result"]["source"], "apple_mail")
+            }
+            "picker-incomplete" => assert_eq!(body["error"]["code"], "source_unavailable"),
+            "older-gap" => assert_eq!(body["error"]["code"], "changed_since_review"),
+            "wrong-revision" => assert_eq!(body["error"]["code"], "assignment_not_current"),
+            _ => (),
+        }
+    }
+}
+
 #[tokio::test]
 async fn concurrent_calls_and_a_lost_reply_keep_one_frozen_batch() {
     let registry = first().await;
@@ -621,6 +697,94 @@ async fn a_cancelled_draw_cannot_write_after_mail_answers() {
     );
     finish_read.send(()).unwrap();
     assert!(!progress_path(&registry, ONE).exists());
+}
+
+const DAY: u64 = 86_400_000;
+
+#[tokio::test]
+async fn mail_notices_catch_up_after_ten_days_before_moving_the_window() {
+    check_mail_after_pause(false).await;
+}
+
+#[tokio::test]
+async fn mail_notices_keep_the_old_edge_if_a_catch_up_stops_partway() {
+    check_mail_after_pause(true).await;
+}
+
+async fn check_mail_after_pause(interrupt: bool) {
+    let registry = first().await;
+    let first_ms = 25 * DAY;
+    let previous = sample("a", 1, (first_ms / 1_000 - 2) as i64);
+    let rig = served(&registry, vec![previous], first_ms);
+    rig.wait_ready().await;
+    let first = rig.settled_batch(Json::Null).await;
+    assert_eq!(first["result"]["count"], 1);
+    let accepted = rig.settled_batch(first["result"]["position"].clone()).await;
+    let position = accepted["result"]["position"].clone();
+    assert!(position.is_string());
+    let path = progress_path(&registry, ONE);
+    let before = std::fs::read(&path).unwrap();
+    let first_image: Json = serde_json::from_slice(&before).unwrap();
+    assert_eq!(first_image["admissions"].as_array().unwrap().len(), 1);
+
+    let end = first_ms + 10 * DAY;
+    rig.now.store(end, Ordering::Release);
+    rig.trial.change(|mail| {
+        mail.letters
+            .push(sample("a", 2, ((first_ms + 2 * DAY) / 1_000) as i64));
+        mail.letters
+            .push(sample("a", 3, ((first_ms + 9 * DAY) / 1_000) as i64));
+    });
+    if interrupt {
+        let (entered, finish) = rig
+            .trial
+            .hold_on(|event| matches!(event, Event::Fact(3, Fact::Headers)));
+        let (writer, mut reader) = rig
+            .start(frame(BASAL, 11, REQUEST, draw(ONE, 2, position.clone())))
+            .await;
+        timeout(crate::test_support::HANG_GUARD, entered)
+            .await
+            .unwrap()
+            .unwrap();
+        rig.dispatch(
+            Frame::build(
+                FrameType::Cancel,
+                crate::control_flags(),
+                BASAL,
+                1,
+                11,
+                vec![],
+            )
+            .unwrap(),
+            &writer,
+        )
+        .await;
+        assert_eq!(
+            decoded(recv(&mut reader).await)["result"]["outcome"],
+            "not_now"
+        );
+        finish.send(()).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        rig.trial.change(|mail| mail.hook = None);
+    }
+
+    let catch_up = rig.settled_batch(position.clone()).await;
+    assert_eq!(catch_up["result"]["count"], 2);
+    assert_eq!(rig.settled_batch(position).await, catch_up);
+    let accepted = rig
+        .settled_batch(catch_up["result"]["position"].clone())
+        .await;
+    assert_eq!(accepted["result"]["outcome"], "nothing");
+    let image: Json = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let admissions = image["admissions"].as_array().unwrap();
+    assert_eq!(admissions.len(), 1);
+    assert_eq!(admissions[0]["received_at_ms"], first_ms + 9 * DAY);
+    assert_eq!(image["receipt_cutoff_second"], (end - 7 * DAY) / 1_000);
+    assert_eq!(
+        rig.settled_batch(accepted["result"]["position"].clone())
+            .await["result"]["outcome"],
+        "nothing"
+    );
 }
 
 #[tokio::test]

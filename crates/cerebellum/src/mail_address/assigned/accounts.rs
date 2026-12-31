@@ -40,7 +40,18 @@ pub(crate) struct Account {
 pub(crate) enum Loopback {
     #[default]
     Refuse,
+    #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
     AttendedFixture,
+}
+
+impl Loopback {
+    pub(in crate::mail_address) fn permits(self) -> bool {
+        match self {
+            Self::Refuse => false,
+            #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+            Self::AttendedFixture => true,
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -113,6 +124,7 @@ impl Row {
         self.reason
     }
 
+    #[cfg(test)]
     pub(crate) fn blocked(&self) -> bool {
         self.blocked
     }
@@ -365,7 +377,7 @@ fn dns_name(name: &str) -> bool {
 }
 
 fn confirmed_server(server: &str, loopback: Loopback) -> bool {
-    if matches!(loopback, Loopback::AttendedFixture) && server == "127.0.0.1" {
+    if loopback.permits() && server == "127.0.0.1" {
         return true;
     }
     // Settings can rule out a loopback bridge; they cannot prove that an

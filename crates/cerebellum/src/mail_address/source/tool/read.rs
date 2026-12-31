@@ -183,7 +183,6 @@ impl Call<'_> {
                     oldest_second: Some(activation as i64 + 1),
                     newest_second: Some(newest),
                     after: None,
-                    limit: 0,
                 };
                 let batch = match batch_ref {
                     Some(batch) => Some(Arc::new(
@@ -407,7 +406,9 @@ fn initial_refusal(reason: AssignedRefusal) -> Refusal {
 
 fn open_refusal(reason: Failure) -> Refusal {
     match reason {
-        Failure::MessageGone | Failure::MessageChanged | Failure::Undecidable | Failure::Fact => {
+        #[cfg(test)]
+        Failure::Undecidable => Refusal::MessageUnavailable,
+        Failure::MessageGone | Failure::MessageChanged | Failure::Fact => {
             Refusal::MessageUnavailable
         }
         _ => Refusal::SourceUnavailable,

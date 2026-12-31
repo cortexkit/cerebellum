@@ -60,7 +60,7 @@ impl Trial {
         Scan {
             binding: self.binding.clone(),
             revision: Revision("synthetic rules revision".into()),
-            query: query(Direction::OldestFirst, 1),
+            query: query(Direction::OldestFirst),
             continuation,
             decide: Box::new(decide),
         }

@@ -65,6 +65,8 @@ fn catalog_tools(planes: &Planes) -> Vec<CatalogTool> {
         computer_definition(planes),
         browser_definition(planes.browser_admitted()),
         Some(ability_definition()),
+        #[cfg(mail_source_reviewed)]
+        Some(assigned_mail_definition()),
     ]
     .into_iter()
     .flatten()
@@ -139,6 +141,12 @@ fn definition_for_call(
         flat_tools::BROWSER_USE => browser_definition(browser_admitted),
         flat_tools::COMPUTER_USE => computer_definition(planes),
         flat_tools::ABILITY_USE => Some(ability_definition()),
+        #[cfg(any(test, mail_source_reviewed))]
+        mail_address::assigned_tool::NAME
+            if cfg!(mail_source_reviewed) || planes.assigned_mail.is_some() =>
+        {
+            Some(assigned_mail_definition())
+        }
         _ => None,
     }
 }
@@ -181,6 +189,26 @@ fn build_ability_definition() -> CatalogTool {
         budgets::BROWSER_REPLY_MAX_MS,
         INITIAL_TOOL_VERSION,
     )
+}
+
+#[cfg(any(test, mail_source_reviewed))]
+pub(crate) fn assigned_mail_definition() -> Arc<CatalogTool> {
+    static DEFINITION: LazyLock<Arc<CatalogTool>> = LazyLock::new(|| {
+        use mail_address::assigned_tool::{self, CAPABILITY};
+
+        check_capability_tag(CAPABILITY).expect("provider capability tag is valid");
+        Arc::new(
+            new_definition(
+                assigned_tool::definition(),
+                budgets::BROWSER_REPLY_MAX_MS,
+                INITIAL_TOOL_VERSION,
+                vec![CallMode::Classic, CallMode::Codemode],
+            )
+            .with_capabilities(vec![CAPABILITY.into()])
+            .with_emits_events(false),
+        )
+    });
+    Arc::clone(&DEFINITION)
 }
 
 fn build_definition(
@@ -243,6 +271,14 @@ pub(crate) fn check_call_mode(
     planes: &Planes,
 ) -> Result<(), ErrorBody> {
     if is_operation(name) || name == ops::TOOL_WITHDRAW {
+        return Ok(());
+    }
+    #[cfg(any(test, mail_source_reviewed))]
+    if name == mail_address::assigned_tool::NAME
+        && (cfg!(mail_source_reviewed) || planes.assigned_mail.is_some())
+    {
+        // The Mail reader checks the caller and mode together without telling
+        // a caller why they cannot read an assignment.
         return Ok(());
     }
     // Legacy capability names use the same mode policy as the flat tools that
@@ -1298,7 +1334,7 @@ mod admission_tests {
         edited.computer_admitted = Arc::new(BTreeSet::from(["computer.list_apps".to_owned()]));
         let catalog_pin = |planes: &Planes, action: &str| {
             let tools = catalog_tools(planes);
-            assert_eq!(tools.len(), 2);
+            assert_eq!(tools.len(), 2 + usize::from(cfg!(mail_source_reviewed)));
             assert_eq!(tools[0].name, name);
             assert_eq!(tools[1].name, flat_tools::ABILITY_USE);
             assert_eq!(

@@ -136,6 +136,18 @@ fn checked_run() -> Outcome<()> {
     let command = match command {
         ["accounts"] => Step::Accounts,
         ["assigned"] => Step::Assigned,
+        ["limit", "near"] => Step::Limit(false),
+        ["limit", "full"] => Step::Limit(true),
+        ["restart", case @ ("front" | "window" | "outbox" | "restart")] => Step::Restart(case),
+        #[cfg(mail_source_reviewed)]
+        ["assigned", effective, billing, orders, rest @ ..] if matches!(rest, [] | ["full"]) => {
+            let (Ok(effective), Ok(billing), Ok(orders)) =
+                (effective.parse(), billing.parse(), orders.parse())
+            else {
+                return refuse(USAGE);
+            };
+            Step::AssignedPair(effective, [billing, orders], !rest.is_empty())
+        }
         [wait @ ("wait-synced" | "wait-exactly"), count, seconds] => {
             match (count.parse(), seconds.parse()) {
                 (Ok(count), Ok(seconds)) => Step::WaitSynced {
@@ -193,6 +205,18 @@ fn checked_run() -> Outcome<()> {
         Err(error) => return failed(format!("Mail could not be identified: {error:?}")),
     };
     let mut probe = Probe { process, report };
+    #[cfg(mail_source_reviewed)]
+    if let Step::AssignedPair(effective, expected, exhaust) = command {
+        probe.process = process.never_asking();
+        let preflight =
+            assigned::preflight(|| probe.process.permission().ok(), || true).map_err(|_| {
+                Stop::Refused("passive permission to control Mail was not confirmed".into())
+            })?;
+        let result =
+            assigned::measure_served(probe.process, preflight, effective, expected, exhaust)
+                .map_err(|reason| Stop::Failed(reason.into()))?;
+        return probe.line(result);
+    }
     if let Step::Assigned = command {
         return probe.measure_assigned();
     }
@@ -205,6 +229,15 @@ fn checked_run() -> Outcome<()> {
     match command {
         Step::Accounts => Ok(()),
         Step::Assigned => unreachable!("handled without prompting"),
+        Step::Limit(full) => probe.measure_limit(full),
+        Step::Restart(case) => {
+            let Some(result) = mail_desk::measure_restart(probe.process, case) else {
+                return failed("the Mail restart check failed");
+            };
+            probe.line(result)
+        }
+        #[cfg(mail_source_reviewed)]
+        Step::AssignedPair(..) => unreachable!("handled without prompting"),
         Step::WaitSynced {
             count,
             limit,
@@ -233,6 +266,10 @@ fn checked_run() -> Outcome<()> {
 enum Step<'a> {
     Accounts,
     Assigned,
+    Limit(bool),
+    Restart(&'a str),
+    #[cfg(mail_source_reviewed)]
+    AssignedPair(u64, [usize; 2], bool),
     WaitSynced {
         count: usize,
         limit: Duration,

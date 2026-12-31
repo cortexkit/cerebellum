@@ -9,6 +9,11 @@ use super::{
 use readers_review_binding::Binding;
 
 const READERS_REVIEW_KEY: &str = readers_review_binding::READERS.key;
+const MAIL_SOURCE: Binding = Binding {
+    key: "CEREBELLUM_MAIL_SOURCE_REVIEW_REVISION",
+    name: "mail-source-review/v1@",
+    anchor: "# The Mail source binding line goes directly below this line.",
+};
 pub(super) const ABILITY_PACKAGE_HOST_KEY: &str = "CEREBELLUM_ABILITY_PACKAGE_HOST_REVIEW_REVISION";
 pub(super) const PERMISSION_NOTICE_KEY: &str = "CEREBELLUM_PERMISSION_NOTICE_REVIEW_REVISION";
 pub(super) const TAKEOVER_TIMED_APPROVAL_KEY: &str =
@@ -20,6 +25,7 @@ pub(super) struct MacReviewRevisions {
     picture: Option<String>,
     commands: Option<String>,
     photoshop: Option<String>,
+    mail_source: Option<String>,
 }
 
 impl MacReviewRevisions {
@@ -29,6 +35,7 @@ impl MacReviewRevisions {
             picture: review_env(picture_text_review::KEY),
             commands: review_env(app_commands_review::COMMANDS.binding.key),
             photoshop: review_env(app_commands_review::PHOTOSHOP.binding.key),
+            mail_source: review_env(MAIL_SOURCE.key),
         }
     }
 
@@ -40,6 +47,7 @@ impl MacReviewRevisions {
             (picture_text_review::BINDING, &self.picture),
             (app_commands_review::COMMANDS.binding, &self.commands),
             (app_commands_review::PHOTOSHOP.binding, &self.photoshop),
+            (MAIL_SOURCE, &self.mail_source),
         ];
         all.into_iter()
             .filter(|(binding, _)| !own.contains(&binding.key))
@@ -50,6 +58,33 @@ impl MacReviewRevisions {
             })
             .collect()
     }
+}
+
+pub(super) fn bind_mail_source(revisions: &MacReviewRevisions) {
+    println!("cargo:rustc-check-cfg=cfg(mail_source_reviewed)");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
+        return;
+    }
+    let revision = revisions.mail_source.as_deref().unwrap_or_default();
+    let key = MAIL_SOURCE.key;
+    match revision {
+        "" => return,
+        "mail-source-ci" => assert!(
+            std::env::var("PROFILE").as_deref() != Ok("release"),
+            "{key}: test review values must not be used in a release build"
+        ),
+        _ => {
+            let sha = MAIL_SOURCE.reviewed_commit(revision).unwrap_or_else(|| {
+                panic!(
+                    "{key}: must have the form {}<7–40 lowercase hex digits>",
+                    MAIL_SOURCE.name
+                )
+            });
+            reviewed_ancestor(sha)
+                .unwrap_or_else(|message| panic!("{key} ({revision}): {message}"));
+        }
+    }
+    println!("cargo:rustc-cfg=mail_source_reviewed");
 }
 
 /// The lines of the other keys bound in this build, for

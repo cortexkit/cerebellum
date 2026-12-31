@@ -70,6 +70,7 @@ if [[ $status != 1 || $output != *'fixture: on disk at version 2, this build rea
   exit 1
 fi
 rm "$floor"
+
 echo 'Stage format floor: ignored the ambient verifier and refused a newer floor'
 
 status=0
@@ -141,6 +142,28 @@ if [[ $status != 42 || ${#staged[@]} != 1 || $(<"${staged[0]}") != *'prebuilt ck
   exit 1
 fi
 echo 'Stage prebuilt: takes the build of its own commit only, and compiles nothing'
+
+rm -rf -- "$scratch/home/ck-stage"
+mail_floor="${floor%/journal/*}/mail-source/format-floor.json"
+mkdir -p "${mail_floor%/*}"
+printf '{"version":1,"floors":{"mail-source":2}}\n' > "$mail_floor"
+output=$(stage --prebuilt "$prebuilt" 2>&1) && status=0 || status=$?
+if [[ $status != 42 || ! -d $scratch/home/ck-stage ]]; then
+  printf 'stage did not accept a prebuilt build that predates Mail progress (exit %s):\n%s\n' "$status" "$output" >&2
+  exit 1
+fi
+rm -rf -- "$scratch/home/ck-stage"
+cat > "$prebuilt/tools/format_versions" <<'EOF'
+#!/usr/bin/env bash
+printf '{"supported":{"fixture":1,"mail-source":1},"floor_paths":{"journal":"%s/cortexkit/cerebellum/journal/format-floor.json","mail-source":"%s/cortexkit/cerebellum/mail-source/format-floor.json"}}\n' "$XDG_DATA_HOME" "$XDG_DATA_HOME"
+EOF
+output=$(stage --prebuilt "$prebuilt" 2>&1) && status=0 || status=$?
+if [[ $status != 1 || $output != *'mail-source: on disk at version 2, this build reads up to 1'* ]]; then
+  printf 'stage did not check the Mail progress floor (exit %s):\n%s\n' "$status" "$output" >&2
+  exit 1
+fi
+rm "$mail_floor"
+echo 'Stage Mail progress: accepted an older build and checked a current build'
 
 # With core.worktree, Git looks at a clean copy and not at the folder that is built.
 git checkout-index --all --prefix="$scratch/elsewhere/"

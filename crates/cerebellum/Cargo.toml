@@ -69,6 +69,7 @@ cortexkit-bus-naming = "=0.5.36"
 cortexkit-bus-client = "=0.7.5"
 cortexkit-bus-trait = "=0.3.1"
 cortexkit-causes = "=0.1.3"
+cortexkit-mail-source = "=0.1.0"
 cortexkit-cli-output = { workspace = true }
 cortexkit-resource-busy = { workspace = true }
 cerebellum-bridge-protocol = { path = "../cerebellum-bridge-protocol" }
@@ -129,7 +130,6 @@ cortexkit-windows-program-info = "=0.1.2"
 
 [dev-dependencies]
 cerebellum = { path = ".", features = ["module-fixtures"] }
-cortexkit-mail-source = "=0.1.0"
 cerebellum-native-host = { path = "../cerebellum-native-host" }
 cerebellum-core = { path = "../cerebellum-core", features = ["test-support"] }
 cerebellum-computer = { path = "../cerebellum-computer", features = ["test-support"] }

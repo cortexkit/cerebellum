@@ -30,6 +30,8 @@ use crate::browser_type::{
     browser_type_registration_eligible, EvidenceEligibilityInput,
     BROWSER_EVIDENCE_ELIGIBILITY_SHA256, BROWSER_TYPE_TOOL,
 };
+#[cfg(mail_source_reviewed)]
+use crate::management_dispatch::mail_source as mail;
 use subc_protocol::manifest::CapabilityDeclarations;
 use subc_protocol::manifest::{
     BuildGitShaAbsenceReason, Concurrency, ExecutionMode, IdentityScope, ManagementOperation,
@@ -233,6 +235,16 @@ fn management_surface() -> ProviderRole {
                  screen at once. Always acknowledges. Prefrontal core only; interim until the \
                  harness publishes turn-ended events.",
             ),
+            #[cfg(mail_source_reviewed)]
+            (mail::ADDRESSES, "List the addresses and mailboxes that Apple Mail has on this computer."),
+            #[cfg(mail_source_reviewed)]
+            (mail::STATE, "Report how reading Apple Mail for assigned addresses is going on this computer."),
+            #[cfg(mail_source_reviewed)]
+            (mail::WATCH, "Tell the caller when the addresses or the reading state change."),
+            #[cfg(mail_source_reviewed)]
+            (mail::GAP, "Clear one warning about mail that may have been missed."),
+            #[cfg(mail_source_reviewed)]
+            (mail::BATCH, "Look for new mail at an assigned address and return only how many messages are new."),
         ]
         .into_iter()
         .map(|(name, description)| ManagementOperation {
@@ -252,8 +264,8 @@ fn management_surface() -> ProviderRole {
                     | crate::fleet_permissions::operations::CAUGHT_UP
                     | crate::management_dispatch::ability_access::GRANT
                     | crate::management_dispatch::ability_access::REVOKE
-            ) {
-                // A grant or revoke can rewrite a durable grant store.
+            ) || mail_operation_mutates(name) {
+                // Grants and Mail progress can change durable records.
                 ManagementOperationKind::Mutate
             } else {
                 // The remaining operations report state or arrange authority;
@@ -275,6 +287,16 @@ fn management_surface() -> ProviderRole {
         observability: Vec::new(),
         identity_scope: vec![IdentityScope::Session, IdentityScope::Project],
     }
+}
+
+#[cfg(mail_source_reviewed)]
+fn mail_operation_mutates(name: &str) -> bool {
+    matches!(name, mail::GAP | mail::BATCH)
+}
+
+#[cfg(not(mail_source_reviewed))]
+fn mail_operation_mutates(_: &str) -> bool {
+    false
 }
 
 /// The plain name every CortexKit app and `ck` shows for this module.
@@ -517,9 +539,15 @@ fn build_with_browser_config_and_provenance(
     browser_configured: bool,
     provenance: Option<ManifestProvenance>,
 ) -> ModuleManifest {
-    // The assigned Mail source is not registered until its reader and the
-    // restriction on ordinary Mail are both available.
-    provider_manifest(module_id, browser_configured, provenance, None)
+    provider_manifest(
+        module_id,
+        browser_configured,
+        provenance,
+        #[cfg(mail_source_reviewed)]
+        Some(crate::mail_address::assigned_tool::definition()),
+        #[cfg(not(mail_source_reviewed))]
+        None,
+    )
 }
 
 fn provider_manifest(
@@ -642,6 +670,8 @@ fn provider_manifest(
                 SAVED_LOGIN_SIGN_IN_CAPABILITY.to_string(),
                 cortexkit_role_tool_provider::PROVIDES.to_string(),
                 cortexkit_role_tool_provider::TOOL_VIEWS_CAPABILITY.to_string(),
+                #[cfg(mail_source_reviewed)]
+                "mail-source/v1".to_owned(),
                 #[cfg(any(unix, all(windows, windows_agent_browser_reviewed)))]
                 "doctor/v1".to_owned(),
             ]
@@ -656,12 +686,33 @@ fn provider_manifest(
 
 #[cfg(test)]
 pub(crate) fn assigned_provider_sample(browser_configured: bool) -> ModuleManifest {
-    provider_manifest(
+    let sample = provider_manifest(
         "cerebellum",
         browser_configured,
         None,
         Some(crate::mail_address::assigned_tool::definition()),
-    )
+    );
+    // The catalog fixture exercises the tool provider separately. Keep its
+    // management surface independent of whether the test build has the key.
+    #[cfg(mail_source_reviewed)]
+    let sample = {
+        let mut sample = sample;
+        if let Some(capabilities) = &mut sample.capabilities {
+            capabilities.provides.retain(|tag| tag != "mail-source/v1");
+        }
+        for role in &mut sample.provides {
+            if let ProviderRole::ManagementSurface { operations, .. } = role {
+                operations.retain(|op| {
+                    !matches!(
+                        op.name.as_str(),
+                        mail::ADDRESSES | mail::STATE | mail::WATCH | mail::GAP | mail::BATCH
+                    )
+                });
+            }
+        }
+        sample
+    };
+    sample
 }
 
 /// Compose only the browser routes the wire dispatcher admits.
@@ -1397,7 +1448,9 @@ mod tests {
                 .iter()
                 .map(|tool| tool.name.as_str())
                 .collect::<Vec<_>>(),
-            ["ability_use"]
+            std::iter::once("ability_use")
+                .chain(cfg!(mail_source_reviewed).then_some("mail_apple"))
+                .collect::<Vec<_>>()
         );
 
         let configured = build_with_browser_config("cerebellum", true);
@@ -1409,12 +1462,10 @@ mod tests {
                 .iter()
                 .map(|tool| tool.name.as_str())
                 .collect::<Vec<_>>(),
-            [
-                "ability_use",
-                "browser.launch",
-                "browser.status",
-                "browser.close"
-            ]
+            std::iter::once("ability_use")
+                .chain(cfg!(mail_source_reviewed).then_some("mail_apple"))
+                .chain(["browser.launch", "browser.status", "browser.close"])
+                .collect::<Vec<_>>()
         );
     }
 
@@ -1448,6 +1499,49 @@ mod tests {
                     "operations": ["catalog_consumer.check", "catalog_consumer.prefetch"],
                 })]
             );
+        }
+    }
+
+    #[test]
+    fn hello_manifest_mail_source_is_a_build_fact() {
+        let keyed = cfg!(mail_source_reviewed);
+        if option_env!("CEREBELLUM_MAIL_SOURCE_REVIEW_REVISION") == Some("mail-source-ci") {
+            assert_eq!(keyed, cfg!(target_os = "macos"));
+        }
+        for configured in [false, true] {
+            let manifest = build_with_browser_config("cerebellum", configured);
+            let capabilities = manifest.capabilities.unwrap();
+            assert_eq!(
+                capabilities
+                    .provides
+                    .iter()
+                    .filter(|name| *name == "mail-source/v1")
+                    .count(),
+                usize::from(keyed)
+            );
+            let operations = manifest
+                .provides
+                .iter()
+                .find_map(|role| match role {
+                    ProviderRole::ManagementSurface { operations, .. } => Some(operations),
+                    _ => None,
+                })
+                .unwrap();
+            for (method, kind) in [
+                ("mail.source_addresses", ManagementOperationKind::Query),
+                ("mail.source_state", ManagementOperationKind::Query),
+                ("mail.source_state_watch", ManagementOperationKind::Query),
+                ("mail.gap_seen", ManagementOperationKind::Mutate),
+                ("mail.next_batch", ManagementOperationKind::Mutate),
+            ] {
+                assert_eq!(
+                    operations
+                        .iter()
+                        .find(|op| op.name == method)
+                        .map(|op| &op.kind),
+                    keyed.then_some(&kind)
+                );
+            }
         }
     }
 

@@ -104,7 +104,7 @@ impl<R: RawMail> Session<'_, R> {
                     ScanPage::More(page, next) => {
                         Reading::Page(page.rows, Some(Arc::new(next)), selection.excluded)
                     }
-                    ScanPage::Incomplete(_) => Reading::Progress(selection.excluded),
+                    ScanPage::Incomplete(..) => Reading::Progress(selection.excluded),
                 })
             }
             Query::Open(proof) => {
@@ -113,6 +113,7 @@ impl<R: RawMail> Session<'_, R> {
                     row: Row {
                         reference: Reference {
                             binding,
+                            #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
                             revision,
                             checked: mail,
                         },

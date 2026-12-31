@@ -415,6 +415,56 @@ fn a_newer_format_floor_is_present_and_absent() {
     }
 }
 
+#[test]
+fn mail_progress_findings_report_no_assignment_or_path() {
+    let fixture = Fixture::new();
+    let name = "a".repeat(64);
+    let file = format!("mail-source/{name}.json");
+    fixture.absent(MAIL_PROGRESS_DAMAGED, Mode::Quick);
+    fixture.absent(MAIL_PROGRESS_NEWER, Mode::Quick);
+    cerebellum_core::private_fs::create_dir_all_durable(&fixture.path("mail-source")).unwrap();
+    fixture.write(
+        &file,
+        br#"{"version":1,"message":"private@example.invalid"}"#,
+    );
+    for (id, absent, cause) in [
+        (
+            MAIL_PROGRESS_DAMAGED,
+            MAIL_PROGRESS_NEWER,
+            Code::DataUnreadable,
+        ),
+        (MAIL_PROGRESS_NEWER, MAIL_PROGRESS_DAMAGED, Code::DataNewer),
+    ] {
+        if id == MAIL_PROGRESS_NEWER {
+            fixture.write(&file, br#"{"version":2,"other":"private@example.invalid"}"#);
+        }
+        let found = fixture.only(id, Mode::Quick);
+        fixture.absent(absent, Mode::Quick);
+        assert_eq!(found.severity(), Severity::Error);
+        assert_eq!(found.fix().class(), FixClass::None);
+        let serialized = serde_json::to_string(&found).unwrap();
+        assert_eq!(found.causes(), &[cause.cause()]);
+        assert!(!serialized.contains(&name));
+        assert!(!serialized.contains("private@example.invalid"));
+    }
+    fixture.remove(&file);
+    fixture.absent(MAIL_PROGRESS_DAMAGED, Mode::Quick);
+    fixture.absent(MAIL_PROGRESS_NEWER, Mode::Quick);
+}
+
+#[test]
+#[cfg(unix)]
+fn mail_progress_without_directory_permissions_is_not_absent() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new();
+    let directory = fixture.path("mail-source");
+    fs::create_dir_all(&directory).unwrap();
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o111)).unwrap();
+    fixture.only(MAIL_PROGRESS_DAMAGED, Mode::Quick);
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
 #[tokio::test]
 async fn d13_mail_limits_reports_are_private_and_clear_after_a_clean_recheck() {
     use crate::ability_grants::{AbilityGrants, GuardRefusal};

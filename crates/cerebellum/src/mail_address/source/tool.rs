@@ -67,7 +67,7 @@ pub(crate) fn caller<'a>(planes: &Planes, facts: &'a AcceptedBindFacts) -> Optio
 
 pub(crate) async fn handle(
     planes: &Planes,
-    config: &Config,
+    config: Option<&Config>,
     frame: &Frame,
     writer: &mpsc::Sender<Frame>,
 ) -> Result<(), ModuleError> {
@@ -85,6 +85,17 @@ pub(crate) async fn handle(
     let Ok(envelope) = serde_json::from_slice::<Value>(&frame.body) else {
         return send::refuse(frame, writer, Refusal::InvalidRequest).await;
     };
+    let Some(object) = envelope.as_object() else {
+        return send::refuse(frame, writer, Refusal::InvalidRequest).await;
+    };
+    if let Err(error) = crate::tool_provider::check_tool_call(object, planes) {
+        return crate::tool_provider::send_error(
+            error,
+            (h.ver, h.channel, h.epoch, h.corr),
+            writer,
+        )
+        .await;
+    }
     // Never enter the keyed call journal or retain a result to replay. A key
     // can still let the program's end stop work on an active request.
     let _run = match envelope.get("call_key") {
@@ -97,6 +108,9 @@ pub(crate) async fn handle(
     let request = match assigned_tool::parse(&envelope["arguments"]) {
         Ok(request) => request,
         Err(reason) => return send::refuse(frame, writer, reason).await,
+    };
+    let Some(config) = config else {
+        return send::refuse(frame, writer, Refusal::SourceUnavailable).await;
     };
     let act = match request.action {
         Action::List { .. } => "list",

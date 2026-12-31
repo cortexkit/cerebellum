@@ -881,6 +881,16 @@ async fn only_two_management_operations_are_served_outside_a_conversation() {
         ("restore.here", OPERATOR),
         ("permission.status", OPERATOR),
         ("permission.request", OPERATOR),
+        #[cfg(mail_source_reviewed)]
+        ("mail.source_addresses", "principal_denied"),
+        #[cfg(mail_source_reviewed)]
+        ("mail.source_state", "principal_denied"),
+        #[cfg(mail_source_reviewed)]
+        ("mail.source_state_watch", "principal_denied"),
+        #[cfg(mail_source_reviewed)]
+        ("mail.gap_seen", "principal_denied"),
+        #[cfg(mail_source_reviewed)]
+        ("mail.next_batch", "principal_denied"),
     ]);
 
     // The manifest leaves out operations this build can't serve, so take the
@@ -923,6 +933,8 @@ async fn only_two_management_operations_are_served_outside_a_conversation() {
         let reply: Value = serde_json::from_slice(&frame.body).unwrap();
         let got = if frame.header.ty == FrameType::Error {
             reply["code"].as_str().unwrap()
+        } else if let Some(code) = reply["error"]["code"].as_str() {
+            code
         } else if reply["outcome"] == OPERATOR {
             OPERATOR
         } else {

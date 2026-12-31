@@ -29,6 +29,7 @@ impl Directory {
         }
     }
 
+    #[cfg(any(test, mail_source_reviewed))]
     pub(super) fn ensure(path: &Path) -> io::Result<Self> {
         if let Some(tree) = Self::open(path)? {
             return Ok(tree);
@@ -39,6 +40,16 @@ impl Directory {
         let path = resolved.as_path();
         cerebellum_core::private_fs::create_dir_all_durable(path)?;
         Self::open(path)?.ok_or_else(|| io::ErrorKind::NotFound.into())
+    }
+
+    pub(super) fn each_name(&self, mut visit: impl FnMut(&str)) -> io::Result<()> {
+        const MAX_ENTRIES: usize = 20_000;
+        for entry in fs::read_dir(&self.path)?.take(MAX_ENTRIES) {
+            if let Ok(name) = entry?.file_name().into_string() {
+                visit(&name);
+            }
+        }
+        self.recheck()
     }
 
     pub(super) fn read(&self, name: &str, max_bytes: usize) -> io::Result<Option<Vec<u8>>> {
@@ -62,6 +73,7 @@ impl Directory {
 
     // Different assignments share this lock only while changing the directory.
     // Reads do not create a directory, lock, floor or assignment file.
+    #[cfg(any(test, mail_source_reviewed))]
     pub(super) fn lock(&self) -> io::Result<File> {
         const LOCK: &str = ".progress.lock";
         #[cfg(unix)]
@@ -76,6 +88,7 @@ impl Directory {
         Ok(file)
     }
 
+    #[cfg(test)]
     pub(super) fn remove(&self, name: &str) -> io::Result<()> {
         if self
             .open_entry(name)
@@ -92,6 +105,7 @@ impl Directory {
         }
     }
 
+    #[cfg(any(test, mail_source_reviewed))]
     pub(super) fn prune(
         &self,
         candidate: impl Fn(&str) -> bool,
@@ -128,7 +142,7 @@ impl Directory {
         Ok(())
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, any(test, mail_source_reviewed)))]
     pub(super) fn replace(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
         use std::{
             io::Write as _,
@@ -168,7 +182,7 @@ impl Directory {
         installed
     }
 
-    #[cfg(windows)]
+    #[cfg(all(windows, any(test, mail_source_reviewed)))]
     pub(super) fn replace(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
         #[cfg(test)]
         if FAIL_REPLACE.take() {
@@ -181,6 +195,7 @@ impl Directory {
         cerebellum_core::file_replace::write_atomically(&self.path.join(name), bytes)
     }
 
+    #[cfg(any(test, mail_source_reviewed))]
     pub(super) fn sync(&self) -> io::Result<()> {
         #[cfg(unix)]
         self.handle.sync_all()?;
@@ -225,7 +240,7 @@ impl Directory {
         open_windows(&self.path.join(name), false)
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, any(test, mail_source_reviewed)))]
     fn unlink(&self, name: &str) -> io::Result<()> {
         Ok(rustix::fs::unlinkat(
             &self.handle,
@@ -234,7 +249,7 @@ impl Directory {
         )?)
     }
 
-    #[cfg(windows)]
+    #[cfg(all(windows, any(test, mail_source_reviewed)))]
     fn unlink(&self, name: &str) -> io::Result<()> {
         fs::remove_file(self.path.join(name))
     }
@@ -242,7 +257,7 @@ impl Directory {
 
 #[cfg(test)]
 thread_local! {
-    pub(super) static FAIL_REPLACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(in crate::mail_address) static FAIL_REPLACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn regular_file(metadata: &fs::Metadata) -> bool {

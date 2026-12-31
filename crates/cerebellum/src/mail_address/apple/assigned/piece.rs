@@ -127,7 +127,7 @@ impl<R: RawMail> Session<'_, R> {
             return Ok(Piece::ClockWrong);
         };
         let listing = bound.listing()?;
-        let edge = query.edge(moment);
+        let edge = query.edge();
         let mut ordered = Vec::new();
         let mut dated = true;
         for (&number, &second) in &listing.dates {

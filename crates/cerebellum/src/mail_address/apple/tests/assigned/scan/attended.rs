@@ -66,6 +66,54 @@ fn account_questions_only(events: Vec<Event>) {
 }
 
 #[tokio::test]
+async fn only_the_attended_pair_can_select_the_two_loopback_accounts() {
+    let rig = rig(vec![sample("a", 1, 10)]);
+    let orders = Account {
+        incoming_server: Property::Value(Some("127.0.0.1".into())),
+        ..account("b", "orders@example.com")
+    };
+    rig.change(|mail| mail.assigned_accounts = vec![fixture_account(), orders]);
+    let production =
+        MailWorker::start(AppleMail::new(Arc::clone(&rig.raw), Arc::default())).unwrap();
+    let attended = MailWorker::start(rig.source.for_attended_pair(1)).unwrap();
+    let home = subc_protocol::MachineId::parse("01010101010101010101010101010101").unwrap();
+    let ordinary = production
+        .source_inventory(Arc::new(|| true), soon())
+        .await
+        .unwrap();
+    let fixture = attended
+        .source_inventory(Arc::new(|| true), soon())
+        .await
+        .unwrap();
+    assert_eq!(ordinary.rows().len(), 2);
+    assert_eq!(fixture.rows().len(), 2);
+    let production_picker = ordinary.picker_reply(&home).unwrap();
+    assert!(production_picker["addresses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|row| row["can_assign"].as_bool() == Some(false)));
+    let picker = fixture.picker_reply(&home).unwrap();
+    for row in picker["addresses"].as_array().unwrap() {
+        let address = row["address"].as_str().unwrap();
+        let id = row["address_id"].as_str().unwrap();
+        assert_eq!(row["can_assign"], true);
+        assert!(fixture.checked_address(&home, id, address).is_ok());
+        assert!(ordinary.checked_address(&home, id, address).is_err());
+    }
+    rig.raw
+        .mail
+        .lock()
+        .unwrap()
+        .assigned_accounts
+        .push(account("c", "private@example.org"));
+    assert!(matches!(
+        attended.source_inventory(Arc::new(|| true), soon()).await,
+        Err(Failure::Inventory)
+    ));
+}
+
+#[tokio::test]
 async fn the_fixture_yields_a_checked_page_and_open_then_a_real_empty_listing() {
     let wrong_sender = Letter {
         headers: "From: ada@sub.example.com\r\nTo: billing@example.com\r\nSubject: Hello",

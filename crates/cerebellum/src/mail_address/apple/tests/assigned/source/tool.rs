@@ -174,6 +174,45 @@ fn refused(reply: &Json, code: &str) {
     assert!(reply.get("structuredContent").is_none());
 }
 
+#[cfg(mail_source_reviewed)]
+#[tokio::test]
+async fn served_mail_tool_checks_the_catalog_pin_before_reading() {
+    let registry = first().await;
+    let fixture = Fixture::new(&registry, vec![sample("a", 1, 10)]);
+    let tool = crate::tool_provider::assigned_mail_definition();
+    let pin = tool.schema_pin().encode().unwrap();
+    for (schema_pin, expected) in [
+        ("not-a-pin", FrameType::Error),
+        (pin.as_str(), FrameType::Response),
+    ] {
+        let body = json!({"name":"mail_apple","arguments":list_args(2),"schema_pin":schema_pin});
+        let frame = Frame::build(
+            FrameType::Request,
+            crate::control_flags(),
+            HEAD,
+            1,
+            u64::from(CORR.fetch_add(1, Ordering::Relaxed)),
+            serde_json::to_vec(&body).unwrap(),
+        )
+        .unwrap();
+        let (writer, mut replies) = tokio::sync::mpsc::channel(16);
+        crate::handle_frame_for_test(frame, &writer, &fixture.planes)
+            .await
+            .unwrap();
+        let reply = timeout(crate::test_support::HANG_GUARD, replies.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply.header.ty, expected);
+        if expected == FrameType::Error {
+            assert!(fixture.events().is_empty());
+        } else {
+            let result: Json = serde_json::from_slice(&reply.body).unwrap();
+            assert_eq!(list_refs(&result).len(), 1);
+        }
+    }
+}
+
 fn edit(registry: &Registry, position: u64, rule: Json) {
     let mut changed = row(A, ONE, "a", ADDRESS, 3);
     changed["effective_ms"] = json!(2_500);

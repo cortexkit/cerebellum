@@ -1,4 +1,5 @@
 pub(super) mod accounts;
+#[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
 pub(super) mod attended;
 pub(super) mod open;
 pub(super) mod scan;
@@ -23,6 +24,7 @@ pub(crate) enum Failure {
     Fact,
     MessageGone,
     MessageChanged,
+    #[cfg(test)]
     Undecidable,
     ScanLimit,
     Continuation,
@@ -55,6 +57,7 @@ impl Failure {
 pub(super) enum Decision {
     Match,
     NoMatch,
+    #[cfg(test)]
     Undecidable,
 }
 

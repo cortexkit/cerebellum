@@ -76,16 +76,7 @@ fn sample(
             &["computer.wait".into()],
         );
         if caller(planes, facts).is_some_and(|id| Some(id) == active) {
-            check_capability_tag(CAPABILITY).unwrap();
-            let tool = new_definition(
-                assigned_tool::definition(),
-                budgets::BROWSER_REPLY_MAX_MS,
-                INITIAL_TOOL_VERSION,
-                vec![CallMode::Classic, CallMode::Codemode],
-            )
-            .with_capabilities(vec![CAPABILITY.into()])
-            .with_emits_events(false);
-            tools.push(tool);
+            tools.push((*assigned_mail_definition()).clone());
         }
         tools
     })
@@ -251,8 +242,14 @@ fn a_route_cannot_select_another_fonsos_reader() {
     exclude(|f| f.identity.agent_project_id.clear());
     planes.routes.remove(10, 1);
     test(&run, Some(AGENT), false);
-    assert!(definition_for_call(&planes, NAME, true).is_none());
-    assert!(!catalog_tools(&planes).iter().any(|tool| tool.name == NAME));
+    assert_eq!(
+        definition_for_call(&planes, NAME, true).is_some(),
+        cfg!(mail_source_reviewed)
+    );
+    assert_eq!(
+        catalog_tools(&planes).iter().any(|tool| tool.name == NAME),
+        cfg!(mail_source_reviewed)
+    );
 }
 
 /// Programs resolve a selection against the registration as well as the
@@ -281,7 +278,10 @@ fn the_provider_declares_the_same_schema_before_and_after_assignment() {
                 .cloned()
                 .collect::<Vec<_>>()
         };
-        assert!(declared(&ordinary).is_empty());
+        assert_eq!(
+            declared(&ordinary).len(),
+            usize::from(cfg!(mail_source_reviewed))
+        );
         let provider = manifest::assigned_provider_sample(browser);
         let bytes = serde_json::to_vec(&provider).unwrap();
         let read: ModuleManifest = serde_json::from_slice(&bytes).unwrap();
@@ -312,5 +312,45 @@ fn the_provider_declares_the_same_schema_before_and_after_assignment() {
                 std::fs::write(path, serde_json::to_vec(tool).unwrap()).unwrap();
             }
         }
+    }
+}
+
+#[tokio::test]
+async fn served_mail_catalog_and_guide_are_build_facts() {
+    let planes = Planes::with_browser_config_journaling(
+        Arc::new(HealthState::new()),
+        None,
+        JournalPersistence::Isolated,
+    );
+    let run = program(&planes, &head());
+    planes.routes.insert(11, 1, run);
+    let params = json!({"tools":[NAME],"direct":[NAME],"tools_missing":"omit"});
+    let request = json!({"name":ops::TOOL_CATALOG,"arguments":{"params":params}});
+    let frame = Frame::build(
+        FrameType::Request,
+        crate::control_flags(),
+        11,
+        1,
+        7,
+        serde_json::to_vec(&request).unwrap(),
+    )
+    .unwrap();
+    let (writer, mut rx) = mpsc::channel(8);
+    crate::handle_frame_for_test(frame, &writer, &planes)
+        .await
+        .unwrap();
+    let reply = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply.header.corr, 7);
+    assert_eq!(reply.header.ty, FrameType::Response);
+    let body: Value = serde_json::from_slice(&reply.body).unwrap();
+    let keyed = cfg!(mail_source_reviewed);
+    check(&body, keyed);
+    if keyed {
+        assert_eq!(body, sample(&planes, &head(), Some(AGENT), &params));
+    } else {
+        assert_eq!(body["omitted"], json!([NAME]));
     }
 }

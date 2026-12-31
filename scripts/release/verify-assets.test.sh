@@ -62,6 +62,11 @@ import sys
 catalog, manifest = (json.load(open(path, encoding="utf-8")) for path in sys.argv[1:])
 if manifest["formats"].get("mail-restriction") != 1:
     sys.exit("Mail restriction reader must be advertised at version 1")
+if manifest["formats"].get("mail-source") != 1:
+    sys.exit("Mail source reader must be advertised at version 1")
+mail_progress = [entry for entry in catalog["entries"] if entry["path"] == "mail-source"]
+if [entry["class"] for entry in mail_progress] != ["excluded"]:
+    sys.exit("Mail notice progress must stay out of backups")
 backed_up = {entry["entry_id"] for entry in catalog["entries"] if entry["class"] == "portable"}
 same_computer = {name for name, where in manifest["restore"]["entries"].items() if where == "this_computer"}
 if same_computer != set(manifest["restore"]["entries"]) or not same_computer <= backed_up:

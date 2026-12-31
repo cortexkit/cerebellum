@@ -45,8 +45,6 @@ pub(crate) struct PageQuery {
     pub oldest_second: Option<i64>,
     pub newest_second: Option<i64>,
     pub after: Option<Position>,
-    /// The smaller of the page size and the remaining scan allowance.
-    pub limit: usize,
 }
 
 impl PageQuery {

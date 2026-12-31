@@ -33,6 +33,8 @@ pub(super) struct NativeMail {
     /// The process that was checked last. Checking takes time, and nothing may
     /// come between the last look at Mail and the event that ends it.
     checked: Mutex<Option<MailProcess>>,
+    #[cfg(feature = "desk-probe")]
+    attended_process: Option<MailProcess>,
 }
 
 impl Default for NativeMail {
@@ -40,6 +42,8 @@ impl Default for NativeMail {
         Self {
             began: Instant::now(),
             checked: Mutex::default(),
+            #[cfg(feature = "desk-probe")]
+            attended_process: None,
         }
     }
 }
@@ -79,6 +83,14 @@ fn find() -> Option<MailProcess> {
 }
 
 impl NativeMail {
+    #[cfg(all(feature = "desk-probe", not(test)))]
+    pub(super) fn for_attended_process(process: MailProcess) -> Self {
+        Self {
+            attended_process: Some(process),
+            ..Self::default()
+        }
+    }
+
     fn checked(&self, mail: &Process) -> Option<MailProcess> {
         let checked = *self.checked.lock().unwrap_or_else(PoisonError::into_inner);
         checked.filter(|known| (known.pid(), known.started()) == (mail.pid, mail.started))
@@ -92,6 +104,13 @@ impl Mail for NativeMail {
 
     fn running(&self) -> Option<Process> {
         let mail = find()?;
+        #[cfg(feature = "desk-probe")]
+        if self
+            .attended_process
+            .is_some_and(|expected| expected != mail)
+        {
+            return None;
+        }
         let app = mail.app()?;
         *self.checked.lock().unwrap_or_else(PoisonError::into_inner) = Some(mail);
         Some(Process {

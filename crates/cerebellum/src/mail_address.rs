@@ -20,8 +20,11 @@ mod assigned_notice;
 mod assigned_rules;
 #[cfg(any(test, mail_source_reviewed))]
 pub(crate) mod assigned_tool;
-#[cfg(any(test, mail_source_reviewed))]
 mod batches;
+mod progress_check;
+#[path = "mail_address/source/progress/directory.rs"]
+mod progress_directory;
+pub(crate) use progress_check::{inspect_progress, ProgressDiagnosis};
 #[cfg(any(all(feature = "desk-probe", target_os = "macos"), test))]
 pub mod desk;
 #[cfg(any(
@@ -48,8 +51,6 @@ pub(crate) mod source;
 ))]
 mod worker;
 
-#[cfg(mail_source_reviewed)]
-pub(crate) use source::progress::{FORMAT as SOURCE_FORMAT, TREE as SOURCE_TREE};
 #[cfg(any(
     test,
     mail_source_reviewed,
@@ -66,14 +67,8 @@ pub(crate) use worker::MailWorker;
 pub(crate) const ASSIGNED_READ: &str = "mail.read/v1";
 
 /// Last UTC millisecond that both the notice reader and the message reader accept.
-#[cfg(any(test, mail_source_reviewed))]
 const LAST_MAIL_MS: u64 = 253_402_300_799_999;
 /// Mail needs about 2.5 seconds for the facts of this many mails.
-#[cfg(any(
-    test,
-    mail_source_reviewed,
-    all(feature = "desk-probe", target_os = "macos")
-))]
 pub(crate) const PAGE_SIZE: usize = 25;
 /// In practice a call mostly runs out of time first.
 #[cfg(any(

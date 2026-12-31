@@ -8,6 +8,21 @@ pub enum Refusal {
 
 pub struct Preflight(());
 
+#[cfg(all(
+    feature = "desk-probe",
+    target_os = "macos",
+    mail_source_reviewed,
+    not(test)
+))]
+mod served;
+#[cfg(all(
+    feature = "desk-probe",
+    target_os = "macos",
+    mail_source_reviewed,
+    not(test)
+))]
+pub use served::measure_served;
+
 /// Do not ask the account question unless passive permission was confirmed.
 pub fn preflight(
     permission: impl FnOnce() -> Option<i32>,
@@ -92,7 +107,6 @@ mod measurement {
                     oldest_second: None,
                     newest_second: None,
                     after: None,
-                    limit: 0, // Assigned scans use their own page size.
                 },
                 continuation: None,
                 decide: Box::new(decide),

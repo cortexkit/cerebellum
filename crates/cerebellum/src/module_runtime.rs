@@ -14,7 +14,7 @@ use crate::agent_grants::AppApproval;
 use crate::health_sentences::{Report, Sentence};
 use crate::settings::{LiveSettings, Session, StartupSettings};
 
-#[cfg(all(mail_source_reviewed, not(test)))]
+#[cfg(any(test, mail_source_reviewed))]
 mod mail_source;
 pub(crate) mod revokes;
 pub(crate) mod shared_bus;
@@ -244,8 +244,13 @@ pub(super) async fn run<B: crate::mail_restrictions::watch::Bus + Send + Sync + 
         #[cfg(all(mail_source_reviewed, not(test)))]
         let mail_reader = mail_reader.map(Arc::new);
         #[cfg(all(mail_source_reviewed, not(test)))]
+        let mut planes = planes;
+        #[cfg(all(mail_source_reviewed, not(test)))]
         let mail_source = mail_reader.as_ref().and_then(|reader| {
-            mail_source::start(&planes, reader, bus?, ack.machine_id.as_deref()?)
+            if !real_module {
+                return None;
+            }
+            mail_source::start(&mut planes, reader, bus?, ack.machine_id.as_deref()?)
         });
         // EOF can be observed while earlier frames are still being handled.
         // End Mail authority on that read, not when the dispatch loop returns.

@@ -52,6 +52,7 @@ FLOOR_FILE_VERSION = 1
 FLOOR_FILE = "format-floor.json"
 MAIL_TREE = "mail-restrictions"
 MAIL_FORMAT = "mail-restriction"
+MAIL_PROGRESS = "mail-source"
 
 
 def unique_members(pairs):
@@ -109,6 +110,10 @@ if not isinstance(supported, dict) or not supported or not all(
     # An empty list would pass every floor, which is the failure this whole
     # gate exists to prevent, so it is refused rather than compared.
     print(f"REFUSING: format_versions printed no usable versions: {supported!r}", file=sys.stderr)
+    sys.exit(2)
+if (MAIL_PROGRESS in floor_paths) != (MAIL_PROGRESS in supported):
+    print("REFUSING: format_versions must report both the mail-source format and its floor path",
+          file=sys.stderr)
     sys.exit(2)
 
 def mail_path_exists(path, expected_kind):
@@ -172,10 +177,22 @@ def read_mail_floors(path):
     return floors
 
 
+def read_mail_progress_floors(path):
+    path = Path(path)
+    if not mail_path_exists(path.parent, stat.S_ISDIR) or not mail_path_exists(path, stat.S_ISREG):
+        return {}
+    return read_floors(path, mail_tree=True)
+
+
 short = []
 read = 0
 for tree, path in sorted(floor_paths.items()):
-    floors = read_mail_floors(path) if tree == MAIL_TREE else read_floors(path)
+    if tree == MAIL_TREE:
+        floors = read_mail_floors(path)
+    elif tree == MAIL_PROGRESS:
+        floors = read_mail_progress_floors(path)
+    else:
+        floors = read_floors(path)
     read += len(floors)
     for name, floor in sorted(floors.items()):
         reads = supported.get(name, 0)

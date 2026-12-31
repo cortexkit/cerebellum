@@ -4,17 +4,14 @@
 use cerebellum_ability::{caps, items::Address};
 use cortexkit_role_tool_provider::result::{self, ContentPart, ToolResult};
 use serde_json::{json, Map, Value};
-#[cfg(test)]
 use subc_protocol::manifest::{ExecutionMode, Tool};
 
 use super::assigned_fields::{is_token, revision, token, MAX_ASSIGNMENT};
 
 pub(crate) const NAME: &str = "mail_apple";
-#[cfg(test)]
 pub(crate) use super::ASSIGNED_READ as CAPABILITY;
 const MAX_REF: usize = 256;
 
-#[cfg(test)]
 pub(crate) fn definition() -> Tool {
     Tool {
         name: NAME.into(),
