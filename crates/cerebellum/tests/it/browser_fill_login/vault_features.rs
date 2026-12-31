@@ -1,10 +1,11 @@
 use super::*;
 use crate::image_resolve_v2::{answer_scope_describe, live_scope, scope_of};
 use cerebellum::browser::fill::{
-    production_login_material_source, Approval, LoginMaterial, LoginVaultFeatures,
-    LoginVaultFeaturesFuture, SecretUseAnswer, SecretUseRefusalReason, VaultCard,
+    Approval, LoginMaterial, LoginVaultFeatures, LoginVaultFeaturesFuture, SecretUseAnswer,
+    SecretUseRefusalReason, VaultCard,
 };
 use cerebellum::login_capture::secret_use::encode_params;
+use cerebellum::vault_transport::production_login_material_source;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use subc_control::{CatalogEntry, ClientControlRequest, ClientControlResponse};
 use subc_protocol::manifest::CapabilityDeclarations;

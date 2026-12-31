@@ -104,6 +104,8 @@ pub mod windows_launch {
 }
 mod browser_queue;
 pub mod browser_session;
+#[cfg(test)]
+mod browser_tests;
 pub mod browser_type;
 pub mod budgets;
 #[cfg(test)]
@@ -242,6 +244,8 @@ mod turn_hints;
 mod turn_stop_vectors;
 mod user_browser;
 pub mod user_browser_bridge;
+#[doc(hidden)]
+pub mod vault_transport;
 mod webp;
 #[cfg(test)]
 mod website_access_tests;
@@ -2254,7 +2258,7 @@ fn prepare_module(
     // test can put its own vault in its place.
     planes
         .capture
-        .set_vault(Arc::new(login_capture::vault::ClaustrumVault::supervised(
+        .set_vault(Arc::new(vault_transport::ClaustrumVault::supervised(
             config.connection_file_path.clone(),
             config.module_id.clone(),
         )));
@@ -2262,14 +2266,14 @@ fn prepare_module(
         Arc::try_unwrap(planes.browser)
             .ok()
             .expect("startup owns the browser plane")
-            .with_login_material_source(Some(browser::fill::production_login_material_source(
+            .with_login_material_source(Some(vault_transport::production_login_material_source(
                 config.connection_file_path.clone(),
                 config.module_id.clone(),
             ))),
     );
     planes.management.abilities.set_ability_fleet_identity(
         ability_grants::card_text::FleetIdentity::new(Box::new(
-            login_capture::vault::ClaustrumVault::management(
+            vault_transport::ClaustrumVault::management(
                 config.connection_file_path.clone(),
                 config.module_id.clone(),
                 "entorhinal",
@@ -2283,7 +2287,7 @@ fn prepare_module(
             .email_computer
             .reader
             .set(email_rules::ComputerReader::new(Box::new(
-                login_capture::vault::ClaustrumVault::management(
+                vault_transport::ClaustrumVault::management(
                     config.connection_file_path.clone(),
                     config.module_id.clone(),
                     "callosum",
@@ -2311,7 +2315,7 @@ fn prepare_module(
     if let Some(cursor) = planes_cursor(&planes) {
         #[cfg(target_os = "macos")]
         cursor.set_avatars(Arc::new(computer_capability::cursor::avatar::Avatars::new(
-            Arc::new(login_capture::vault::ClaustrumVault::management(
+            Arc::new(vault_transport::ClaustrumVault::management(
                 config.connection_file_path.clone(),
                 config.module_id.clone(),
                 "entorhinal",

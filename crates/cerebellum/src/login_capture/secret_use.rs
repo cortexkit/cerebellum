@@ -5,7 +5,6 @@
 //! built directly in zeroizing storage, not in serde's ordinary scratch buffer.
 
 use std::future::Future;
-use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -13,22 +12,31 @@ use std::time::Duration;
 use serde::Serialize;
 use zeroize::Zeroizing;
 
-use super::vault::{ClaustrumVault, CookieVault, VaultReachError};
-use super::vault_wire::VAULT_MODULE_ID;
+use super::vault::{BoxFuture, CookieVault, VaultReachError};
 use crate::browser::fill::{
     Approval, LoginMaterial, LoginMaterialSource, LoginVaultFeatures, LoginVaultFeaturesFuture,
     PendingLimitReason, SecretUseAnswer, SecretUseRefusalReason, SecretUseRequest, SourceFuture,
     SourceUnavailable, VaultCard,
 };
-use crate::cingulate_daemon::{module_provides, read_module_provides, CATALOG_DEADLINE};
+use cerebellum_core::peer_route::CATALOG_DEADLINE;
 
 /// Includes connection, authentication, route opening, and the single reply.
 pub const SECRET_USE_DEADLINE: Duration = Duration::from_secs(15);
 
+pub(crate) enum CatalogQuery {
+    VaultFeatures,
+    AnnouncesAnswers,
+}
+
+/// Read a peer's declaration from the module's current daemon connection.
+pub(crate) trait VaultCatalog: Send + Sync {
+    fn query(&self, query: CatalogQuery) -> BoxFuture<'_, Option<[bool; 2]>>;
+}
+
 pub struct VaultLoginSource {
     vault: Arc<dyn CookieVault>,
     deadline: Duration,
-    connection_file: Option<PathBuf>,
+    catalog: Option<Arc<dyn VaultCatalog>>,
     last_features: Mutex<LoginVaultFeatures>,
 }
 
@@ -37,9 +45,14 @@ impl VaultLoginSource {
         Self {
             vault,
             deadline,
-            connection_file: None,
+            catalog: None,
             last_features: Mutex::default(),
         }
+    }
+
+    pub(crate) fn with_catalog(mut self, catalog: Arc<dyn VaultCatalog>) -> Self {
+        self.catalog = Some(catalog);
+        self
     }
 
     async fn read_features(
@@ -63,43 +76,34 @@ impl VaultLoginSource {
     }
 }
 
-pub fn production_source(path: PathBuf, module_id: String) -> Arc<dyn LoginMaterialSource> {
-    Arc::new(VaultLoginSource {
-        vault: Arc::new(ClaustrumVault::supervised(path.clone(), module_id)),
-        deadline: SECRET_USE_DEADLINE,
-        connection_file: Some(path),
-        last_features: Mutex::default(),
-    })
-}
-
 impl LoginMaterialSource for VaultLoginSource {
     fn enabled(&self) -> bool {
-        self.connection_file.is_none() || crate::browser::fill::FILL_LOGIN_ENABLED
+        self.catalog.is_none() || crate::browser::fill::FILL_LOGIN_ENABLED
     }
 
     fn features(&self) -> LoginVaultFeaturesFuture<'_> {
         Box::pin(async {
-            let Some(path) = &self.connection_file else {
+            let Some(catalog) = &self.catalog else {
                 return LoginVaultFeatures::default();
             };
-            let provides = read_module_provides(
-                path,
-                VAULT_MODULE_ID,
-                ["secret-workers-choice/v1", "secret-edit/v1"],
-            );
-            self.read_features(provides).await
+            self.read_features(catalog.query(CatalogQuery::VaultFeatures))
+                .await
         })
     }
 
     fn announces_answers(&self) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
         Box::pin(async {
-            let Some(path) = &self.connection_file else {
+            let Some(catalog) = &self.catalog else {
                 return false;
             };
-            let provides = module_provides(path, "cingulate", ["consent-detach-vault/v1"]);
-            let [announces] = tokio::time::timeout(CATALOG_DEADLINE, provides)
-                .await
-                .unwrap_or_default();
+            let [announces, _] = tokio::time::timeout(
+                CATALOG_DEADLINE,
+                catalog.query(CatalogQuery::AnnouncesAnswers),
+            )
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default();
             announces
         })
     }

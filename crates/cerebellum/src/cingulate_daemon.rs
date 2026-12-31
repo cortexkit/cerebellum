@@ -39,7 +39,7 @@ use crate::cingulate_client::wire::{self, Refusal};
 /// gives it.
 const AUTH_DEADLINE: Duration = Duration::from_secs(5);
 
-pub(crate) const CATALOG_DEADLINE: Duration = Duration::from_secs(5);
+use cerebellum_core::peer_route::CATALOG_DEADLINE;
 
 /// How long one request may wait for its reply. A `consent.await` waits up
 /// to [`wire::AWAIT_CAP_MS`] on Cingulate's side, so this is that plus room

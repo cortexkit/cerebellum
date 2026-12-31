@@ -2,6 +2,9 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::time::Duration;
+
+pub const CATALOG_DEADLINE: Duration = Duration::from_secs(5);
 
 /// Errors name the failed step, never a credential value or a daemon reply body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
