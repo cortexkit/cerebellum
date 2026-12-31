@@ -201,20 +201,6 @@ fn refused_in_subject(c: char) -> bool {
     matches!(c, '\u{2028}' | '\u{2029}') || control(c)
 }
 
-/// `text` without what a subject may not hold. A control character becomes a
-/// space, because it can stand between two words, and so does a blank of an
-/// unusual kind. A character that shows nothing goes, and so do the marks and
-/// blanks that a row has too many.
-pub(crate) fn clean_subject(text: &str) -> String {
-    let text = hidden::without_excess_marks(text);
-    let clean = |(at, &c): (usize, &char)| match c {
-        c if refused_in_subject(c) => Some(' '),
-        c => (!hidden::is_hidden(&text, at)).then_some(c),
-    };
-    let text: Vec<char> = text.iter().enumerate().filter_map(clean).collect();
-    hidden::with_plain_blanks(&text)
-}
-
 fn control(c: char) -> bool {
     !hidden::depends_on_its_place(c) && contains_control(c.encode_utf8(&mut [0; 4]))
 }

@@ -103,13 +103,6 @@ impl Services {
         }
     }
 
-    /// Whether the person can be asked in this call. Nobody is there to answer
-    /// an automation's card.
-    #[cfg(mail_address_reviewed)]
-    pub(super) fn can_ask(&self) -> bool {
-        self.live.is_some()
-    }
-
     async fn computer(&self) -> Option<ComputerId> {
         self.reader.read().await.ok()
     }
@@ -492,11 +485,6 @@ fn production_event_reserve_leaves_budget_for_a_full_size_review() {
     let before = LONGEST_CHECK + Native::ACCOUNTS_TIMEOUT;
     assert!(before + reserve::<Native, NewEmail>(50) < ADAPTER_BUDGET);
     assert!(before + rule_reserve::<Native, NewEmail>() < ADAPTER_BUDGET);
-    #[cfg(mail_address_reviewed)]
-    {
-        use super::reply::Reply;
-        assert!(before + reserve::<Native, Reply>(0) < Work::<Native, Reply>::BUDGET);
-    }
 }
 
 /// What became of one try to make the message.

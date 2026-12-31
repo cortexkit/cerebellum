@@ -80,7 +80,7 @@ pub(crate) enum FromError {
 }
 
 /// Read the sole address of an unrepeated `From`; `None` means no `From`.
-pub(crate) fn from_address(headers: &[Header]) -> Result<Option<String>, FromError> {
+fn from_address(headers: &[Header]) -> Result<Option<String>, FromError> {
     let Some(from) = one_field(headers, "From").map_err(|()| FromError::NotOneAddress)? else {
         return Ok(None);
     };
@@ -90,7 +90,7 @@ pub(crate) fn from_address(headers: &[Header]) -> Result<Option<String>, FromErr
         .ok_or(FromError::NotOneAddress)
 }
 
-pub(crate) fn displayed_address(shown: &str) -> &str {
+fn displayed_address(shown: &str) -> &str {
     // A name can contain a `<`, so the last one begins the address.
     let shown = shown.trim();
     shown

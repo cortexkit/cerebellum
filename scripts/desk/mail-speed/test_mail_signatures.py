@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tests of mail_signatures.py and of run-mail-signatures.sh.
 
-The stand-in for Mail and for the commands is the one of test_mail_answers.py, and
+The stand-in for Mail and for the commands is in signature_fixture.py, and
 here it also has a list of signatures, of which it may give one to a new message.
 
 Run: python3 scripts/desk/mail-speed/test_mail_signatures.py
@@ -23,10 +23,10 @@ import unittest.mock
 
 # Loading the scripts as modules must not leave generated files in the tree.
 sys.dont_write_bytecode = True
-import mail_answers  # noqa: E402
 import mail_lab  # noqa: E402
 import mail_signatures  # noqa: E402
-import test_mail_answers  # noqa: E402
+import signature_fixture  # noqa: E402
+import signature_mail  # noqa: E402
 
 HERE = pathlib.Path(__file__).resolve().parent
 PROBE = HERE.parents[2] / "crates/cerebellum/examples/mail_inbox_probe/signatures.rs"
@@ -43,7 +43,7 @@ def new_email(name, text):
     return mail
 
 
-class Mail(test_mail_answers.Mail):
+class Mail(signature_fixture.Mail):
     """`state` is the file with Mail's settings: which signature it gives a new
     message, and whether an old temporary one is in the list."""
 
@@ -75,20 +75,16 @@ class Mail(test_mail_answers.Mail):
         self.keep(name, {"signature": given, "why": None})
 
     def reply_to(self, name, text):
-        wanted = mail_answers.sender(name)
+        wanted = signature_mail.sender(name)
         (found,) = [m for m in self.inbox() if m["From"].addresses[0].addr_spec == wanted]
-        return test_mail_answers.reply_to(found, text)
+        return signature_fixture.reply_to(found, text)
 
-    def ours(self, name, reply, text=None):
+    def ours(self, name, text=None):
         """A right email of the commands. They delete the old temporary signature."""
-        text = mail_answers.answer(name) if text is None else text
+        text = signature_mail.answer(name) if text is None else text
         self.change(list=[one for one in self.settings()["list"] if one != "old text"])
-        if reply:
-            self.send(self.reply_to(name, text))
-            self.keep(name, {"reply": test_mail_answers.SENT, "kit": None})
-        else:
-            self.send(new_email(name, text))
-            self.keep(name, {"why": "", "signature": "none", "left": 0})
+        self.send(new_email(name, text))
+        self.keep(name, {"why": "", "signature": "none", "left": 0})
 
     def step(self, *step, adds=True):
         what, name = step[:-1], step[-1]
@@ -107,7 +103,7 @@ class Mail(test_mail_answers.Mail):
         elif what[0] == "signatures":
             self.plain(name, what[1] == "reply", adds)
         else:
-            self.ours(name, what[0] == "answers")
+            self.ours(name)
 
 
 class JudgeTest(unittest.TestCase):
@@ -121,7 +117,7 @@ class JudgeTest(unittest.TestCase):
         ports = self.lab.imap.server_address[1], self.lab.smtp.server_address[1]
         state = os.path.join(self.folder, "mails-settings")
         self.mail = Mail(self.folder, state, imap_port=ports[0], smtp_port=ports[1])
-        self.assertEqual(mail_signatures.load(self.folder), 66)
+        self.assertEqual(mail_signatures.load(self.folder), 33)
 
     def tearDown(self):
         mail_lab.ask(self.folder, {"command": "stop"})
@@ -145,7 +141,7 @@ class JudgeTest(unittest.TestCase):
         shown = "\n".join(lines)
         self.assertTrue(right, shown)
         self.assertRegex(shown, r"own +new +Own A 3 +right 3\n")
-        self.assertRegex(shown, r"random +reply +Own [AB] \d, Own [AB] \d +right 10\n")
+        self.assertRegex(shown, r"random +reply +Own [AB] \d, Own [AB] \d +-\n")
         self.assertRegex(shown, r"old +new +.*old text \d.* right 10\n")
         self.assertIn("own, new emails: Mail added a signature to 3 of 3", shown)
         self.assertIn("none, replies: Mail added nothing to the 10 emails", shown)
@@ -156,7 +152,7 @@ class JudgeTest(unittest.TestCase):
         lines, right = mail_signatures.table(mail_signatures.Run(self.folder))
         self.assertTrue(right, "\n".join(lines))
         proves = [line for line in lines if "Mail added NOTHING" in line]
-        self.assertEqual(len(proves), 6)
+        self.assertEqual(len(proves), 3)
         self.assertIn("prove nothing here", proves[0])
 
     def test_a_run_that_never_began_measured_nothing(self):
@@ -167,25 +163,20 @@ class JudgeTest(unittest.TestCase):
         self.assertIn("the control was NOT measured", "\n".join(lines))
 
     def test_any_line_that_is_added_makes_an_email_of_ours_wrong(self):
-        for kind, reply in (("new", False), ("reply", True)):
-            for number, added in enumerate(mail_signatures.ADDED, 1):
-                name = "random-ours-%s-%02d" % (kind, number)
-                self.mail.ours(name, reply, mail_answers.answer(name) + "\n\n" + added)
-                verdict, why = self.judge(name)
-                self.assertEqual(verdict, "wrong")
-                self.assertIn("additional text, plain: \u201c%s\u201d" % added, why)
-                self.assertIn("additional text, HTML: \u201c%s\u201d" % added, why)
+        for number, added in enumerate(mail_signatures.ADDED, 1):
+            name = "random-ours-new-%02d" % number
+            self.mail.ours(name, signature_mail.answer(name) + "\n\n" + added)
+            verdict, why = self.judge(name)
+            self.assertEqual(verdict, "wrong")
+            self.assertIn("additional text, plain: \u201c%s\u201d" % added, why)
+            self.assertIn("additional text, HTML: \u201c%s\u201d" % added, why)
 
     def test_a_refusal_and_what_was_not_run_are_no_right_email(self):
-        refused = {"outcome": "content_mismatch", "cause": "content", "residual_message": True}
-        self.mail.keep("old-ours-reply-01", {"reply": refused, "kit": None})
-        verdict, why = self.judge("old-ours-reply-01")
-        self.assertEqual((verdict, "content_mismatch" in why), ("refused", True))
         self.mail.keep("old-ours-new-01", {"why": "the command would refuse: mail_failed"})
         self.assertEqual(self.judge("old-ours-new-01")[0], "refused")
         self.assertEqual(self.judge("old-ours-new-02"), ("not measured", "not run"))
         # The old signature could not be put into the list before this one.
-        self.mail.ours("old-ours-new-03", False)
+        self.mail.ours("old-ours-new-03")
         self.assertEqual(self.judge("old-ours-new-03"), ("right", ""))
         pathlib.Path(self.folder, "step-failed-old-ours-new-03").touch()
         self.assertEqual(self.judge("old-ours-new-03"), ("not measured", "not run"))
@@ -211,10 +202,10 @@ class StepsTest(unittest.TestCase):
                 self.assertEqual(chosen, "random" if setting == "old" else setting)
                 self.assertEqual(before == "signatures plant", setting == "old", step)
             before = step
-        kinds = [(maker, kind) for maker in ("control", "ours") for kind in ("new", "reply")]
+        kinds = [("control", "new"), ("control", "reply"), ("ours", "new")]
         for setting, count in (("none", 10), ("own", 3), ("random", 10), ("old", 10)):
-            self.assertEqual([seen[(setting, *kind)] for kind in kinds], [count] * 4)
-        self.assertEqual(len(seen), 16)
+            self.assertEqual([seen[(setting, *kind)] for kind in kinds], [count] * 3)
+        self.assertEqual(len(seen), 12)
 
     def test_the_probe_uses_the_same_words(self):
         probe = PROBE.read_text(encoding="utf-8")
@@ -248,7 +239,7 @@ def stand_in(args):
     if command[0] == "room":
         return 4 if number + int(command[1]) >= limit else 0
     if command[0] == "product" or command[:2] in (
-        ["signatures", "message"], ["signatures", "reply"], ["answers", "reply"], ["answers", "ready"]
+        ["signatures", "message"], ["signatures", "reply"]
     ):
         made.write_text(str(number + 1))
         if number + 1 >= limit:
@@ -260,14 +251,14 @@ def stand_in(args):
         return 0 if int(command[1]) == len(mails) else 1
     if os.environ.get("STAND_IN_FAULT") == " ".join(command):
         return 1
-    if command[0] in ("signatures", "product") or command[:2] == ["answers", "reply"]:
+    if command[0] in ("signatures", "product"):
         mail.step(*command)
     return 0
 
 
-class ScriptTest(test_mail_answers.ScriptTest):
+class ScriptTest(signature_fixture.ScriptTest):
     SCRIPT = "run-mail-signatures.sh"
-    FILES = ("mail_lab.py", "mail_answers.py", "mail_signatures.py", SCRIPT)
+    FILES = ("mail_lab.py", "signature_mail.py", "mail_signatures.py", SCRIPT)
     TESTS = pathlib.Path(__file__).resolve()
 
     def setUp(self):
@@ -285,13 +276,6 @@ class ScriptTest(test_mail_answers.ScriptTest):
         patched.start()
         self.addCleanup(patched.stop)
 
-    # The tests of the other script don't hold for this one.
-    test_the_script_takes_right_replies_through_every_case = None
-    test_a_case_that_ends_early_is_not_measured_and_fails_the_run = None
-    test_a_run_that_stops_early_still_ends_with_the_table = None
-    test_signatures_below_the_original_are_an_argument_of_each_start_of_mail = None
-    test_a_copy_for_the_sender_is_an_argument_of_each_start_of_mail = None
-
     def settings(self):
         settings = json.loads((self.folder / "mails-settings").read_text(encoding="utf-8"))
         return settings["chosen"], settings["list"]
@@ -301,8 +285,7 @@ class ScriptTest(test_mail_answers.ScriptTest):
         self.assertEqual(code, 0, screen)
         self.assertIn("Every email of ours was right.", screen)
         self.assertNotIn("ended early", screen)
-        asked = [line for line in self.asked() if line.split()[0] in ("signatures", "product")
-                 or line.startswith("answers reply ")]
+        asked = [line for line in self.asked() if line.split()[0] in ("signatures", "product")]
         wanted = ["signatures begin", *mail_signatures.steps(), "signatures back"]
         self.assertEqual(asked, wanted)
         self.assertEqual(self.settings(), ("Sequentially", ["Work"]))
@@ -311,7 +294,7 @@ class ScriptTest(test_mail_answers.ScriptTest):
         self.assertFalse((self.folder / "mail-runs").exists())
 
     def test_mail_is_started_again_before_it_made_too_many_messages(self):
-        code, screen = self.start(STAND_IN_LIMIT="10")
+        code, screen = self.start(STAND_IN_LIMIT="8")
         self.assertEqual(code, 0, screen)
         self.assertIn("Every email of ours was right.", screen)
         self.assertGreater(screen.count("Mail is started again"), 2)
@@ -320,7 +303,7 @@ class ScriptTest(test_mail_answers.ScriptTest):
         for before, after in zip(asked, asked[1:]):
             # Mail deletes an old text of ours only through the email that follows it.
             if before == "signatures plant":
-                self.assertRegex(after, "^(signatures (message|reply)|product|answers reply) ")
+                self.assertRegex(after, "^(signatures (message|reply)|product) ")
 
     def test_a_setting_that_can_t_be_made_runs_none_of_its_emails(self):
         code, screen = self.start(STAND_IN_FAULT="signatures choose own")

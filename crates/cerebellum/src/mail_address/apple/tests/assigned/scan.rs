@@ -127,7 +127,6 @@ fn scan_reads_only_headers_and_inbox(events: &[Event]) {
         ),
         Event::Numbers(id) | Event::Dates(id) => id == "a",
         Event::AccountIds | Event::AccountProperty(..) | Event::Inboxes => true,
-        Event::Server(_) | Event::Quotes => false,
     }));
 }
 

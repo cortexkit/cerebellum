@@ -49,7 +49,6 @@ pub(super) fn saved_grant(agent: &str, ability: &str, places: &[&str]) -> GrantR
         acts_allowed: version.acts,
         reach_digest: version.reach_digest,
         picks: Picks {
-            mail_address: None,
             apps: vec![],
             sites: vec![],
             stores: [(token(ability).as_str().into(), places)].into(),

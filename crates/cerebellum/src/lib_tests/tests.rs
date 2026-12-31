@@ -4110,8 +4110,7 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
         // Pin the one ordered addition; the previous full-byte digests still
         // pin every field of the resulting predecessor.
         let provides = manifest["capabilities"]["provides"].as_array_mut().unwrap();
-        let mail_tool = usize::from(crate::mail_address::tool::served(crate::ability::platform()));
-        reader_manifest_history::remove_later_capabilities(provides, mail_tool);
+        reader_manifest_history::remove_later_capabilities(provides);
         // The macOS permission guide came last, after every historical pin.
         #[cfg(target_os = "macos")]
         {
@@ -4183,9 +4182,7 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
         for role in manifest["provides"].as_array_mut().unwrap() {
             if let Some(tools) = role.get_mut("tools").and_then(Value::as_array_mut) {
                 let before = tools.len();
-                tools.retain(|tool| {
-                    tool["name"] != "ability_use" && tool["name"] != crate::mail_address::tool::NAME
-                });
+                tools.retain(|tool| tool["name"] != "ability_use");
                 removed_tools += before - tools.len();
             }
             if let Some(operations) = role.get_mut("operations").and_then(Value::as_array_mut) {
@@ -4259,7 +4256,7 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
             }
         }
         assert_eq!(removed, 7);
-        assert_eq!(removed_tools, 1 + mail_tool);
+        assert_eq!(removed_tools, 1);
         assert_eq!(removed_detect, 1);
         assert_eq!(removed_restore, 1);
         assert_eq!(removed_shared, 5);

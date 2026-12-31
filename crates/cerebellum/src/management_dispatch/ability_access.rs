@@ -5,7 +5,6 @@ mod chosen;
 mod grant;
 mod history;
 mod listing;
-mod mail_address;
 mod why;
 
 use std::{collections::BTreeMap, sync::Arc};
@@ -169,15 +168,12 @@ struct Params<'a> {
 
 struct GrantParams<'a> {
     reach_digest: &'a str,
-    picks: RequestedPicks<'a>,
+    picks: RequestedPicks,
     changes: Option<bool>,
     changes_path: String,
 }
 
-enum RequestedPicks<'a> {
-    Options(BTreeMap<String, Vec<String>>),
-    MailAddress(Option<&'a Value>),
-}
+type RequestedPicks = BTreeMap<String, Vec<String>>;
 
 /// One ability of a grant in the `items` form, shaped like the single form.
 struct GrantItem<'a> {
@@ -235,7 +231,7 @@ impl<'a> Params<'a> {
             ability
         };
         let grant = (method == GRANT)
-            .then(|| GrantParams::parse(params, "", ability))
+            .then(|| GrantParams::parse(params, ""))
             .transpose()?;
         Ok(Self {
             agent_id,
@@ -275,7 +271,7 @@ impl<'a> GrantItem<'a> {
             if !valid_ability(ability) || parsed.iter().any(|seen| seen.ability == ability) {
                 return Err(invalid(path, "invalid_value"));
             }
-            let grant = GrantParams::parse(item, &prefix, ability)?;
+            let grant = GrantParams::parse(item, &prefix)?;
             parsed.push(Self { ability, grant });
         }
         Ok(parsed)
@@ -285,23 +281,13 @@ impl<'a> GrantItem<'a> {
 impl<'a> GrantParams<'a> {
     /// `prefix` is the JSON pointer of the object holding the members: empty
     /// for the single form, `/items/N` for an item.
-    fn parse(params: &'a Map<String, Value>, prefix: &str, ability: &str) -> Result<Self, Value> {
+    fn parse(params: &'a Map<String, Value>, prefix: &str) -> Result<Self, Value> {
         let reach_digest = member(
             params,
             "reach_digest",
             &format!("{prefix}/reach_digest"),
             Value::as_str,
         )?;
-        if ability == cerebellum_ability::package::MAIL_ADDRESS {
-            // Resolve the ability first, so an unknown ability is refused
-            // before its typed address is validated.
-            return Ok(Self {
-                reach_digest,
-                picks: RequestedPicks::MailAddress(params.get("picks")),
-                changes: None,
-                changes_path: format!("{prefix}/changes"),
-            });
-        }
         let picks_path = format!("{prefix}/picks");
         let picks = member(params, "picks", &picks_path, Value::as_object)?;
         let picks = picks
@@ -332,7 +318,7 @@ impl<'a> GrantParams<'a> {
             .transpose()?;
         Ok(Self {
             reach_digest,
-            picks: RequestedPicks::Options(picks),
+            picks,
             changes,
             changes_path,
         })
@@ -394,7 +380,7 @@ fn state(row: Option<&GrantRow>) -> AccessState {
 /// Whether an agent's call under this ability can leave an email or a draft with
 /// Apple Mail. A withdrawal waits for those.
 fn hands_over_to_mail(ability: &str) -> bool {
-    [crate::ability::MAIL_DRAFTS, crate::ability::MAIL_ADDRESS].contains(&ability)
+    ability == crate::ability::MAIL_DRAFTS
 }
 
 /// Mark a Mail row that reads "none" while Apple Mail may still finish a draft
@@ -741,11 +727,6 @@ async fn dispatch(
         mark_withdrawal(planes, params.agent_id, params.ability, row, &mut result);
         return Ok(Some(json!({"result": result})));
     }
-    if version.reach.mail_address {
-        return Ok(Some(
-            mail_address::choices(package, &version, grant.row.as_ref(), row, planes).await,
-        ));
-    }
     let request = match caller {
         Caller::Desktop => PickRequest::DesktopChoices,
         Caller::Device => PickRequest::ChoicesWithoutSetup,
@@ -856,8 +837,6 @@ pub(crate) struct Fixtures {
     #[cfg(test)]
     before_grant_commit: Option<crate::RouteTestHandler>,
     pub(crate) invoke_app_command: Option<crate::ability_use::host_command::TestAdapter>,
-    #[cfg(mail_address_reviewed)]
-    pub(crate) reply_to_mail: Option<crate::ability_use::host_command::TestReplyAdapter>,
     #[cfg(test)]
     pub(crate) fail_app_command_spawn: bool,
     #[cfg(test)]
@@ -876,8 +855,6 @@ pub(crate) struct Fixtures {
     /// call goes on to its reply.
     #[cfg(test)]
     pub(crate) audit_written: Option<Box<dyn Fn() + Send + Sync>>,
-    #[cfg(test)]
-    pub(crate) mail_notice_clock_ms: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
 }
 
 #[cfg(test)]

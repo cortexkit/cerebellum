@@ -84,9 +84,7 @@ fn authorized(
     };
     if permission == -1744 && !job.stopped() {
         let answer_by = job.last_start() - Duration::from_millis(100);
-        if Instant::now() >= answer_by
-            || !runtime.block_on(question.ask_and_wait(Some(answer_by), None, None))
-        {
+        if Instant::now() >= answer_by || !runtime.block_on(question.ask_and_wait(answer_by)) {
             return Err(refused("permission_missing"));
         }
         permission = process.automation_status(false).map_err(map_error)?;

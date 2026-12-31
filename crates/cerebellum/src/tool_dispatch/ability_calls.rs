@@ -28,7 +28,6 @@ impl Planes {
             cancellations: &self.cancellations,
             consent: &self.consent,
             consent_drain: &self.consent_drain,
-            mail_address: &self.mail_address,
             #[cfg(any(mail_command_worker, test, organizer_changes_reviewed))]
             agent_grants: self.management.agent_grants(),
             permission_setup: &self.permission_setup,

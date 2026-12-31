@@ -16,7 +16,6 @@ fn grant_row(agent_id: &str) -> GrantRow {
         agent_id: agent_id.into(),
         ability: ABILITY.into(),
         reach: Reach {
-            mail_address: false,
             app_commands: vec![],
             apps: Vec::new(),
             sites: Vec::new(),
@@ -25,7 +24,6 @@ fn grant_row(agent_id: &str) -> GrantRow {
         reach_digest: "sha256:test".into(),
         acts_allowed: false,
         picks: Picks {
-            mail_address: None,
             apps: Vec::new(),
             sites: Vec::new(),
             stores: [("calendar".into(), vec!["personal".into()])].into(),

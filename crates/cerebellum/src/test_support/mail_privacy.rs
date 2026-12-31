@@ -1,7 +1,5 @@
 //! Isolated planes with the real Mail worker and fake Apple Events.
 
-pub mod address;
-
 use std::{path::PathBuf, sync::Arc};
 
 use cerebellum_ability::package::{builtin_mail_drafts_manifest, parse_builtin};
@@ -135,7 +133,6 @@ fn seed(grants: &AbilityGrants) {
                 reach_digest: version.reach_digest,
                 acts_allowed: version.acts,
                 picks: Picks {
-                    mail_address: None,
                     apps: vec![],
                     sites: vec![],
                     stores: Default::default(),

@@ -396,7 +396,6 @@ fn save_messages(f: &Fixture, ability: &str, stores: Vec<String>, ids: &[&str]) 
         agent_id: AGENT.into(),
         ability: ability.into(),
         reach: crate::ability_grants::Reach {
-            mail_address: false,
             app_commands: vec![],
             apps: vec![],
             sites: vec![],
@@ -405,7 +404,6 @@ fn save_messages(f: &Fixture, ability: &str, stores: Vec<String>, ids: &[&str]) 
         reach_digest: version.reach_digest,
         acts_allowed: version.acts,
         picks: Picks {
-            mail_address: None,
             apps: vec![],
             sites: vec![],
             stores: [(

@@ -143,8 +143,6 @@ You can also just ask your Fonso for something in your calendar. It then sends y
 
 A Fonso sees only what you chose. If you listed single people in Messages, it sees a group chat only when you listed everyone in it. It can read, but not send, change or delete. What it reads goes to the AI model it works with, like everything else it reads.
 
-To let a Fonso handle the mail to one address only, such as `billing@example.com`, turn on **Mail to one address** and type the address. It then reads only the mail in Mail's inboxes that has this address in To or Cc and isn't junk. This one asks Mail itself, so Mail has to be open, and nothing needs Full Disk Access for it. An automation can ask whether new mail came for this address. It gets the number, but no sender, subject or text.
-
 To stop it, untick the ability on the same page and save, or press **Revoke** beside it in the list **Permissions** on the page **Computers**.
 
 ### Let a Fonso write emails in Apple Mail
@@ -156,8 +154,6 @@ This works on macOS, with the accounts you set up in Mail.
 3. The first time, macOS asks whether Browser and Computer Use may control Mail. Choose **Allow**. If you declined, turn it on in System Settings > Privacy & Security > Automation.
 
 Drafts are saved in Mail without a card. An email that goes out comes to you as a card first, with every recipient, the subject and the text. If it goes to one person only, the card also offers **Send, and always allow** this Fonso **to email** that address, which asks to verify that it's you. You can revoke it on the page **Permissions**. If Mail is set to add a copy to yourself to every message, that copy goes along, although the card doesn't list it. If Mail copies to another address of yours than the one that sends, the Fonso can't send.
-
-If the Fonso also has **Mail to one address**, it can answer that mail. A reply goes only to the sender, and you see every one on a card, whatever you allow for new emails. The card tells you when Alfonso can't be sure who really sent the original email. An automation can't reply.
 
 Two things are due to Apple Mail:
 

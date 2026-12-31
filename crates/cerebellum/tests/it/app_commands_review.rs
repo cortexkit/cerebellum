@@ -13,16 +13,14 @@ use super::readers_review_inventory::readers_review_paths;
 mod review;
 
 use readers_review_binding::{without_bound_lines, Binding, READERS};
-use review::{CommandsKey, Revision, ADDRESS, COMMANDS, PHOTOSHOP};
+use review::{CommandsKey, Revision, COMMANDS, PHOTOSHOP};
 
 const RELEASE_SCRIPT: &str = include_str!("../../../../scripts/release-build.sh");
 const REVISION: &str = "macos-app-commands-review/v1@012abcd";
-const ADDRESS_REVISION: &str = "mail-address-review/v1@345abcd";
 const PHOTOSHOP_REVISION: &str = "macos-photoshop-export-review/v1@456abcd";
 /// Each command key with its line, and the value that other tests bind it with.
-const MAIL_KEYS: [(CommandsKey, &str, &str); 3] = [
+const MAIL_KEYS: [(CommandsKey, &str, &str); 2] = [
     (COMMANDS, REVISION, "app-commands-ci"),
-    (ADDRESS, ADDRESS_REVISION, "mail-address-ci"),
     (PHOTOSHOP, PHOTOSHOP_REVISION, "photoshop-export-ci"),
 ];
 
@@ -75,7 +73,7 @@ fn only_the_exact_form_binds_an_optimised_build() {
 }
 
 /// Every key whose reviewed commit build.rs compares with the tree, with a value.
-fn all_keys() -> [(Binding, &'static str); 5] {
+fn all_keys() -> [(Binding, &'static str); 4] {
     [
         (READERS, "macos-ability-readers-review/v1@789abcd"),
         (
@@ -83,7 +81,6 @@ fn all_keys() -> [(Binding, &'static str); 5] {
             "macos-picture-text-review/v1@789abcd",
         ),
         (COMMANDS.binding, REVISION),
-        (ADDRESS.binding, ADDRESS_REVISION),
         (PHOTOSHOP.binding, PHOTOSHOP_REVISION),
     ]
 }
@@ -174,7 +171,7 @@ fn keys_bound_together_do_not_make_each_other_stale() {
 #[test]
 fn any_other_line_of_another_key_makes_the_review_stale() {
     let unbound = unbound_script();
-    for mine in [COMMANDS.binding, ADDRESS.binding, PHOTOSHOP.binding] {
+    for mine in [COMMANDS.binding, PHOTOSHOP.binding] {
         for (other, revision) in all_keys() {
             if other.key == mine.key {
                 continue;
@@ -226,10 +223,6 @@ const NOT_IN_A_BUILD: &[(&str, &str)] = &[
         "measures Mail on a test computer",
     ),
     (
-        "scripts/desk/mail-speed/mail_answers.py",
-        "judges the replies on a test computer",
-    ),
-    (
         "scripts/desk/mail-speed/mail_lab.py",
         "the made-up mail server for that",
     ),
@@ -238,60 +231,32 @@ const NOT_IN_A_BUILD: &[(&str, &str)] = &[
         "judges the signatures on a test computer",
     ),
     (
-        "scripts/desk/mail-speed/mail_source.py",
-        "judges the reader for one address on a test computer",
-    ),
-    (
-        "scripts/desk/mail-speed/run-mail-answers.sh",
-        "checks the replies on a test computer",
-    ),
-    (
-        "scripts/desk/mail-speed/run-mail-limit.sh",
-        "fills Mail up to its limit on a test computer",
-    ),
-    (
         "scripts/desk/mail-speed/run-mail-reply.sh",
         "measures Mail on a test computer",
-    ),
-    (
-        "scripts/desk/mail-speed/run-mail-restart.sh",
-        "checks the restart of Mail on a test computer",
     ),
     (
         "scripts/desk/mail-speed/run-mail-signatures.sh",
         "checks the signatures on a test computer",
     ),
     (
-        "scripts/desk/mail-speed/run-mail-source.sh",
-        "checks the reader for one address on a test computer",
-    ),
-    (
         "scripts/desk/mail-speed/run-mail-speed.sh",
         "measures Mail on a test computer",
     ),
     (
-        "scripts/desk/mail-speed/test_mail_answers.py",
-        "tests the judge of the replies",
+        "scripts/desk/mail-speed/signature_fixture.py",
+        "supplies test stand-ins for Mail and the desk runner",
+    ),
+    (
+        "scripts/desk/mail-speed/signature_mail.py",
+        "judges the native signature comparison",
     ),
     (
         "scripts/desk/mail-speed/test_mail_lab.py",
         "tests the made-up mail server",
     ),
     (
-        "scripts/desk/mail-speed/test_mail_limit.py",
-        "tests the script for that limit",
-    ),
-    (
-        "scripts/desk/mail-speed/test_mail_restart.py",
-        "tests the script for the restart",
-    ),
-    (
         "scripts/desk/mail-speed/test_mail_signatures.py",
         "tests the judge of the signatures",
-    ),
-    (
-        "scripts/desk/mail-speed/test_mail_source.py",
-        "tests the judge of that reader",
     ),
     (
         "scripts/desk/run-notes-check.sh",

@@ -13,8 +13,8 @@
 #
 # In four settings (no signature chosen; one own signature; at random with two; at
 # random with an old temporary signature of ours in the list, too) it sends new
-# emails and replies, each made once by script without the commands and once by the
-# commands' own code. Mail is started again in between, because on macOS 27 it answers
+# emails both by script and through the commands' own code. It also sends native
+# replies as controls. Mail is started again in between, because on macOS 27 it answers
 # no program after 63 messages; the settings are kept. All four take about an hour,
 # and it ends after 90 minutes in any case. It ends with a table, and with status 0
 # only if every email of ours was right. Where Mail adds nothing to the emails made
@@ -22,7 +22,7 @@
 # However the run ends, Mail's signatures and the choice between them are put back.
 # After a run that was killed, the next one puts them back first.
 #
-# mail-kit.sh, the probe, its launcher, mail_lab.py, mail_answers.py and
+# mail-kit.sh, the probe, its launcher, mail_lab.py, signature_mail.py and
 # mail_signatures.py must lie next to this script, as scripts/desk-build-mail-speed.sh
 # puts them. Runs on macOS's own bash 3.2.
 set -uo pipefail
@@ -52,7 +52,7 @@ while [ "$#" -gt 0 ]; do
   esac
   shift
 done
-for file in mail_answers.py mail_signatures.py; do
+for file in signature_mail.py mail_signatures.py; do
   [ -f "$kit/$file" ] || refuse "$file is missing next to this script"
 done
 
@@ -110,8 +110,6 @@ put_signatures_back() {
 after_restart() {
   wait_for_mail "$count" 5
   probe wait-exactly "$count" 300 || note "Mail does not show all of the made-up mails"
-  progress "Waiting until Mail makes messages quickly"
-  probe answers ready || note "Mail was NOT quick when the emails went on"
 }
 
 # Mail with the mails to answer, nothing open and nothing in the outbox.
@@ -127,8 +125,6 @@ start_mail() {
   probe reply-check || stop "messages can't be sent safely here"
   probe reply-clean || stop "Mail could not be brought to a clean state"
   lab clear-sent >/dev/null || stop "the made-up server does not answer"
-  progress "Waiting until Mail makes messages quickly"
-  probe answers ready || note "Mail was NOT quick when the emails began"
 }
 
 run_steps() {

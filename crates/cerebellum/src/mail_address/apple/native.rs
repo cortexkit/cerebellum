@@ -18,16 +18,13 @@ use {
 };
 
 use super::{
-    super::{permission::MailPermission, State},
+    super::State,
     raw::{EventError, Fact, Inbox, RawMail, Value},
 };
 
 use crate::email_rules::mail_threads::Threads;
 
 pub(in crate::mail_address) struct Native;
-
-/// For finding Mail outside a question with a deadline of its own.
-const FIND_LIMIT: Duration = Duration::from_secs(2);
 
 impl From<MailError> for EventError {
     fn from(error: MailError) -> Self {
@@ -48,11 +45,6 @@ impl From<MailError> for EventError {
             }
         }
     }
-}
-
-fn state(deadline: Instant) -> State {
-    let status = MailProcess::running(deadline).and_then(|mail| mail.permission());
-    permission_state(status)
 }
 
 fn permission_state(status: Result<i32, MailError>) -> State {
@@ -85,49 +77,12 @@ fn property<T, U>(value: AccountProperty<T>, convert: impl FnOnce(T) -> U) -> Pr
 impl RawMail for Native {
     type Process = MailProcess;
 
-    fn state(&self, deadline: Instant) -> State {
-        state(deadline)
-    }
-
     fn process(&self, deadline: Instant) -> Result<MailProcess, EventError> {
         Ok(MailProcess::running(deadline)?)
     }
 
     fn worker_threads(&self, mail: MailProcess, deadline: Instant) -> Option<Threads> {
         crate::mail_threads::read(&mail, deadline)
-    }
-
-    fn inboxes(&self, mail: MailProcess, limit: Duration) -> Result<Vec<Inbox>, EventError> {
-        let accounts = mail.inbox_accounts(limit)?;
-        // An inbox that belongs to no account has no id that would find it
-        // again.
-        let inboxes = (1..).zip(accounts).filter_map(|(place, account)| {
-            Some(Inbox {
-                account: account?,
-                place,
-            })
-        });
-        Ok(inboxes.collect())
-    }
-
-    fn numbers(
-        &self,
-        mail: MailProcess,
-        inbox: &Inbox,
-        limit: Duration,
-    ) -> Result<Vec<u64>, EventError> {
-        let numbers = mail.inbox_numbers(place(inbox)?, limit)?;
-        let numbers = numbers.into_iter().map(|number| u64::try_from(number).ok());
-        numbers.collect::<Option<_>>().ok_or(EventError::Unreadable)
-    }
-
-    fn dates(
-        &self,
-        mail: MailProcess,
-        inbox: &Inbox,
-        limit: Duration,
-    ) -> Result<Vec<Option<i64>>, EventError> {
-        Ok(mail.inbox_dates(place(inbox)?, limit)?)
     }
 
     fn fact(
@@ -142,18 +97,13 @@ impl RawMail for Native {
             Fact::MessageId => ReceivedField::MessageId,
             Fact::Junk => ReceivedField::Junk,
             Fact::ToAddresses => ReceivedField::ToAddresses,
-            Fact::ToNames => ReceivedField::ToNames,
             Fact::CcAddresses => ReceivedField::CcAddresses,
-            Fact::CcNames => ReceivedField::CcNames,
             Fact::Sender => ReceivedField::Sender,
             Fact::Subject => ReceivedField::Subject,
-            Fact::Read => ReceivedField::Read,
-            Fact::AttachmentNames => ReceivedField::AttachmentNames,
             Fact::Size => ReceivedField::Size,
             Fact::Source => ReceivedField::Source,
             Fact::Content => ReceivedField::Content,
             Fact::Headers => ReceivedField::Headers,
-            Fact::WasRepliedTo => ReceivedField::WasRepliedTo,
         };
         let number = number.try_into().map_err(|_| EventError::Gone)?;
         Ok(match mail.received(place(inbox)?, number, field, limit)? {
@@ -162,19 +112,6 @@ impl RawMail for Native {
             ReceivedValue::Text(text) => Value::Text(text),
             ReceivedValue::Texts(texts) => Value::Texts(texts),
         })
-    }
-
-    fn server(
-        &self,
-        mail: MailProcess,
-        account: &str,
-        limit: Duration,
-    ) -> Result<Option<String>, EventError> {
-        Ok(mail.account_server(account, limit)?)
-    }
-
-    fn quotes_original(&self, mail: MailProcess, limit: Duration) -> Result<bool, EventError> {
-        Ok(mail.quotes_original(limit)?)
     }
 
     #[cfg(any(
@@ -280,19 +217,6 @@ impl RawMail for Native {
     }
 }
 
-impl MailPermission for Native {
-    fn state(&self) -> State {
-        state(Instant::now() + FIND_LIMIT)
-    }
-
-    fn ask(&self) {
-        if let Ok(mail) = MailProcess::running(Instant::now() + FIND_LIMIT) {
-            // Only the person's answer matters, and macOS keeps it.
-            let _ = mail.ask_permission();
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -318,14 +242,10 @@ mod tests {
 
     #[test]
     fn a_test_build_reaches_neither_mail_nor_the_macos_question() {
-        cerebellum_macos::apple_mail::open_events_for_module();
-        let deadline = Instant::now() + FIND_LIMIT;
+        let deadline = Instant::now() + Duration::from_secs(2);
         assert!(matches!(
-            RawMail::process(&Native, deadline),
-            Err(EventError::Os(0))
+            Native.process(deadline),
+            Err(EventError::NotRunning)
         ));
-        assert_eq!(MailPermission::state(&Native), State::Unknown);
-        // This returns at once, because it stops in front of the question.
-        Native.ask();
     }
 }

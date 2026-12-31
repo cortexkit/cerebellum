@@ -4,8 +4,7 @@ mod withdrawal;
 
 use super::{
     chosen::{self, Chosen},
-    desktop_operator, history, invalid, mail_address, resolve_named, why, GrantItem, GrantParams,
-    RequestedPicks,
+    history, invalid, resolve_named, why, GrantItem, GrantParams, RequestedPicks,
 };
 use crate::ability_catalog::{
     lookup::{self, ResolvedPackage},
@@ -82,7 +81,7 @@ struct CheckedItem<'r> {
     ability: &'r str,
     resolved: ResolvedPackage,
     stamp: Stamp,
-    requested: RequestedPicks<'r>,
+    requested: RequestedPicks,
     checked: Checked,
 }
 
@@ -208,25 +207,7 @@ impl Call<'_> {
         #[cfg(any(test, organizer_changes_reviewed))]
         let allowed =
             allowed.filter(|_| organizer.as_ref().is_none_or(CapturedChange::gives_nothing));
-        let selections = match &request.picks {
-            RequestedPicks::Options(selections) => selections,
-            RequestedPicks::MailAddress(raw) => {
-                let picks = mail_address::picks(*raw).map_err(Some)?;
-                return Ok(Checked {
-                    title: title(package).into(),
-                    version,
-                    picks,
-                    saved,
-                    chosen: Vec::new(),
-                    changes,
-                    // This save can start a macOS permission request, even
-                    // when the chosen address hasn't changed.
-                    pure_withdrawal: false,
-                    #[cfg(any(test, organizer_changes_reviewed))]
-                    organizer,
-                });
-            }
-        };
+        let selections = &request.picks;
         if let Some(row) = allowed {
             let platform = self.planes.management.abilities.abilities.platform;
             match withdrawal::withdrawn_picks(row, platform, selections) {
@@ -302,29 +283,17 @@ impl Call<'_> {
                 return Err(Some(reply));
             }
         }
-        let summary = match titles {
-            [Named {
-                title,
-                address: Some(address),
-                ..
-            }] => {
-                mail_address::confirmation(title, name.as_deref(), address, CONFIRM_SUMMARY_LIMIT)
-            }
-            _ => {
-                let warning = changes_warning(titles);
-                let limit = CONFIRM_SUMMARY_LIMIT.saturating_sub(warning.chars().count());
-                let picked = chosen::line(
-                    |name| {
-                        let line = summary(titles, name);
-                        line.strip_suffix(warning).unwrap_or(&line).to_owned()
-                    },
-                    name.as_deref(),
-                    chosen,
-                    limit,
-                );
-                picked + warning
-            }
-        };
+        let warning = changes_warning(titles);
+        let limit = CONFIRM_SUMMARY_LIMIT.saturating_sub(warning.chars().count());
+        let summary = chosen::line(
+            |name| {
+                let line = summary(titles, name);
+                line.strip_suffix(warning).unwrap_or(&line).to_owned()
+            },
+            name.as_deref(),
+            chosen,
+            limit,
+        ) + warning;
         match operator_confirmation::confirm(
             self.frame,
             self.writer,
@@ -355,7 +324,7 @@ impl Call<'_> {
             pure_withdrawal,
             ..
         }: &Checked,
-        requested: &RequestedPicks<'_>,
+        selections: &RequestedPicks,
     ) -> Result<(AbilityVersion, history::Change), Option<Value>> {
         let changed = || Err(Some(why::changed()));
         // Rechecking a confirmed request must not clean up rows or publish a
@@ -380,12 +349,6 @@ impl Call<'_> {
             let change = history::change(title, saved.as_ref(), &current, picks, None);
             return Ok((current, change));
         }
-        let RequestedPicks::Options(selections) = requested else {
-            // Typed text doesn't come from a changing offer. Only the package
-            // and the address's availability can change during confirmation.
-            let change = history::change(title, saved.as_ref(), &current, picks, None);
-            return Ok((current, change));
-        };
         let offer = match self.choices(&current, saved.as_ref()).await {
             Ok(offer) => offer,
             Err(PickError::NothingToPick) => return changed(),
@@ -440,18 +403,6 @@ impl Call<'_> {
         self.planes.routes.get(route.channel, route.epoch).is_some() && !self.gate.gate.stopped()
     }
 
-    /// A saved mail address is of no use until macOS lets this program control
-    /// Mail. The person at this computer expects that question now. From a
-    /// phone or another computer nobody may be here to answer it. See
-    /// `mail_address::permission::Question` for the whole rule.
-    fn ask_for_mail(&self, picks: &Picks) {
-        if picks.mail_address.is_some() && desktop_operator(self.facts) {
-            if let Some(worker) = &self.planes.mail_address {
-                worker.ask_permission();
-            }
-        }
-    }
-
     /// Recheck a confirmed request, then save its row and publish the change.
     /// `Ok(None)` means the request stopped; [`TerminalArbiter`] sends the
     /// only reply.
@@ -462,7 +413,7 @@ impl Call<'_> {
         stamp: Stamp,
         identity: Option<&CatalogIdentity>,
         (checked, mut mail): (Checked, Option<SettingsMailProof>),
-        requested: &RequestedPicks<'_>,
+        requested: &RequestedPicks,
     ) -> Result<Option<Value>, StoreError> {
         let (current, history) = match self.recheck(identity, &checked, requested).await {
             Ok(current) => current,
@@ -536,13 +487,7 @@ impl Call<'_> {
         if let Some(error) = refused {
             return Ok(Some(why::unselected(&error)));
         }
-        let committed = match committed {
-            Err(StoreError::AddressTaken { agent_id }) => {
-                return Ok(Some(mail_address::taken(agent_id)));
-            }
-            other => other?,
-        };
-        match committed {
+        match committed? {
             Ok(GrantCommit::Saved(change)) => {
                 history::report_save(
                     self.planes,
@@ -557,7 +502,6 @@ impl Call<'_> {
                     let _ = catalog.granted(agent_id, identity);
                 }
                 self.planes.calls.events.ability_access_changed(change);
-                self.ask_for_mail(&checked.picks);
                 Ok(Some(json!({"result": {"state": state}})))
             }
             Ok(GrantCommit::Stale) => Ok(Some(why::changed())),
@@ -584,9 +528,6 @@ impl Call<'_> {
             Ok(checked) => checked,
             Err(reply) => return Ok(reply),
         };
-        if let Some(reply) = mail_address::conflict(store, agent_id, &checked.picks)? {
-            return Ok(Some(reply));
-        }
         let ability = checked.version.ability.clone();
         let subject = Subject {
             agent_id,
@@ -650,19 +591,8 @@ impl Call<'_> {
                 .await
             {
                 Ok(item) => item,
-                Err(reply) => {
-                    return Ok(reply.map(|reply| {
-                        if reply["detail"]["reason"] == "address_invalid" {
-                            mail_address::name_in_batch(reply)
-                        } else {
-                            naming(reply, ability)
-                        }
-                    }))
-                }
+                Err(reply) => return Ok(reply.map(|reply| naming(reply, ability))),
             };
-            if let Some(reply) = mail_address::conflict(store, agent_id, &item.picks)? {
-                return Ok(Some(mail_address::name_in_batch(reply)));
-            }
             checked.push(CheckedItem {
                 ability,
                 resolved,
@@ -738,9 +668,6 @@ impl Call<'_> {
                 Err(reply) => return Ok(reply),
             };
         history::report_save(self.planes, self.facts, agent_id, history, self.pressed_at);
-        for item in &items {
-            self.ask_for_mail(&item.checked.picks);
-        }
         let results: Vec<_> = items
             .iter()
             .zip(&saved.changes)
@@ -826,15 +753,7 @@ impl Call<'_> {
         if !live {
             return Ok(Err(None));
         }
-        let committed = match committed {
-            Err(StoreError::AddressTaken { agent_id }) => {
-                return Ok(Err(Some(mail_address::name_in_batch(mail_address::taken(
-                    agent_id,
-                )))));
-            }
-            other => other?,
-        };
-        let Some(saved) = committed else {
+        let Some(saved) = committed? else {
             let refused = items
                 .iter()
                 .zip(refusals)
@@ -937,13 +856,11 @@ fn refused_items(refused: Vec<(&str, Value)>) -> Value {
     reply
 }
 
-/// An ability in the confirmation, with whether its picks open every chat and
-/// the mail address it is for.
+/// An ability in the confirmation and whether its picks open every chat.
 #[derive(Clone, Copy)]
 struct Named<'a> {
     title: &'a str,
     all_chats: bool,
-    address: Option<&'a str>,
     changes: Option<bool>,
     withdraws_all_changes: bool,
 }
@@ -961,7 +878,6 @@ impl<'a> Named<'a> {
         Self {
             title,
             all_chats,
-            address: picks.mail_address.as_deref(),
             changes: None,
             withdraws_all_changes: false,
         }
@@ -1015,10 +931,9 @@ fn named_summary(titles: &[Named<'_>], name: Option<&str>) -> String {
             ""
         }
     };
-    let title = |item: &Named<'_>| match (item.address, item.changes) {
-        (Some(address), _) => mail_address::batch_title(item.title, address),
-        (_, Some(changes)) => organizer_wording::title_with_access(item.title, changes),
-        (_, None) => item.title.into(),
+    let title = |item: &Named<'_>| match item.changes {
+        Some(changes) => organizer_wording::title_with_access(item.title, changes),
+        None => item.title.into(),
     };
     let mut summary = if let [item] = titles {
         card_text::summary(&title(item), name) + note(item)
@@ -1058,7 +973,6 @@ mod tests {
                 changes: None,
                 withdraws_all_changes: false,
                 all_chats: false,
-                address: None,
             })
             .collect()
     }
@@ -1129,7 +1043,6 @@ mod tests {
             title,
             changes,
             withdraws_all_changes,
-            address: None,
         };
         assert_eq!(
             super::summary(

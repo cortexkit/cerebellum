@@ -21,9 +21,6 @@ mod hang_guard;
 mod managed_settings;
 mod support;
 use hang_guard::HANG_GUARD;
-#[path = "support/new_mail_tool.rs"]
-mod new_mail_tool;
-use new_mail_tool::new_mail_tool;
 #[path = "conformance/tool_provider.rs"]
 mod tool_provider;
 
@@ -138,9 +135,7 @@ async fn manifest_omits_browser_capabilities_without_browser_configuration() {
 /// What the manifest lists, in order, when neither a browser nor a computer
 /// tool is on offer.
 fn tools_without_a_browser() -> Vec<&'static str> {
-    std::iter::once("ability_use")
-        .chain(new_mail_tool())
-        .collect()
+    vec!["ability_use"]
 }
 
 /// A first-party route.bind (Direct principal) is acked with a RouteBindAck

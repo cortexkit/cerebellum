@@ -20,7 +20,6 @@ use crate::cingulate_client::card;
 
 fn nothing() -> Reach {
     Reach {
-        mail_address: false,
         app_commands: vec![],
         apps: vec![],
         sites: vec![],

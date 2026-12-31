@@ -73,9 +73,6 @@ fn shown(body: &Body) -> Option<&str> {
 }
 
 fn body_events(events: &[Event]) -> Vec<Event> {
-    assert!(!events
-        .iter()
-        .any(|event| matches!(event, Event::Fact(_, Fact::Read | Fact::AttachmentNames))));
     events
         .iter()
         .filter(|event| matches!(event, Event::Fact(_, Fact::Source | Fact::Content)))

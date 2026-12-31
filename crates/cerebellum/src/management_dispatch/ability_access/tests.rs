@@ -1,7 +1,25 @@
 use super::*;
 
 mod apple_mail_access;
-mod automations;
+
+#[tokio::test]
+async fn retired_ability_is_not_listed_for_automation() {
+    let f = Fixture::on(Platform::MacOs, vec![]);
+    f.planes
+        .routes
+        .insert(19, 1, facts(principal("prefrontal")));
+    let grants = json!({"format":3,"rows":[{"ability":cerebellum_ability::package::MAIL_ADDRESS}]});
+    f.set_bytes(&serde_json::to_vec(&grants).unwrap());
+    assert_eq!(
+        call(&f.planes, AUTOMATIONS, json!({})).await,
+        json!({"result":{"complete":true,"items":[]}})
+    );
+    f.set_bytes(b"not a grant store");
+    assert_eq!(
+        call(&f.planes, AUTOMATIONS, json!({})).await,
+        json!({"result":{"complete":false,"items":[]}})
+    );
+}
 mod causes;
 mod grant;
 mod grant_items;
@@ -259,7 +277,6 @@ impl Fixture {
             acts_allowed: version.acts,
             reach_digest: version.reach_digest,
             picks: Picks {
-                mail_address: None,
                 apps: vec![],
                 sites: vec![],
                 stores: [(
@@ -317,7 +334,6 @@ impl Fixture {
             acts_allowed: version.acts,
             reach_digest: version.reach_digest,
             picks: Picks {
-                mail_address: None,
                 apps: vec![],
                 sites: vec![],
                 stores: [(

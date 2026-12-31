@@ -164,7 +164,6 @@ fn save_two(install: &Reconciler, name: &str) {
                 reach_digest: version.reach_digest.clone(),
                 acts_allowed: version.acts,
                 picks: Picks {
-                    mail_address: None,
                     apps: vec![],
                     sites: vec![],
                     stores: [(Token::Calendar.as_str().into(), vec!["live".into()])].into(),

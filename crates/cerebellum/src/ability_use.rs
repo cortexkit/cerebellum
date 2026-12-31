@@ -4,7 +4,6 @@
 pub(super) mod change_replay;
 mod filing_scope;
 pub(crate) mod host_command;
-mod mail_address;
 #[cfg(any(test, organizer_changes_reviewed))]
 pub(crate) mod organizer;
 pub(crate) mod release;
@@ -72,7 +71,6 @@ pub(crate) struct Services<'a> {
     pub(crate) cancellations: &'a crate::request_cancellations::RequestCancellations,
     pub(crate) consent: &'a Arc<crate::cingulate_client::desk::ConsentDesk>,
     pub(crate) consent_drain: &'a Arc<crate::consent_drain::ConsentDrain>,
-    pub(crate) mail_address: &'a Option<Arc<crate::mail_address::MailWorker>>,
     #[cfg(any(mail_command_worker, test, organizer_changes_reviewed))]
     pub(crate) agent_grants: &'a Arc<crate::agent_grants::AgentGrants>,
     pub(crate) permission_setup: &'a Arc<crate::permission_setup::Signals>,
@@ -97,10 +95,7 @@ impl Services<'_> {
 /// The tools whose calls run under an ability's permission. Their replies are
 /// kept with that permission, which is checked again before a resend.
 pub(crate) fn runs_under_grant(tool: Option<&str>) -> bool {
-    matches!(
-        tool,
-        Some(crate::flat_tools::ABILITY_USE | crate::mail_address::tool::NAME)
-    )
+    tool == Some(crate::flat_tools::ABILITY_USE)
 }
 
 /// Calls that run under an ability's permission. They decide themselves whether
@@ -166,17 +161,6 @@ impl KeptGrant {
     pub(crate) async fn reconcile_for_replay(&self, lookup: LookupServices<'_>) {
         if !self.command && !reconcile::builtin(&self.ability) {
             crate::ability_catalog::reconcile_in_call(lookup.catalog).await;
-        }
-    }
-
-    pub(crate) fn new(ability: &str, stamp: Stamp) -> Self {
-        Self {
-            ability: ability.to_owned(),
-            stamp,
-            #[cfg(any(test, organizer_changes_reviewed))]
-            change: None,
-            command: false,
-            progress: Progress::default(),
         }
     }
 
@@ -708,24 +692,12 @@ impl Call<'_, '_> {
             .expect("validated operation name");
         audit.operation = Some(action.to_owned());
         let version = AbilityVersion::from_package(package);
-        // An automation only learns whether new mail arrived, from a tool of its
-        // own. Reading could also make macOS ask for a permission while nobody is
-        // there. Its reply is refused later, before the mail is read, because
-        // nobody could answer the approval card.
-        if version.reach.mail_address && action != values::REPLY && self.facts.flow_id.is_some() {
-            return Err(Failure::Reply(json!({
-                "outcome": "call_mode_unsupported",
-                "detail": {"tool": crate::flat_tools::ABILITY_USE, "mode": "flow", "action": action},
-            })));
-        }
         let command = package
             .commands()
             .iter()
             .find(|command| command.operation() == action);
-        let replies = version.reach.mail_address && action == values::REPLY;
-        if command.is_some() || replies {
-            audit.command =
-                Some(command.map_or("reply", |command| command.command().spec().command));
+        if let Some(command) = command {
+            audit.command = Some(command.command().spec().command);
             audit.command_activity = Some(host_command::HandlerActivity::new(
                 audit.call_log(self),
                 Arc::clone(&self.gate),
@@ -776,14 +748,7 @@ impl Call<'_, '_> {
         let row = grant
             .row
             .filter(|row| row.covers(&version.reach, version.acts));
-        if version.reach.mail_address && row.is_none() {
-            // Approval cards cannot take a typed address. Only settings can
-            // turn on this ability.
-            return Err(grant_required());
-        }
-        // A reply is a command to Mail like any other: its result says only
-        // whether the email went out, and must reach the Fonso in any case.
-        let prepared = if command.is_some() || replies {
+        let prepared = if let Some(command) = command {
             self.gate.note_host_command();
             if let Some(point) = self.ingress.commit_point {
                 point.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -794,15 +759,7 @@ impl Call<'_, '_> {
                 .filter(|_| self.arbitrated)
                 .ok_or_else(|| refusal("internal_error"))?;
             let key = self.ingress.key;
-            match command {
-                Some(command) => {
-                    values::prepare_host_command(command, original, key, self.deadline)?
-                }
-                None => {
-                    let input = request.input;
-                    values::prepare_reply(package, operation, input, original, key, self.deadline)?
-                }
-            }
+            values::prepare_host_command(command, original, key, self.deadline)?
         } else {
             values::prepare(package, operation, request.input, self.deadline)?
         };
@@ -829,7 +786,7 @@ impl Call<'_, '_> {
         audit.grant = Some(KeptGrant {
             ability: version.ability.clone(),
             stamp,
-            command: replies || command.is_some_and(|command| !command.command().only_reads()),
+            command: command.is_some_and(|command| !command.command().only_reads()),
             #[cfg(any(test, organizer_changes_reviewed))]
             change: None,
             progress: Progress::default(),
@@ -1040,13 +997,6 @@ impl Call<'_, '_> {
             }
             values::PreparedInput::HostCommand(command, args) => {
                 Box::pin(host_command::invoke(self, command, args, guard, audit)).await
-            }
-            #[cfg(mail_address_reviewed)]
-            values::PreparedInput::MailReply { id, text } => {
-                Box::pin(host_command::reply(self, id, text, guard, audit)).await
-            }
-            values::PreparedInput::MailAddress(request) => {
-                Box::pin(mail_address::read(self, request, guard)).await
             }
         }
     }

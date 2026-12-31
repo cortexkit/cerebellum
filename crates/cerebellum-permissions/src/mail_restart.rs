@@ -452,16 +452,6 @@ impl MailRestarts {
         self.nobody_there_ms.store(time, Ordering::Relaxed);
     }
 
-    #[cfg(all(
-        feature = "desk-probe",
-        target_os = "macos",
-        mail_address_reviewed,
-        not(test)
-    ))]
-    pub fn requested_ms_for_probe(&self) -> std::io::Result<Option<u64>> {
-        Ok(self.state().storage.load()?.asked_at_ms)
-    }
-
     fn nobody_there(&self) -> Duration {
         #[cfg(feature = "desk-probe")]
         return Duration::from_millis(self.nobody_there_ms.load(Ordering::Relaxed));

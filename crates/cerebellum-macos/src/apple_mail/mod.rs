@@ -3,7 +3,6 @@
 //! was read, the temporary signature and the decision to save or send.
 
 mod assigned_accounts;
-mod drafts;
 mod inbox;
 #[cfg(feature = "desk-probe")]
 pub mod inbox_probe;
@@ -124,7 +123,6 @@ pub struct MailProcess {
 pub struct OutgoingMessage {
     process: MailProcess,
     id: i32,
-    is_reply: bool,
     gone: bool,
 }
 
@@ -214,36 +212,12 @@ impl MailProcess {
     /// lost or invalid Make reply yields no handle, but Mail may have made the
     /// message, and it saves every open message as a draft within 30 seconds.
     pub fn make(&self, window: &mut EventWindow) -> Result<OutgoingMessage, MailError> {
-        self.make_with(window, wire::make(self.process.pid()), false)
-    }
-
-    /// Issue a Reply to the sender of the received mail with this number, with
-    /// no window for it. Everything said at [`Self::make`] holds here too. Mail
-    /// sets the recipient, a sender and a subject of its own.
-    pub fn reply(
-        &self,
-        window: &mut EventWindow,
-        original: i32,
-    ) -> Result<OutgoingMessage, MailError> {
-        self.make_with(
-            window,
-            inbox::reply_event(self.process.pid(), original),
-            true,
-        )
-    }
-
-    fn make_with(
-        &self,
-        window: &mut EventWindow,
-        event: Result<Desc, i32>,
-        is_reply: bool,
-    ) -> Result<OutgoingMessage, MailError> {
+        let event = wire::make(self.process.pid());
         let reply = self.exchange(window, MAKE_TIMEOUT, true, event, || Ok(|| Ok(())))?;
         let id = wire::made_message(&reply).ok_or(MailError::BadReply)?;
         Ok(OutgoingMessage {
             process: *self,
             id,
-            is_reply,
             gone: false,
         })
     }
@@ -434,11 +408,7 @@ impl MailProcess {
         let bcc = self.added_addresses(message, window, wire::BCC)?;
         let attachment_count = self.element_count(message, window, wire::ATTACHMENT)?;
         let subject = self.message_text(message, window, wire::SUBJECT)?;
-        let content = if message.is_reply {
-            None
-        } else {
-            Some(self.message_text(message, window, wire::CONTENT)?)
-        };
+        let content = Some(self.message_text(message, window, wire::CONTENT)?);
         Ok(ReadBack {
             sender,
             to,

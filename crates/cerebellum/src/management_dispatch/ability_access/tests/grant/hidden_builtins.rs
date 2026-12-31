@@ -2,7 +2,8 @@
 
 use super::app_commands::{fixture, invoke, stored_version};
 use super::*;
-use crate::ability::{app_command_reviewed_with, host_builtin, MAIL_ADDRESS, MAIL_DRAFTS};
+use crate::ability::{app_command_reviewed_with, host_builtin, MAIL_DRAFTS};
+use cerebellum_ability::package::MAIL_ADDRESS;
 use cerebellum_ability::{
     app_command::AppCommand,
     package::{builtin_mail_drafts_manifest, builtin_manifest, HOST_BUILTINS, PHOTOSHOP_EXPORT},
@@ -22,102 +23,6 @@ fn save(f: &Fixture, row: GrantRow) -> GrantRow {
         .unwrap()
         .unwrap();
     row
-}
-
-fn address_row(agent: &str, address: &str) -> GrantRow {
-    GrantRow::for_mail_address(agent, address, "machine")
-}
-
-#[tokio::test]
-async fn mail_address_review_key_controls_listing_and_lookup_without_touching_rows() {
-    let key = option_env!("CEREBELLUM_MAIL_ADDRESS_REVIEW_REVISION")
-        .is_some_and(|value| !value.trim().is_empty());
-    for platform in [Platform::MacOs, Platform::Linux, Platform::Windows] {
-        let f = fixture(platform);
-        // Only the permissions page's own module may list permissions.
-        f.planes.routes.insert(21, 1, facts(principal("cingulate")));
-        let shown = || async {
-            let mut replies = Vec::new();
-            for (channel, method) in [(19, LIST), (19, GUIDES), (21, crate::permissions::LIST)] {
-                let body = json!({"method": method, "params": {"agent_id": AGENT}});
-                let request = frame(FrameType::Request, channel, 1, 7, body);
-                let (ty, reply) = exchange(&f.planes, request).await;
-                assert_eq!(ty, FrameType::Response, "{method}: {reply}");
-                assert!(reply.get("outcome").is_none(), "{method}: {reply}");
-                replies.push(reply);
-            }
-            replies
-        };
-        let without = shown().await;
-        let rows = [
-            save(&f, address_row(AGENT, "ada@example.com")),
-            save(&f, address_row(OTHER, "bob@example.com")),
-        ];
-        if key && platform == Platform::MacOs {
-            let listed = call(&f.planes, LIST, json!({"agent_id": AGENT})).await;
-            let command = listed["result"]["abilities"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|row| row["ability"] == MAIL_ADDRESS)
-                .unwrap();
-            assert_eq!(command["namespace"], "mail_address");
-            assert_eq!(
-                command["operations"],
-                json!(["messages.list", "messages.get", "messages.reply"])
-            );
-            assert_eq!(command["acts"], true);
-            let guides = call(&f.planes, GUIDES, json!({"agent_id": AGENT})).await;
-            let guide = guides["result"]["guides"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|row| row["ability"] == MAIL_ADDRESS)
-                .unwrap();
-            assert_eq!(guide["namespace"], "mail_address");
-            assert!(guide["guide"]["text"]
-                .as_str()
-                .unwrap()
-                .contains("tools.mail_address.messages_list"));
-            let used = invoke(&f, MAIL_ADDRESS, "send", json!({}), None).await;
-            assert_eq!(used["outcome"], "ability_unknown_action", "{used}");
-            assert_eq!(
-                used["detail"]["operations"],
-                json!(["messages.list", "messages.get", "messages.reply"])
-            );
-            assert_eq!(
-                f.store().snapshot(AGENT, MAIL_ADDRESS).unwrap().row,
-                Some(rows[0].clone())
-            );
-            assert!(notices(&f).is_empty());
-            assert_eq!(f.source_calls.load(Ordering::Relaxed), 0);
-            continue;
-        }
-        assert_eq!(shown().await, without);
-
-        let named = json!({"agent_id": AGENT, "ability": MAIL_ADDRESS});
-        let mut grant = named.clone();
-        grant["reach_digest"] = json!(rows[0].reach_digest);
-        grant["picks"] = json!({});
-        for (method, params) in [(GET, named.clone()), (CHOICES, named), (GRANT, grant)] {
-            assert_eq!(
-                call(&f.planes, method, params).await,
-                refusal("ability_unknown"),
-                "{method}"
-            );
-        }
-        let used = invoke(&f, MAIL_ADDRESS, "messages.list", json!({}), None).await;
-        assert_eq!(used["outcome"], "ability_unknown", "{used}");
-        let used = used.to_string();
-        assert!(!used.contains("mail-address") && !used.contains("example.com"));
-
-        for row in rows {
-            let kept = f.store().snapshot(&row.agent_id, MAIL_ADDRESS).unwrap().row;
-            assert_eq!(kept, Some(row));
-        }
-        assert!(notices(&f).is_empty());
-        assert_eq!(f.source_calls.load(Ordering::Relaxed), 0);
-    }
 }
 
 /// Were a hidden name open to the catalog, its package could be installed, and
@@ -146,14 +51,6 @@ async fn assert_revoke_removes_only_the_named_row(f: &Fixture, ability: &str, ke
     assert_eq!(call(&f.planes, REVOKE, params).await, off);
     assert_eq!(row(OTHER), Some(kept));
     assert!(notices(f).is_empty());
-}
-
-#[tokio::test]
-async fn withdrawing_an_address_permission_keeps_another_agents() {
-    let f = fixture(Platform::Linux);
-    save(&f, address_row(AGENT, "ada@example.com"));
-    let kept = save(&f, address_row(OTHER, "bob@example.com"));
-    assert_revoke_removes_only_the_named_row(&f, MAIL_ADDRESS, kept).await;
 }
 
 #[tokio::test]
@@ -259,17 +156,12 @@ async fn withdrawing_a_hidden_photoshop_permission_removes_only_that_one() {
     let mut other = stored_version(&f, photoshop_manifest());
     other.agent_id = OTHER.into();
     let kept = save(&f, other);
-    let mail = [
-        stored_version(&f, builtin_mail_drafts_manifest()),
-        save(&f, address_row(AGENT, "ada@example.com")),
-    ];
+    let mail = stored_version(&f, builtin_mail_drafts_manifest());
     assert_revoke_removes_only_the_named_row(&f, PHOTOSHOP_EXPORT, kept).await;
-    for row in mail {
-        assert_eq!(
-            f.store().snapshot(AGENT, &row.ability).unwrap().row,
-            Some(row)
-        );
-    }
+    assert_eq!(
+        f.store().snapshot(AGENT, &mail.ability).unwrap().row,
+        Some(mail)
+    );
 }
 
 /// Covers every combination of keys, also those this build doesn't have.

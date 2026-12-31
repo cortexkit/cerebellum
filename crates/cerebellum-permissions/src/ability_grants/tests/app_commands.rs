@@ -23,7 +23,6 @@ fn command_row_of(manifest: &[u8]) -> GrantRow {
         reach_digest: version.reach_digest,
         acts_allowed: version.acts,
         picks: Picks {
-            mail_address: None,
             apps: vec![],
             sites: vec![],
             stores: Default::default(),
@@ -167,12 +166,8 @@ fn a_photoshop_permission_survives_loading_and_saving_beside_mail_permissions() 
             .manifest,
     );
     assert_eq!(photoshop.reach.app_commands.len(), 2);
-    let mail = [
-        command_row(),
-        GrantRow::for_mail_address(AGENT, "ada@example.com", MACHINE),
-    ];
-    // Mail to one address already needs format 3. Photoshop never does.
-    for (mail, format) in [(&mail[..0], 2), (&mail[..1], 2), (&mail[..], 3)] {
+    let mail = [command_row()];
+    for (mail, format) in [(&mail[..0], 2), (&mail[..], 2)] {
         let home = DataHome::new();
         let store = home.store(Some(MACHINE));
         store.enable_unrestricted_mail_fixture(AGENT);

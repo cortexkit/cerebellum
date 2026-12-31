@@ -785,7 +785,6 @@ impl Driver {
 
     fn bind(&self, token: Token, id: &str) -> Verdict<Arc<InvocationGuard>> {
         let reach = Reach {
-            mail_address: false,
             app_commands: vec![],
             apps: vec![],
             sites: vec![],
@@ -804,7 +803,6 @@ impl Driver {
             reach_digest: version.reach_digest.clone(),
             acts_allowed: false,
             picks: Picks {
-                mail_address: None,
                 apps: vec![],
                 sites: vec![],
                 stores: [(token.as_str().into(), vec![id.into()])].into(),

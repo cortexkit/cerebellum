@@ -71,6 +71,7 @@ pub struct Planes {
     pub(super) permission_setup: Arc<permission_setup::Signals>,
     #[cfg(any(target_os = "macos", test))]
     pub(super) permission_requests: Option<Arc<management_dispatch::permission_request::Tasks>>,
+    #[cfg(any(test, mail_source_reviewed))]
     pub(super) mail_address: Option<Arc<mail_address::MailWorker>>,
     #[cfg(any(test, mail_source_reviewed))]
     pub(crate) assigned_mail: Option<mail_address::source::tool::Config>,
@@ -690,7 +691,6 @@ impl Planes {
             catalog: None,
             deleted_fonsos,
             permission_setup: Arc::new(permission_setup::Signals::for_planes(journal.is_durable())),
-            mail_address: None,
             agent_data: Arc::new(match journal {
                 JournalPersistence::Durable => crate::agent_data::Participant::production(),
                 JournalPersistence::Isolated => crate::agent_data::Participant::in_memory(),
@@ -789,6 +789,8 @@ impl Planes {
             ),
             #[cfg(windows)]
             computer_admitted: Arc::default(),
+            #[cfg(any(test, mail_source_reviewed))]
+            mail_address: None,
             #[cfg(any(test, mail_source_reviewed))]
             assigned_mail: None,
             #[cfg(test)]
@@ -896,6 +898,7 @@ impl Clone for Planes {
             permission_setup: Arc::clone(&self.permission_setup),
             #[cfg(any(target_os = "macos", test))]
             permission_requests: self.permission_requests.clone(),
+            #[cfg(any(test, mail_source_reviewed))]
             mail_address: self.mail_address.clone(),
             #[cfg(any(test, mail_source_reviewed))]
             assigned_mail: self.assigned_mail.clone(),

@@ -21,7 +21,6 @@ fn row(manifest: &[u8]) -> GrantRow {
         reach_digest: version.reach_digest,
         acts_allowed: version.acts,
         picks: Picks {
-            mail_address: None,
             apps: vec![],
             sites: vec![],
             stores: Default::default(),
@@ -262,28 +261,19 @@ async fn missing_identity_does_not_hide_a_verified_process_grant_or_invent_a_res
 }
 
 #[tokio::test]
-async fn a_command_grant_and_a_one_address_grant_each_count_without_the_mailbox_reader() {
-    use crate::ability::{host_builtin, host_builtin_reviewed, MAIL_ADDRESS, MAIL_DRAFTS};
+async fn a_command_grant_counts_without_the_mailbox_reader() {
+    use crate::ability::{host_builtin, host_builtin_reviewed, MAIL_DRAFTS};
     use cerebellum_ability::package::builtin_mail_drafts_manifest;
 
     let f = Fixture::on(Platform::MacOs, vec![]);
     bind_desktop(&f).await;
-    for (name, row) in [
-        (MAIL_DRAFTS, row(builtin_mail_drafts_manifest())),
-        (
-            MAIL_ADDRESS,
-            GrantRow::for_mail_address(AGENT, "synthetic@example.test", "machine"),
-        ),
-    ] {
-        seed(&f, &[row]);
-        let expected = if host_builtin_reviewed(host_builtin(name).unwrap(), Platform::MacOs) {
-            "granted"
-        } else {
-            "none"
-        };
-        let reply = expect(&f, AGENT, expected).await;
-        assert!(!reply.to_string().contains("synthetic@example.test"));
-    }
+    seed(&f, &[row(builtin_mail_drafts_manifest())]);
+    let expected = if host_builtin_reviewed(host_builtin(MAIL_DRAFTS).unwrap(), Platform::MacOs) {
+        "granted"
+    } else {
+        "none"
+    };
+    expect(&f, AGENT, expected).await;
 }
 
 mod catalog;

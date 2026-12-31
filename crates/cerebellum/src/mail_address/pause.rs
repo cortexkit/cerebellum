@@ -13,7 +13,7 @@ const LONGEST: Duration = Duration::from_secs(15 * 60);
 
 /// An app can go on working on an event whose sender has stopped waiting, and
 /// meanwhile answers the person slowly or not at all. So after such an event
-/// nobody asks for a while, whichever Fonso the call is for.
+/// nobody asks for a while, regardless of which agent made the request.
 pub(crate) struct Pause {
     until: Option<Instant>,
     next: Duration,
@@ -30,6 +30,11 @@ impl Pause {
         }
     }
 
+    #[cfg(any(
+        test,
+        mail_source_reviewed,
+        all(feature = "desk-probe", target_os = "macos")
+    ))]
     pub(super) fn counter(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.count)
     }
@@ -51,11 +56,6 @@ impl Pause {
     pub(crate) fn answered(&mut self) {
         self.until = None;
         self.next = FIRST;
-    }
-
-    #[cfg(test)]
-    pub(super) fn end_now(&mut self) {
-        self.until = None;
     }
 }
 

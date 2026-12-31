@@ -94,12 +94,11 @@ fn bind_mail_reviews(module_test_support: bool) {
     let macos = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos");
     bind("mail_command_worker", reviews.fixture || macos);
     bind("app_commands_reviewed", reviews.commands);
-    bind("mail_address_reviewed", reviews.address);
-    bind("mail_reviewed", reviews.commands || reviews.address);
+    bind("mail_reviewed", reviews.commands);
     bind("photoshop_export_reviewed", reviews.photoshop);
     bind(
         "any_app_commands_reviewed",
-        reviews.commands || reviews.address || reviews.photoshop,
+        reviews.commands || reviews.photoshop,
     );
     println!(
         "cargo:rustc-env=CEREBELLUM_BOUND_HOST_BUILTINS={}",

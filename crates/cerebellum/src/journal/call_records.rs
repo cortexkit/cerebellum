@@ -955,10 +955,6 @@ impl ReplayTool {
     fn runs_under_grant(&self) -> bool {
         crate::ability_use::runs_under_grant(self.name.as_deref())
     }
-
-    fn is_mail_notice(&self) -> bool {
-        self.name.as_deref() == Some(crate::mail_address::tool::NAME)
-    }
 }
 
 /// What is known about a call, for `tool.withdraw`.
@@ -1034,9 +1030,6 @@ struct Entry {
     ability_grant: Option<KeptGrant>,
     mail_admission: MailAdmission,
     mail_reply_policy: Option<MailReplyPolicy>,
-    mail_unheld_success: bool,
-    /// See [`CallRecords::never_hold_success`].
-    success_unheld: bool,
     /// The permission of an ability call ended before its reply left.
     ability_withheld: bool,
     browser_resume: Option<BrowserResume>,
@@ -1253,7 +1246,7 @@ impl CallRecords {
         }) else {
             return MailPayload::Missing;
         };
-        if entry.reply.is_some() || entry.mail_unheld_success {
+        if entry.reply.is_some() {
             if let Some(safe) = mail.safe_reply() {
                 return MailPayload::Safe(safe);
             }
@@ -1281,8 +1274,7 @@ impl CallRecords {
             // nothing about the old delivery belongs to the newer entry.
             return;
         };
-        let had_reply = entry.reply.is_some();
-        if !had_reply && !std::mem::take(&mut entry.mail_unheld_success) {
+        if entry.reply.is_none() {
             return;
         }
         let mut safe = CachedReply::for_mail(template, &safe, entry.record.outcome.clone());
@@ -1295,13 +1287,7 @@ impl CallRecords {
         if size <= CACHE_MAX_REPLY_BYTES {
             entry.reply = Some(safe);
             entry.reply_bytes = size;
-            if !had_reply {
-                entry.cached_at = Some(Instant::now());
-            }
             added = size;
-        }
-        if added != 0 && !had_reply {
-            inner.cached.push_back(key.clone());
         }
         inner.cached_bytes = inner.cached_bytes - freed + added;
         Self::trim_reply_cache(&mut inner);
@@ -1317,16 +1303,6 @@ impl CallRecords {
             {
                 entry.ability_grant = Some(grant);
             }
-        }
-    }
-
-    /// Don't hold this running call's reply for a resend if it succeeds. For
-    /// content its reader may no longer see later, when nothing would check
-    /// that before sending it again. A resend then learns only that the call
-    /// replied. A refusal has no such content and is held as usual.
-    pub(crate) fn never_hold_success(&self, principal: String, key: String) {
-        if let Some(entry) = self.lock().entries.get_mut(&(principal, key)) {
-            entry.success_unheld = true;
         }
     }
 
@@ -1669,7 +1645,6 @@ impl CallRecords {
             };
             if let Some(entry) = inner.entries.get_mut(&oldest) {
                 entry.reply = None;
-                entry.mail_unheld_success = false;
                 entry.cached_at = None;
                 let freed = std::mem::take(&mut entry.reply_bytes);
                 inner.cached_bytes -= freed;
@@ -1791,9 +1766,7 @@ impl CallRecords {
                 return Begin::ReplayRefused;
             }
             if let Some(mail) = entry.mail_admission.get() {
-                let replay = entry.reply.is_some()
-                    || (entry.mail_unheld_success && mail.safe_reply().is_some());
-                if entry.record.settled_at_ms.is_some() && replay {
+                if entry.record.settled_at_ms.is_some() && entry.reply.is_some() {
                     if let Some(tool) = &entry.replay_tool {
                         return Begin::MailReplay(Box::new(MailReplay {
                             mail: mail.clone(),
@@ -1859,8 +1832,6 @@ impl CallRecords {
             ability_grant: None,
             mail_admission: MailAdmission::default(),
             mail_reply_policy: None,
-            mail_unheld_success: false,
-            success_unheld: false,
             ability_withheld: false,
             browser_resume: None,
             browser_hold: None,
@@ -1937,8 +1908,6 @@ impl CallRecords {
                 .as_ref()
                 .and_then(|held| held.consent.clone());
         }
-        // Every refusal and every error names an outcome.
-        let unheld_success = entry.success_unheld && settlement.outcome.is_none();
         let safe = entry
             .mail_admission
             .get()
@@ -1952,21 +1921,6 @@ impl CallRecords {
                 safe,
                 settlement.outcome.clone(),
             );
-        } else if unheld_success {
-            settlement.reply = None;
-            entry.mail_unheld_success = entry.mail_admission.get().is_some();
-        }
-        // A read leaves no evidence of having acted, which counts as "unknown"
-        // otherwise. Once its reply is no longer held, a resend would hear that
-        // the call may never have run. But it did run and reply.
-        let answered_notice = settlement.state == CallState::Unknown
-            && entry
-                .replay_tool
-                .as_ref()
-                .is_some_and(ReplayTool::is_mail_notice);
-        if unheld_success || answered_notice {
-            settlement.state = CallState::Replied;
-            settlement.refusal_reason = None;
         }
         entry.record.state = settlement.state;
         entry.record.outcome = settlement.outcome;

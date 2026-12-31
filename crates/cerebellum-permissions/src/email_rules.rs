@@ -9,7 +9,6 @@ use tokio::sync::Mutex;
 
 use crate::mail_handoffs::{Drain, Settlement};
 use crate::mail_leftovers::Leftovers;
-use crate::mail_replies::MailReplies;
 use crate::mail_restart::MailRestarts;
 
 #[cfg_attr(
@@ -255,11 +254,6 @@ pub struct Store {
     pub handoffs: std::sync::Arc<crate::mail_handoffs::Registry>,
     pub leftovers: std::sync::Arc<Leftovers>,
     #[cfg_attr(
-        not(all(mail_address_reviewed, any(test, mail_command_worker))),
-        allow(dead_code, reason = "only a build with the review key can reply")
-    )]
-    pub replies: std::sync::Arc<MailReplies>,
-    #[cfg_attr(
         not(any(mail_command_worker, all(test, mail_reviewed))),
         allow(dead_code, reason = "only the Mail commands restart Mail")
     )]
@@ -274,18 +268,13 @@ impl Default for Store {
 
 impl Store {
     fn new(storage: Storage) -> Self {
-        let (leftovers, replies, restarts) = match &storage {
+        let (leftovers, restarts) = match &storage {
             Storage::Memory => Default::default(),
             Storage::Filesystem { path, floor, .. } => (
                 Leftovers::beside(path, floor.clone()),
-                MailReplies::beside(path, floor.clone()),
                 MailRestarts::beside(path, floor.clone()),
             ),
-            Storage::Unavailable => (
-                Leftovers::unavailable(),
-                MailReplies::unavailable(),
-                MailRestarts::unavailable(),
-            ),
+            Storage::Unavailable => (Leftovers::unavailable(), MailRestarts::unavailable()),
         };
         Self {
             storage: std::sync::Arc::new(storage),
@@ -294,7 +283,6 @@ impl Store {
             state: Default::default(),
             handoffs: Default::default(),
             leftovers: std::sync::Arc::new(leftovers),
-            replies: std::sync::Arc::new(replies),
             restarts: std::sync::Arc::new(restarts),
         }
     }
@@ -325,7 +313,6 @@ impl Store {
             state: std::sync::Arc::clone(&self.state),
             handoffs: std::sync::Arc::clone(&self.handoffs),
             leftovers: std::sync::Arc::clone(&self.leftovers),
-            replies: std::sync::Arc::clone(&self.replies),
             restarts: std::sync::Arc::clone(&self.restarts),
         }
     }

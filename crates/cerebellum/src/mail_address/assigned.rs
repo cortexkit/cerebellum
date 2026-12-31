@@ -32,11 +32,10 @@ impl From<SourceError> for Failure {
     fn from(error: SourceError) -> Self {
         match error {
             SourceError::NotRunning => Self::NotRunning,
-            SourceError::OsStatus(-1743 | -1744) => Self::NotPermitted,
-            SourceError::Deadline | SourceError::OsStatus(-1712) => Self::Deadline,
+            SourceError::Deadline => Self::Deadline,
             SourceError::Restarted => Self::ProcessChanged,
             SourceError::RestartNeeded => Self::RestartNeeded,
-            SourceError::OsStatus(_) | SourceError::Internal => Self::Inventory,
+            SourceError::Internal => Self::Inventory,
         }
     }
 }

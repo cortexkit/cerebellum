@@ -147,7 +147,6 @@ async fn mail_layers_card_counts_other_sections_and_cannot_cut_accounts() {
         apps: vec![],
         sites: vec![],
         app_commands: vec![],
-        mail_address: false,
         stores: vec![Token::Mail.as_str().into(), Token::Calendar.as_str().into()],
     };
     let large: Vec<_> = (0..515)

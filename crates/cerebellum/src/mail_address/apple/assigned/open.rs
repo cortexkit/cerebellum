@@ -115,7 +115,7 @@ fn parse_source(source: Option<&str>, deadline: Instant) -> Result<Option<Body>>
     if Instant::now() >= deadline {
         return Err(Failure::Deadline);
     }
-    Ok(parsed.map(|text| match text.body {
+    Ok(parsed.map(|body| match body {
         Some(body) if !body.is_empty() => Body::Text(body),
         _ => Body::NoText,
     }))

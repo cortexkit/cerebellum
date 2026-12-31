@@ -6,7 +6,6 @@ mod photoshop;
 pub mod raw;
 
 pub use draft::{address_eq, address_parts, check_body, valid_domain, MailDraft};
-pub(crate) use draft::{clean_subject, MAX_SUBJECT_SCALARS};
 pub use error::{CommandError, CommandReason};
 pub use photoshop::{PhotoshopExport, PhotoshopFormat};
 

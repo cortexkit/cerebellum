@@ -13,8 +13,8 @@ use serde_json::{json, Value};
 use crate::decode;
 use crate::guard::{self, ADDRESS};
 use crate::reply::{arrived, left, private_folder, Outgoing};
+use crate::run::simple_name;
 use crate::run::{failed, reply as copy, Outcome, Probe, Stop};
-use crate::source_calls::simple_name;
 use crate::text::ARRIVAL;
 use crate::text_cases::{subject, RECIPIENT};
 

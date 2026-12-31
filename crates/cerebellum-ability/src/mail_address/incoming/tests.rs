@@ -96,15 +96,11 @@ fn absent_from_is_not_inferred_and_disagreement_is_unavailable() {
 }
 
 #[test]
-fn incoming_sender_does_not_inherit_the_replies_only_grammar() {
+fn incoming_sender_accepts_a_plain_address_with_an_equals_sign() {
     let address = "ada=tag@example.com";
     let raw = "From: ada=tag@example.com";
     assert!(
         matches!(read(raw, Some(address), &[], &[]).sender, Fact::Value(got) if got == address)
-    );
-    assert_eq!(
-        crate::mail_reply::recipient(raw, address, CHOSEN),
-        Err(crate::mail_reply::Unclear::Unreadable)
     );
 }
 

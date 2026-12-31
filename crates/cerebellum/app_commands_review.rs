@@ -1,9 +1,9 @@
 //! The review keys of the abilities that send commands to another app, Apple
 //! Mail and Photoshop: the forms each may have and its line in
-//! `scripts/release-build.sh`. All three keys follow the same rules.
+//! `scripts/release-build.sh`. Both keys follow the same rules.
 //!
 //! The keys cover the same paths as the macOS readers key
-//! (`readers_review_paths.rs`), which hold every file of all three abilities. A mail
+//! (`readers_review_paths.rs`), which hold every file of both abilities. A mail
 //! is sent or a picture exported only after checks in code that every other
 //! part of the module shares, such as the saved permissions and the approval
 //! cards, so a list of an ability's own files alone would miss a change that
@@ -29,16 +29,6 @@ pub(crate) const COMMANDS: CommandsKey = CommandsKey {
         anchor: "# The app commands binding line goes directly below this line.",
     },
     test_value: "app-commands-ci",
-    subject: "Mail",
-};
-
-pub(crate) const ADDRESS: CommandsKey = CommandsKey {
-    binding: Binding {
-        key: "CEREBELLUM_MAIL_ADDRESS_REVIEW_REVISION",
-        name: "mail-address-review/v1@",
-        anchor: "# Mail address review binding (leave unbound until reviewed).",
-    },
-    test_value: "mail-address-ci",
     subject: "Mail",
 };
 

@@ -51,7 +51,6 @@ The review values below are only for tests:
 
     unset CEREBELLUM_ABILITY_PACKAGE_HOST_REVIEW_REVISION
     CEREBELLUM_APP_COMMANDS_REVIEW_REVISION=app-commands-ci \
-    CEREBELLUM_MAIL_ADDRESS_REVIEW_REVISION=mail-address-ci \
       cargo test --locked -p cerebellum --lib -- ability_access permissions:: \
       fleet_permissions::tests fleet_permissions_wire_tests:: ability_catalog::
     CEREBELLUM_ABILITY_PACKAGE_HOST_REVIEW_REVISION=ability-package-host-ci \

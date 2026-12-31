@@ -72,7 +72,6 @@ async fn a_mail_dispatch_gives_back_its_hold_on_error_panic_and_cancellation() {
             picks: Picks {
                 apps: vec![],
                 sites: vec![],
-                mail_address: None,
                 stores: [(Token::Mail.as_str().into(), vec!["fixture-mailbox".into()])].into(),
             },
         };

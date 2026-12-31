@@ -13,7 +13,6 @@ use tokio::time::{timeout_at, Instant};
 
 use crate::{
     email_rules::mail_threads::{LONGEST_CHECK, RESTART_NEEDED},
-    mail_address::MAIL_UNAVAILABLE,
     mail_restart::{Ended, MailRestarts, NOT_REOPENED, RESTARTING},
 };
 
@@ -59,7 +58,6 @@ impl Refusal {
         let due_to_it = matches!(
             self.code,
             RESTART_NEEDED
-                | MAIL_UNAVAILABLE
                 | "expired"
                 | "mail_not_running"
                 | "mail_identity_refused"
@@ -203,7 +201,6 @@ mod tests {
     /// Everything that a call can be refused with because Mail is restarted.
     fn due_to_a_restart() -> Vec<Refusal> {
         let codes = [
-            MAIL_UNAVAILABLE,
             "expired",
             "mail_not_running",
             "mail_identity_refused",

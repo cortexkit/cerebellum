@@ -35,8 +35,6 @@ pub(crate) fn error_frame(
 pub(crate) struct Policy {
     progress: Progress,
     command: Option<CommandSummary>,
-    notice: bool,
-    notice_timed_out: bool,
     already_refused: Option<GuardRefusal>,
 }
 
@@ -49,21 +47,12 @@ impl Policy {
         }
     }
 
-    pub(crate) fn notice() -> Self {
-        Self {
-            notice: true,
-            ..Self::default()
-        }
-    }
-
     pub(crate) fn is_command(&self) -> bool {
         self.command.is_some()
     }
 
     pub(crate) fn preserves_refusal(mut self, body: &Value) -> Self {
         let code = body["outcome"].as_str().unwrap_or_default();
-        self.notice_timed_out =
-            self.notice && code == "mail_unavailable" && body["reason"] == "timeout";
         self.already_refused = if code == GuardRefusal::MailLimited.code() {
             Some(GuardRefusal::MailLimited)
         } else if GuardRefusal::is_mail_code(code) {
@@ -72,9 +61,7 @@ impl Policy {
             })
         } else if code == GuardRefusal::Deadline.code() {
             Some(GuardRefusal::Deadline)
-        } else if code == GuardRefusal::GrantChanged.code()
-            || (self.notice && code == "mail_address_off")
-        {
+        } else if code == GuardRefusal::GrantChanged.code() {
             Some(GuardRefusal::GrantChanged)
         } else {
             None
@@ -95,19 +82,8 @@ impl Policy {
                 reason = already;
             }
         }
-        let mut reply = if self.notice && reason == GuardRefusal::GrantChanged {
-            json!({"outcome": "mail_address_off"})
-        } else if self.notice_timed_out
-            && reason == (GuardRefusal::MailLimitUnknown { retryable: true })
-        {
-            // The source itself reported a timeout, not a reading that ran
-            // out of time while waiting for permission to leave.
-            crate::mail_address::SourceError::Deadline.reply()
-        } else {
-            let Failure::Reply(reply) = reason.into() else {
-                unreachable!("grant refusal has a body")
-            };
-            reply
+        let Failure::Reply(mut reply) = reason.into() else {
+            unreachable!("grant refusal has a body")
         };
         self.progress.annotate_mail_failure(&mut reply);
         SafeReply::Withheld(reply)

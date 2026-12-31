@@ -51,8 +51,6 @@ impl Entry {
             ability_grant: None,
             mail_admission: Default::default(),
             mail_reply_policy: None,
-            mail_unheld_success: false,
-            success_unheld: false,
             ability_withheld: false,
             browser_resume: None,
             browser_hold: None,

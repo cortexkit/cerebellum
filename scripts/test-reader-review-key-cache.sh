@@ -7,7 +7,7 @@ scratch=$(cd "$scratch" && pwd -P)
 source "$here/lib/fail-closed-exit.sh"
 trap 'fail_closed_exit rm -rf "$scratch"' EXIT
 unset CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION CEREBELLUM_MACOS_PICTURE_TEXT_REVIEW_REVISION \
-  CEREBELLUM_APP_COMMANDS_REVIEW_REVISION CEREBELLUM_MAIL_ADDRESS_REVIEW_REVISION \
+  CEREBELLUM_APP_COMMANDS_REVIEW_REVISION \
   CEREBELLUM_PHOTOSHOP_EXPORT_REVIEW_REVISION
 
 # Use the real build script in a small Cargo workspace so this checks Cargo's
@@ -17,9 +17,9 @@ cd "$scratch/repo"
 # The build script's reviewed paths include .github/workflows/release.yml;
 # Cargo reruns a build script on every build while a watched path is missing.
 cp -R "$here/../crates" "$here" "$here/../.github" "$here/../engram-catalog.json" .
-# A release branch may carry the binding lines of the five keys that name a
+# A release branch may carry the binding lines of the four keys that name a
 # reviewed commit. The fixture binds its own in those places, so start without them.
-grep -v -E '^export CEREBELLUM_(MACOS_ABILITY_READERS|MACOS_PICTURE_TEXT|APP_COMMANDS|MAIL_ADDRESS|PHOTOSHOP_EXPORT)_REVIEW_REVISION=' \
+grep -v -E '^export CEREBELLUM_(MACOS_ABILITY_READERS|MACOS_PICTURE_TEXT|APP_COMMANDS|PHOTOSHOP_EXPORT)_REVIEW_REVISION=' \
   "$here/release-build.sh" > scripts/release-build.sh
 cat > Cargo.toml <<'EOF'
 [workspace]
@@ -537,61 +537,18 @@ git reset -q --hard "$bound_tip"
 commands_key=$mail_key commands="$mail_form$bound_tip" commands_anchor=$mail_anchor
 bind_commands_line "$commands_anchor"
 git add "$release_script"
-git commit -qm 'Bind the Mail fixture review for address tests'
-
-# The key for Mail to one address has the same rules. Here it names the same
-# reviewed commit, and its line goes in after that of the Mail commands.
-address_key=CEREBELLUM_MAIL_ADDRESS_REVIEW_REVISION
-address="mail-address-review/v1@$bound_tip"
-address_build() {
-  CEREBELLUM_MAIL_ADDRESS_REVIEW_REVISION="$address" commands_build
-}
-address_build
-for unreviewed in mail-address-ci desk-check-only/fixture; do
-  address="$unreviewed" expect_refused "Mail address key $unreviewed in a release build" \
-    'must not be used in a release build' address_build
-done
-for malformed in x "mail-address-review/v2@$bound_tip" "$commands" "$address "; do
-  address="$malformed" expect_refused "Mail address key '$malformed'" \
-    "$address_key: must have the form" address_build
-done
-address="mail-address-review/v1@$descendant" expect_refused 'non-ancestor Mail address review revision' \
-  'is not an ancestor of the commit being built' address_build
-address_anchor='# Mail address review binding (leave unbound until reviewed).'
-cp "$release_script" "$scratch/without-address"
-bind_address() {
-  awk -v a="$address_anchor" -v c="$1" '
-    {print}
-    $0 == a { print "export CEREBELLUM_MAIL_ADDRESS_REVIEW_REVISION=" c }
-  ' "$scratch/without-address" > "$release_script"
-}
-bind_address "$address"
-grep -Fqx -- "export $address_key=$address" "$release_script"
-git add "$release_script"
-git commit -qm 'Bind the Mail address fixture review'
-address_build
-expect_refused 'the Mail address binding line in a build without the key' 'the key is stale' commands_build
-printf 'export %s=%s\n' "$address_key" "$address" >> "$release_script"
-expect_refused 'a second Mail address binding line' 'the key is stale' address_build
-{ cat "$scratch/without-address"; printf 'export %s=%s\n' "$address_key" "$address"; } > "$release_script"
-expect_refused 'the Mail address binding line in another place' 'the key is stale' address_build
-bind_address "mail-address-review/v1@$tip"
-expect_refused 'a Mail address binding line with another value' 'the key is stale' address_build
-git restore -- "$release_script"
-address_build
+git commit -qm 'Bind the Mail fixture review'
 
 mail_source=crates/cerebellum-macos/src/apple_events/native.rs
 for flag in assume-unchanged skip-worktree; do
   git update-index --"$flag" "$mail_source"
   printf '\n// hidden edit\n' >> "$mail_source"
   expect_refused "Mail source marked $flag" \
-    "$commands_key ($commands): the Mail index has entries Git cannot treat as ordinary tracked files" address_build
-  commands='' expect_refused "Mail source marked $flag, with only the Mail address key" \
-    "$address_key ($address): the Mail index has entries Git cannot treat as ordinary tracked files" address_build
+    "$commands_key ($commands): the Mail index has entries Git cannot treat as ordinary tracked files" commands_build
   git update-index --"no-$flag" "$mail_source"
   git restore -- "$mail_source"
 done
-address_build
+commands_build
 
 # The permission rules are a package of their own, whose build script compiles the
 # same validators. Build each of the two alone, so that neither hides behind the other.
@@ -632,12 +589,10 @@ joint_tip=$(git rev-parse HEAD)
 git reset -q --hard "$tip"
 joint_readers="macos-ability-readers-review/v1@$tip"
 joint_commands="macos-app-commands-review/v1@$tip"
-joint_address="mail-address-review/v1@$tip"
 joint_photoshop="macos-photoshop-export-review/v1@$tip"
 joint() {
   CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION="$joint_readers" \
     CEREBELLUM_APP_COMMANDS_REVIEW_REVISION="$joint_commands" \
-    CEREBELLUM_MAIL_ADDRESS_REVIEW_REVISION="$joint_address" \
     CEREBELLUM_PHOTOSHOP_EXPORT_REVIEW_REVISION="$joint_photoshop" "$@"
 }
 module_check() {
@@ -665,20 +620,14 @@ both_refuse() {
 bind_line "$anchor" "export CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION=$joint_readers"
 bind_line "$commands_anchor" "export $commands_key=$joint_commands"
 git commit -qam 'Bind the readers and the Mail commands at one commit'
-joint_address='' both_accept 'Mail with the readers'
-bind_line "$address_anchor" "export $address_key=$joint_address"
-git commit -qam 'Bind both Mail keys at one commit'
-both_accept 'both Mail keys and the readers'
+both_accept 'Mail with the readers'
 stale="$commands_key ($joint_commands): scripts/release-build.sh changed after"
 joint_readers='' both_refuse 'the readers key unset beside its line' "$stale"
 joint_readers="macos-ability-readers-review/v1@$(git rev-parse --short=12 "$tip")" \
   both_refuse 'the readers key changed beside its line' "$stale"
-joint_address='' both_refuse 'the Mail address key unset beside its line' "$stale"
-joint_commands='' both_refuse 'the Mail commands key unset beside its line' \
-  "$address_key ($joint_address): scripts/release-build.sh changed after"
 both_accept 'every companion key restored'
 bind_line "$photoshop_anchor" "export $photoshop_key=$joint_photoshop"
-git commit -qam 'Bind Photoshop alongside the Mail keys and readers'
+git commit -qam 'Bind Photoshop alongside the Mail commands and readers'
 both_accept 'all app command keys and the readers'
 joint_photoshop='' both_refuse 'the Photoshop key unset beside its line' "$stale"
 for package in module_check rules_check; do
@@ -706,7 +655,7 @@ expect_refused 'the desktop in a release with the desk-probe cfg' "$desk_refusal
 key_state() {
   "$@" --message-format=json 2> "$scratch/key-state" |
     jq -r 'select(.reason == "build-script-executed") | (.cfgs[], (.env[] | join("=")))' |
-    grep -E '^(takeover_timed_approval_reviewed|ability_package_host_reviewed|windows_agent_browser_reviewed|(app_commands|any_app_commands|mail_address|mail|photoshop_export)_reviewed|app_commands_test_support|mail_command_worker|CEREBELLUM_(BOUND_HOST_BUILTINS|BUILD_REV|BUILD_TREE)=.*)$' |
+    grep -E '^(takeover_timed_approval_reviewed|ability_package_host_reviewed|windows_agent_browser_reviewed|(app_commands|any_app_commands|mail|photoshop_export)_reviewed|app_commands_test_support|mail_command_worker|CEREBELLUM_(BOUND_HOST_BUILTINS|BUILD_REV|BUILD_TREE)=.*)$' |
     LC_ALL=C sort
 }
 same_state() {
@@ -730,7 +679,6 @@ for keyed in \
   'TAKEOVER_TIMED_APPROVAL takeover-timed-approval-ci takeover_timed_approval_reviewed' \
   'ABILITY_PACKAGE_HOST ability-package-host-ci ability_package_host_reviewed' \
   'APP_COMMANDS app-commands-ci app_commands_reviewed' \
-  'MAIL_ADDRESS mail-address-ci mail_address_reviewed' \
   'PHOTOSHOP_EXPORT photoshop-export-ci photoshop_export_reviewed' \
   'WINDOWS_AGENT_BROWSER windows-browser-ci '; do
   read -r name value cfg <<< "$keyed"
@@ -841,7 +789,6 @@ desktop_inputs+=(
   CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION
   CEREBELLUM_MACOS_PICTURE_TEXT_REVIEW_REVISION
   CEREBELLUM_APP_COMMANDS_REVIEW_REVISION
-  CEREBELLUM_MAIL_ADDRESS_REVIEW_REVISION
   CEREBELLUM_PHOTOSHOP_EXPORT_REVIEW_REVISION
 )
 for input in "${desktop_inputs[@]}"; do
@@ -869,7 +816,7 @@ if ! jq -e 'select(.reason == "build-script-executed") |
   failures=$((failures + 1))
 fi
 git reset -q --hard "$joint_tip"
-address_build
+commands_build
 
 # A submodule can ask Git to leave it out of every comparison.
 submodule=crates/cerebellum/src/fixture_module
@@ -879,10 +826,10 @@ git update-index --add --cacheinfo "160000,$tip,$submodule"
 git add .gitmodules
 git commit -qm 'Add a submodule that Git leaves out'
 expect_refused 'a new submodule that .gitmodules leaves out' \
-  "$commands_key ($commands): the reviewed Mail paths changed after" address_build
+  "$commands_key ($commands): the reviewed Mail paths changed after" commands_build
 git reset -q --hard HEAD^
 rm -rf "$submodule"
-address_build
+commands_build
 
 # Settings of the local repository can make Git's status say nothing about a changed
 # file, or show another tree for the reviewed commit. The build must see it anyway.
@@ -931,12 +878,12 @@ git status --porcelain
 printf '\n// hidden edit\n' >> "$mail_source"
 expect_hidden_from_status 'fsmonitor'
 expect_refused 'Mail source edit that an fsmonitor program hides' \
-  "$commands_key ($commands): the reviewed Mail paths hold files that differ" address_build
+  "$commands_key ($commands): the reviewed Mail paths hold files that differ" commands_build
 expect_tree dirty 'an edit that an fsmonitor program hides'
 git config --unset core.fsmonitor
 git update-index --no-fsmonitor
 git restore -- "$mail_source"
-address_build
+commands_build
 
 git show "HEAD:$mail_source" > "$scratch/committed-source"
 git config filter.hide.clean "cat '$scratch/committed-source'"
@@ -945,13 +892,13 @@ printf '\n// hidden edit\n' >> "$mail_source"
 git add "$mail_source"
 expect_hidden_from_status 'filter'
 expect_refused 'Mail source edit that a local filter hides' \
-  "$commands_key ($commands): the reviewed Mail paths hold files that differ from the commit, and the key is stale while they do: $mail_source" address_build
+  "$commands_key ($commands): the reviewed Mail paths hold files that differ from the commit, and the key is stale while they do: $mail_source" commands_build
 rm .git/info/attributes
 git config --unset filter.hide.clean
 # The index still counts the edited file as unchanged, so Git would leave it there.
 rm "$mail_source"
 git restore -- "$mail_source"
-address_build
+commands_build
 
 # Git looks at a clean copy here, while Cargo would compile the new file.
 git checkout-index --all --prefix="$scratch/elsewhere/"
@@ -961,15 +908,15 @@ test ! -e "$new_build_script"
 printf 'fn main() {}\n' > "$new_build_script"
 expect_hidden_from_status 'core.worktree'
 expect_refused 'a new build script that core.worktree hides' \
-  "$commands_key ($commands): the reviewed Mail paths hold files that differ from the commit, and the key is stale while they do: ?? $new_build_script" address_build
+  "$commands_key ($commands): the reviewed Mail paths hold files that differ from the commit, and the key is stale while they do: ?? $new_build_script" commands_build
 expect_tree dirty 'a new build script that core.worktree hides'
 rm "$new_build_script"
 git config --unset core.worktree
-address_build
+commands_build
 
 # In a linked worktree .git is a file that names the directory.
 git worktree add -q --detach "$scratch/linked" HEAD
-(cd "$scratch/linked" && address_build)
+(cd "$scratch/linked" && commands_build)
 echo 'ok   a linked worktree accepts the keys'
 git worktree remove "$scratch/linked"
 
@@ -978,22 +925,18 @@ git commit -qam 'Unreviewed Mail edit behind a replaced commit'
 reviewed_parent=$(git rev-parse "$bound_tip^")
 git replace "$bound_tip" "$(git commit-tree 'HEAD^{tree}' -p "$reviewed_parent" -m 'Bind both fixture reviews')"
 expect_refused 'committed Mail source edit that a replaced commit hides' \
-  "$commands_key ($commands): the reviewed Mail paths changed after" address_build
+  "$commands_key ($commands): the reviewed Mail paths changed after" commands_build
 git replace -d "$bound_tip" > /dev/null
 git reset -q --hard HEAD^
-address_build
+commands_build
 
 printf '\n// unreviewed edit\n' >> "$mail_source"
 expect_refused 'uncommitted Mail source edit' \
-  "$commands_key ($commands): the reviewed Mail paths hold files that differ" address_build
-commands='' expect_refused 'uncommitted Mail source edit, with only the Mail address key' \
-  "$address_key ($address): the reviewed Mail paths hold files that differ" address_build
+  "$commands_key ($commands): the reviewed Mail paths hold files that differ" commands_build
 git commit -qam 'Unreviewed Mail edit'
 expect_refused 'committed Mail source edit' \
-  "$commands_key ($commands): the reviewed Mail paths changed after" address_build
-commands='' expect_refused 'committed Mail source edit, with only the Mail address key' \
-  "$address_key ($address): the reviewed Mail paths changed after" address_build
+  "$commands_key ($commands): the reviewed Mail paths changed after" commands_build
 
 if [ "$failures" -ne 0 ]; then exit 1; fi
-echo 'Reader build review key cache: source, toolchain, catalog, Cargo configs, desk-probe, paired reviews, both Mail reviews and Photoshop export, and the permission rules checked'
+echo 'Reader build review key cache: source, toolchain, catalog, Cargo configs, desk-probe, paired reviews, Mail and Photoshop export, and the permission rules checked'
 finished=1

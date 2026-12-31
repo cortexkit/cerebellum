@@ -448,7 +448,25 @@ async fn release_rechecks_observed_membership_date_facts_and_eligibility() {
 }
 
 #[tokio::test]
-async fn assigned_uses_pause_and_restart_but_not_legacy_listings_or_slow_mails() {
+async fn a_panicking_question_resets_the_worker_without_ending_the_next_question() {
+    let trial = trial();
+    for _ in 0..2 {
+        trial.hook(|event, _| (*event == numbered("a")).then_some(EventError::TimedOut));
+        assert_eq!(trial.check().await, Err(Failure::Deadline));
+        assert_eq!(trial.picker().await.err(), Some(Failure::Deadline));
+
+        assert_eq!(
+            trial.worker.panic_in_question_for_test(soon()).await,
+            Err(super::super::SourceError::Internal)
+        );
+        trial.hook(|_, _| None);
+        assert!(trial.picker().await.is_ok());
+        assert_eq!(trial.check().await, Ok(1));
+    }
+}
+
+#[tokio::test]
+async fn checked_reads_pause_for_silence_and_resume_only_after_mail_restarts() {
     let trial = trial();
     trial.hook(|event, _| (*event == numbered("a")).then_some(EventError::TimedOut));
     assert_eq!(trial.check().await, Err(Failure::Deadline));
@@ -469,90 +487,8 @@ async fn assigned_uses_pause_and_restart_but_not_legacy_listings_or_slow_mails()
     assert_eq!(trial.picker().await.err(), Some(Failure::RestartNeeded));
     assert!(trial.events().is_empty());
 
-    let mut rig = rig(vec![sample("a", 1, 10)]);
-    rig.change(|mail| mail.assigned_accounts = vec![account("a", ADDRESS)]);
-    let started = Instant::now();
-    rig.source.skipped.store(61, Ordering::SeqCst);
-    for now in [started, started + Duration::from_secs(61)] {
-        rig.source
-            .slow
-            .unanswered((("a".into(), 1), slow::Part::Whole), TIME_FOR_ONE, now);
-    }
-    let live = Trial {
-        raw: rig.raw,
-        binding: binding(),
-        worker: MailWorker::start(rig.source).unwrap(),
-    };
-    assert_eq!(live.check().await, Ok(1));
-    assert_eq!(
-        live.events()
-            .iter()
-            .filter(|event| **event == Event::Fact(1, Fact::Junk))
-            .count(),
-        2
-    );
-    let page = live
-        .worker
-        .page(query(Direction::NewestFirst, 1), soon())
-        .await
-        .unwrap();
-    assert!(matches!(page.entries(), [Entry::Unreadable(_)]));
-    assert!(!live.events().contains(&Event::Fact(1, Fact::Junk)));
-}
-
-#[tokio::test]
-async fn assigned_on_a_new_process_leaves_restart_detection_to_the_next_legacy_read() {
-    let trial = trial_with(vec![sample("a", 1, 10)]);
-    let page = || trial.worker.page(query(Direction::NewestFirst, 1), soon());
-    assert_eq!(
-        page().await.unwrap().entries()[0]
-            .position()
-            .unwrap()
-            .received_second,
-        10
-    );
-    trial.change(|mail| {
-        mail.process += 1;
-        mail.letters[0].date = Some(20);
-    });
-    assert!(trial.picker().await.is_ok());
-    assert_eq!(
-        page().await.unwrap().entries()[0]
-            .position()
-            .unwrap()
-            .received_second,
-        20
-    );
-}
-
-#[test]
-fn a_refused_picker_does_not_shorten_the_pause_for_an_unresponsive_inbox() {
-    for ready in [true, false] {
-        let mut rig = rig(vec![sample("a", 1, 10)]);
-        rig.change(|mail| mail.assigned_accounts = vec![account("a", ADDRESS)]);
-        rig.hook(|event, _| (*event == numbered("a")).then_some(EventError::TimedOut));
-        assert_eq!(rig.newest(9).err(), Some(TIMED_OUT));
-        rig.source.pause.end_now();
-        rig.events();
-        if !ready {
-            rig.change(|mail| mail.permission = Some(State::Refused));
-        }
-        let picker = rig.source.assigned_picker(Loopback::Refuse, soon());
-        if ready {
-            assert_eq!(picker.unwrap().rows().len(), 1);
-            assert!(!rig.events().is_empty());
-        } else {
-            assert_eq!(picker.err(), Some(Failure::NotPermitted));
-            assert!(rig.events().is_empty());
-        }
-        rig.change(|mail| mail.permission = Some(State::Ready));
-        assert_eq!(rig.newest(9).err(), Some(TIMED_OUT));
-        rig.hook(|_, _| None);
-        rig.source.skipped.fetch_add(90, Ordering::SeqCst);
-        if !ready {
-            assert_eq!(rig.newest(9).err(), Some(SourceError::Deadline));
-            rig.source.skipped.fetch_add(31, Ordering::SeqCst);
-        }
-        assert_eq!(numbers(&rig.newest(9).unwrap()), [Some(1)]);
-    }
+    trial.hook(|_, _| None);
+    trial.change(|mail| mail.process += 1);
+    assert_eq!(trial.check().await, Ok(1));
+    assert!(trial.events().contains(&Event::Fact(1, Fact::Junk)));
 }

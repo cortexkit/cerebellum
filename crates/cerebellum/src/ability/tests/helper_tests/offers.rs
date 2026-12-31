@@ -22,7 +22,6 @@ fn live_call(session: &str) -> InboundCallFixture {
 
 fn reach_of(token: Token) -> Reach {
     Reach {
-        mail_address: false,
         app_commands: vec![],
         apps: vec![],
         sites: vec![],
