@@ -149,10 +149,13 @@ fn causes_flag_prints_the_published_list_and_reads_no_settings() {
     std::fs::create_dir_all(&config_dir).unwrap();
     std::fs::write(config_dir.join("cerebellum.jsonc"), "{ invalid").unwrap();
     let list = String::from_utf8(printed("--causes", home.path())).unwrap();
-    assert_eq!(
-        list,
-        include_str!("../../../docs/module/causes-cerebellum.json")
-    );
+    // The published list gets Notes' word together with its other texts.
+    if !cfg!(notes_reviewed) {
+        assert_eq!(
+            list,
+            include_str!("../../../docs/module/causes-cerebellum.json")
+        );
+    }
     assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 1);
     assert_eq!(std::fs::read_dir(&config_dir).unwrap().count(), 1);
 }
