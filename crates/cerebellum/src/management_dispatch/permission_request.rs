@@ -14,17 +14,20 @@ use crate::{AcceptedBindFacts, ModuleError, Planes};
 
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(mail_source_reviewed)]
+pub(super) mod mail;
 #[cfg(any(target_os = "macos", test))]
 mod tasks;
 #[cfg(any(target_os = "macos", test))]
 pub(crate) use tasks::Tasks;
 
 pub(super) const METHOD: &str = "permission.request";
-const ROWS: [Row; 4] = [
+const ROWS: [Row; 5] = [
     Row::ScreenRecording,
     Row::Calendars,
     Row::Reminders,
     Row::Contacts,
+    Row::MailAutomation,
 ];
 
 pub(super) async fn serve(
@@ -39,6 +42,12 @@ pub(super) async fn serve(
     }
 
     handle(frame, writer, facts, |row| async move {
+        if row == Row::MailAutomation {
+            #[cfg(mail_source_reviewed)]
+            return mail::request(_planes).await;
+            #[cfg(not(mail_source_reviewed))]
+            return reading(row, State::Unavailable);
+        }
         #[cfg(all(target_os = "macos", not(test)))]
         return macos::request(_planes, row).await;
         #[cfg(any(not(target_os = "macos"), test))]

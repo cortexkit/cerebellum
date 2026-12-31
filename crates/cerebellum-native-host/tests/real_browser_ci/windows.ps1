@@ -46,14 +46,18 @@ if ($StartupDiagnostics) {
     return
 }
 
-function Get-BrowserTestExecutable {
-    # Keep the browser integration tests separate from the server we sign below.
-    $messages = @(cargo test --locked --profile test-optimized -p cerebellum --test browsers --no-run --message-format=json-render-diagnostics)
-    if ($LASTEXITCODE -ne 0) { throw 'Could not compile the browser integration tests.' }
+# The test program $Program of a package, or its library's own tests without one.
+function Get-OptimizedTests([string] $Package, [string] $Program) {
+    # Keep these programs separate from the server we sign below.
+    $kind = $Program ? 'test' : 'lib'
+    $name = $Program ? $Program : $Package.Replace('-', '_')
+    $selected = $Program ? @('--test', $Program) : @('--lib')
+    $messages = @(cargo test --locked --profile test-optimized -p $Package @selected --no-run --message-format=json-render-diagnostics)
+    if ($LASTEXITCODE -ne 0) { throw "Could not compile the tests $name of $Package." }
     $artifacts = @($messages | ForEach-Object { ConvertFrom-Json $_ } | Where-Object {
-        $_.reason -eq 'compiler-artifact' -and $_.target.name -ceq 'browsers' -and $_.executable
+        $_.reason -eq 'compiler-artifact' -and $_.target.name -ceq $name -and $_.profile.test -and $_.executable
     })
-    if ($artifacts.Count -ne 1) { throw 'Expected one browsers test executable.' }
+    if ($artifacts.Count -ne 1) { throw "Expected one test executable $name of $Package." }
     $artifact = $artifacts[0]
     $path = [System.IO.FileInfo]::new($artifact.executable)
     # Cargo places this executable under build/<crate>/<hash>/out in the
@@ -61,9 +65,9 @@ function Get-BrowserTestExecutable {
     $target = [System.IO.DirectoryInfo]::new($env:CARGO_TARGET_DIR)
     $relative = [System.IO.Path]::GetRelativePath($target.FullName, $path.FullName)
     if (!$artifact.profile.test -or $artifact.profile.opt_level -cne '0' -or
-        $artifact.profile.debug_assertions -ne $false -or $artifact.target.kind -cnotcontains 'test' -or
+        $artifact.profile.debug_assertions -ne $false -or $artifact.target.kind -cnotcontains $kind -or
         !$path.Exists -or !$relative.StartsWith('test-optimized\', [StringComparison]::Ordinal)) {
-        throw "Not the browsers executable in the test-optimized profile: $relative, $($artifact.profile | ConvertTo-Json -Compress)"
+        throw "Not the $name executable in the test-optimized profile: $relative, $($artifact.profile | ConvertTo-Json -Compress)"
     }
     return $path.FullName
 }
@@ -82,7 +86,7 @@ if ($FramePrivacy) {
             'person::image_frames::chromes_webp_at_quality_100_is_lossless_and_leaves_as_it_is'
         )
         # Build once. A renamed or ignored test must not turn a filter into a green no-op.
-        $browserTests = Get-BrowserTestExecutable
+        $browserTests = Get-OptimizedTests 'cerebellum' 'browsers'
         & $browserTests --exact --color never --test-threads=1 @cases |
             Tee-Object -Variable results
         if ($LASTEXITCODE -ne 0) { throw "Windows Chrome mask verification failed (exit $LASTEXITCODE)." }
@@ -190,7 +194,7 @@ try {
     & $env:CK_IMAGE_TEST_TRAILER test-key-list (Join-Path $scratch 'data')
     if ($LASTEXITCODE -ne 0) { throw "Could not store the test key list (exit $LASTEXITCODE)." }
 
-    $unitTests = Get-OptimizedUnitTests 'cerebellum-chrome'
+    $unitTests = Get-OptimizedTests 'cerebellum-chrome'
     $pipeSuite = 'user_browser_bridge::windows::tests::'
     & $unitTests $pipeSuite --color never | Tee-Object -Variable pipeResults
     if ($LASTEXITCODE -ne 0) { throw "Windows bridge pipe tests failed (exit $LASTEXITCODE)." }

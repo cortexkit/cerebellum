@@ -614,19 +614,20 @@ fn reading_mail_never_makes_macos_ask_and_no_test_reaches_the_question() {
     let ask = function_body(&inbox, "pub fn ask_permission(");
     assert!(ask.contains("self.permission_with(true)"));
     let permission = function_body(&inbox, "fn permission_with(");
-    assert!(permission.contains("native::permission(self.process.pid(), may_ask)"));
+    assert!(permission.contains("native::permission(&self.process, may_ask)"));
     assert_eq!(inbox.matches("native::permission(").count(), 1);
     let read = function_body(&inbox, "fn read_received(");
     assert!(read.contains("let quiet = self.never_asking();"));
     assert!(read.contains("quiet.exchange("));
     assert_eq!(inbox.matches("exchange(").count(), 1);
     assert_eq!(inbox.matches(".send(").count(), 0);
-    // The question itself. Nothing outside the native part asks it yet.
+    // The native permission implementation, its test and the explicit management request.
     assert_eq!(
         users("ask_permission"),
         [
             "crates/cerebellum-macos/src/apple_mail/inbox.rs",
             "crates/cerebellum-macos/src/apple_mail/tests.rs",
+            "crates/cerebellum/src/management_dispatch/permission_request/mail.rs",
         ]
     );
 }
@@ -691,10 +692,13 @@ fn only_the_production_entry_and_the_attended_programs_open_apple_events() {
     // A build without a review key for Mail, Photoshop or Notes must not even compile
     // the call, and every build with one of those keys needs it.
     let source = std::fs::read_to_string(workspace().join(ENTRY)).expect("read source");
-    assert!(source.contains(
-        "#[cfg(all(target_os = \"macos\", any_app_commands_reviewed))]\n    \
-         cerebellum_macos::apple_mail::open_events_for_module();"
-    ));
+    assert!(source.contains(concat!(
+        "#[cfg(all(\n",
+        "        target_os = \"macos\",\n",
+        "        any(any_app_commands_reviewed, mail_source_reviewed)\n",
+        "    ))]\n",
+        "    cerebellum_macos::apple_mail::open_events_for_module();",
+    )));
     // Notes has a key of its own, which only its own call may stand behind.
     assert!(source.contains(
         "#[cfg(notes_reviewed)]\n    cerebellum_macos::apple_notes::open_events_for_module();"

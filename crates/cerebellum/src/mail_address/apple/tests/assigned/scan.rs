@@ -544,8 +544,14 @@ async fn foreign_continuations_send_no_event_and_stale_bindings_send_no_inbox_ev
 #[tokio::test]
 async fn preflight_refusals_do_not_look_like_empty_inboxes() {
     for (state, reason) in [
-        (State::NotAskedYet, Failure::NotPermitted),
-        (State::Refused, Failure::NotPermitted),
+        (
+            State::NotAskedYet,
+            Failure::NotPermitted(Some(MissingPermission::NotRequested)),
+        ),
+        (
+            State::Refused,
+            Failure::NotPermitted(Some(MissingPermission::Denied)),
+        ),
         (State::Unknown, Failure::PermissionUnknown),
     ] {
         let trial = trial();

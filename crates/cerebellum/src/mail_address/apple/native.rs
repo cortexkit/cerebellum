@@ -128,6 +128,15 @@ impl RawMail for Native {
         all(feature = "desk-probe", target_os = "macos")
     ))]
     fn assigned_permission(&self, mail: MailProcess) -> State {
+        #[cfg(mail_source_reviewed)]
+        let _check = {
+            use super::super::automation::{Busy, QUESTION};
+            match QUESTION.check() {
+                Ok(check) => check,
+                Err(Busy::Asking) => return State::Asking,
+                Err(Busy::Checking) => return State::Unknown,
+            }
+        };
         permission_state(mail.permission())
     }
 

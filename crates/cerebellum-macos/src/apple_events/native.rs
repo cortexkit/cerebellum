@@ -4,7 +4,7 @@ use std::ffi::{c_long, c_void};
 use std::ptr;
 use std::time::{Duration, Instant};
 
-use super::events_open;
+use super::{events_open, RunningProcess};
 
 pub(crate) type Code = u32;
 pub(crate) const fn code(bytes: &[u8; 4]) -> Code {
@@ -123,17 +123,21 @@ pub(crate) enum ReplyError {
 /// macOS's status for sending the process any event: 0 for allowed, -1743 for
 /// refused, -1744 for never asked and -600 for a process that is gone. This
 /// sends no event. If it may ask, it waits for the person's answer.
-pub(crate) fn permission(pid: i32, may_ask: bool) -> Result<i32, PermissionError> {
+pub(crate) fn permission(process: &RunningProcess, may_ask: bool) -> Result<i32, PermissionError> {
     if !events_open() {
         return Err(PermissionError::Closed);
     }
-    let target = Desc::process(pid).map_err(|_| PermissionError::Address)?;
+    let target = Desc::process(process.pid()).map_err(|_| PermissionError::Address)?;
+    if may_ask && process.same_process().is_err() {
+        return Err(PermissionError::IdentityChanged);
+    }
     Ok(permission_for(&target, may_ask))
 }
 
 pub(crate) enum PermissionError {
     Closed,
     Address,
+    IdentityChanged,
 }
 
 fn permission_for(target: &Desc, may_ask: bool) -> i32 {

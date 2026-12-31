@@ -20,7 +20,7 @@ fn need(row: Row) -> Option<Need> {
         // A signed reader already running at the same path can predate an
         // upgrade. Do not start a helper or use its cached availability here.
         Row::Calendars | Row::Reminders | Row::Contacts => None,
-        Row::MailFullDiskAccess | Row::MessagesFullDiskAccess => None,
+        Row::MailFullDiskAccess | Row::MailAutomation | Row::MessagesFullDiskAccess => None,
         #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
         Row::NotesAutomation => None,
         #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
@@ -137,6 +137,18 @@ where
     };
     let mut result = Vec::with_capacity(rows.len());
     for row in rows {
+        if row == Row::MailAutomation {
+            #[cfg(mail_source_reviewed)]
+            let state = super::super::permission_request::mail::status().await;
+            #[cfg(not(mail_source_reviewed))]
+            let state = State::Unavailable;
+            result.push(Reading {
+                row,
+                state,
+                relaunch_required: None,
+            });
+            continue;
+        }
         #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
         if row == Row::NotesAutomation {
             result.push(Reading {

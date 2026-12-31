@@ -1010,3 +1010,70 @@ async fn unsupported_authority_never_asks_mail_and_unavailable_mail_is_not_empty
         "sign_in_needed"
     );
 }
+
+#[tokio::test]
+async fn source_state_reports_only_the_missing_permission_observed_by_the_check() {
+    let vectors = |state| {
+        match state {
+        State::NotAskedYet => include_bytes!("../../../../../../tests/vectors/permission-mail-automation-v1/source-not-requested-response.json").as_slice(),
+        State::Refused => include_bytes!("../../../../../../tests/vectors/permission-mail-automation-v1/source-denied-response.json").as_slice(),
+        _ => unreachable!(),
+    }
+    };
+    for (permission, code) in [
+        (State::NotAskedYet, "permission_missing"),
+        (State::Refused, "permission_missing"),
+        (State::Unknown, "unknown"),
+        #[cfg(mail_source_reviewed)]
+        (State::Asking, "permission_missing"),
+    ] {
+        let registry = first().await;
+        let rig = served(&registry, vec![sample("a", 1, 10)], 12_000);
+        rig.trial.change(|mail| mail.permission = Some(permission));
+        rig.wait_state(code).await;
+        let request = frame(
+            DESKTOP,
+            1,
+            "mail.source_state",
+            json!({"assignment_id":ONE,"revision":"2"}),
+        );
+        assert_eq!(request.body, include_bytes!("../../../../../../tests/vectors/permission-mail-automation-v1/source-state-request.json"));
+        let (_writer, mut reader) = rig.start(request).await;
+        let reply = recv(&mut reader).await;
+        if matches!(permission, State::NotAskedYet | State::Refused) {
+            assert_eq!(reply.body, vectors(permission));
+        } else {
+            assert!(decoded(reply)["result"]["state"]
+                .get("permission_state")
+                .is_none());
+        }
+        assert!(rig.trial.events().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn source_state_watch_reports_a_grant_after_the_next_check() {
+    let registry = first().await;
+    let rig = served(&registry, vec![sample("a", 1, 10)], 12_000);
+    rig.trial
+        .change(|mail| mail.permission = Some(State::NotAskedYet));
+    rig.wait_state("permission_missing").await;
+    let (_writer, mut watch) = rig
+        .start(frame(DESKTOP, 2, "mail.source_state_watch", json!({})))
+        .await;
+    let before = recv(&mut watch).await;
+    assert_eq!(before.header.ty, FrameType::StreamData);
+
+    rig.trial
+        .change(|mail| mail.permission = Some(State::Ready));
+    // Trigger the next source check through the batch route without waiting for the retry timer.
+    assert_eq!(
+        rig.settled_batch(Json::Null).await["result"]["outcome"],
+        "batch"
+    );
+    rig.wait_ready().await;
+    let after = recv(&mut watch).await;
+    assert_eq!(after.header.ty, FrameType::StreamData);
+    assert_ne!(after.body, before.body);
+    assert_eq!(rig.state().await["result"]["state"], json!({"code":"ok"}));
+}

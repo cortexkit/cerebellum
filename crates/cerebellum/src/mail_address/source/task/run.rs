@@ -313,7 +313,7 @@ pub(in crate::mail_address::source) fn refusal(reason: AssignedRefusal) -> NotCh
 pub(in crate::mail_address::source) fn mail_state(failure: Failure) -> State {
     match failure {
         Failure::NotRunning | Failure::ProcessChanged => State::MailClosed,
-        Failure::NotPermitted => State::PermissionMissing,
+        Failure::NotPermitted(permission) => State::PermissionMissing(permission),
         Failure::Selection(
             SelectionError::Stale
             | SelectionError::Unavailable(

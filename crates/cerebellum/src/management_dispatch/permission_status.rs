@@ -34,6 +34,7 @@ pub(super) enum Row {
     Reminders,
     Contacts,
     MailFullDiskAccess,
+    MailAutomation,
     MessagesFullDiskAccess,
     #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
     NotesAutomation,
@@ -66,6 +67,7 @@ impl Row {
             Self::Reminders => ("reminders", "reminders"),
             Self::Contacts => ("contacts", "contacts"),
             Self::MailFullDiskAccess => ("mail", "full-disk-access"),
+            Self::MailAutomation => ("mail", "automation"),
             Self::MessagesFullDiskAccess => ("messages", "full-disk-access"),
             #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
             Self::NotesAutomation => ("notes", "automation"),
@@ -152,11 +154,15 @@ pub(super) struct Pair {
 }
 
 impl Pair {
-    pub(super) fn row(self, allowed: &[Row]) -> Result<Row, ()> {
+    fn matches(&self, row: Row) -> bool {
+        row.pair() == (self.feature.as_str(), self.permission.as_str())
+    }
+
+    pub(super) fn row(&self, allowed: &[Row]) -> Result<Row, ()> {
         allowed
             .iter()
             .copied()
-            .find(|row| row.pair() == (self.feature.as_str(), self.permission.as_str()))
+            .find(|row| self.matches(*row))
             .ok_or(())
     }
 }
@@ -209,7 +215,13 @@ fn requested_rows(body: &[u8], supported_features: &[&str]) -> Result<Vec<Row>, 
     let Params { rows: pairs } = parse(body, METHOD)?;
     let mut rows = Vec::with_capacity(pairs.len());
     for Object(pair) in pairs {
-        let row = pair.row(&Row::ALL)?;
+        // Mail Automation is opt-in. The existing checklist and batch bound
+        // keep the same rows as before.
+        let row = if pair.matches(Row::MailAutomation) {
+            Row::MailAutomation
+        } else {
+            pair.row(&Row::ALL)?
+        };
         if !supported_features.contains(&row.pair().0) || rows.contains(&row) {
             return Err(());
         }

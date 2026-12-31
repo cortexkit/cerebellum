@@ -55,9 +55,10 @@ impl MailProcess {
     }
 
     fn permission_with(&self, may_ask: bool) -> Result<i32, MailError> {
-        native::permission(self.process.pid(), may_ask).map_err(|error| match error {
+        native::permission(&self.process, may_ask).map_err(|error| match error {
             PermissionError::Closed => MailError::EventsClosed,
             PermissionError::Address => MailError::BuildFailed,
+            PermissionError::IdentityChanged => MailError::IdentityChanged,
         })
     }
 

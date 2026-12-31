@@ -239,7 +239,7 @@ fn event_failure(error: EventError, fallback: Failure) -> Failure {
     match error {
         EventError::TimedOut => Failure::Deadline,
         EventError::Restarted | EventError::NotRunning => Failure::ProcessChanged,
-        EventError::Os(-1743 | -1744) => Failure::NotPermitted,
+        EventError::Os(-1743 | -1744) => Failure::NotPermitted(None),
         EventError::Gone | EventError::Unreadable | EventError::Os(_) => fallback,
     }
 }

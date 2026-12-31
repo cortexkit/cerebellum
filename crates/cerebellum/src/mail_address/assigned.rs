@@ -9,11 +9,18 @@ use accounts::SelectionError;
 
 pub(super) type Result<T> = std::result::Result<T, Failure>;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum MissingPermission {
+    Denied,
+    NotRequested,
+}
+
 /// Fixed failure reasons never include names, addresses, headers or other text from Mail.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Failure {
     NotRunning,
-    NotPermitted,
+    NotPermitted(Option<MissingPermission>),
     PermissionUnknown,
     ProcessChanged,
     RestartNeeded,
@@ -47,7 +54,10 @@ impl Failure {
         match state {
             State::Ready => Ok(()),
             State::NotRunning => Err(Self::NotRunning),
-            State::Refused | State::NotAskedYet => Err(Self::NotPermitted),
+            State::Refused => Err(Self::NotPermitted(Some(MissingPermission::Denied))),
+            State::NotAskedYet => Err(Self::NotPermitted(Some(MissingPermission::NotRequested))),
+            #[cfg(mail_source_reviewed)]
+            State::Asking => Err(Self::NotPermitted(None)),
             State::Unknown => Err(Self::PermissionUnknown),
         }
     }

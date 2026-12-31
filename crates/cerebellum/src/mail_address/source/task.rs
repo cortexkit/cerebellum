@@ -24,7 +24,7 @@ use tokio::{
 };
 
 use super::{
-    super::{batches, MailWorker},
+    super::{assigned::MissingPermission, batches, MailWorker},
     checks::{self, Clock},
     index::{Index, Route},
     progress::{Fault, ProgressFile},
@@ -36,7 +36,7 @@ pub(crate) enum State {
     Starting,
     Ok,
     MailClosed,
-    PermissionMissing,
+    PermissionMissing(Option<MissingPermission>),
     SignInNeeded,
     FonsoElsewhere,
     Pending,

@@ -245,8 +245,14 @@ async fn inaccessible_mail_or_account_changes_the_page_without_leaking_input() {
     let mut invalid = String::new();
     for (state, change) in [
         (PageState::MailClosed, 0),
-        (PageState::PermissionMissing, 1),
-        (PageState::PermissionMissing, 2),
+        (
+            PageState::PermissionMissing(Some(MissingPermission::NotRequested)),
+            1,
+        ),
+        (
+            PageState::PermissionMissing(Some(MissingPermission::Denied)),
+            2,
+        ),
         (PageState::SignInNeeded, 3),
         (PageState::SignInNeeded, 4),
         (PageState::SignInNeeded, 5),
