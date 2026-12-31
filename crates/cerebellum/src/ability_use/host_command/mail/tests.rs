@@ -172,6 +172,8 @@ pub(crate) struct Fake {
     /// How long each call has from when it reaches Mail.
     #[cfg(test)]
     pub(crate) time_for_a_call: Option<Duration>,
+    #[cfg(all(test, mail_reviewed))]
+    pub(crate) automation: Option<Arc<Automation>>,
     #[cfg(test)]
     pub(crate) checks: TestChecks,
     /// Runs once the handoff is registered, before the event is recorded.
@@ -179,6 +181,50 @@ pub(crate) struct Fake {
     pub(crate) before_event: Option<Hook>,
     #[cfg(test)]
     pub(crate) after_issue: Option<Hook>,
+}
+
+#[cfg(all(test, mail_reviewed))]
+pub(crate) struct Automation {
+    question: Arc<crate::mail_address::automation::Question>,
+    state: std::sync::atomic::AtomicI32,
+    answer: Mutex<Option<tokio::sync::oneshot::Receiver<i32>>>,
+    pub(crate) opened: tokio::sync::Notify,
+    pub(crate) asks: AtomicUsize,
+}
+
+#[cfg(all(test, mail_reviewed))]
+impl Automation {
+    pub(crate) fn new(state: i32) -> (Arc<Self>, tokio::sync::oneshot::Sender<i32>) {
+        let (send, answer) = tokio::sync::oneshot::channel();
+        (
+            Arc::new(Self {
+                question: Arc::default(),
+                state: state.into(),
+                answer: Mutex::new(Some(answer)),
+                opened: Default::default(),
+                asks: 0.into(),
+            }),
+            send,
+        )
+    }
+
+    pub(crate) fn is_asking(&self) -> bool {
+        self.question.is_asking()
+    }
+
+    pub(crate) fn waiters(&self) -> usize {
+        self.question.waiters()
+    }
+
+    pub(crate) fn forget_answer(&self) {
+        self.state.store(-1744, Ordering::SeqCst);
+    }
+
+    pub(crate) async fn answered(&self) -> bool {
+        self.question
+            .wait_until_idle(Instant::now() + crate::test_support::HANG_GUARD)
+            .await
+    }
 }
 
 #[cfg(test)]
@@ -260,6 +306,11 @@ impl Fake {
 
     pub(crate) fn driver(&self) -> TestAdapter {
         self.driver_with(|_| {})
+    }
+
+    #[cfg(all(test, mail_reviewed))]
+    pub(crate) fn automation_driver(&self) -> TestAdapter {
+        self.driver_with(|context| context.automation_end = context.deadline)
     }
 
     pub(crate) fn driver_with(
@@ -605,6 +656,31 @@ impl Adapter for Driver {
 
     fn rebind(&mut self) {
         self.run = Default::default();
+    }
+
+    #[cfg(all(test, mail_reviewed))]
+    fn automation_question(&self) -> Option<Arc<crate::mail_address::automation::Question>> {
+        let automation = self.fake.automation.as_ref()?;
+        Some(Arc::clone(&automation.question))
+    }
+
+    #[cfg(all(test, mail_reviewed))]
+    fn automation_permission(&mut self, _: Instant) -> Result<Option<automation::Ask>, MailError> {
+        let automation = Arc::clone(self.fake.automation.as_ref().unwrap());
+        match automation.state.load(Ordering::SeqCst) {
+            0 => Ok(None),
+            -1743 => Err(MailError::AutomationDenied),
+            -1744 => Ok(Some(Box::new(move || {
+                automation.asks.fetch_add(1, Ordering::SeqCst);
+                automation.opened.notify_one();
+                if let Some(answer) = automation.answer.lock().unwrap().take() {
+                    automation
+                        .state
+                        .store(answer.blocking_recv().unwrap_or(-1743), Ordering::SeqCst);
+                }
+            }))),
+            _ => panic!("unknown permission state in Mail fixture"),
+        }
     }
 
     #[cfg(all(mail_reviewed, any(test, target_os = "macos")))]

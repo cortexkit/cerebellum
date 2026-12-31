@@ -6,6 +6,7 @@
 //! says that a draft may be left.
 
 mod authority;
+mod automation;
 #[cfg(any(all(feature = "desk-probe", target_os = "macos"), all(test, unix)))]
 pub mod desk;
 mod kind;
@@ -234,6 +235,9 @@ impl Refusal {
             reply["message"] = json!("No draft was created and no email was sent in Apple Mail.");
         } else if self.code == "automation_permission_required" {
             reply["message"] = json!(crate::email_rules::AUTOMATION_PERMISSION_REMEDY);
+        } else if self.code == "sender_unresolved" {
+            reply["message"] =
+                json!("Use a 'from' address that belongs to only one enabled Apple Mail account.");
         }
         reply
     }
@@ -352,7 +356,10 @@ impl Sender {
             }
             (account, from)
         } else {
-            sole_sender(accounts).ok_or_else(|| Refusal::new("sender_unresolved"))?
+            sole_sender(accounts).ok_or_else(|| Refusal {
+                told: Some("Set 'from' to an address from an enabled Apple Mail account."),
+                ..Refusal::new("sender_unresolved")
+            })?
         };
         let mut sender = Self {
             account_id: account.id.clone(),
@@ -500,6 +507,17 @@ trait Adapter: Send + 'static {
     /// that runs now. Only for a Mail that was restarted before anything was
     /// made in it: every other change of the process has to stop the call.
     fn rebind(&mut self);
+    fn automation_question(&self) -> Option<Arc<crate::mail_address::automation::Question>> {
+        None
+    }
+    /// Read without asking. A question is returned only if macOS says it has
+    /// not asked yet.
+    fn automation_permission(
+        &mut self,
+        _deadline: Instant,
+    ) -> Result<Option<automation::Ask>, MailError> {
+        Ok(None)
+    }
     /// The run of Mail that the events of this adapter go to. `None` before the
     /// first one.
     #[cfg(all(mail_reviewed, any(test, target_os = "macos")))]
@@ -698,6 +716,7 @@ impl<A: Adapter, K: Kind> Work<A, K> {
 
     fn resolve_sender(&mut self, context: &Context) -> Result<Sender, Refusal> {
         context.check_pre_make()?;
+        self.check_automation(context, context.macos_may_ask())?;
         self.runs_seen = context.restarts.ended_runs();
         if let Err(refusal) = self.check_can_make() {
             if !self.may_restart(context, &refusal) {
@@ -1097,27 +1116,19 @@ impl Context {
     /// Whether macOS may ask the person if this program may control Mail. Nobody
     /// waits for the call of an automation, and maybe nobody is there. The refusal
     /// that it gets instead says where the person can allow it.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "only macOS asks"))]
     pub(crate) fn macos_may_ask(&self) -> bool {
         self.automation_end.is_none()
-    }
-
-    #[cfg(target_os = "macos")]
-    fn native(&self) -> native::Native {
-        native::Native::which_may_ask(self.macos_may_ask())
     }
 }
 
 #[cfg(target_os = "macos")]
 pub(super) async fn native_draft(context: Context, draft: MailDraft) -> Outcome {
-    let mail = context.native();
-    create_draft(context, draft, mail).await
+    create_draft(context, draft, native::Native::default()).await
 }
 
 #[cfg(target_os = "macos")]
 pub(super) async fn native_send(context: Context, draft: MailDraft) -> Outcome {
-    let mail = context.native();
-    send::run(context, draft, mail).await
+    send::run(context, draft, native::Native::default()).await
 }
 
 /// Remove what an earlier run of the module left in Mail's list of signatures,
@@ -1126,8 +1137,7 @@ pub(super) async fn native_send(context: Context, draft: MailDraft) -> Outcome {
 #[cfg(all(target_os = "macos", mail_reviewed, not(test)))]
 pub(crate) fn remove_leftovers_at_start(leftovers: &Arc<crate::mail_leftovers::Leftovers>) {
     leftovers.connect(Arc::new(|leftovers, named_none| {
-        // Nobody asked for this try, so macOS must not ask the person anything.
-        let mut mail = native::Native::never_asking();
+        let mut mail = native::Native::default();
         removal::remove_leftovers(&mut mail, leftovers, named_none)
     }));
     leftovers.try_now();

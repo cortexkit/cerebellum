@@ -20,7 +20,7 @@ impl Probe {
         use cerebellum_macos::apple_mail::EventWindow;
 
         guard::surroundings(&self.facts(Instant::now() + CASE)).map_err(Stop::Refused)?;
-        let process = self.process.never_asking();
+        let process = self.process;
         let smtp_before = mails_in("sent")?;
         for _ in 0..64 {
             let made = cerebellum::mail_desk::made_by_programs(&process)

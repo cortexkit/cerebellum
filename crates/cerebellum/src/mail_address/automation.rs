@@ -1,8 +1,21 @@
-//! Coordinates Apple's blocking permission question with passive permission reads.
+//! Coordinates Apple's blocking Automation questions with passive permission reads.
 
-use std::sync::{Arc, LazyLock, Mutex};
+use std::{sync::Arc, thread};
 
-pub(crate) static QUESTION: LazyLock<Arc<Question>> = LazyLock::new(Arc::default);
+use tokio::sync::{oneshot, watch};
+#[cfg(any(
+    mail_command_worker,
+    all(test, mail_reviewed),
+    all(target_os = "macos", notes_reviewed)
+))]
+use tokio::time::{timeout_at, Instant};
+
+#[cfg(all(
+    target_os = "macos",
+    any(mail_source_reviewed, mail_command_worker, all(test, mail_reviewed))
+))]
+pub(crate) static QUESTION: std::sync::LazyLock<Arc<Question>> =
+    std::sync::LazyLock::new(Arc::default);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Busy {
@@ -11,18 +24,55 @@ pub(crate) enum Busy {
 }
 
 #[derive(Default)]
-pub(crate) struct Question(Mutex<Option<Busy>>);
+pub(crate) struct Question(watch::Sender<Option<Busy>>);
 
 impl Question {
     pub(crate) fn check(self: &Arc<Self>) -> Result<Check, Busy> {
-        let mut busy = self.0.lock().unwrap();
-        if let Some(busy) = *busy {
-            return Err(busy);
-        }
-        *busy = Some(Busy::Checking);
-        Ok(Check {
-            question: Arc::clone(self),
-        })
+        let mut previous = None;
+        self.0.send_if_modified(|busy| {
+            previous = *busy;
+            if busy.is_some() {
+                return false;
+            }
+            *busy = Some(Busy::Checking);
+            true
+        });
+        previous.map_or_else(
+            || {
+                Ok(Check {
+                    question: Arc::clone(self),
+                })
+            },
+            Err,
+        )
+    }
+
+    #[cfg(all(target_os = "macos", notes_reviewed))]
+    pub(crate) fn is_pending(&self) -> bool {
+        self.0.borrow().is_some()
+    }
+
+    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    pub(crate) fn is_asking(&self) -> bool {
+        *self.0.borrow() == Some(Busy::Asking)
+    }
+
+    #[cfg(all(test, mail_reviewed))]
+    pub(crate) fn waiters(&self) -> usize {
+        self.0.receiver_count()
+    }
+
+    /// Dropping or timing out this wait doesn't close the person's question.
+    #[cfg(any(
+        mail_command_worker,
+        all(test, mail_reviewed),
+        all(target_os = "macos", notes_reviewed)
+    ))]
+    pub(crate) async fn wait_until_idle(&self, end: Instant) -> bool {
+        let mut phase = self.0.subscribe();
+        timeout_at(end, phase.wait_for(Option::is_none))
+            .await
+            .is_ok_and(|ready| ready.is_ok())
     }
 }
 
@@ -32,12 +82,26 @@ pub(crate) struct Check {
 
 impl Check {
     pub(crate) fn asking(&self) {
-        *self.question.0.lock().unwrap() = Some(Busy::Asking);
+        self.question.0.send_replace(Some(Busy::Asking));
+    }
+
+    pub(crate) fn start<T: Send + 'static>(
+        self,
+        name: &str,
+        run: impl FnOnce(&Self) -> T + Send + 'static,
+    ) -> std::io::Result<oneshot::Receiver<T>> {
+        let (answer, result) = oneshot::channel();
+        // macOS may wait forever. The thread owns the question slot, but no
+        // call or route, and nobody joins it.
+        thread::Builder::new().name(name.into()).spawn(move || {
+            let _ = answer.send(run(&self));
+        })?;
+        Ok(result)
     }
 }
 
 impl Drop for Check {
     fn drop(&mut self) {
-        *self.question.0.lock().unwrap() = None;
+        self.question.0.send_replace(None);
     }
 }

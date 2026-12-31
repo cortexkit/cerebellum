@@ -114,7 +114,6 @@ pub struct ReadBack {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct MailProcess {
     process: RunningProcess,
-    may_ask: bool,
 }
 
 /// The root outgoing-message specifier by unique id that Mail answered with.
@@ -130,18 +129,7 @@ impl MailProcess {
     pub fn running(deadline: Instant) -> Result<Self, MailError> {
         Ok(Self {
             process: RunningProcess::verified(BUNDLE, REQUIREMENT, deadline)?,
-            may_ask: true,
         })
-    }
-
-    /// The same process for work that the person isn't waiting for. When macOS
-    /// would have to ask them whether this program may control Mail, it refuses
-    /// the event instead.
-    pub fn never_asking(self) -> Self {
-        Self {
-            may_ask: false,
-            ..self
-        }
     }
 
     /// Reads the worker threads of this process, and of no other that is Mail
@@ -619,7 +607,9 @@ impl MailProcess {
             return Err(MailError::Expired);
         }
         let ticks = Ticks::within(available.min(timeout)).ok_or(MailError::Expired)?;
-        let reply = event.send(ticks, self.may_ask, prepare()?);
+        // macOS bounds an event's prompt by its timeout. Only the separate
+        // permission question gives the person time to answer.
+        let reply = event.send(ticks, false, prepare()?);
         window.charge(started.elapsed());
         let reply = reply?;
         wire::reply_status(&reply)?;

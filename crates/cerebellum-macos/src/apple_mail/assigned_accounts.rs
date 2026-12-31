@@ -68,12 +68,11 @@ impl MailProcess {
         &self,
         window: &mut EventWindow,
     ) -> Result<AssignedAccountInventory, AssignedAccountsError> {
-        let quiet = self.never_asking();
         let mut scan = window.capped(ACCOUNTS_TIMEOUT);
         let result = inventory(|account, property| {
             // Read the incoming server here too, so no property starts a fresh
             // event window or gets more time than this scan has left.
-            quiet.read_account_property(
+            self.read_account_property(
                 &mut scan,
                 || match account {
                     Some(id) => wire::account(id),

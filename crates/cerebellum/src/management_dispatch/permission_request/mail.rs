@@ -1,8 +1,8 @@
 //! The module asks macOS for its own access to Mail, not for a helper's access.
 
-use std::{sync::Arc, thread, time::Duration};
+use std::{sync::Arc, time::Duration};
 
-use tokio::{sync::oneshot, time::Instant};
+use tokio::time::Instant;
 
 use super::{reading, tasks::stopped, Reading, Row, State};
 #[cfg(not(test))]
@@ -136,23 +136,13 @@ async fn request_once(
     if state != State::NotRequested {
         return state;
     }
-    let (answer, mut result) = oneshot::channel();
-    check.asking();
     if stopped() {
         return State::Unknown;
     }
-    // macOS may wait forever for the person. The module does not join this
-    // thread, and the thread owns no route, module state, or held lock.
-    if thread::Builder::new()
-        .name("mail-automation-question".into())
-        .spawn(move || {
-            let _ = answer.send(backend.ask(mail));
-            drop(check);
-        })
-        .is_err()
-    {
+    check.asking();
+    let Ok(mut result) = check.start("mail-automation-question", move |_| backend.ask(mail)) else {
         return State::Unknown;
-    }
+    };
     result.try_recv().unwrap_or(State::NotRequested)
 }
 

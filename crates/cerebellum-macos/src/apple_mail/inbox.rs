@@ -119,8 +119,7 @@ impl MailProcess {
 
     fn read_received(&self, event: Result<Desc, i32>, limit: Duration) -> Result<Desc, MailError> {
         let mut window = EventWindow::new(Instant::now() + limit, limit);
-        let quiet = self.never_asking();
-        let reply = quiet.exchange(&mut window, limit, false, event, || Ok(|| Ok(())))?;
+        let reply = self.exchange(&mut window, limit, false, event, || Ok(|| Ok(())))?;
         direct(&reply)
     }
 }

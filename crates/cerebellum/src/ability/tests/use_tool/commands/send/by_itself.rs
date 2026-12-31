@@ -6,6 +6,7 @@ use super::{
     review::{filed, requester_approve, scripted_file, start},
     *,
 };
+use crate::ability_use::host_command::mail::tests::Automation;
 use crate::mail_restart::{
     self,
     tests::{started_long_ago, wanted, Act, Desk, OnQuit, Seen},
@@ -124,6 +125,31 @@ async fn an_email_with_a_rule_restarts_mail_and_goes_out_once() {
     for private in ["example", "private", "account"] {
         assert!(!rows[0].to_string().contains(private), "{}", rows[0]);
     }
+}
+
+#[tokio::test]
+async fn a_send_checks_automation_permission_again_after_restarting_mail_without_asking() {
+    let (permission, _answer) = Automation::new(0);
+    let mut fake = Fake::default();
+    fake.automation = Some(Arc::clone(&permission));
+    let office = Office::watched(fake, |_| {}, {
+        let permission = Arc::clone(&permission);
+        move |act| {
+            if act == Act::Opened {
+                permission.forget_answer();
+            }
+        }
+    });
+    add(&office.f, Effect::Allow).await;
+    let reply = send(&office.f, SEND).await;
+    assert_eq!(
+        reply["outcome"], "automation_permission_required",
+        "{reply}"
+    );
+    assert_eq!(office.fake.steps(), [Accounts]);
+    assert_eq!(office.fake.run(), 1);
+    assert_eq!(permission.asks.load(Ordering::SeqCst), 0);
+    no_card_or_read(&office.f);
 }
 
 #[tokio::test]

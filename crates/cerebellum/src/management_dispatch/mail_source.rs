@@ -8,6 +8,7 @@ use crate::{
     },
     CancelHandle, RouteBindings,
 };
+use cerebellum_core::dispatch::InFlightGuard;
 use serde_json::Value;
 use std::{
     collections::HashMap,
@@ -231,7 +232,7 @@ pub(crate) fn dispatch(
     let writer = writer.clone();
     let planes = planes.clone();
     tokio::spawn(async move {
-        let _guard = planes.health.enter_request();
+        let guard = planes.health.enter_request();
         let _ = serve(
             &frame,
             &writer,
@@ -239,6 +240,7 @@ pub(crate) fn dispatch(
             &planes,
             operation,
             (arrived, sequence, cancellation.handle()),
+            guard,
         )
         .await;
     });
@@ -277,6 +279,7 @@ async fn serve(
     planes: &Planes,
     operation: Operation,
     (arrived, sequence, cancel): (Instant, u64, &CancelHandle),
+    guard: InFlightGuard,
 ) -> Result<(), ModuleError> {
     // Neither decoding arguments nor looking up the source can distinguish an
     // uninvited caller's guessed assignment from a nonexistent one.
@@ -326,7 +329,16 @@ async fn serve(
             Operation::Batch => BATCH_MS,
         });
     if let Request::Watch = request {
-        return watch(frame, writer, connection, &source, route, cancel, end).await;
+        return watch(
+            frame,
+            writer,
+            connection,
+            &source,
+            route,
+            cancel,
+            (end, guard),
+        )
+        .await;
     }
 
     let permit_open = {
@@ -464,7 +476,7 @@ async fn watch(
     source: &Service,
     route: Route,
     cancel: &CancelHandle,
-    first_end: Instant,
+    (first_end, guard): (Instant, InFlightGuard),
 ) -> Result<(), ModuleError> {
     let Some(_slot) = connection.watch((route.channel, route.epoch, route.sequence)) else {
         return reply(
@@ -474,6 +486,7 @@ async fn watch(
         )
         .await;
     };
+    let mut guard = Some(guard);
     let mut changes = source.watch();
     let mut last = None;
     let closed = route.bindings.closed(route.channel, route.epoch);
@@ -516,6 +529,9 @@ async fn watch(
         {
             return Ok(());
         }
+        // A live watch spends most of its time waiting for changes. Only
+        // getting its first frame into the writer counts as a request.
+        drop(guard.take());
         last = Some(digest);
     }
     // On unbind the daemon has already ended the caller's stream. When the

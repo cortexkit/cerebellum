@@ -207,7 +207,6 @@ fn checked_run() -> Outcome<()> {
     let mut probe = Probe { process, report };
     #[cfg(mail_source_reviewed)]
     if let Step::AssignedPair(effective, expected, exhaust) = command {
-        probe.process = process.never_asking();
         let preflight =
             assigned::preflight(|| probe.process.permission().ok(), || true).map_err(|_| {
                 Stop::Refused("passive permission to control Mail was not confirmed".into())
@@ -526,7 +525,6 @@ impl Probe {
 
     fn measure_assigned(&mut self) -> Outcome<()> {
         let process = self.process;
-        self.process = process.never_asking();
         let preflight = assigned::preflight(
             || self.process.permission().ok(),
             || self.only_the_made_up_account().is_ok(),

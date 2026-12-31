@@ -76,10 +76,8 @@ fn what_became_of_quit(answer: Result<(), MailError>) -> Quit {
     }
 }
 
-/// Nobody is there to answer macOS, so it must not ask for a permission.
 fn find() -> Option<MailProcess> {
-    let mail = MailProcess::running(Instant::now() + FIND_LIMIT).ok()?;
-    Some(mail.never_asking())
+    MailProcess::running(Instant::now() + FIND_LIMIT).ok()
 }
 
 impl NativeMail {
@@ -99,7 +97,7 @@ impl NativeMail {
 
 impl Mail for NativeMail {
     fn lock(&self) -> Arc<Mutex<()>> {
-        Native::which_may_ask(false).text_lock()
+        Native::default().text_lock()
     }
 
     fn running(&self) -> Option<Process> {

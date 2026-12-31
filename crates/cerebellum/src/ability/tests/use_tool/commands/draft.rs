@@ -1,5 +1,7 @@
 use super::*;
 
+mod automation;
+
 use crate::ability_use::host_command::mail::tests::{
     cancel_only_invocation_after_mark, check_single_mark, Change, Fake, Step, Step::*, TEXT,
 };
@@ -133,9 +135,13 @@ async fn omitted_from_refuses_instead_of_choosing_an_account_or_alias() {
         let mut fake = Fake::single_address();
         fake.hook = Some(Arc::new(move |step| (step == Accounts).then_some(change)));
         let f = setup(&fake);
+        let reply = draft(&f, INPUT).await;
         assert_eq!(
-            draft(&f, INPUT).await,
-            json!({"outcome":"sender_unresolved"}),
+            reply,
+            json!({
+                "outcome": "sender_unresolved",
+                "message": "Set 'from' to an address from an enabled Apple Mail account.",
+            }),
             "{shape}"
         );
         assert_eq!(fake.steps(), [Accounts], "{shape}");
