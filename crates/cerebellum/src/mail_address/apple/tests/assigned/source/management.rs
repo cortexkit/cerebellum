@@ -5,7 +5,8 @@ use crate::{
     AcceptedBindFacts, HealthState, Planes,
 };
 use subc_protocol::{
-    peer::OperatorApp, BindIdentity, Frame, FrameType, ModuleControlRequest, Principal, RouteTarget,
+    peer::OperatorApp, session::ModuleControlRequest, BindIdentity, Frame, FrameType, Principal,
+    RouteTarget,
 };
 use tokio::sync::mpsc;
 
