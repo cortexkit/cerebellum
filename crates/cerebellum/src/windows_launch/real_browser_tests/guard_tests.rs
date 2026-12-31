@@ -10,14 +10,15 @@ mod preferences;
 /// Start a new copy of Chrome once. Windows examines a program at its first start,
 /// which can take longer than the launch that a test measures may last.
 fn first_start(image: &Path, profile: &Path) {
-    let mut chrome = std::process::Command::new(image)
+    let mut command = std::process::Command::new(image);
+    command
         .args(["--headless=new", "--no-first-run", "--dump-dom"])
         .arg(format!("--user-data-dir={}", profile.display()))
         .arg("about:blank")
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .expect("the copied Chrome starts");
+        .stderr(std::process::Stdio::null());
+    let mut chrome =
+        cerebellum_windows::spawn::spawn_command(&mut command).expect("the copied Chrome starts");
     let end = std::time::Instant::now() + Duration::from_secs(180);
     while chrome.try_wait().unwrap().is_none() {
         if std::time::Instant::now() >= end {
