@@ -102,7 +102,7 @@ impl LaunchState {
             BrowserProcessGeneration,
         ) -> bool,
     ) -> Result<Self, Failure> {
-        #[cfg(test)]
+        #[cfg(any(test, browser_fixtures))]
         super::STARTUP_RECOVERIES.with(|count| count.set(count.get() + 1));
         let lifecycle =
             data_root::open_for_startup_recovery(home).map_err(|_| Failure::JournalOpen)?;

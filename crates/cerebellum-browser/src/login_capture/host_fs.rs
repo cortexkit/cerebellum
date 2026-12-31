@@ -349,7 +349,7 @@ fn stable_identity(file: &File) -> io::Result<StableIdentity> {
 /// that keeps no birth time reports zero, and every directory on it would
 /// then share that time; a time at or before the epoch, or nanoseconds out
 /// of range, are no reading either.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", test, browser_fixtures))]
 fn stable_from_reading(reading: StableIdentity) -> io::Result<StableIdentity> {
     if reading.birth_seconds <= 0 || !(0..1_000_000_000).contains(&reading.birth_nanoseconds) {
         return Err(io::ErrorKind::Unsupported.into());
@@ -361,7 +361,7 @@ fn stable_from_reading(reading: StableIdentity) -> io::Result<StableIdentity> {
 /// place of the volume UUID and a fixed birth time, since none is read
 /// here. It exists only in tests, so outside macOS no directory has a
 /// stable identity in a real build.
-#[cfg(all(not(target_os = "macos"), test))]
+#[cfg(all(not(target_os = "macos"), any(test, browser_fixtures)))]
 fn stable_identity(file: &File) -> io::Result<StableIdentity> {
     let metadata = file.metadata()?;
     let mut volume_uuid = [0_u8; 16];
@@ -374,7 +374,7 @@ fn stable_identity(file: &File) -> io::Result<StableIdentity> {
     })
 }
 
-#[cfg(all(not(target_os = "macos"), not(test)))]
+#[cfg(all(not(target_os = "macos"), not(any(test, browser_fixtures))))]
 fn stable_identity(_file: &File) -> io::Result<StableIdentity> {
     Err(io::ErrorKind::Unsupported.into())
 }

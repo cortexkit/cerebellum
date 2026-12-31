@@ -1319,7 +1319,7 @@ impl<S: JournalStorage> LaunchJournalPort for DurableLaunchJournal<S> {
         };
         let bytes = serde_json::to_vec(intent).map_err(|_| CoreJournalError::CodecFailed)?;
         self.core.reserve(identity, bytes).map(|reservation| {
-            #[cfg(all(test, windows, windows_agent_browser_reviewed))]
+            #[cfg(all(any(test, browser_fixtures), windows, windows_agent_browser_reviewed))]
             crate::windows_launch::launch_trace::mark("durable intent");
             LaunchIntentHandle {
                 reservation,
@@ -1368,7 +1368,7 @@ impl<S: JournalStorage> LaunchJournalPort for DurableLaunchJournal<S> {
             record.generation.intent.launch_attempt_id.clone(),
             commitment,
         );
-        #[cfg(all(test, windows, windows_agent_browser_reviewed))]
+        #[cfg(all(any(test, browser_fixtures), windows, windows_agent_browser_reviewed))]
         crate::windows_launch::launch_trace::mark("barred commitment");
         Ok(())
     }
