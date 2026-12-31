@@ -13,7 +13,9 @@ use std::collections::HashSet;
 
 #[cfg(any(test, mail_source_reviewed))]
 use super::source::progress::{Fault, ProgressFile};
-pub(super) use image::{valid_image, MAX_IMAGE_BYTES};
+#[cfg(any(unix, all(windows, windows_agent_browser_reviewed)))]
+pub(super) use image::valid_image;
+pub(super) use image::MAX_IMAGE_BYTES;
 
 const MAX_SEEN: usize = 20_000;
 const MAX_KEPT: usize = 40;

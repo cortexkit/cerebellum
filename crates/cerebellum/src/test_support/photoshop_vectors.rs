@@ -98,7 +98,10 @@ mod host {
 
             let management = Arc::get_mut(&mut planes.management).unwrap();
             management.abilities.abilities = AbilityPlane::for_mail_privacy_test();
-            management.abilities.ability_grants = Some(Arc::new(AbilityGrants::in_memory()));
+            let grants = AbilityGrants::in_memory();
+            // A wide Mail permission is only saved once the limits are known.
+            grants.enable_unrestricted_mail_fixture(AGENT);
+            management.abilities.ability_grants = Some(Arc::new(grants));
             #[cfg(photoshop_export_reviewed)]
             let stage = Stage::new(person, open);
             #[cfg(app_commands_test_support)]

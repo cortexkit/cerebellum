@@ -42,6 +42,7 @@ impl Directory {
         Self::open(path)?.ok_or_else(|| io::ErrorKind::NotFound.into())
     }
 
+    #[cfg(any(unix, all(windows, windows_agent_browser_reviewed)))]
     pub(super) fn each_name(&self, mut visit: impl FnMut(&str)) -> io::Result<()> {
         const MAX_ENTRIES: usize = 20_000;
         for entry in fs::read_dir(&self.path)?.take(MAX_ENTRIES) {

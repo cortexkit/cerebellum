@@ -27,6 +27,7 @@ impl Progress {
     }
 }
 
+#[cfg(any(unix, all(windows, windows_agent_browser_reviewed)))]
 pub(in super::super) fn valid_image(bytes: &[u8]) -> bool {
     bytes.len() <= MAX_IMAGE_BYTES
         && serde_json::from_slice::<Image>(bytes).is_ok_and(|image| image.valid())

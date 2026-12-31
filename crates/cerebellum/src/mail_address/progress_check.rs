@@ -6,7 +6,7 @@ use cerebellum_core::format_floor::{
     self, FloorError, FORMAT_FLOOR_FILE, MAIL_SOURCE_FORMAT, MAIL_SOURCE_TREE,
 };
 
-use super::{batches, progress_directory::Directory};
+use super::progress_directory::Directory;
 
 #[derive(Clone, Copy)]
 pub(crate) enum ProgressDiagnosis {
@@ -14,7 +14,9 @@ pub(crate) enum ProgressDiagnosis {
     Newer,
 }
 
+#[cfg(any(unix, all(windows, windows_agent_browser_reviewed)))]
 pub(crate) fn inspect_progress(data_home: &Path) -> Vec<ProgressDiagnosis> {
+    use super::batches;
     use ProgressDiagnosis::{Damaged, Newer};
 
     let tree = match Directory::open(&tree_path(data_home)) {
