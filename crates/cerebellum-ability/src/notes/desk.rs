@@ -280,7 +280,7 @@ fn in_field<D: NotesDesk, T>(
     let selection = desk.selection(read_deadline(desk.now()))?;
     let already_selected = only_id(&selection, id);
     allow_use(desk, already_selected)?;
-    let remembered = desk.position(read_deadline(desk.now()))?;
+    let remembered = settled_position(desk, read_deadline(desk.now()))?;
     let fetched;
     let text = match plaintext {
         Some(text) => text,
@@ -316,6 +316,21 @@ fn in_field<D: NotesDesk, T>(
         remaining(desk.now()),
     );
     result
+}
+
+/// Where the person was before the change. A window that Notes is just redrawing gets
+/// a moment to finish: without this answer, nothing could be put back afterwards.
+fn settled_position<D: NotesDesk>(
+    desk: &mut D,
+    deadline: Instant,
+) -> Result<Option<Position<D::Element>>, DeskError> {
+    let until = deadline.min(desk.now() + FIND_TIME);
+    loop {
+        match desk.position(until) {
+            Err(DeskError::Unavailable) if desk.now() + POLL < until => desk.pause(POLL),
+            answer => return answer,
+        }
+    }
 }
 
 /// While Notes puts another note into its window, a part that was just found can be

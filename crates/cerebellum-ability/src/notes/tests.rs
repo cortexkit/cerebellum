@@ -213,6 +213,8 @@ struct Fake {
     writes: usize,
     /// How the next looks at the field fail while Notes redraws it after a write.
     redraws: Vec<Result<(), DeskError>>,
+    /// How often the first look at the field fails, because Notes is still redrawing it.
+    settling: usize,
 }
 
 impl Fake {
@@ -230,6 +232,7 @@ impl Fake {
             positioned: false,
             writes: 0,
             redraws: Vec::new(),
+            settling: 0,
         }
     }
 
@@ -279,6 +282,10 @@ impl NotesDesk for Fake {
         Ok(self.note.text.clone())
     }
     fn position(&mut self, _: Instant) -> Result<Option<Position<()>>, DeskError> {
+        if self.settling > 0 {
+            self.settling -= 1;
+            return Err(DeskError::Unavailable);
+        }
         Ok(Some(Position {
             element: (),
             identifier: self.note.identifier.clone(),
@@ -399,6 +406,22 @@ fn a_field_changed_during_the_write_is_uncertain_even_with_matching_text() {
     };
     assert_eq!(fake.replace("one"), Ok(ChangeResult::Uncertain));
     assert_eq!(fake.writes, 1);
+}
+
+#[test]
+fn a_redraw_before_the_first_look_is_waited_for_but_not_forever() {
+    let mut fake = Fake {
+        settling: 3,
+        ..Fake::new()
+    };
+    assert_eq!(fake.replace("one"), Ok(ChangeResult::Done(AddedAs::Text)));
+
+    let mut fake = Fake {
+        settling: usize::MAX,
+        ..Fake::new()
+    };
+    assert_eq!(fake.replace("one"), Err(DeskError::Unavailable));
+    assert_eq!(fake.writes, 0);
 }
 
 #[test]
