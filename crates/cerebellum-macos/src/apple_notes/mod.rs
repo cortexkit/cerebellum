@@ -108,7 +108,7 @@ impl NotesProcess {
     /// Ask macOS about Automation access without sending anything to Notes.
     pub fn automation_status(&self, ask: bool) -> Result<i32, NotesError> {
         self.process.same_process()?;
-        crate::apple_events::native::permission(self.process.pid(), ask)
+        crate::apple_events::native::permission(&self.process, ask)
             .map_err(|_| NotesError::Unavailable)
     }
 

@@ -15,6 +15,40 @@ use cerebellum_core::identity::PairedDevice;
 // would run startup preflights. The provider has separate pure macOS tests.
 #[cfg(not(target_os = "macos"))]
 pub(super) mod entry;
+
+#[tokio::test]
+async fn unnamed_permission_status_does_not_add_mail_automation_to_the_checklist() {
+    let planes = crate::isolated_test_planes(&std::sync::Arc::new(crate::HealthState::new()));
+    planes.routes.insert(19, 2, desktop());
+    let (writer, mut outgoing) = mpsc::channel(2);
+    let called = |body| Box::pin(crate::handle_route_request(request(body), &writer, &planes));
+    for body in [
+        br#"{"method":"permission.status","params":{}}"#.as_slice(),
+        br#"{"method":"permission.status","params":{"rows":[]}}"#.as_slice(),
+    ] {
+        called(body).await.unwrap();
+        assert_eq!(
+            outgoing.try_recv().unwrap().body,
+            br#"{"outcome":"invalid_request"}"#
+        );
+    }
+
+    let original = include_bytes!(
+        "../../../tests/vectors/permission-status-v1/desktop-all-eight-request.json"
+    );
+    called(original).await.unwrap();
+    let response: Value = serde_json::from_slice(&outgoing.try_recv().unwrap().body).unwrap();
+    let rows = response["result"]["rows"].as_array().unwrap();
+    let wanted: Value = serde_json::from_slice(original).unwrap();
+    assert_eq!(rows.len(), 8);
+    for (row, want) in rows
+        .iter()
+        .zip(wanted["params"]["rows"].as_array().unwrap())
+    {
+        assert_eq!(row["feature"], want["feature"]);
+        assert_eq!(row["permission"], want["permission"]);
+    }
+}
 mod vectors;
 
 const POSITIVE_REQUEST: &[u8] = br#"{"method":"permission.status","params":{"rows":[{"feature":"computer-use","permission":"accessibility"}]}}"#;

@@ -114,7 +114,7 @@ async fn permission_request_refuses_fonsos_programs_flows_devices_and_workers() 
 }
 
 #[tokio::test]
-async fn permission_request_accepts_only_the_four_closed_pairs() {
+async fn permission_request_rejects_pairs_outside_the_closed_set() {
     let cases: &[&[u8]] = &[
         br#"{"method":"permission.request","params":{"feature":"computer-use","permission":"accessibility"}}"#,
         br#"{"method":"permission.request","params":{"feature":"computer-use","permission":"input-monitoring"}}"#,
@@ -168,3 +168,22 @@ async fn permission_status_never_reaches_the_request_backend() {
 }
 
 mod vectors;
+
+#[cfg(not(mail_source_reviewed))]
+#[tokio::test]
+async fn mail_automation_is_unavailable_without_the_source_key() {
+    let planes = crate::isolated_test_planes(&std::sync::Arc::new(crate::HealthState::new()));
+    planes.routes.insert(19, 2, desktop());
+    let (writer, mut outgoing) = mpsc::channel(2);
+    for body in [
+        include_bytes!("../../../tests/vectors/permission-mail-automation-v1/request.json")
+            .as_slice(),
+        include_bytes!("../../../tests/vectors/permission-mail-automation-v1/status-request.json")
+            .as_slice(),
+    ] {
+        Box::pin(crate::handle_route_request(request(body), &writer, &planes))
+            .await
+            .unwrap();
+        assert_eq!(outgoing.try_recv().unwrap().body, br#"{"result":{"rows":[{"feature":"mail","permission":"automation","state":"unavailable"}]}}"#);
+    }
+}

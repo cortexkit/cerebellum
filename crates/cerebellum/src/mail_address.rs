@@ -20,6 +20,8 @@ mod assigned_notice;
 mod assigned_rules;
 #[cfg(any(test, mail_source_reviewed))]
 pub(crate) mod assigned_tool;
+#[cfg(mail_source_reviewed)]
+pub(crate) mod automation;
 mod batches;
 mod progress_check;
 #[path = "mail_address/source/progress/directory.rs"]
@@ -89,6 +91,8 @@ pub(crate) enum State {
     NotRunning,
     Refused,
     NotAskedYet,
+    #[cfg(mail_source_reviewed)]
+    Asking,
     Unknown,
 }
 

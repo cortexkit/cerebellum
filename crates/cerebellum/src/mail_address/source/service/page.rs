@@ -124,7 +124,7 @@ impl Service {
             revision: revision.to_string(),
             last_checked_ms: page.last_checked_ms,
             next_check_ms: page.next_check_ms,
-            state: page.state.into(),
+            state: wire::Code::page(page.state),
             gap: page.gap.map(|gap| Gap {
                 assignment_id: id,
                 revision: revision.to_string(),

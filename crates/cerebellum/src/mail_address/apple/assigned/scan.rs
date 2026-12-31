@@ -148,7 +148,7 @@ impl<R: RawMail> Session<'_, R> {
                     }
                 }
                 Ok(None) => {}
-                Err(reason @ (Failure::NotPermitted | Failure::ProcessChanged)) => {
+                Err(reason @ (Failure::NotPermitted(_) | Failure::ProcessChanged)) => {
                     return Err(reason);
                 }
                 Err(reason) => break End::Stopped(reason),

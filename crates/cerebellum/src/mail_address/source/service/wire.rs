@@ -1,6 +1,7 @@
 use serde::Serialize;
 
 use super::State;
+use crate::mail_address::assigned::MissingPermission;
 use crate::mail_address::batches::{NotNow, Refusal, Reply};
 
 pub(super) fn result<T: Serialize>(value: T) -> Vec<u8> {
@@ -47,7 +48,9 @@ pub(crate) fn source_unavailable(state: State) -> Vec<u8> {
         #[serde(skip_serializing_if = "Option::is_none")]
         permission: Option<&'static str>,
     }
-    let Code { code, permission } = state.into();
+    let Code {
+        code, permission, ..
+    } = state.into();
     failure(Error {
         code: "source_unavailable",
         message: "Apple Mail can't be read right now. Try again in a few minutes.",
@@ -64,6 +67,18 @@ pub(super) struct Code {
     code: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     permission: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    permission_state: Option<MissingPermission>,
+}
+
+impl Code {
+    pub(super) fn page(state: State) -> Self {
+        let mut code = Self::from(state);
+        if let State::PermissionMissing(permission) = state {
+            code.permission_state = permission;
+        }
+        code
+    }
 }
 
 impl From<State> for Code {
@@ -72,7 +87,7 @@ impl From<State> for Code {
             State::Starting => "starting",
             State::Ok => "ok",
             State::MailClosed => "mail_closed",
-            State::PermissionMissing => "permission_missing",
+            State::PermissionMissing(_) => "permission_missing",
             State::SignInNeeded => "sign_in_needed",
             State::FonsoElsewhere => "fonso_elsewhere",
             State::Pending => "pending",
@@ -81,7 +96,8 @@ impl From<State> for Code {
         };
         Self {
             code,
-            permission: (state == State::PermissionMissing).then_some("automation"),
+            permission: matches!(state, State::PermissionMissing(_)).then_some("automation"),
+            permission_state: None,
         }
     }
 }
@@ -175,6 +191,7 @@ pub(in crate::mail_address) fn notice(reply: Result<Reply, Refusal>) -> Vec<u8> 
             state: Code {
                 code: "position_reset",
                 permission: None,
+                permission_state: None,
             },
         },
         Err(Refusal::SettlementRefused) => {

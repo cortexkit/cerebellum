@@ -9,7 +9,7 @@ use super::{
             accounts::{
                 AccountKind, Binding, Inventory, Loopback, Property, RowReason, SelectionError,
             },
-            Check, Decision, Failure, Result,
+            Check, Decision, Failure, MissingPermission, Result,
         },
         assigned::{Checked, Listing},
     },
@@ -190,8 +190,14 @@ async fn picker_reads_settings_only_and_requires_passive_permission_for_the_same
     assert_eq!(trial.events(), account_events());
 
     for (state, expected) in [
-        (State::NotAskedYet, Failure::NotPermitted),
-        (State::Refused, Failure::NotPermitted),
+        (
+            State::NotAskedYet,
+            Failure::NotPermitted(Some(MissingPermission::NotRequested)),
+        ),
+        (
+            State::Refused,
+            Failure::NotPermitted(Some(MissingPermission::Denied)),
+        ),
         (State::Unknown, Failure::PermissionUnknown),
     ] {
         trial.change(|mail| mail.permission = Some(state));
@@ -223,7 +229,10 @@ async fn permission_or_process_change_discards_the_answer() {
         }
         None
     });
-    assert_eq!(picker.picker().await.err(), Some(Failure::NotPermitted));
+    assert_eq!(
+        picker.picker().await.err(),
+        Some(Failure::NotPermitted(Some(MissingPermission::Denied)))
+    );
     assert_eq!(picker.events(), account_events());
 
     let trial = trial();

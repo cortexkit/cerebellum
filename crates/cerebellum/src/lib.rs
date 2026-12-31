@@ -1901,7 +1901,10 @@ pub async fn run_entry() -> Result<(), ModuleError> {
     module_liveness::hold_until_exit(&data_home)?;
     // Without a review key for Mail or Photoshop nothing here sends an Apple
     // Event, so keep the events closed as well.
-    #[cfg(all(target_os = "macos", any_app_commands_reviewed))]
+    #[cfg(all(
+        target_os = "macos",
+        any(any_app_commands_reviewed, mail_source_reviewed)
+    ))]
     cerebellum_macos::apple_mail::open_events_for_module();
     #[cfg(notes_reviewed)]
     cerebellum_macos::apple_notes::open_events_for_module();

@@ -486,7 +486,11 @@ async fn failed_events_are_incomplete_and_an_object_gone_fact_is_refused() {
         (Fact::Source, EventError::Unreadable, Failure::Fact),
         (Fact::Source, EventError::TimedOut, Failure::Deadline),
         (Fact::Content, EventError::TimedOut, Failure::Deadline),
-        (Fact::Content, EventError::Os(-1743), Failure::NotPermitted),
+        (
+            Fact::Content,
+            EventError::Os(-1743),
+            Failure::NotPermitted(None),
+        ),
         (Fact::Sender, EventError::Gone, Failure::MessageGone),
     ] {
         let trial = trial();
