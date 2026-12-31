@@ -47,6 +47,12 @@ struct Published {
     assignment_index: assigned::IndexSlot,
 }
 
+impl Published {
+    fn no_current_list(&self) -> bool {
+        self.inventory.as_ref().is_none_or(|list| list.offline())
+    }
+}
+
 struct Reader {
     store: Weak<AbilityGrants>,
     route: Arc<dyn MailOpener>,
@@ -310,7 +316,7 @@ impl Reader {
                 || stamp.open()
                     && (changed
                         || needs_list
-                        || last.inventory.is_none() && Instant::now() >= retry_at)
+                        || last.no_current_list() && Instant::now() >= retry_at)
             {
                 let Some(store) = self.store.upgrade() else {
                     return;
@@ -389,7 +395,7 @@ impl Reader {
                 Ok(()) = written.changed(), if last.member.is_some() => {
                     self.remember_list(&last).await;
                 },
-                () = tokio::time::sleep_until(retry_at), if stamp.open() && last.inventory.is_none() => {},
+                () = tokio::time::sleep_until(retry_at), if stamp.open() && last.no_current_list() => {},
             }
         }
     }

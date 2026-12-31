@@ -528,3 +528,62 @@ async fn ready_live_access_cannot_be_substituted_by_an_offline_list() {
     let (answer, ()) = tokio::join!(restarted.result(A), make_list_ready);
     assert_eq!(answer.err(), Some(UNKNOWN));
 }
+
+#[tokio::test(start_paused = true)]
+async fn w20_quiet_watch_retries_offline_lists_without_a_mail_call() {
+    use crate::mail_address::source::index::Lookup;
+
+    const ASSIGNMENT: &str = "00000000000000000000000000000004";
+    for replaced_current in [false, true] {
+        let desk = Desk::new();
+        let peer = Peer::default();
+        let rig = if replaced_current {
+            let rig = after_current(&desk, &peer).await;
+            peer.inventory(offline(2, &[(A, 1, true)]));
+            live_reply(&peer, B, Reply::HubNotReady);
+            assert!(rig.result(B).await.is_ok());
+            std::fs::remove_file(mark_file(&rig)).unwrap();
+            rig
+        } else {
+            membership(&desk, Some(MEMBER)).await;
+            peer.inventory(offline(2, &[(A, 1, true)]));
+            marked_rig(&desk, peer.clone(), true, None)
+        };
+        reached(|| {
+            rig.reader
+                .inventory
+                .borrow()
+                .inventory
+                .as_ref()
+                .is_some_and(|list| list.offline())
+        })
+        .await;
+        assert!(rig.reader.assignment_index(cutoff()).await.is_none());
+        assert!(!mark_file(&rig).exists());
+        let _jobs = rig.background();
+
+        let mut active = access(3, 1, true, "here", 0);
+        active["assignments"] = json!([super::assigned::row(A, ASSIGNMENT)]);
+        peer.access(A, active);
+        peer.0.lock().unwrap().ack.insert(
+            A.into(),
+            Reply::Body(json!({
+                "acked": true, "restriction_revision": "1"
+            })),
+        );
+        peer.inventory(inventory(3, &[(A, 1, true)]));
+        let before = peer.count(RESTRICTIONS);
+        sleep(RETRY_DELAY - Duration::from_secs(1)).await;
+        assert_eq!(peer.count(RESTRICTIONS), before);
+        assert_eq!(peer.count(ACK), 0);
+        assert!(!mark_file(&rig).exists());
+
+        reached(|| rig.store.mail_ack_confirmed_for_test(A, 1)).await;
+        reached(|| mark_file(&rig).exists()).await;
+        assert_eq!(peer.count(RESTRICTIONS), before + 1);
+        assert_eq!(peer.count(ACK), 1);
+        let index = rig.reader.assignment_index(cutoff()).await.unwrap();
+        assert!(index.complete());
+        assert_eq!(index.lookup(ASSIGNMENT), Lookup::Owner(A));
+    }
+}
