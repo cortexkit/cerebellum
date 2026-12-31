@@ -80,7 +80,11 @@ pub(crate) enum EventError {
     Os(i32),
 }
 
-#[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+#[cfg(any(
+    test,
+    mail_source_reviewed,
+    all(feature = "desk-probe", target_os = "macos")
+))]
 pub(crate) struct AccountReadError {
     pub error: EventError,
     /// Time charged by the native inventory read before reporting a deadline.
@@ -139,7 +143,11 @@ pub(crate) trait RawMail: Send + Sync + 'static {
     fn quotes_original(&self, mail: Self::Process, limit: Duration) -> Result<bool, EventError>;
 
     /// Passive permission for exactly this process. Like `state`, it may stall.
-    #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+    #[cfg(any(
+        test,
+        mail_source_reviewed,
+        all(feature = "desk-probe", target_os = "macos")
+    ))]
     fn assigned_permission(&self, mail: Self::Process) -> State;
     /// Lets a scripted source charge time to the scan's estimate without sleeping.
     /// Actual event timeouts and the worker deadline always use the real clock.
@@ -147,27 +155,43 @@ pub(crate) trait RawMail: Send + Sync + 'static {
     fn scan_now(&self) -> Instant {
         Instant::now()
     }
-    #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+    #[cfg(any(
+        test,
+        mail_source_reviewed,
+        all(feature = "desk-probe", target_os = "macos")
+    ))]
     fn assigned_accounts(
         &self,
         mail: Self::Process,
         deadline: Instant,
     ) -> Result<Vec<super::super::assigned::accounts::Account>, AccountReadError>;
     /// Preserve missing entries, including trailing ones, for the pair of list reads.
-    #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+    #[cfg(any(
+        test,
+        mail_source_reviewed,
+        all(feature = "desk-probe", target_os = "macos")
+    ))]
     fn assigned_inboxes(
         &self,
         mail: Self::Process,
         limit: Duration,
     ) -> Result<Vec<Option<String>>, EventError>;
-    #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+    #[cfg(any(
+        test,
+        mail_source_reviewed,
+        all(feature = "desk-probe", target_os = "macos")
+    ))]
     fn assigned_numbers(
         &self,
         mail: Self::Process,
         inbox: &Inbox,
         limit: Duration,
     ) -> Result<Vec<u64>, EventError>;
-    #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+    #[cfg(any(
+        test,
+        mail_source_reviewed,
+        all(feature = "desk-probe", target_os = "macos")
+    ))]
     fn assigned_dates(
         &self,
         mail: Self::Process,

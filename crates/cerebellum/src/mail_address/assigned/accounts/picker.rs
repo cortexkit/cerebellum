@@ -1,9 +1,11 @@
 //! The operator and the registry see the same rows. Only a fresh inventory
 //! can turn a returned identifier back into a checked account binding.
 
-use super::{same_mail_address, Binding, Inventory, Property, Row, RowReason};
+use super::{same_mail_address, Binding, Inventory, Property, Row, RowReason, SelectionError};
+#[cfg(test)]
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+#[cfg(test)]
 use std::collections::HashSet;
 use subc_protocol::MachineId;
 
@@ -38,6 +40,7 @@ impl Row {
 }
 
 impl Inventory {
+    #[cfg(test)]
     pub(crate) fn picker_reply(&self, machine: &MachineId) -> Option<Value> {
         let mut seen = HashSet::new();
         let mut addresses = Vec::new();
@@ -71,20 +74,42 @@ impl Inventory {
         Some(json!({"source":"apple_mail", "addresses":addresses}))
     }
 
+    #[cfg(test)]
     pub(crate) fn resolve_address(
         &self,
         machine: &MachineId,
         id: &str,
         address: &str,
     ) -> Option<Binding> {
+        self.checked_address(machine, id, address).ok()
+    }
+
+    pub(in crate::mail_address) fn checked_address(
+        &self,
+        machine: &MachineId,
+        id: &str,
+        address: &str,
+    ) -> Result<Binding, SelectionError> {
         let mut matching = self
             .rows()
             .iter()
             .filter(|row| row.address_id(machine) == id);
-        let row = matching.next()?;
-        if matching.next().is_some() || !same_mail_address(row.address()?, address) {
-            return None;
+        let Some(row) = matching.next() else {
+            return Err(if self.incomplete() {
+                SelectionError::IncompleteInventory
+            } else {
+                SelectionError::Stale
+            });
+        };
+        if matching.next().is_some() {
+            return Err(SelectionError::Unavailable(RowReason::Ambiguous));
         }
-        row.select().ok()
+        if !row
+            .address()
+            .is_some_and(|found| same_mail_address(found, address))
+        {
+            return Err(SelectionError::Stale);
+        }
+        row.select()
     }
 }

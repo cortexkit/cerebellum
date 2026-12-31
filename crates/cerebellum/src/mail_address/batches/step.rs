@@ -78,6 +78,21 @@ impl Progress {
         self.0.window_cutoff_second(checked_at_ms)
     }
 
+    pub(in super::super) fn admissions(&self) -> impl Iterator<Item = (Fingerprint, u64)> + '_ {
+        self.0
+            .admissions
+            .iter()
+            .map(|mail| (mail.identity, mail.received_at_ms / MS_PER_SECOND))
+    }
+
+    pub(in super::super) fn time_current(&self, now_ms: u64) -> bool {
+        self.0.checked.is_none_or(|times| times.now_ms <= now_ms)
+    }
+
+    pub(in super::super) fn saved_cutoff_second(&self) -> Option<u64> {
+        self.0.receipt_cutoff_second
+    }
+
     /// These identities only narrow a fresh checked listing; they do not authorize reading items.
     pub(in super::super) fn members(
         &self,

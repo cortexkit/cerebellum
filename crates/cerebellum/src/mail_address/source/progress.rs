@@ -4,7 +4,11 @@ mod directory;
 #[cfg(test)]
 mod tests;
 
-use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+};
 
 use cerebellum_core::format_floor::{self, DurableFormat, FloorError, FORMAT_FLOOR_FILE};
 use sha2::{Digest, Sha256};
@@ -19,6 +23,9 @@ use directory::Directory;
 pub(crate) const TREE: &str = "mail-source";
 pub(crate) const FORMAT: DurableFormat = DurableFormat::new(TREE, batches::VERSION as u64);
 const MAX_FLOOR_BYTES: usize = 64 * 1024;
+// Every assignment file shares one directory lock, which does not wait on a
+// competing writer. Serialize this process's saves and removals first.
+static WRITER: Mutex<()> = Mutex::new(());
 
 // Store only the categories a caller can act on, not paths, decoder errors or input bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,6 +50,22 @@ pub(in crate::mail_address) struct ProgressFile {
 }
 
 impl ProgressFile {
+    pub(in crate::mail_address) fn prune(
+        data_home: &Path,
+        current_ids: impl Iterator<Item = impl AsRef<str>>,
+        current: impl Fn() -> bool,
+    ) -> Result<(), Fault> {
+        let kept = current_ids
+            .map(|id| assignment_digest(id.as_ref()).map(|id| file_name(&id)))
+            .collect::<Result<HashSet<_>, _>>()?;
+        let _writer = WRITER.lock().map_err(|_| Fault::Write)?;
+        let Some(tree) = Directory::open(&tree_path(data_home)).map_err(|_| Fault::Write)? else {
+            return Ok(());
+        };
+        tree.prune(|name| canonical_name(name) && !kept.contains(name), current)
+            .map_err(|_| Fault::Write)
+    }
+
     /// `binding` is the live source's digest of the local evidence and owner.
     /// Bind it to the service's assignment id as well, so moving a file does
     /// not let a different assignment with the same local evidence resume it.
@@ -120,6 +143,7 @@ impl ProgressFile {
     // Called by Proposal::commit, after checking the proposal belongs to this file.
     pub(in crate::mail_address) fn save(&self, next: &Progress) -> Result<(), Fault> {
         let bytes = next.encode().map_err(Fault::State)?;
+        let _writer = WRITER.lock().map_err(|_| Fault::Write)?;
         let tree = Directory::ensure(&self.tree).map_err(|_| Fault::Write)?;
         let _lock = tree.lock().map_err(|_| Fault::Write)?;
         let new_floor = floor(&tree)?;
@@ -146,11 +170,21 @@ impl ProgressFile {
     /// the floor can't be read. An inactive source need not create any files.
     pub(in crate::mail_address) fn remove(data_home: &Path, assignment: &str) -> Result<(), Fault> {
         let name = file_name(&assignment_digest(assignment)?);
+        let _writer = WRITER.lock().map_err(|_| Fault::Write)?;
         let Some(tree) = Directory::open(&tree_path(data_home)).map_err(|_| Fault::Write)? else {
             return Ok(());
         };
         tree.remove(&name).map_err(|_| Fault::Write)
     }
+}
+
+fn canonical_name(name: &str) -> bool {
+    name.strip_suffix(".json").is_some_and(|stem| {
+        stem.len() == 64
+            && stem
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
 }
 
 fn tree_path(data_home: &Path) -> PathBuf {

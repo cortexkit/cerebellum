@@ -70,6 +70,8 @@ fn never_quote_mail() {
 pub(crate) struct MailWorker {
     sender: mpsc::Sender<Work>,
     slot: Arc<Semaphore>,
+    #[cfg(any(test, mail_source_reviewed))]
+    source_slot: Arc<Semaphore>,
     /// None in tests that don't ask macOS for the permission.
     permission: Option<Question>,
     pauses: Arc<AtomicU64>,
@@ -81,6 +83,38 @@ pub(crate) struct MailWorker {
 }
 
 impl MailWorker {
+    #[cfg(any(test, mail_source_reviewed))]
+    pub(super) async fn source_piece(
+        &self,
+        query: super::source::checks::Question,
+        deadline: Instant,
+        authorize: impl FnOnce() -> bool + Send + 'static,
+    ) -> super::assigned::Result<Option<super::source::checks::Piece>> {
+        // Only one source piece may line up for the shared thread. A queued
+        // foreground call can then be behind at most one source piece, even
+        // if several assignments want to scan at once.
+        let piece = timeout_at(
+            tokio::time::Instant::from_std(deadline),
+            self.source_slot.clone().acquire_owned(),
+        )
+        .await
+        .map_err(|_| SourceError::Deadline)?
+        .map_err(|_| SourceError::Internal)?;
+        self.run(deadline, true, move |source, deadline| {
+            // Hold the source slot until the blocking work returns, even if
+            // the async caller has timed out and no longer wants the answer.
+            let _piece = piece;
+            // The assignment may have changed while waiting for the thread.
+            if !(query.open)() || !authorize() {
+                return Ok(None);
+            }
+            let deadline = deadline.min(Instant::now() + std::time::Duration::from_secs(4));
+            Ok(Some(source.source_piece(query, deadline)))
+        })
+        .await?
+        .transpose()
+    }
+
     #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
     pub(super) async fn assigned_picker(
         &self,
@@ -150,6 +184,8 @@ impl MailWorker {
         Ok(Self {
             sender,
             slot: Arc::new(Semaphore::new(1)),
+            #[cfg(any(test, mail_source_reviewed))]
+            source_slot: Arc::new(Semaphore::new(1)),
             permission: None,
             pauses: Arc::default(),
             list_cursors: ListCursors::default(),

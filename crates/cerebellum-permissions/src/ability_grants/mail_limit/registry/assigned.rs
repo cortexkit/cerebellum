@@ -114,7 +114,7 @@ impl AssignedMail {
 impl CheckedAccess {
     /// Routing only. Residence and local durability are not required to find
     /// the owner of a pending assignment or one whose Fonso has moved away.
-    pub fn assignment_ids(&self, inventory: &Inventory) -> Option<Vec<String>> {
+    pub fn assignment_routes(&self, inventory: &Inventory) -> Option<Vec<AssignmentRoute>> {
         let (owner, computer) = &self.assignment_scope;
         (self.position() == inventory.position
             && self.answer.restricted
@@ -125,10 +125,28 @@ impl CheckedAccess {
         Some(
             self.answer
                 .assignments(owner, computer.as_deref()?)?
-                .into_keys()
+                .into_values()
+                .map(|row| AssignmentRoute {
+                    id: row.id().to_owned(),
+                    address_id: row.address_id().to_owned(),
+                    revision: row.revision(),
+                    active: row.active(),
+                    here: self.answer.residence == Residence::Here,
+                    elsewhere: self.answer.residence == Residence::Elsewhere,
+                })
                 .collect(),
         )
     }
+}
+
+/// Local routing and scheduling facts, not permission to ask Mail.
+pub struct AssignmentRoute {
+    pub id: String,
+    pub address_id: String,
+    pub revision: u64,
+    pub active: bool,
+    pub here: bool,
+    pub elsewhere: bool,
 }
 
 impl AbilityGrants {

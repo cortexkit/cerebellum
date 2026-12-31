@@ -4,7 +4,11 @@ use std::time::{Duration, Instant};
 
 use cerebellum_macos::apple_mail::{MailError, MailProcess, ReceivedField, ReceivedValue};
 
-#[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+#[cfg(any(
+    test,
+    mail_source_reviewed,
+    all(feature = "desk-probe", target_os = "macos")
+))]
 use {
     super::super::assigned::accounts::{Account, AccountKind, Property},
     super::raw::AccountReadError,
@@ -66,7 +70,11 @@ fn place(inbox: &Inbox) -> Result<i32, EventError> {
     inbox.place.try_into().map_err(|_| EventError::Gone)
 }
 
-#[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+#[cfg(any(
+    test,
+    mail_source_reviewed,
+    all(feature = "desk-probe", target_os = "macos")
+))]
 fn property<T, U>(value: AccountProperty<T>, convert: impl FnOnce(T) -> U) -> Property<U> {
     match value {
         AccountProperty::Value(value) => Property::Value(convert(value)),
@@ -169,12 +177,20 @@ impl RawMail for Native {
         Ok(mail.quotes_original(limit)?)
     }
 
-    #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+    #[cfg(any(
+        test,
+        mail_source_reviewed,
+        all(feature = "desk-probe", target_os = "macos")
+    ))]
     fn assigned_permission(&self, mail: MailProcess) -> State {
         permission_state(mail.permission())
     }
 
-    #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+    #[cfg(any(
+        test,
+        mail_source_reviewed,
+        all(feature = "desk-probe", target_os = "macos")
+    ))]
     fn assigned_accounts(
         &self,
         mail: MailProcess,
@@ -219,7 +235,11 @@ impl RawMail for Native {
             .collect())
     }
 
-    #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+    #[cfg(any(
+        test,
+        mail_source_reviewed,
+        all(feature = "desk-probe", target_os = "macos")
+    ))]
     fn assigned_inboxes(
         &self,
         mail: MailProcess,
@@ -228,7 +248,11 @@ impl RawMail for Native {
         Ok(mail.inbox_accounts(limit)?)
     }
 
-    #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+    #[cfg(any(
+        test,
+        mail_source_reviewed,
+        all(feature = "desk-probe", target_os = "macos")
+    ))]
     fn assigned_numbers(
         &self,
         mail: MailProcess,
@@ -241,7 +265,11 @@ impl RawMail for Native {
             .collect()
     }
 
-    #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+    #[cfg(any(
+        test,
+        mail_source_reviewed,
+        all(feature = "desk-probe", target_os = "macos")
+    ))]
     fn assigned_dates(
         &self,
         mail: MailProcess,

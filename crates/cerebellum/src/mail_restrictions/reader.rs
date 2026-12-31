@@ -27,9 +27,13 @@ use super::wire;
 
 #[cfg(any(test, mail_source_reviewed))]
 mod assigned;
+#[cfg(any(test, mail_source_reviewed))]
+pub(crate) use assigned::AssignmentUpdates;
 mod confirmation;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::source_support::SourceRegistry;
 
 #[derive(Clone)]
 struct Published {

@@ -17,7 +17,7 @@ pub use registry::{
     AckCheck, CheckedAccess, ConfirmationWork, SentAck, Update, WatchLease, WatchStamp,
 };
 #[cfg(any(test, permission_fixtures, mail_source_reviewed))]
-pub use registry::{AssignedAnswer, AssignedMail, AssignedRefusal};
+pub use registry::{AssignedAnswer, AssignedMail, AssignedRefusal, AssignmentRoute};
 
 use std::{collections::BTreeMap, future::Future, num::NonZeroU64, pin::Pin, sync::Arc};
 

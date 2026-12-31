@@ -2,6 +2,8 @@
 //! legacy caches or used to skip a later read.
 
 mod open;
+#[cfg(any(test, mail_source_reviewed))]
+mod piece;
 mod scan;
 
 use std::{
@@ -47,18 +49,23 @@ impl<R: RawMail> AppleMail<R> {
         completed: impl FnOnce(&Result<T>) -> bool,
         run: impl FnOnce(&Session<'_, R>) -> Result<T>,
     ) -> Result<T> {
-        self.question(
-            deadline,
-            QuestionMode::Assigned,
-            completed,
-            |source, asking| {
-                Ok(source.assigned_ready(asking).and_then(|()| {
-                    let answer = run(&Session { asking });
-                    source.assigned_ready(asking)?;
-                    answer
-                }))
-            },
-        )?
+        self.assigned_question_in_mode(deadline, QuestionMode::Assigned, completed, run)
+    }
+
+    fn assigned_question_in_mode<T>(
+        &mut self,
+        deadline: Instant,
+        mode: QuestionMode,
+        completed: impl FnOnce(&Result<T>) -> bool,
+        run: impl FnOnce(&Session<'_, R>) -> Result<T>,
+    ) -> Result<T> {
+        self.question(deadline, mode, completed, |source, asking| {
+            Ok(source.assigned_ready(asking).and_then(|()| {
+                let answer = run(&Session { asking });
+                source.assigned_ready(asking)?;
+                answer
+            }))
+        })?
     }
 
     fn assigned_ready(&mut self, asking: &Asking<'_, R>) -> Result<()> {
@@ -72,6 +79,10 @@ impl<R: RawMail> AppleMail<R> {
             return Err(Failure::Deadline);
         }
         let state = self.assigned_permission(asking);
+        #[cfg(any(test, mail_source_reviewed))]
+        if asking.open.as_ref().is_some_and(|open| !open()) {
+            return Err(Failure::Deadline);
+        }
         // Permission is passive but may wait. No event may go to a different
         // run of Mail from the one found before that wait.
         match asking.raw.process(asking.deadline) {
@@ -109,8 +120,14 @@ impl<R: RawMail> AppleMail<R> {
         let (send, receive) = mpsc::channel();
         let raw = Arc::clone(&self.raw);
         let mail = asking.mail;
+        #[cfg(any(test, mail_source_reviewed))]
+        let open = asking.open.clone();
         if self
             .start_thread(move || {
+                #[cfg(any(test, mail_source_reviewed))]
+                if open.is_some_and(|open| !open()) {
+                    return;
+                }
                 let _ = send.send(raw.assigned_permission(mail));
             })
             .is_err()
@@ -324,8 +341,25 @@ impl<R: RawMail> Bound<'_, R> {
     }
 
     fn fact(&self, inbox: &Inbox, number: u64, property: Fact) -> Result<Value> {
+        self.fact_with_time(
+            inbox,
+            number,
+            property,
+            self.session.asking.time_for_a_mail()?,
+        )
+    }
+
+    fn fact_with_time(
+        &self,
+        inbox: &Inbox,
+        number: u64,
+        property: Fact,
+        limit: Duration,
+    ) -> Result<Value> {
         let asking = self.session.asking;
-        let limit = asking.time_for_a_mail()?;
+        if limit.is_zero() {
+            return Err(Failure::Deadline);
+        }
         asking
             .raw
             .fact(asking.mail, inbox, number, property, limit)
@@ -346,7 +380,19 @@ impl<R: RawMail> Bound<'_, R> {
         second: i64,
         decide: &Decide,
     ) -> Result<Option<Checked>> {
-        let read = |property| self.fact(inbox, number, property);
+        self.read_with(inbox, number, second, decide, |property| {
+            self.fact(inbox, number, property)
+        })
+    }
+
+    fn read_with(
+        &self,
+        inbox: &Inbox,
+        number: u64,
+        second: i64,
+        decide: &Decide,
+        read: impl Fn(Fact) -> Result<Value>,
+    ) -> Result<Option<Checked>> {
         match read(Fact::Junk)? {
             Value::Flag(true) => return Ok(None),
             Value::Flag(false) => {}
@@ -408,6 +454,23 @@ pub(in crate::mail_address) struct Checked {
     pub message_id: Option<String>,
     pub facts: incoming::Facts,
     originals: [u8; 32],
+}
+
+#[cfg(any(test, mail_source_reviewed))]
+impl Checked {
+    pub(in crate::mail_address) fn source_evidence(&self) -> [u8; 32] {
+        let mut hash = Sha256::new();
+        hash.update(b"cerebellum/assigned-mail/notice-evidence/v1\0");
+        hash.update(self.originals);
+        if let Some(id) = &self.message_id {
+            hash.update([1]);
+            hash.update((id.len() as u64).to_le_bytes());
+            hash.update(id.as_bytes());
+        } else {
+            hash.update([0]);
+        }
+        hash.finalize().into()
+    }
 }
 
 fn evidence(texts: [&Option<String>; 3], lists: [&[Option<String>]; 2]) -> [u8; 32] {

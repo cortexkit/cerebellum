@@ -17,7 +17,7 @@ use super::{
 #[cfg(any(test, permission_fixtures, mail_source_reviewed))]
 mod assigned;
 #[cfg(any(test, permission_fixtures, mail_source_reviewed))]
-pub use assigned::{AssignedAnswer, AssignedMail, AssignedRefusal};
+pub use assigned::{AssignedAnswer, AssignedMail, AssignedRefusal, AssignmentRoute};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WatchStamp {

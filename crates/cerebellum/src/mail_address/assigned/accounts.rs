@@ -4,7 +4,7 @@ use cerebellum_ability::mail_address::{same_mail_address, valid_mail_address};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-#[cfg(test)]
+#[cfg(any(test, mail_source_reviewed))]
 mod picker;
 #[cfg(test)]
 mod tests;

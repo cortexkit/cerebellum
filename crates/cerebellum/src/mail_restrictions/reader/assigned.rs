@@ -10,10 +10,24 @@ const UNKNOWN: AssignedRefusal = AssignedRefusal::Unknown { retryable: true };
 
 pub(super) type IndexSlot = Arc<Mutex<Option<Arc<Index>>>>;
 
+pub(crate) struct AssignmentUpdates(tokio::sync::watch::Receiver<super::Published>);
+
+impl AssignmentUpdates {
+    pub(crate) async fn changed(&mut self) -> bool {
+        self.0.changed().await.is_ok()
+    }
+}
+
 impl Task {
     #[allow(dead_code, reason = "the routing index has no served callers yet")]
     pub(crate) async fn assignment_index(&self, cutoff: Instant) -> Option<Arc<Index>> {
         self.reader.assignment_index(cutoff).await
+    }
+
+    pub(crate) fn assignment_updates(&self) -> AssignmentUpdates {
+        let mut published = self.reader.inventory.clone();
+        published.borrow_and_update();
+        AssignmentUpdates(published)
     }
 }
 
@@ -29,7 +43,22 @@ impl Reader {
             if !stamp.open() || Instant::now() >= cutoff {
                 return None;
             }
-            let inventory = self.get_inventory(stamp, None).await?;
+            // Index discovery follows the limit reader; it must not request
+            // another inventory when that reader has not published one yet.
+            let mut observed = self.inventory.clone();
+            let inventory = loop {
+                {
+                    let published = observed.borrow_and_update();
+                    if published.stamp == stamp {
+                        break published.inventory.clone()?;
+                    }
+                }
+                tokio::select! {
+                    biased;
+                    _ = lease.changed() => return None,
+                    changed = observed.changed() => changed.ok()?,
+                }
+            };
             let slot = {
                 let published = self.inventory.borrow();
                 if published.stamp != stamp
