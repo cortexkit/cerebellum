@@ -152,6 +152,35 @@ fn mailboxes_list_and_choices_use_mail_account_labels_without_exposing_uuid() {
 }
 
 #[test]
+fn mail_accounts_with_an_empty_wal_supply_both_labels() {
+    let fx = Fixture::new();
+    let billing = "imap://A0000000-0000-0000-0000-000000000001/INBOX";
+    let orders = "imap://A0000000-0000-0000-0000-000000000002/INBOX";
+    fixture_mailboxes(&fx, &[billing, orders]);
+    accounts(&fx)
+        .execute_batch(&format!(
+            "{ACCOUNT_TABLE};
+             INSERT INTO ZACCOUNT VALUES
+             (1, 'A0000000-0000-0000-0000-000000000001', 'Local Billing', NULL, NULL),
+             (2, 'A0000000-0000-0000-0000-000000000002', 'Local Orders', NULL, NULL);"
+        ))
+        .unwrap();
+    checkpoint_to_empty_wal(&fx.home.join("Library/Accounts/Accounts4.sqlite"));
+
+    let mut helper = fx.start();
+    assert_eq!(
+        choices(&mut helper),
+        json!({"type":"result","value":{"choices":[
+            {"id":"account:a0000000-0000-0000-0000-000000000001","label":"Local Billing"},
+            {"id":"account:a0000000-0000-0000-0000-000000000002","label":"Local Orders"},
+            {"id":billing,"label":"INBOX","account":"Local Billing"},
+            {"id":orders,"label":"INBOX","account":"Local Orders"}
+        ]}}),
+    );
+    helper.close();
+}
+
+#[test]
 fn mail_accounts_missing_locked_or_unrecognized_do_not_stop_the_list() {
     let fx = Fixture::new();
     let id = "ews://83454453-AB44-448A-8C21-F23CCAA8883F/Inbox";

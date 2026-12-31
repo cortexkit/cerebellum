@@ -251,6 +251,37 @@ fn wal_reader_sees_committed_rows_and_does_not_change_live_files() {
 }
 
 #[test]
+fn wal_reader_opens_a_checkpointed_store_with_an_empty_wal() {
+    let fixture = Fixture::new();
+    let mut writer = Writer::wal(&fixture.file(""));
+    writer.write("PRAGMA wal_checkpoint(TRUNCATE);");
+    // Killing the fixture writer leaves the checkpointed sidecars in place,
+    // like a copy of the three files taken while the store is idle.
+    drop(writer);
+    assert_eq!(&fs::read(fixture.file("")).unwrap()[18..20], &[2, 2]);
+    assert_eq!(fs::metadata(fixture.file("-wal")).unwrap().len(), 0);
+    assert_eq!(fs::metadata(fixture.file("-shm")).unwrap().len(), 32_768);
+    view(&fixture, &["committed"], &["", "-wal", "-shm"]);
+}
+
+#[test]
+fn wal_reader_sees_a_commit_after_opening_an_empty_wal() {
+    let fixture = Fixture::new();
+    let mut writer = Writer::wal(&fixture.file(""));
+    writer.write("PRAGMA wal_checkpoint(TRUNCATE);");
+    assert_eq!(fs::metadata(fixture.file("-wal")).unwrap().len(), 0);
+    let reader = fixture.preflight().open_read_only(deadline()).unwrap();
+    assert_eq!(rows(&reader), ["committed"]);
+
+    writer.write("INSERT INTO fixture VALUES ('new commit');");
+    assert!(fs::metadata(fixture.file("-wal")).unwrap().len() > 0);
+    let after_commit = fixture.bytes();
+    assert_eq!(rows(&reader), ["committed", "new commit"]);
+    drop(reader);
+    assert_eq!(fixture.bytes(), after_commit);
+}
+
+#[test]
 fn closing_readers_releases_every_store_descriptor() {
     // Count only descriptors on this fixture's files, so files that other
     // tests open in this process do not change the count.
