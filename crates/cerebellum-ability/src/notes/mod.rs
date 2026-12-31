@@ -3,6 +3,8 @@
 mod change;
 mod desk;
 mod render;
+#[cfg(any(test, all(notes_reviewed, organizer_changes_reviewed)))]
+pub mod revision;
 
 pub use change::{plan_change, AddedAs, Change, EditPlan, PlanError};
 pub use desk::{

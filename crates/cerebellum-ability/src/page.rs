@@ -190,6 +190,24 @@ fn take_organizer_revisions(
     use crate::{helper_server::pim_changes::valid_revision, ItemKind};
 
     let mut revisions = Vec::new();
+    #[cfg(notes_reviewed)]
+    if kind == ItemKind::Note {
+        for item in &mut items {
+            let revision = item
+                .as_object_mut()
+                .and_then(|item| item.remove("revision"));
+            if !revision
+                .as_ref()
+                .and_then(Value::as_str)
+                .is_some_and(|revision| {
+                    crate::notes::revision::matches_ticks(revision, &item["ticks"])
+                })
+            {
+                return Err(ValidationError::new("result", "invalid note revision"));
+            }
+            revisions.push(revision);
+        }
+    }
     if matches!(
         kind,
         ItemKind::Event | ItemKind::Reminder | ItemKind::Contact

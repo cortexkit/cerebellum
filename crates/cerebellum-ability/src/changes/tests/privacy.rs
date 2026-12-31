@@ -103,9 +103,9 @@ fn decoded_text_is_redacted_across_all_applications() {
         (
             NOTES,
             "notes.edit",
-            json!({"folder":PLACE,"id":ITEM,"revision":REVISION,"fields":{
-                "title":"PRIVATE_SYNTHETIC_TITLE","body":"PRIVATE_SYNTHETIC_BODY"
-            }}),
+            json!({"folder":PLACE,"id":ITEM,"revision":REVISION,
+                "old_text":"PRIVATE_SYNTHETIC_TITLE","new_text":"PRIVATE_SYNTHETIC_BODY"
+            }),
         ),
         (
             NOTES,

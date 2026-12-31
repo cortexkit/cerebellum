@@ -124,9 +124,7 @@ pub(super) fn existing_at(ability: Ability, id: &str, item: &str, revision: &str
         }),
         Ability::Notes => TargetDetails::Notes(NoteFacts {
             locked: No,
-            append_preserves_other_content: Yes,
-            body_plain_representable: Yes,
-            title_preserves_other_content: Yes,
+            change_fits: Yes,
         }),
     };
     let mut facts = base(

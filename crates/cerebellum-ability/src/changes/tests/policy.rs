@@ -182,7 +182,7 @@ fn complete_and_reopen_and_note_append_and_edit_do_not_imply_each_other() {
     let edit = Request(
         NOTES,
         "notes.edit",
-        br#"{"folder":"L","id":"I","revision":"R","fields":{"body":"A"}}"#,
+        br#"{"folder":"L","id":"I","revision":"R","old_text":"A","new_text":"B"}"#,
     );
     for (saved, requested) in [
         (COMPLETE, reopen),

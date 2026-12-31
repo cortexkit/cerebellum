@@ -10,6 +10,7 @@ use crate::{
 
 pub(super) const LINE_BYTES: usize = 1024;
 pub(super) const BODY_BYTES: usize = 32 * 1024;
+pub(super) const OLD_TEXT_BYTES: usize = 16 * 1024;
 const MAX_MS: i64 = 9_007_199_254_740_991;
 
 pub(super) enum Text {
@@ -54,6 +55,17 @@ pub(super) fn id(value: Value) -> Parsed<String> {
     validate_id("id", &value).map_err(|_| DecodeError::FieldInvalid)?;
     if value.chars().any(|c| forbidden(c, false)) {
         return Err(DecodeError::FieldInvalid);
+    }
+    Ok(value)
+}
+
+pub(super) fn note_passage(value: Value, min: usize, max: usize) -> Parsed<String> {
+    let value = string(value)?;
+    if value.len() < min || value.chars().any(|c| forbidden(c, true)) {
+        return Err(DecodeError::FieldInvalid);
+    }
+    if value.len() > max {
+        return Err(DecodeError::FieldTooLong);
     }
     Ok(value)
 }
@@ -141,9 +153,9 @@ pub(super) fn events(mut fields: Object, creating: bool) -> Parsed<EventFields> 
     fields.finish(parsed)
 }
 
-pub(super) fn notes(mut fields: Object, creating: bool) -> Parsed<NoteFields> {
+pub(super) fn notes(mut fields: Object) -> Parsed<NoteFields> {
     let parsed = NoteFields {
-        title: title(&mut fields, creating)?,
+        title: Some(fields.required("title", name)?),
         body: fields.optional("body", |v| text(v, BODY_BYTES, Text::LinesAllowBlank))?,
     };
     fields.finish(parsed)

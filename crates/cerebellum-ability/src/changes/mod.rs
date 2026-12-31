@@ -196,6 +196,7 @@ pub enum ChangeData {
     Contacts(ContactFields),
     Notes(NoteFields),
     AppendText(String),
+    ReplaceText { old: String, new: String },
 }
 
 /// Keep omission distinct from an explicit null, even on create.

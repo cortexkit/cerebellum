@@ -30,7 +30,7 @@ const CONTACT: Request = Request(
 const NOTE: Request = Request(
     NOTES,
     "notes.edit",
-    br#"{"folder":"L","id":"I","revision":"R","fields":{"body":"A"}}"#,
+    br#"{"folder":"L","id":"I","revision":"R","old_text":"A","new_text":"B"}"#,
 );
 
 // Bind a fresh pending for each path to the same change and facts.

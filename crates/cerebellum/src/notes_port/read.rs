@@ -109,8 +109,7 @@ pub(super) fn read(
             }
             "notes.get" => {
                 let id = args.as_json()["id"].as_str().ok_or(Refusal::ArgsInvalid)?;
-                let item = get(source, id, &folders, scope, end, check)?;
-                json!({"item": Item::Note(item)})
+                get(source, id, &folders, scope, end, check)?
             }
             _ => return Err(Refusal::ArgsInvalid),
         };
@@ -237,7 +236,7 @@ fn get(
     scope: &BoundScope,
     end: Instant,
     check: impl Fn() -> Result<(), Refusal>,
-) -> Result<Note, Refusal> {
+) -> Result<Value, Refusal> {
     let raw = source.container(id, end)?.ok_or(Refusal::ItemNotFound)?;
     let picked = folders
         .values()
@@ -262,15 +261,16 @@ fn get(
     if source.locked(id, end)? {
         return Err(Refusal::ItemNotFound);
     }
-    let (text, contains, ticks, ticks_reason) = match source.field(id, &plaintext, end)? {
+    let field = source.field(id, &plaintext, end)?;
+    let (text, contains, ticks, ticks_reason) = match &field {
         Ok(field) => {
-            let (text, objects) = render_field(&field);
+            let (text, objects) = render_field(field);
             (text, objects, NoteTicks::Read, None)
         }
         Err(reason) => {
             // Plain text has one character for either, and doesn't say which.
             let text = plaintext.replace('\u{fffc}', "[table or attachment]");
-            (text, Vec::new(), NoteTicks::NotRead, Some(reason))
+            (text, Vec::new(), NoteTicks::NotRead, Some(*reason))
         }
     };
     check()?;
@@ -289,7 +289,15 @@ fn get(
     if source.locked(id, end)? {
         return Err(Refusal::ItemNotFound);
     }
-    Ok(Note {
+    #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+    let revision = cerebellum_ability::notes::revision::for_note(
+        id,
+        &picked.id,
+        summary.changed_ms,
+        &plaintext,
+        field.as_ref().ok(),
+    );
+    let item = Note {
         id: summary.id,
         folder: picked.id.clone(),
         title: summary.title,
@@ -306,7 +314,15 @@ fn get(
         ticks_reason,
         contains,
         truncated: Vec::new(),
-    })
+    };
+    let reply = json!({"item": Item::Note(item)});
+    #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+    let reply = {
+        let mut reply = reply;
+        reply["item"]["revision"] = json!(revision);
+        reply
+    };
+    Ok(reply)
 }
 
 #[cfg(test)]

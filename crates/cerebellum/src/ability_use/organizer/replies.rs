@@ -136,6 +136,33 @@ fn message(code: &str) -> Option<&'static str> {
         "not_saved" => {
             "Nothing was changed. The app's data store refused to save this change. Don't try the same change again."
         }
+        "text_not_found" => {
+            "Nothing was changed. The note doesn't contain that text. Read it again and copy the words you want to replace."
+        }
+        "text_not_unique" => {
+            "Nothing was changed. That text occurs more than once in the note. Include some words before or after it so it matches only once."
+        }
+        "text_has_marks" => {
+            "Nothing was changed. Leave out the marks at the start of list items. Copy only the words in the note."
+        }
+        "mixed_formatting" => {
+            "Nothing was changed. The text has more than one kind of formatting. Change the parts one by one."
+        }
+        "over_attachment" => {
+            "Nothing was changed. The text to replace crosses a table or attachment. Change the words on either side separately."
+        }
+        "note_not_shown" => {
+            "Nothing was changed. This computer couldn't verify which note was shown. Ask the person to open the note in Notes before trying again."
+        }
+        "notes_in_use" => {
+            "Nothing was changed. Notes is in use, or Computer Use is busy. Wait until it is free before trying again."
+        }
+        "notes_unresponsive" => {
+            "Nothing was changed. Notes didn't answer. Wait a few seconds, then read the note or list the folders before trying again."
+        }
+        "ticks_not_read" => {
+            "Nothing was changed. You read this note without its lists and ticks, so it isn't sure what the change would touch. Read it again with `notes.get` until `ticks` is `read`, then use that `revision`."
+        }
         _ => return None,
     })
 }

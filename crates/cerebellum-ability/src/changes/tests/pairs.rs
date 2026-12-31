@@ -51,7 +51,7 @@ pairs! {
     notes_append: NOTES / Notes, "notes.append", NotesAppend, false, true,
         br#"{"folder":"L","id":"I","revision":"R","text":"A\nB"}"#;
     notes_edit: NOTES / Notes, "notes.edit", NotesEdit, false, true,
-        br#"{"folder":"L","id":"I","revision":"R","fields":{"body":""}}"#;
+        br#"{"folder":"L","id":"I","revision":"R","old_text":"A","new_text":""}"#;
     notes_delete: NOTES / Notes, "notes.delete", NotesDelete, false, false,
         br#"{"folder":"L","id":"I","revision":"R"}"#;
 }

@@ -37,15 +37,15 @@ const NOTE_APPEND: Request = Request(
     "notes.append",
     br#"{"folder":"L","id":"I","revision":"R","text":"A"}"#,
 );
-const NOTE_BODY: Request = Request(
+const NOTE_REMOVE_PASSAGE: Request = Request(
     NOTES,
     "notes.edit",
-    br#"{"folder":"L","id":"I","revision":"R","fields":{"body":""}}"#,
+    br#"{"folder":"L","id":"I","revision":"R","old_text":"A","new_text":""}"#,
 );
 const NOTE_TITLE: Request = Request(
     NOTES,
     "notes.edit",
-    br#"{"folder":"L","id":"I","revision":"R","fields":{"title":"A"}}"#,
+    br#"{"folder":"L","id":"I","revision":"R","old_text":"Old title","new_text":"New title"}"#,
 );
 const NOTE_DELETE: Request = Request(
     NOTES,
@@ -425,7 +425,7 @@ fn note_mut(facts: &mut TargetFacts) -> &mut NoteFacts {
 
 #[test]
 fn unlocked_is_required_even_for_note_delete() {
-    for request in [NOTE_APPEND, NOTE_BODY, NOTE_TITLE, NOTE_DELETE] {
+    for request in [NOTE_APPEND, NOTE_REMOVE_PASSAGE, NOTE_TITLE, NOTE_DELETE] {
         let change = request.decode();
         for locked in [Yes, Unknown] {
             let mut facts = existing(Ability::Notes);
@@ -437,50 +437,21 @@ fn unlocked_is_required_even_for_note_delete() {
 }
 
 #[test]
-fn each_note_preservation_flag_authorizes_only_its_own_operation() {
-    let requests = [NOTE_APPEND, NOTE_BODY, NOTE_TITLE];
-    for (required, request) in requests.into_iter().enumerate() {
+fn append_and_replace_require_a_field_plan_but_delete_does_not() {
+    for request in [NOTE_APPEND, NOTE_REMOVE_PASSAGE, NOTE_TITLE] {
         let change = request.decode();
         for missing in [No, Unknown] {
             let mut facts = existing(Ability::Notes);
             valid(&change, &facts);
-            let note = note_mut(&mut facts);
-            *[
-                &mut note.append_preserves_other_content,
-                &mut note.body_plain_representable,
-                &mut note.title_preserves_other_content,
-            ][required] = missing;
+            note_mut(&mut facts).change_fits = missing;
             refuses(&change, &facts, Refuse::Preservation);
         }
     }
-    let both = decode(
-        NOTES,
-        "notes.edit",
-        br#"{"folder":"L","id":"I","revision":"R","fields":{"title":"A","body":""}}"#,
-    )
-    .unwrap();
-    let mut facts = existing(Ability::Notes);
-    valid(&both, &facts);
-    for yes in 0..3 {
-        let note = note_mut(&mut facts);
-        note.append_preserves_other_content = if yes == 0 { Yes } else { Unknown };
-        note.body_plain_representable = if yes == 1 { Yes } else { Unknown };
-        note.title_preserves_other_content = if yes == 2 { Yes } else { Unknown };
-        for (required, request) in requests.into_iter().enumerate() {
-            let change = request.decode();
-            if yes == required {
-                valid(&change, &facts);
-            } else {
-                refuses(&change, &facts, Refuse::Preservation);
-            }
-        }
-        refuses(&both, &facts, Refuse::Preservation);
+    for change_fits in [No, Unknown, Yes] {
+        let mut facts = existing(Ability::Notes);
+        note_mut(&mut facts).change_fits = change_fits;
         valid(&NOTE_DELETE.decode(), &facts);
     }
-    let note = note_mut(&mut facts);
-    note.body_plain_representable = Unknown;
-    note.title_preserves_other_content = Unknown;
-    valid(&NOTE_DELETE.decode(), &facts);
 }
 
 #[test]

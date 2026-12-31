@@ -115,14 +115,16 @@ fn fields() -> Vec<Field> {
         );
     }
     for (name, limit, multiline) in [("title", 1024, false), ("body", 32768, true)] {
+        let mut fields = json!({"title":"A"});
+        fields[name] = json!(SLOT);
         add(
             NOTES,
-            "notes.edit",
+            "notes.create",
             name,
             limit,
             multiline,
             json!({
-                "folder":"L", "id":"I", "revision":"R", "fields":{name:SLOT}
+                "folder":"L", "fields":fields
             }),
         );
     }
