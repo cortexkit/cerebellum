@@ -251,6 +251,9 @@ def _requires_test(predicate: List[Token], test_cfgs: Tuple[str, ...]) -> bool:
     name = predicate[0][1]
     if len(predicate) == 1:
         return name in test_cfgs
+    if [(kind, text) for kind, text, _ in predicate[:2]] == [("ident", "feature"), ("punct", "=")]:
+        return (len(predicate) == 3 and predicate[2][0] == "lit"
+                and f"feature={predicate[2][1]}" in test_cfgs)
     if name not in ("all", "any") or predicate[1][1] != "(" or predicate[-1][1] != ")":
         return False
     branches = []

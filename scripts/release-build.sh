@@ -744,6 +744,11 @@ if [[ -n $worktree_status ]]; then
 fi
 build_commit=$(checkout_git rev-parse --verify HEAD)
 
+if [[ ${CEREBELLUM_APP_COMMANDS_REVIEW_REVISION:-} == app-commands-ci ]]; then
+  echo 'error: the app commands test review key cannot be used for release.' >&2
+  exit 1
+fi
+
 for name in "${ATTESTATIONS[@]}"; do
   [[ $name == *_REVIEW_REVISION ]] || continue
   value=${!name:-}
