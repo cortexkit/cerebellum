@@ -15,7 +15,6 @@ use crate::AxElementActionError;
 
 #[cfg(feature = "desk-probe")]
 pub use crate::apple_events::open_events_for_attended_check;
-pub use crate::apple_events::open_events_for_module;
 pub use events::{Account, Container, Folder, NoteFacts, NoteFlag};
 pub use field::{Attachment, Field, FieldElement, Run};
 pub use words::NotesWords;

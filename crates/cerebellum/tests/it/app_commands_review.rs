@@ -294,6 +294,10 @@ const NOT_IN_A_BUILD: &[(&str, &str)] = &[
         "tests the judge of that reader",
     ),
     (
+        "scripts/desk/run-notes-check.sh",
+        "starts the attended check of Notes",
+    ),
+    (
         "scripts/desk/run-photoshop-check.sh",
         "starts the attended check of Photoshop",
     ),

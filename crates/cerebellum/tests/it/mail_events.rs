@@ -33,6 +33,8 @@ const ENTRY: &str = "crates/cerebellum/src/lib.rs";
 const BINARY: &str = "crates/cerebellum/src/main.rs";
 const DESK_CHECK: &str = "crates/cerebellum/src/ability_use/host_command/mail/desk.rs";
 const INBOX_PROBE: &str = "crates/cerebellum/examples/mail_inbox_probe/run.rs";
+const NOTES_SEAM: &str = "crates/cerebellum-macos/src/apple_notes/mod.rs";
+const NOTES_CHECK: &str = "crates/cerebellum/examples/notes_desk_check/run.rs";
 const PHOTOSHOP_CHECK: &str = "crates/cerebellum/examples/photoshop_desk_check/run.rs";
 
 /// These tests call the module's opener to show that it does nothing.
@@ -705,7 +707,15 @@ fn only_the_production_entry_and_the_attended_programs_open_apple_events() {
 
     assert_eq!(
         users("open_events_for_attended_check"),
-        [SWITCH, SEAM, INBOX_PROBE, PHOTOSHOP_CHECK, DESK_CHECK]
+        [
+            SWITCH,
+            SEAM,
+            NOTES_SEAM,
+            INBOX_PROBE,
+            NOTES_CHECK,
+            PHOTOSHOP_CHECK,
+            DESK_CHECK
+        ]
     );
     // The Photoshop check looks for the approval before it does anything else.
     let check = code(PHOTOSHOP_CHECK);
