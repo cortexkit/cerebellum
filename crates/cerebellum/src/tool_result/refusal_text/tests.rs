@@ -114,6 +114,18 @@ fn an_ability_refusal_keeps_its_own_words() {
 /// The rules every text follows. They are read by an agent that knows only
 /// its tools, so our own words for parts of this program mean nothing there.
 #[test]
+fn a_mail_ability_stopped_by_the_limit_says_who_can_lift_it() {
+    assert_eq!(
+        told(json!({"outcome": "ability_mail_limited"})),
+        "The user limited you to the mail assigned to you, so this mail ability isn't available to you. Only the user can lift the limit, in Alfonso."
+    );
+    assert_eq!(
+        told(json!({"outcome": "ability_mail_limit_unknown", "retryable": true})),
+        "Browser and Computer Use couldn't check whether your mail access is limited, so it did nothing. Try again in a few minutes."
+    );
+}
+
+#[test]
 fn every_text_is_plain_and_ends_as_a_sentence() {
     let causes = CANCEL_CAUSES
         .iter()
