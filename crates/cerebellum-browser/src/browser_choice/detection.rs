@@ -102,15 +102,6 @@ pub async fn detect_windows(choice: DetectionChoice, config: &BrowserConfig) -> 
     }
 }
 
-#[cfg_attr(
-    not(any(
-        test,
-        target_os = "linux",
-        target_os = "macos",
-        all(windows, windows_agent_browser_reviewed)
-    )),
-    expect(dead_code, reason = "this build has no native Chrome resolver")
-)]
 pub async fn detect<T: Send + 'static>(
     choice: DetectionChoice,
     config: &BrowserConfig,

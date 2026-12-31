@@ -1063,7 +1063,7 @@ fn release_orphan_profile_custody_at<P: SupervisorLivenessProbe>(
 
 /// [`retake_orphan_profile_custody_at`] for tests that only need to know it
 /// succeeded.
-#[cfg(any(test, browser_fixtures))]
+#[cfg(test)]
 fn retain_orphan_profile_custody_at<P: SupervisorLivenessProbe>(
     root: &Path,
     intent: &crate::browser_launch::AuthorizedLaunchIntent,
@@ -3007,12 +3007,8 @@ mod orphan_recovery_tests {
         ORPHAN_START_TIME,
     };
     use super::*;
-    use crate::browser_launch::{
-        AuthorizedLaunchIntent, LaunchProfileIdentity, LaunchRouteIdentity, VerifiedLaunchVector,
-    };
-    use crate::profile_custody::{
-        SupervisorGeneration, SupervisorLiveness, SupervisorLivenessProbe,
-    };
+    use crate::browser_launch::AuthorizedLaunchIntent;
+    use crate::profile_custody::{SupervisorGeneration, SupervisorLivenessProbe};
     use crate::test_support::HANG_GUARD;
 
     fn test_config() -> BrowserConfig {

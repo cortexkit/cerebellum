@@ -1,7 +1,6 @@
 //! Real Chrome behind the same session connection owner and BrowserPlane checks
 //! as an agent call. The launcher alone is a test adapter: it uses a fresh profile
 //! and forces headless mode without changing production launch arguments.
-use crate::browser_session::*;
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};

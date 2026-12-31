@@ -13,6 +13,7 @@ use std::thread::JoinHandle;
 
 use super::*;
 use crate::browser_launch::BrowserProcessLiveness;
+use cerebellum_core::identity::AcceptedBindFacts;
 
 /// How long the capture lets the page load. Chrome opens its first tab within
 /// this too, which can take over 8 seconds on a busy Windows runner.

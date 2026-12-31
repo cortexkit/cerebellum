@@ -1,7 +1,6 @@
 use crate::computer_grants::ComputerGrants;
 use crate::login_capture::*;
 use cerebellum_browser::for_tests::capture_fixture::*;
-use cerebellum_core::identity::AcceptedBindFacts;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;

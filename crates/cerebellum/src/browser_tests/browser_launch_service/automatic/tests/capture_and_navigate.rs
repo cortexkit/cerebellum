@@ -1,7 +1,6 @@
 use super::*;
 use crate::login_capture::{
-    CaptureBrowser, CaptureEnv, CaptureLaunchRefusal, CaptureLauncher, CapturePlacement,
-    CaptureScratch,
+    CaptureBrowser, CaptureLaunchRefusal, CaptureLauncher, CapturePlacement, CaptureScratch,
 };
 use crate::management_dispatch::browser_detect::tests as detection;
 use crate::{browser_session::BROWSER_STATUS, settings::StartupSettings};

@@ -4,6 +4,12 @@
 //! runs, so keep real-browser tests opt-in (`#[ignore]`) rather than part of an
 //! ordinary test run.
 
+#[cfg(any(
+    test,
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, windows_agent_browser_reviewed)
+))]
 use std::ffi::OsString;
 
 #[cfg(target_os = "linux")]
@@ -75,6 +81,12 @@ pub(crate) fn spawn_windows_barred(
     spawn.spawn(pipe, attempt)
 }
 
+#[cfg(any(
+    test,
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, windows_agent_browser_reviewed)
+))]
 fn assert_headless(arguments: &[OsString]) {
     assert!(
         arguments.iter().any(|arg| arg == "--headless=new"),

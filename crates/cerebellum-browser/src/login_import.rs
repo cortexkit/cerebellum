@@ -1344,11 +1344,6 @@ mod tests {
 
     #[cfg(unix)]
     use std::sync::Mutex;
-    #[cfg(unix)]
-    use std::time::Duration;
-
-    #[cfg(unix)]
-    use crate::browser_session::*;
 
     #[cfg(windows)]
     #[test]

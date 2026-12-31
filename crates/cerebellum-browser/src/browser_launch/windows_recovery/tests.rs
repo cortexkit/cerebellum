@@ -198,7 +198,7 @@ fn windows_launch_vector_round_trips_quoted_non_ascii_and_unpaired_units() {
 #[cfg(not(windows_agent_browser_reviewed))]
 #[test]
 fn windows_browser_unbound_startup_opens_neither_launch_store() {
-    assert!(!crate::browser_build_admits());
+    assert!(!crate::browser_config::browser_build_admits());
     let journal = InMemoryJournalStorage::new();
     let (holder, _) = current_and_replaced();
     let handle = open(journal.clone())

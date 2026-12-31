@@ -52,6 +52,7 @@ pub fn registry_unlock_failures() -> u64 {
 }
 
 #[doc(hidden)]
+#[cfg(any(unix, all(windows, windows_agent_browser_reviewed)))]
 pub fn validate_registry_snapshot(bytes: &[u8]) -> Result<(), profile::RebindRefusal> {
     profile::validate_registry_snapshot(bytes)
 }
