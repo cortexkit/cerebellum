@@ -1,4 +1,4 @@
-//! The launch nonce has exactly one reader: `crates/cerebellum/src/launch_nonce.rs`.
+//! The launch nonce has exactly one reader: `crates/cerebellum-core/src/launch_nonce.rs`.
 //!
 //! The daemon passes the nonce on a pipe, and during the move also as the
 //! `SUBC_LAUNCH_NONCE` environment variable. It removes the variable once every
@@ -14,14 +14,19 @@ use std::path::{Path, PathBuf};
 use crate::support::source_scan::{self, copy_tree, scratch_directory};
 
 /// The one file allowed to read the nonce.
-const READER: &str = "crates/cerebellum/src/launch_nonce.rs";
+const READER: &str = "crates/cerebellum-core/src/launch_nonce.rs";
 
 /// Mentions allowed elsewhere, each with the reason it is not a read.
-const ALLOWED_MENTIONS: &[(&str, &str)] = &[(
-    "crates/cerebellum/src/browser_launch_service/screen/tests.rs",
-    "a test feeding the variables into the browser's explicit environment \
-     builder and expecting them dropped",
-)];
+const ALLOWED_MENTIONS: &[(&str, &str)] = &[
+    (
+        "crates/cerebellum/src/browser_launch_service/screen/tests.rs",
+        "a test feeding the variables into the browser's explicit environment builder and expecting them dropped",
+    ),
+    (
+        "crates/cerebellum/src/browser_tests/launch_nonce.rs",
+        "the HELLO probe supplies fixture metadata to a child and checks what it passes to a grandchild",
+    ),
+];
 
 /// Text that marks an identifier as naming the nonce's environment variables:
 /// the variable names themselves (which `SUBC_LAUNCH_NONCE_FD` and the Windows

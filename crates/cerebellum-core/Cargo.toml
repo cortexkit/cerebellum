@@ -21,6 +21,7 @@ name = "cerebellum_core"
 path = "src/lib.rs"
 
 [dependencies]
+subc-os = { workspace = true }
 subc-protocol = { workspace = true }
 subc-uptime = "=0.1.1"
 subc-jsonc = { workspace = true }
@@ -42,7 +43,6 @@ cerebellum-macos = { path = "../cerebellum-macos", default-features = false, fea
 [target.'cfg(windows)'.dependencies]
 cerebellum-windows = { path = "../cerebellum-windows" }
 cortexkit-lease = "=0.1.16"
-subc-os = { workspace = true }
 
 [target.'cfg(windows)'.dev-dependencies]
 # The private-file tests create a junction. They also run without the desktop crate.
