@@ -41,13 +41,14 @@ impl AbilityGrants {
                 && mail.disk.proof("").is_some()
                 && !mail.write_pending()
                 && inventory.rows.iter().all(|row| {
-                    mail.disk.durable(
-                        &row.agent_id,
-                        Applied {
-                            revision: row.restriction_revision,
-                            restricted: row.restricted,
-                        },
-                    )
+                    !row.restricted
+                        || mail.disk.durable(
+                            &row.agent_id,
+                            Applied {
+                                revision: row.restriction_revision,
+                                restricted: true,
+                            },
+                        )
                 })
         }) {
             mark.write(began)?;

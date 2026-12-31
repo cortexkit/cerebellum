@@ -73,14 +73,14 @@ async fn w12_current_list_writes_mark_without_raising_the_old_format_floor() {
 }
 
 #[tokio::test]
-async fn w12_a_current_list_with_pending_rows_is_marked_only_after_the_write() {
+async fn w12_pending_true_blocks_the_mark_but_unapplied_false_does_not() {
     for restricted in [true, false] {
         let desk = Desk::new();
         membership(&desk, Some(MEMBER)).await;
         let peer = Peer::default();
         peer.inventory(inventory(1, &[(A, 1, restricted)]));
         peer.access(A, access(1, 1, restricted, "here", 0));
-        let rig = marked_rig(&desk, peer, true, None);
+        let rig = marked_rig(&desk, peer.clone(), true, None);
         let inventory = rig.snapshot().await.unwrap();
         let published = rig.reader.inventory.borrow().clone();
         let mark = rig.reader.mark.as_ref().unwrap();
@@ -92,11 +92,21 @@ async fn w12_a_current_list_with_pending_rows_is_marked_only_after_the_write() {
                 published.member.as_ref().unwrap(),
             )
             .unwrap();
-        assert!(!mark_file(&rig).exists());
         assert!(!rig.files().join("limits.json").exists());
-        let _jobs = rig.background();
-        reached(|| mark_file(&rig).exists()).await;
-        assert_eq!(rig.saved()["decisions"][0]["restricted"], restricted);
+        if restricted {
+            assert!(!mark_file(&rig).exists());
+            let _jobs = rig.background();
+            reached(|| mark_file(&rig).exists()).await;
+            assert_eq!(rig.saved()["decisions"][0]["restricted"], true);
+        } else {
+            assert!(mark_file(&rig).exists());
+            peer.inventory(super::offline::offline(2, &[]));
+            super::offline::live_reply(&peer, A, Reply::HubNotReady);
+            super::offline::live_reply(&peer, B, Reply::HubNotReady);
+            assert_eq!(rig.result(A).await.err(), Some(UNKNOWN));
+            assert!(rig.result(B).await.is_ok());
+            assert!(!rig.files().join("limits.json").exists());
+        }
     }
 }
 
