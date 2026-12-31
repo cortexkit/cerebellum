@@ -1048,7 +1048,11 @@ pub(super) async fn handle_management_request_observed(
             .profiles
             .open_launch_recovery_clear(agent_project_id, sequence, true)
             .await;
-        (reply, question, CardKind::StuckProfileClearance)
+        (
+            reply,
+            question.map(management::Question::from),
+            CardKind::StuckProfileClearance,
+        )
     } else {
         if let Some(field) = params_object.keys().min() {
             return send_invalid_request_response(
@@ -1074,7 +1078,11 @@ pub(super) async fn handle_management_request_observed(
                 live.as_ref(),
             )
             .await;
-        (reply, question, CardKind::ProfileReidentification)
+        (
+            reply,
+            question.map(management::Question::from),
+            CardKind::ProfileReidentification,
+        )
     };
 
     if let Some(mut question) = question {

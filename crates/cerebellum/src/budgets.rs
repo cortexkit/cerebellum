@@ -1,8 +1,6 @@
 //! Fixed receive-to-terminal budgets shared by handlers, health and the catalog.
 //! Delivery means a written and flushed terminal frame, or connection failure.
 
-use std::time::{Duration, Instant};
-
 use crate::management;
 
 use crate::ability::budgets::ABILITY_GRANT_CONFIRM_MS;
@@ -12,21 +10,15 @@ pub use crate::ability::budgets::{
     MANAGEMENT_ABILITY_ACCESS_GUIDES, MANAGEMENT_ABILITY_ACCESS_LIST,
     MANAGEMENT_ABILITY_ACCESS_REVOKE,
 };
-use crate::browser::budgets::max_user_action_ms;
 pub use crate::browser::budgets::{
-    browser, user_browser, user_browser_call, user_consent_count, ATTACHMENT_MS,
-    AX_CHILDREN_PHASE_MS, BRIDGE_TURN_MS, BROWSER_ACTIONS, BROWSER_CLAIM_TAB, BROWSER_CLICK,
-    BROWSER_CLICK_POINT, BROWSER_CLOSE, BROWSER_DETECT_MS, BROWSER_LAUNCH, BROWSER_LAUNCH_MS,
-    BROWSER_NAVIGATE, BROWSER_NAVIGATE_ONLY, BROWSER_OPEN_TAB, BROWSER_RELEASE_TAB,
+    ATTACHMENT_MS, AX_CHILDREN_PHASE_MS, BROWSER_CLICK, BROWSER_CLICK_POINT, BROWSER_CLOSE,
+    BROWSER_DETECT_MS, BROWSER_LAUNCH, BROWSER_LAUNCH_MS, BROWSER_NAVIGATE, BROWSER_NAVIGATE_ONLY,
     BROWSER_SCREENSHOT, BROWSER_SCROLL, BROWSER_SNAPSHOT, BROWSER_STATUS, BROWSER_TYPE,
     CDP_RELEASE_MS, CDP_STEP_MS, CLICK_CANDIDATES_PHASE_MS, COMMITTED_DOCUMENT_MS,
     DIALOG_DISMISS_PHASE_MS, EXIT_OBSERVATION_MS, FRAME_DISCOVERY_PHASE_MS, FRAME_POINT_PHASE_MS,
     FRAME_SNAPSHOT_PHASE_MS, HANDOFF_CLOSE_MS, HANDOFF_OPEN_EVIDENCE_MS, HANDOFF_PRESENT_MS,
     IMPORT_DISCOVERY_PHASE_MS, IMPORT_TRANSFER_MS, LOGIN_VERIFY_MS, MAX_BLOCKING_WORKERS_BROWSER,
-    NAVIGATION_SETTLE_MS, TEARDOWN_MS, TERMINATION_GRACE_MS, USER_BROWSER_ACTIONS, USER_CLAIM_TAB,
-    USER_CLICK, USER_CLICK_POINT, USER_CLOSE, USER_NAVIGATE, USER_OPEN_GRANT, USER_OPEN_TAB,
-    USER_PRESENT, USER_RESUME, USER_REVOKE_ACCESS, USER_SCREENSHOT, USER_SCROLL, USER_SNAPSHOT,
-    USER_STATUS, USER_TYPE, USER_UNSUPPORTED, VAULT_DEPOSIT_MS,
+    NAVIGATION_SETTLE_MS, TEARDOWN_MS, TERMINATION_GRACE_MS, VAULT_DEPOSIT_MS,
 };
 pub use crate::computer_capability::budgets::{
     computer, AX_MENU_PHASE_MS, AX_STEP_MS, AX_TREE_PHASE_MS, CAPTURE_IMAGE_MS, COMPUTER_ACTIONS,
@@ -60,14 +52,14 @@ pub const BROWSER_MAX_PARK_MS: u64 = 3 * USER_CONSENT_MS;
 
 pub(crate) use cerebellum_core::budgets::{budget, lookup};
 pub use cerebellum_core::budgets::{
-    ActionBudget, Phase, CODE_IDENTITY_MS, GRANT_LOOKUP_MS, PREFLIGHT_MS, TARGET_CHECK_MS,
+    ActionBudget, Phase, PhaseDeadline, BOUNDARY_SLACK_MS, CODE_IDENTITY_MS, GRANT_LOOKUP_MS,
+    PREFLIGHT_MS, TARGET_CHECK_MS,
 };
 
 // Admission includes waiting for a record worker and its begin write under one deadline.
 pub const CALL_RECORD_BEGIN_MS: u64 = RECORD_WRITE_MS + RECORD_COMPACT_MS + RECORD_SYNC_MS;
 pub const CALL_RECORD_SETTLE_MS: u64 = RECORD_WRITE_MS + RECORD_COMPACT_MS + RECORD_SYNC_MS;
 pub const RELEASE_BUDGET_MS: u64 = max(SYNTHETIC_RELEASE_MS, CDP_RELEASE_MS);
-pub const BOUNDARY_SLACK_MS: u64 = 5_000;
 pub const IN_FLIGHT_MARGIN_MS: u64 = 5_000;
 pub const MAX_CALL_RECORD_WORKERS: usize = 2;
 
@@ -94,26 +86,196 @@ pub const PRIVATE_CONTENT_WRITE: Phase = Phase {
     count: 1,
 };
 
-/// An absolute phase deadline, retained across all iterations of a loop.
-/// Reusing this value cannot grant a fresh phase allowance to a later command.
-pub struct PhaseDeadline {
-    phase_end: Instant,
-    call_end: Instant,
+// Tab requests use one bridge turn. The user's multi-plan actions below have
+// shared phase allowances instead: a slow plan spends the time left in the
+// action, rather than renewing every transport timeout for every plan.
+pub const BRIDGE_TURN_MS: u64 = crate::user_browser_bridge::QUEUE_DEADLINE.as_millis() as u64
+    + crate::user_browser_bridge::REPLY_DEADLINE.as_millis() as u64;
+budget!(
+    BROWSER_OPEN_TAB,
+    "open_tab",
+    [
+        ("preflight", PREFLIGHT_MS, 1),
+        ("bridge_turn", BRIDGE_TURN_MS, 1),
+    ]
+);
+budget!(
+    BROWSER_CLAIM_TAB,
+    "claim_tab",
+    [
+        ("preflight", PREFLIGHT_MS, 1),
+        ("bridge_turn", BRIDGE_TURN_MS, 1),
+    ]
+);
+budget!(
+    BROWSER_RELEASE_TAB,
+    "release_tab",
+    [
+        ("preflight", PREFLIGHT_MS, 1),
+        ("bridge_turn", BRIDGE_TURN_MS, 2),
+        ("store", STORE_MS, 1),
+    ]
+);
+
+pub const BROWSER_ACTIONS: [ActionBudget; 13] = [
+    BROWSER_LAUNCH,
+    BROWSER_OPEN_TAB,
+    BROWSER_CLAIM_TAB,
+    BROWSER_RELEASE_TAB,
+    BROWSER_STATUS,
+    BROWSER_CLOSE,
+    BROWSER_NAVIGATE,
+    BROWSER_SNAPSHOT,
+    BROWSER_SCREENSHOT,
+    BROWSER_SCROLL,
+    BROWSER_CLICK,
+    BROWSER_TYPE,
+    BROWSER_CLICK_POINT,
+];
+
+macro_rules! user_budget {
+    ($id:ident, $action:literal, $plans:expr, $poll:expr) => {
+        budget!(
+            $id,
+            $action,
+            [
+                ("bridge_queue", USER_QUEUE_MS, 1),
+                ("plan_acknowledgements", USER_PLAN_ALLOWANCE_MS, $plans),
+                ("reply_transfer", USER_REPLY_MS, 1),
+                ("commit_poll", USER_NAVIGATION_READ_MS, $poll),
+                // What the call itself has to keep: a claimed tab, or the
+                // person's answer on a card.
+                ("store", STORE_MS, 1),
+            ]
+        );
+    };
+}
+user_budget!(USER_OPEN_TAB, "open_tab", 1, 0);
+user_budget!(USER_CLAIM_TAB, "claim_tab", 1, 0);
+user_budget!(USER_STATUS, "status", 1, 0);
+user_budget!(USER_CLOSE, "close", 1, 0);
+user_budget!(USER_PRESENT, "present", 1, 0);
+budget!(USER_RESUME, "resume", [("metadata", GRANT_LOOKUP_MS, 1)]);
+user_budget!(USER_SNAPSHOT, "snapshot", USER_SNAPSHOT_PLANS, 0);
+user_budget!(USER_SCREENSHOT, "screenshot", USER_SCREENSHOT_PLANS, 0);
+user_budget!(USER_NAVIGATE, "navigate", USER_NAVIGATE_PLANS, 1);
+user_budget!(USER_SCROLL, "scroll", USER_SCROLL_PLANS, 0);
+user_budget!(USER_CLICK, "click", USER_CLICK_PLANS, 0);
+user_budget!(USER_CLICK_POINT, "click_point", USER_CLICK_POINT_PLANS, 0);
+user_budget!(USER_TYPE, "type", USER_TYPE_PLANS, 0);
+budget!(USER_OPEN_GRANT, "open_grant", [("store", STORE_MS, 2)]);
+budget!(
+    USER_REVOKE_ACCESS,
+    "revoke_access",
+    [("store", STORE_MS, 2)]
+);
+budget!(
+    USER_UNSUPPORTED,
+    "unsupported",
+    [("metadata", GRANT_LOOKUP_MS, 1)]
+);
+pub const USER_BROWSER_ACTIONS: [ActionBudget; 16] = [
+    USER_OPEN_TAB,
+    USER_CLAIM_TAB,
+    BROWSER_RELEASE_TAB,
+    USER_STATUS,
+    USER_CLOSE,
+    USER_PRESENT,
+    USER_RESUME,
+    USER_SNAPSHOT,
+    USER_SCREENSHOT,
+    USER_NAVIGATE,
+    USER_SCROLL,
+    USER_CLICK,
+    USER_CLICK_POINT,
+    USER_TYPE,
+    USER_OPEN_GRANT,
+    USER_REVOKE_ACCESS,
+];
+
+pub fn user_browser(action: &str) -> Option<&'static ActionBudget> {
+    // Keys keep all focus and revalidation stages inside the existing action
+    // deadline rather than extending the published browser reply bound.
+    let action = if action == "press_key" {
+        "click_point"
+    } else {
+        action
+    };
+    lookup(&USER_BROWSER_ACTIONS, action).or_else(|| {
+        matches!(action, "launch" | "import_login" | "capture_login").then_some(&USER_UNSUPPORTED)
+    })
 }
 
-impl PhaseDeadline {
-    pub fn new(start: Instant, phase_cap_ms: u64, call_end: Instant) -> Self {
-        Self {
-            phase_end: start + Duration::from_millis(phase_cap_ms),
-            call_end,
-        }
+/// The budget for one user-browser call with its `arguments`. An `open_tab`
+/// with a page URL also navigates the new tab, with its own site card, so it
+/// runs on navigate's budget: the opening plan takes the place of navigate's
+/// optional page read, which this call never makes.
+pub fn user_browser_call(
+    action: &str,
+    arguments: &serde_json::Value,
+) -> Option<&'static ActionBudget> {
+    if action == "open_tab"
+        && arguments
+            .get("url")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|url| url != "about:blank")
+    {
+        return Some(&USER_NAVIGATE);
     }
+    user_browser(action)
+}
 
-    pub fn step_deadline(&self, now: Instant, step_cap_ms: u64) -> Instant {
-        (now + Duration::from_millis(step_cap_ms))
-            .min(self.phase_end)
-            .min(self.call_end)
+pub const fn user_consent_count(action: &str) -> u64 {
+    // A click can ask once to inspect its page, again for a sensitive control
+    // (for example a submit button), and once for a link to a different site.
+    // Typing only edits a field, so it needs no link-destination approval.
+    match action.as_bytes() {
+        b"click" | b"click_point" | b"press_key" => 3,
+        b"snapshot" | b"screenshot" | b"navigate" | b"scroll" | b"type" | b"open_grant" => 1,
+        _ => 0,
     }
+}
+
+pub fn browser(action: &str) -> Option<&'static ActionBudget> {
+    if action == "press_key" {
+        Some(&BROWSER_CLICK)
+    } else {
+        lookup(&BROWSER_ACTIONS, action)
+    }
+}
+
+pub(crate) const fn max_user_action_ms() -> u64 {
+    let mut result = 0;
+    let mut i = 0;
+    while i < USER_BROWSER_ACTIONS.len() {
+        let action = USER_BROWSER_ACTIONS[i];
+        result = max(
+            result,
+            action.work_ms + user_consent_count(action.action) * USER_CONSENT_MS,
+        );
+        i += 1;
+    }
+    result
+}
+
+#[test]
+fn release_tab_funds_the_probe_and_dispatch_without_consent() {
+    let args = serde_json::json!({"tab":"tab-1"});
+    for budget in [
+        browser("release_tab").unwrap(),
+        user_browser_call("release_tab", &args).unwrap(),
+    ] {
+        assert_eq!(budget.action, "release_tab");
+        assert_eq!(
+            budget
+                .phases
+                .iter()
+                .map(|phase| (phase.name, phase.count))
+                .collect::<Vec<_>>(),
+            [("preflight", 1), ("bridge_turn", 2), ("store", 1)]
+        );
+    }
+    assert_eq!(user_consent_count("release_tab"), 0);
 }
 
 budget!(
@@ -512,6 +674,7 @@ pub const MANAGEMENT_LIMITS: [ManagementLimits; 29] = [
 mod tests {
     use super::*;
     use crate::management_dispatch::ability_access;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn paced_text_limit_reserves_posting_overhead_within_45_seconds() {

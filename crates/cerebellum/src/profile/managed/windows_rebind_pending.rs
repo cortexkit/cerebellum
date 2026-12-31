@@ -1,15 +1,16 @@
 //! Windows rebind authority kept beside the raised-card registry, not in the card.
 
-use super::{rebind_refusal_reply, PendingProfileRootRebind, Profiles};
-use crate::cingulate_client::card::CardKind;
-use crate::cingulate_client::desk::{Apply, Ending, RaisedCard};
-use crate::cingulate_client::live_call::{LiveCall, SessionKey};
-use crate::durable_formats::WINDOWS_REBIND_PENDING_FORMAT as FORMAT;
-use crate::management::{PreparedConsent, Question};
+use super::{
+    rebind_refusal_reply, PendingProfileRootRebind, Profiles,
+    WINDOWS_REBIND_PENDING_FORMAT as FORMAT,
+};
 use crate::profile::windows_rebind::is_private_staging_name;
 use crate::profile::RebindRefusal;
 use crate::windows_launch::data_root::DataRootError;
 use cerebellum_core::format_floor::FormatFloor;
+use cerebellum_permissions::cingulate_client::card::CardKind;
+use cerebellum_permissions::cingulate_client::desk::{Apply, Ending, RaisedCard};
+use cerebellum_permissions::cingulate_client::live_call::{LiveCall, SessionKey};
 use cerebellum_windows::profile_fs::{HeldRoot, OpenError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -142,7 +143,8 @@ impl SavedPreview {
     }
 
     fn matches(&self, card: &RaisedCard) -> bool {
-        card.kind == crate::cingulate_client::card::CardKind::ProfileReidentification
+        card.kind
+            == cerebellum_permissions::cingulate_client::card::CardKind::ProfileReidentification
             && self.ask_id == card.elicitation_id
             && self.pending.subject() == card.subject
             && Some(self.raised_at_ms) == card.lifecycle.raised_at_ms
@@ -150,8 +152,9 @@ impl SavedPreview {
 }
 
 pub(super) fn subject(pending: &PendingProfileRootRebind) -> String {
-    let conversation =
-        crate::cingulate_client::subject::profile_reidentification(&pending.conversation_key);
+    let conversation = cerebellum_permissions::cingulate_client::subject::profile_reidentification(
+        &pending.conversation_key,
+    );
     let bytes =
         serde_json::to_vec(&pending.preview).expect("Windows rebind preview is serializable");
     // A caller can join an existing card only for the same preview. Keep the
@@ -338,7 +341,9 @@ impl Profiles {
         if self.test_windows_rebind_store.is_some() {
             return true;
         }
-        !self.isolated_storage && self.profile_lifecycle.is_none() && crate::browser_build_admits()
+        !self.isolated_storage
+            && self.profile_lifecycle.is_none()
+            && crate::browser_config::browser_build_admits()
     }
 
     fn saved_windows_rebind_store(&self) -> io::Result<Store> {
@@ -387,36 +392,41 @@ impl Profiles {
     pub(crate) fn save_windows_rebind(
         &self,
         card: &RaisedCard,
-        question: &Question,
+        pending: Option<&PendingProfileRootRebind>,
         delivered_deadline_ms: Option<u64>,
     ) -> io::Result<()> {
         save_question(
             &self.saved_windows_rebind_store()?,
             card,
-            question,
+            pending,
             delivered_deadline_ms,
-            crate::wall_clock_ms(),
+            cerebellum_core::runtime::clock::wall_clock_ms(),
         )
     }
 
     pub(crate) fn has_saved_windows_rebind(&self, card: &RaisedCard) -> bool {
         self.uses_saved_windows_rebind(card.kind)
-            && self
-                .saved_windows_rebind_store()
-                .is_ok_and(|store| store.has_live(card, crate::wall_clock_ms()))
+            && self.saved_windows_rebind_store().is_ok_and(|store| {
+                store.has_live(card, cerebellum_core::runtime::clock::wall_clock_ms())
+            })
     }
 
     pub(crate) fn discard_saved_windows_rebind(&self, card: &RaisedCard) {
         if self.uses_saved_windows_rebind(card.kind) {
             if let Ok(store) = self.saved_windows_rebind_store() {
-                let _ = store.take(card, crate::wall_clock_ms());
+                let _ = store.take(card, cerebellum_core::runtime::clock::wall_clock_ms());
             }
         }
     }
 
     pub(crate) fn settle_saved_windows_rebind(&self, card: &RaisedCard, ending: &Ending) -> Apply {
         match self.saved_windows_rebind_store() {
-            Ok(store) => self.settle_windows_rebind_at(&store, card, ending, crate::wall_clock_ms),
+            Ok(store) => self.settle_windows_rebind_at(
+                &store,
+                card,
+                ending,
+                cerebellum_core::runtime::clock::wall_clock_ms,
+            ),
             Err(error) => self.refuse_unusable_preview(card, ending, error.into()),
         }
     }
@@ -481,7 +491,7 @@ impl Profiles {
 
 pub(crate) fn sweep_at_startup(cards: Option<&[RaisedCard]>) {
     if let Ok(store) = Store::production() {
-        store.sweep(crate::wall_clock_ms(), cards);
+        store.sweep(cerebellum_core::runtime::clock::wall_clock_ms(), cards);
     }
     if let Ok(Some(lifecycle)) = crate::windows_launch::data_root::open_for_rebind() {
         let _ = lifecycle.registry().sweep_windows_rebind_staging();
@@ -491,13 +501,11 @@ pub(crate) fn sweep_at_startup(cards: Option<&[RaisedCard]>) {
 fn save_question(
     store: &Store,
     card: &RaisedCard,
-    question: &Question,
+    pending: Option<&PendingProfileRootRebind>,
     delivered_deadline_ms: Option<u64>,
     now: u64,
 ) -> io::Result<()> {
-    let PreparedConsent::Rebind(pending) = &question.prepared else {
-        return Err(io::ErrorKind::InvalidInput.into());
-    };
+    let pending = pending.ok_or(io::ErrorKind::InvalidInput)?;
     let raised_at_ms = card
         .lifecycle
         .raised_at_ms
@@ -534,6 +542,7 @@ pub(crate) mod fixture {
     };
     use crate::consent_drain::{AppliedSettlement, ConsentDrain, ConsentEffects};
     use crate::management::ManagementPlane;
+    use crate::profile::managed::RebindQuestion;
     use crate::test_support::live_call::{inbound_call, InboundCallFixture};
     use serde_json::json;
     use std::{fs, path::Path, sync::Arc};
@@ -574,8 +583,8 @@ pub(crate) mod fixture {
         live_for(&stamp(1, "test-project"))
     }
 
-    pub(crate) fn save(directory: &Path, question: &Question, now: u64) {
-        let expires = now + u64::try_from(question.deadline.as_millis()).unwrap();
+    pub(crate) fn save(directory: &Path, question: &RebindQuestion, now: u64) {
+        let expires = now + u64::try_from(question.card.deadline.as_millis()).unwrap();
         save_as(
             directory,
             question,
@@ -587,7 +596,7 @@ pub(crate) mod fixture {
 
     pub(crate) fn save_as(
         directory: &Path,
-        question: &Question,
+        question: &RebindQuestion,
         ask_id: &str,
         now: u64,
         expires: Option<u64>,
@@ -598,7 +607,7 @@ pub(crate) mod fixture {
 
     pub(crate) fn save_for(
         directory: &Path,
-        question: &Question,
+        question: &RebindQuestion,
         ask_id: &str,
         now: u64,
         expires: Option<u64>,
@@ -608,7 +617,7 @@ pub(crate) mod fixture {
             elicitation_id: ask_id.into(),
             session: live.session().clone(),
             kind: CardKind::ProfileReidentification,
-            subject: question.subject(),
+            subject: question.pending.subject(),
             grant_ids: vec!["allow".into()],
             decline_id: "deny".into(),
             next_steps: Default::default(),
@@ -626,7 +635,7 @@ pub(crate) mod fixture {
         save_question(
             &Store(directory.join(DIRECTORY)),
             cards.last().unwrap(),
-            question,
+            Some(&question.pending),
             expires,
             now,
         )
@@ -660,7 +669,7 @@ pub(crate) mod fixture {
 
     pub(crate) async fn raise_at(
         directory: &Path,
-        question: &Question,
+        question: &RebindQuestion,
         ask_id: &str,
         now: u64,
     ) -> RaisedCard {
@@ -672,17 +681,24 @@ pub(crate) mod fixture {
         let desk = ConsentDesk::new(Arc::new(peer)).with_clock(Arc::new(move || now));
         let (live, _guard) = live();
         let mut session = desk.session(&live).await.unwrap();
-        let request =
-            CardRequest::profile_reidentification(&question.body, question.deadline, None, None)
-                .unwrap();
-        let raised_id = session.raise(request, &question.subject()).await.unwrap();
+        let request = CardRequest::profile_reidentification(
+            &question.card.body,
+            question.card.deadline,
+            None,
+            None,
+        )
+        .unwrap();
+        let raised_id = session
+            .raise(request, &question.pending.subject())
+            .await
+            .unwrap();
         assert_eq!(raised_id, ask_id);
         let card = desk.raised(ask_id).unwrap();
         assert_eq!(card.lifecycle.raised_at_ms, Some(now));
         save_question(
             &Store(directory.join(DIRECTORY)),
             &card,
-            question,
+            Some(&question.pending),
             None,
             now,
         )

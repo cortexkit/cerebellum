@@ -177,7 +177,7 @@ impl ReadingPlace {
         // permit until the platform read finishes.
         thread::Builder::new()
             .name("browser-resolution".into())
-            .spawn(crate::thread_entry::protect(move || {
+            .spawn(cerebellum_core::thread_entry::protect(move || {
                 if budget.expired() {
                     drop(permit);
                     reply(Err(ResolutionFailure::Expired));

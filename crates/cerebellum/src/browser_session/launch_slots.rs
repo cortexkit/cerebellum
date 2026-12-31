@@ -168,7 +168,7 @@ impl Drop for PendingBrowser {
             // If thread creation fails, leave the durable claim for recovery.
             let _ = std::thread::Builder::new()
                 .name("browser-launch-reap".into())
-                .spawn(crate::thread_entry::protect(move || {
+                .spawn(cerebellum_core::thread_entry::protect(move || {
                     reap_unpublished(browser, grace);
                 }));
         }

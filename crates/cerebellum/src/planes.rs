@@ -164,84 +164,7 @@ pub struct Planes {
     pub scopes: Arc<scope_watch::ScopeRevocation>,
 }
 
-/// Where a plane's audit journal is written.
-///
-/// Stated at every construction site rather than defaulted. Wiring the journal
-/// with a durable default silently pointed the wire tests at the OPERATOR'S
-/// audit data -- a gate run left three real records in a directory enrolled for
-/// fleet backup, and every test passed. A default that is right for production
-/// and wrong for tests fails in the direction nobody inspects.
-///
-/// Live probes use `Isolated` too, unless they first require a scratch data
-/// home so a durability probe cannot mix its records with the operator's data.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum JournalPersistence {
-    /// The operator's journal under the data home.
-    Durable,
-    /// Held in memory and discarded with the plane. For tests.
-    Isolated,
-}
-
-impl JournalPersistence {
-    pub(super) fn for_module(real_module: bool) -> Self {
-        if real_module {
-            Self::Durable
-        } else {
-            Self::Isolated
-        }
-    }
-
-    pub(super) fn is_durable(&self) -> bool {
-        *self == Self::Durable
-    }
-}
-
-/// Where a journal that honours [`JournalPersistence`] keeps its state.
-///
-/// One storage type for both choices, so a plane's journal has the same type
-/// whichever the caller picked. The alternative, a type per choice, would have
-/// to be threaded through every plane that holds a journal, and a plane whose
-/// type only admits the filesystem is how an isolated plane kept writing to the
-/// operator's data home.
-#[derive(Clone, Debug)]
-pub enum PlaneJournalStorage {
-    /// The operator's journal file under the data home.
-    Filesystem(cerebellum_core::journal::FilesystemJournalStorage),
-    /// A journal that starts empty and is discarded with the plane.
-    InMemory(cerebellum_core::journal::InMemoryJournalStorage),
-}
-
-impl cerebellum_core::journal::JournalStorage for PlaneJournalStorage {
-    fn load(
-        &self,
-    ) -> Result<cerebellum_core::journal::DurableState, cerebellum_core::journal::StorageError>
-    {
-        match self {
-            Self::Filesystem(storage) => storage.load(),
-            Self::InMemory(storage) => storage.load(),
-        }
-    }
-
-    fn save(
-        &self,
-        state: &cerebellum_core::journal::DurableState,
-    ) -> Result<(), cerebellum_core::journal::StorageError> {
-        match self {
-            Self::Filesystem(storage) => storage.save(state),
-            Self::InMemory(storage) => storage.save(state),
-        }
-    }
-
-    fn raise_format(
-        &self,
-        format: cerebellum_core::format_floor::DurableFormat,
-    ) -> Result<(), cerebellum_core::journal::StorageError> {
-        match self {
-            Self::Filesystem(storage) => storage.raise_format(format),
-            Self::InMemory(storage) => storage.raise_format(format),
-        }
-    }
-}
+pub use cerebellum_core::journal::{JournalPersistence, PlaneJournalStorage};
 
 /// The planes the tool-request test helpers drive: `Planes::new`'s short test
 /// browser config, with in-memory stores. A durable plane would write the
@@ -442,15 +365,7 @@ impl Planes {
     }
 
     pub(super) fn short_test_browser_config() -> BrowserConfig {
-        BrowserConfig {
-            executable_path: None,
-            expected_identity: None,
-            launch_handshake_deadline_ms: 100,
-            termination_grace_period_ms: 100,
-            browser_idle_timeout_ms: 30_000,
-            browser_exit_observation_deadline_ms: 100,
-            navigation_settle_deadline_ms: 100,
-        }
+        crate::browser_config::short_test_browser_config()
     }
 
     /// Build explicitly configured fixture planes with a durable journal.
@@ -653,6 +568,7 @@ impl Planes {
                 .with_result_schema_enforcement(
                     computer_capability::ResultSchemaEnforcement::Withhold,
                 )
+                .with_result_schemas(&crate::browser_startup::MODULE_RESULT_SCHEMAS)
                 .with_shared_grants(browser_grants)
                 .with_activity(activity.clone()),
             )
@@ -663,6 +579,7 @@ impl Planes {
                     .with_result_schema_enforcement(
                         computer_capability::ResultSchemaEnforcement::Withhold,
                     )
+                    .with_result_schemas(&crate::browser_startup::MODULE_RESULT_SCHEMAS)
                     .with_shared_grants(browser_grants)
                     .with_activity(activity.clone()),
             )

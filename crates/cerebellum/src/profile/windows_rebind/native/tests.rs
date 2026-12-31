@@ -748,7 +748,10 @@ fn management(fixture: &Fixture) -> ManagementPlane {
 async fn open_rebind(
     plane: &ManagementPlane,
     conversation: &str,
-) -> (serde_json::Value, Option<crate::management::Question>) {
+) -> (
+    serde_json::Value,
+    Option<crate::profile::managed::RebindQuestion>,
+) {
     let (live, _guard) = pending::live();
     plane
         .profiles
@@ -761,18 +764,19 @@ async fn save_question_for_restart(fixture: &Fixture) -> u64 {
     let (reply, question) = open_rebind(&plane, "conversation").await;
     assert_eq!(reply["outcome"], "consent_pending");
     let question = question.unwrap();
-    assert!(question.body["params"]["prompt"]
+    assert!(question.card.body["params"]["prompt"]
         .as_str()
         .unwrap()
         .ends_with("\nKeeps 2 browser profiles."));
     for record in &fixture.records {
         assert!(!question
+            .card
             .body
             .to_string()
             .contains(basename(&record.target).unwrap()));
     }
     pending::save(&fixture.scratch, &question, 1000);
-    1000 + u64::try_from(question.deadline.as_millis()).unwrap()
+    1000 + u64::try_from(question.card.deadline.as_millis()).unwrap()
 }
 
 #[tokio::test]
@@ -1051,7 +1055,7 @@ async fn assert_newer_io_refusal(second_raised_at_ms: u64, older_settles_first: 
     replace_first_profile(&fixture, &registry);
     let (_, second) = open_rebind(&plane, "conversation").await;
     let second = second.unwrap();
-    assert_ne!(first.subject(), second.subject());
+    assert_ne!(first.pending.subject(), second.pending.subject());
     let before = fixture.bytes();
     if older_settles_first {
         // Settle against the older preview after the profile changed, but before
@@ -1111,7 +1115,7 @@ async fn windows_rebind_newer_success_clears_the_older_refusal() {
     replace_first_profile(&fixture, &fixture.open());
     let (_, second) = open_rebind(&plane, "conversation").await;
     let second = second.unwrap();
-    assert_ne!(first.subject(), second.subject());
+    assert_ne!(first.pending.subject(), second.pending.subject());
 
     let before = fixture.bytes();
     assert_eq!(
@@ -1153,7 +1157,7 @@ async fn restart_with_superseded_rebind() -> (Fixture, ManagementPlane) {
     replace_first_profile(&fixture, &fixture.open());
     let (_, newer) = open_rebind(&plane, "conversation").await;
     let newer = newer.unwrap();
-    assert_ne!(older.subject(), newer.subject());
+    assert_ne!(older.pending.subject(), newer.pending.subject());
     pending::save_as(&fixture.scratch, &newer, "newer-card", 1001, None);
     drop(plane);
 

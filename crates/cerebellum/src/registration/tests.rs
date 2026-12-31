@@ -230,10 +230,7 @@ fn channel_routes_never_name_consumer_identity_source_check() {
             "cingulate_daemon.rs",
             include_str!("../cingulate_daemon.rs"),
         ),
-        (
-            "login_capture/vault.rs",
-            include_str!("../login_capture/vault.rs"),
-        ),
+        ("vault_transport.rs", include_str!("../vault_transport.rs")),
     ] {
         for call in [
             "crate::channel_route::open(",

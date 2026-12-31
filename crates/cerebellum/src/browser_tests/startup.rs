@@ -1,5 +1,15 @@
-use super::*;
-use crate::{launch_recovery::ClearRefusal, settings::StartupSettings, HealthState};
+use std::sync::Arc;
+
+use crate::{
+    browser_choice::{
+        BrowserSettings, BrowserTiming, ConstructionHooks, PlaneInputs, SessionInputs,
+    },
+    browser_launch_service::ProductionLaunchService,
+    browser_startup::publish_startup_with,
+    launch_recovery::{ClearRefusal, LaunchRecoveryRegistry},
+    settings::StartupSettings,
+    BrowserConfig, HealthState, JournalPersistence, Planes,
+};
 use serde_json::json;
 use subc_client_rs::config::{ConfigStatus, ConfigView, Layer};
 
@@ -88,7 +98,7 @@ fn automatic_keeps_the_idle_timeout_and_opens_the_launcher_only_in_approved_buil
             recovery: &registry,
         });
         assert_eq!(
-            construction.service.is_some(),
+            construction.has_launch_service_for_test(),
             crate::browser_build_admits()
         );
         assert_pathless_at_engine(construction.config.as_ref().unwrap(), idle_timeout);

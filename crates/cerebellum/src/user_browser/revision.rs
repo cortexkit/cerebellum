@@ -87,9 +87,8 @@ pub(crate) fn needs_press_guard(command: &Value) -> bool {
     })
 }
 
-/// Cerebellum can't tell a copy from the Chrome Web Store from one loaded from a
-/// folder, because both have the same ID. So this says what to do for each.
-pub(crate) const EXTENSION_OUTDATED_REMEDY: &str = "The Alfonso extension in Chrome is out of date. If it came from the Chrome Web Store, Chrome updates it by itself within a few hours. To have it now, ask the person to open chrome://extensions, turn on Developer mode and press Update. If they loaded it from a folder, ask them to press its reload button there instead. Then call status.";
+use cerebellum_core::refusal_text::EXTENSION_OUTDATED_REMEDY;
+
 /// Only an extension from before contracts were named can be newer than this
 /// build and say so, or a broken one. Later ones keep to this build's contract.
 const EXTENSION_NEWER_REMEDY: &str = "The Alfonso extension in Chrome is newer than Browser and Computer Use. Ask the person to update Browser and Computer Use, or to load the extension copy installed with it and reload that in chrome://extensions. Then call status.";

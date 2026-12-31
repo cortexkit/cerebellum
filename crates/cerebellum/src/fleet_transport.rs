@@ -12,7 +12,8 @@ use crate::fleet_permissions::approvals::{self, Approvals};
 use crate::fleet_permissions::carrier::{
     self, Answered, Carrier, KeyBookWatch, Later, NoAnswer, LIMIT, MODULE, NAMED_RESYNC,
 };
-use crate::login_capture::vault::{ClaustrumVault, CookieVault};
+use crate::login_capture::vault::CookieVault;
+use crate::vault_transport::ClaustrumVault;
 
 pub(crate) struct ConnectedDevices {
     calls: ClaustrumVault,

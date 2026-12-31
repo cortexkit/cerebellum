@@ -22,15 +22,7 @@ pub fn handle_browser_status_for_identity(params: &Value, _identity: &RouteIdent
     json!({"outcome": "no_session"})
 }
 
-pub fn invalid_request(field: &str, reason_code: &str) -> Value {
-    json!({
-        "outcome": "invalid_request",
-        "detail": {
-            "field": field,
-            "reason_code": reason_code,
-        },
-    })
-}
+pub use crate::browser::shared_reply::invalid_request;
 
 fn placeholder_identity_for_schema_tests() -> RouteIdentity {
     RouteIdentity::from_accepted_bind(

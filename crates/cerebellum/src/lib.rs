@@ -104,6 +104,9 @@ pub mod windows_launch {
 }
 mod browser_queue;
 pub mod browser_session;
+mod browser_startup;
+#[cfg(test)]
+mod browser_tests;
 pub mod browser_type;
 pub mod budgets;
 #[cfg(test)]
@@ -242,6 +245,8 @@ mod turn_hints;
 mod turn_stop_vectors;
 mod user_browser;
 pub mod user_browser_bridge;
+#[doc(hidden)]
+pub mod vault_transport;
 mod webp;
 #[cfg(test)]
 mod website_access_tests;
@@ -299,7 +304,10 @@ use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
 pub use browser::{BrowserCapability, BrowserPlane};
-pub use browser_config::{BrowserConfig, BrowserConfigError};
+use browser_config::browser_build_admits;
+#[cfg(all(test, windows))]
+use browser_config::WINDOWS_AGENT_BROWSER_REVIEW;
+pub use browser_config::{BrowserConfig, BrowserConfigError, BrowserSurface};
 pub use browser_type::{
     browser_type_dispatch_eligible, browser_type_eligibility, browser_type_geometry_eligible,
     browser_type_revalidation_eligible, BrowserTypeAuthorizer, BrowserTypeDriver,
@@ -312,7 +320,7 @@ pub use cancel_handle::{CancelHandle, CancelSignal};
 pub use capability::{handle_browser_status, handle_browser_status_for_identity};
 pub use cerebellum_core::config::{parse_config, Config, ConfigError, HealthConfig};
 pub use cerebellum_core::health::HealthState;
-use cerebellum_core::{blocking_permits, call_context, call_queue, thread_entry};
+use cerebellum_core::{blocking_permits, call_context, call_queue};
 // The observer lives behind a feature (not `cfg(test)`) because it now resides
 // in the cerebellum-core dependency: a `test` build of this crate does not
 // enable code in that dependency, so only the forwarded feature gates the seam.
@@ -322,12 +330,6 @@ pub use cerebellum_core::identity::{
     LogicalProfileKey, ProfileDisposition, ProfileResolution, RouteIdentity, SessionKind,
 };
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BrowserSurface {
-    NotConfigured,
-    Refused(BrowserConfigError),
-    Available(BrowserConfig),
-}
 use cerebellum_core::principal::{
     principal_label, SESSION_CALLER_NOT_ADMITTED, SESSION_CALLER_NOT_ADMITTED_REMEDY,
 };
@@ -1141,15 +1143,6 @@ fn compose_hello_manifest(
     }
     value
 }
-
-fn browser_build_admits() -> bool {
-    cfg!(any(target_os = "macos", target_os = "linux"))
-        || (cfg!(all(windows, windows_agent_browser_reviewed))
-            && WINDOWS_AGENT_BROWSER_REVIEW.is_some_and(|revision| !revision.trim().is_empty()))
-}
-
-const WINDOWS_AGENT_BROWSER_REVIEW: Option<&str> =
-    option_env!("CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION");
 
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -2254,7 +2247,7 @@ fn prepare_module(
     // test can put its own vault in its place.
     planes
         .capture
-        .set_vault(Arc::new(login_capture::vault::ClaustrumVault::supervised(
+        .set_vault(Arc::new(vault_transport::ClaustrumVault::supervised(
             config.connection_file_path.clone(),
             config.module_id.clone(),
         )));
@@ -2262,14 +2255,14 @@ fn prepare_module(
         Arc::try_unwrap(planes.browser)
             .ok()
             .expect("startup owns the browser plane")
-            .with_login_material_source(Some(browser::fill::production_login_material_source(
+            .with_login_material_source(Some(vault_transport::production_login_material_source(
                 config.connection_file_path.clone(),
                 config.module_id.clone(),
             ))),
     );
     planes.management.abilities.set_ability_fleet_identity(
         ability_grants::card_text::FleetIdentity::new(Box::new(
-            login_capture::vault::ClaustrumVault::management(
+            vault_transport::ClaustrumVault::management(
                 config.connection_file_path.clone(),
                 config.module_id.clone(),
                 "entorhinal",
@@ -2283,7 +2276,7 @@ fn prepare_module(
             .email_computer
             .reader
             .set(email_rules::ComputerReader::new(Box::new(
-                login_capture::vault::ClaustrumVault::management(
+                vault_transport::ClaustrumVault::management(
                     config.connection_file_path.clone(),
                     config.module_id.clone(),
                     "callosum",
@@ -2311,7 +2304,7 @@ fn prepare_module(
     if let Some(cursor) = planes_cursor(&planes) {
         #[cfg(target_os = "macos")]
         cursor.set_avatars(Arc::new(computer_capability::cursor::avatar::Avatars::new(
-            Arc::new(login_capture::vault::ClaustrumVault::management(
+            Arc::new(vault_transport::ClaustrumVault::management(
                 config.connection_file_path.clone(),
                 config.module_id.clone(),
                 "entorhinal",
@@ -2319,7 +2312,7 @@ fn prepare_module(
         )));
         cursor.enable(config.agent_cursor);
     }
-    browser_choice::publish_startup(&planes, config.browser.timing, real_module);
+    browser_startup::publish_startup(&planes, config.browser.timing, real_module);
     // After launch recovery has terminated any capture browser a previous
     // module process left running, remove the profiles it left that no
     // browser uses. The cleanup reads the process table, so it runs on the
@@ -3740,7 +3733,7 @@ async fn handle_route_request(
                         std::cell::RefCell::new(detail),
                         codemode::with_program_wait(
                             Arc::clone(&planes.calls),
-                            codemode::CALL_MODE.scope(
+                            call_context::CALL_MODE.scope(
                                 facts.call_mode.clone(),
                                 dispatch_resolved_route(frame, writer, planes, &facts, skip_sweep),
                             ),

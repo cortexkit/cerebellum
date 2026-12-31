@@ -284,7 +284,7 @@ standalone_sources = {
     ),
     "shutdown_endings": lifecycle_sources,
     "vault_deposit_live": (
-        "lib.rs", "manifest.rs", "launch_nonce.rs", "login_capture/*",
+        "lib.rs", "manifest.rs", "launch_nonce.rs", "login_capture/*", "vault_transport.rs",
         "content_named_fixture.rs",
     ),
     "windows_chrome_devtools_pipe": ("lib.rs", "browser_launch_readiness.rs", "cdp/mod.rs", "cdp/windows*"),
@@ -358,17 +358,23 @@ module_sources = {
 }
 module_sources.update({path.replace("desktop_tests/", "computer_capability/", 1)
                        for path in module_sources if path.startswith("desktop_tests/")})
+if "browser_tests/launch_nonce.rs" in module_sources:
+    module_sources.add("launch_nonce.rs")
 # A change at an extracted path must still exercise the suites of its former
 # module sources. Keep each origin here so their ordinary rules stay in force.
 core_source_origins = {
+    "action_result_line.rs": ("computer_capability/mod.rs", "browser/state_text/action_report.rs"),
     "artifact_bytes.rs": ("custody.rs",),
     "backup_exclusion.rs": ("login_capture/mod.rs",),
     "budgets.rs": ("budgets.rs",),
     "consent_ending.rs": ("journal/call_records/late.rs",),
     "file_replace.rs": ("private_content.rs", "private_content/format_tests.rs"),
     "flush_receipt.rs": ("egress/flush_receipt.rs", "terminal_arbiter.rs"),
+    "journal/plane_storage.rs": ("planes.rs",),
+    "launch_nonce.rs": ("launch_nonce.rs",),
     "peer_route.rs": ("registration.rs", "login_capture/vault.rs", "cingulate_client/route.rs"),
     "person_wait.rs": ("tool_display.rs",),
+    "refusal_text.rs": ("tool_result/refusal_text.rs",),
     "reply_notes.rs": ("tool_result.rs", "browser/state_text.rs", "flat_tools.rs"),
     "thread_entry.rs": ("terminal_arbiter.rs",),
     "wall_time.rs": ("browser_session.rs",),

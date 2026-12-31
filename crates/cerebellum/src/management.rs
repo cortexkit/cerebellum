@@ -36,16 +36,9 @@ pub(crate) use crate::website_grants::{website_offer, BrowserGrantChoice};
 pub const OPEN_TARGET: &str = "computer.open_target";
 /// Ask a person to issue a hazard-scoped browser action grant.
 pub const OPEN_GRANT: &str = "browser.open_grant";
-/// Copy persistent encrypted login rows from the person's matching browser.
-pub const IMPORT_LOGIN: &str = "browser.import_login";
-/// Hand the route-owned browser window to the person for login.
-pub const PRESENT: &str = "browser.present";
-/// End or collect the result of a browser login handoff.
-pub const RESUME: &str = "browser.resume";
+pub use crate::browser::operations::{CAPTURE_LOGIN, IMPORT_LOGIN, PRESENT, RESUME, REVOKE_ACCESS};
 /// Re-identify a moved or restored browser profile root without adopting profiles.
 pub const REBIND_PROFILE_ROOT: &str = "browser.rebind_profile_root";
-/// Capture a fresh login in a throwaway profile, for the operator to store.
-pub const CAPTURE_LOGIN: &str = "browser.capture_login";
 /// Clear a launch record startup recovery kept because it could not prove a
 /// browser from before a restart gone. Operator-only: it is a management
 /// operation, never a tool, so no model sees it in a tool catalog.
@@ -56,9 +49,6 @@ pub const DETECT_BROWSER: &str = "browser.detect";
 pub const RESTORE_HERE: &str = "restore.here";
 /// Check standing per-agent permissions without asking or touching a target.
 pub const WOULD_ASK: &str = "grants.would_ask";
-/// Remove the calling agent's own standing browser access, all of it or one
-/// origin's. Only ever narrows, so it asks nobody.
-pub const REVOKE_ACCESS: &str = "browser.revoke_access";
 /// The supervising module reports that a head session's turn ended, so that
 /// session's agent cursor badge comes off the screen now. The supervisor
 /// only. Interim: to be replaced by a subscription to the harness module's
@@ -104,10 +94,9 @@ pub fn call_limits(method: &str) -> Option<&'static crate::budgets::ManagementLi
         .find(|limits| limits.method == method)
 }
 
-pub(crate) use crate::consent_card::offer::{
-    encode_grant, ending_from_answer, note_reachability, previous_request_not_put_to_anyone,
-    PHONE_CONSENT_DEADLINE,
-};
+pub(crate) use crate::consent_card::offer::encode_grant;
+#[cfg(test)]
+pub(crate) use crate::consent_card::offer::PHONE_CONSENT_DEADLINE;
 
 /// The state a management route needs.
 pub struct ManagementPlane {
@@ -275,18 +264,10 @@ impl ManagementPlane {
                 self.websites.record_prepared(id, pending);
             }
             PreparedConsent::Rebind(pending) => {
-                self.profiles
-                    .pending_profile_root_rebinds
-                    .lock()
-                    .unwrap()
-                    .insert(id.into(), pending.clone());
+                self.profiles.record_rebind(id, pending);
             }
             PreparedConsent::Clear(pending) => {
-                self.profiles
-                    .pending_launch_recovery_clears
-                    .lock()
-                    .unwrap()
-                    .insert(id.into(), pending.clone());
+                self.profiles.record_recovery_clear(id, pending);
             }
         }
     }
@@ -412,7 +393,37 @@ impl From<BrowserQuestion> for Question {
     }
 }
 
+impl From<crate::profile::managed::RebindQuestion> for Question {
+    fn from(question: crate::profile::managed::RebindQuestion) -> Self {
+        Self {
+            prepared: PreparedConsent::Rebind(question.pending),
+            ask_id: question.card.ask_id,
+            body: question.card.body,
+            deadline: question.card.deadline,
+        }
+    }
+}
+
+impl From<crate::profile::managed::ClearQuestion> for Question {
+    fn from(question: crate::profile::managed::ClearQuestion) -> Self {
+        Self {
+            prepared: PreparedConsent::Clear(question.pending),
+            ask_id: question.card.ask_id,
+            body: question.card.body,
+            deadline: question.card.deadline,
+        }
+    }
+}
+
 impl Question {
+    #[cfg(windows)]
+    pub(crate) fn profile_rebind(&self) -> Option<&PendingProfileRootRebind> {
+        match &self.prepared {
+            PreparedConsent::Rebind(pending) => Some(pending),
+            _ => None,
+        }
+    }
+
     pub(crate) fn browser(&self) -> Option<&PendingBrowserGrant> {
         match &self.prepared {
             PreparedConsent::Browser(pending) => Some(pending),

@@ -1,7 +1,7 @@
 use serde_json::{json, Value};
 
-pub(crate) use crate::authorization::keys::Key;
-use crate::classification::NonTypeClassificationRecord;
+pub(crate) use cerebellum_permissions::authorization::keys::Key;
+use cerebellum_permissions::classification::NonTypeClassificationRecord;
 
 tokio::task_local! {
     // Set only by the flat-tool boundary after it validates the key. A

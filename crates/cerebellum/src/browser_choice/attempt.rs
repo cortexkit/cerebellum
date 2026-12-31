@@ -1,7 +1,7 @@
 //! Budget, cancellation and refusals shared by Automatic launch services.
 
 use super::resolution::{ResolutionBudget, ResolutionFailure, ResolutionWorkers};
-use crate::{browser_launch_readiness::HandshakeClock, BrowserConfig};
+use crate::{browser_config::BrowserConfig, browser_launch_readiness::HandshakeClock};
 use serde_json::{json, Value};
 use std::{
     sync::mpsc,
@@ -65,7 +65,7 @@ impl<'a> LaunchAttempt<'a> {
         let duration = Duration::from_millis(
             config
                 .launch_handshake_deadline_ms
-                .min(crate::budgets::BROWSER_LAUNCH_MS),
+                .min(crate::browser::budgets::BROWSER_LAUNCH_MS),
         );
         let now = Instant::now();
         #[cfg(test)]

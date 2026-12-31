@@ -13,7 +13,7 @@ pub(super) fn run(
         let shutdowns: Vec<_> = cells
             .iter()
             .map(|cell| {
-                scope.spawn(crate::thread_entry::protect(move || {
+                scope.spawn(cerebellum_core::thread_entry::protect(move || {
                     sessions.shutdown_cell(cell, grace, plan)
                 }))
             })

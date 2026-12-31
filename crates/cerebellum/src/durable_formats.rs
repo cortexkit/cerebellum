@@ -16,8 +16,7 @@ use cerebellum_core::format_floor::{floor_path, DurableFormat, FLOOR_TREES};
 pub(crate) use cerebellum_permissions::ability_grants::ABILITY_CHANGES_FORMAT;
 
 #[cfg(any(test, windows))]
-pub(crate) const WINDOWS_REBIND_PENDING_FORMAT: DurableFormat =
-    DurableFormat::new("windows-profile-root-rebind-pending", 1);
+pub(crate) use crate::profile::managed::WINDOWS_REBIND_PENDING_FORMAT;
 
 /// Every format whose reader refuses a newer version, as that reader sees it.
 pub fn readable_formats() -> Vec<DurableFormat> {

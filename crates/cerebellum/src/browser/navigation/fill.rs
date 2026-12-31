@@ -447,7 +447,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             .and_then(Value::as_str)
             .ok_or("owner_document_unavailable")?;
         if !url.starts_with("https:")
-            || crate::classification::canonical_origin_from_url(url).as_ref()
+            || cerebellum_permissions::classification::canonical_origin_from_url(url).as_ref()
                 != Some(expected_origin)
         {
             return Err("owner_origin_changed");

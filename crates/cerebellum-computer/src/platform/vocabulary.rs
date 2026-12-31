@@ -65,36 +65,9 @@ impl fmt::Display for VocabularyValidationError {
 }
 impl std::error::Error for VocabularyValidationError {}
 
-/// Why a capability result could not be certified against its frozen schema.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub enum CapabilityResultValidationError {
-    /// The capability id is absent from the frozen vocabulary.
-    UnknownCapability(String),
-    /// The embedded result-schema table cannot be interpreted safely.
-    MalformedArtifact(String),
-    /// The reply itself violates the named capability's result schema.
-    ReplyViolations {
-        capability_id: String,
-        violations: Vec<CapabilityResultViolation>,
-    },
-}
-
-impl fmt::Display for CapabilityResultValidationError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{self:?}")
-    }
-}
-impl std::error::Error for CapabilityResultValidationError {}
-
-/// The precise result-schema rule a reply violated.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub enum CapabilityResultViolation {
-    ExpectedType { path: String, expected: String },
-    MissingRequiredProperty { path: String, property: String },
-    UndeclaredProperty { path: String },
-    EnumMismatch { path: String },
-    AnyOfMismatch { path: String },
-}
+pub use cerebellum_core::runtime::result_schema::{
+    CapabilityResultValidationError, CapabilityResultViolation,
+};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct VocabularyDigestInputs {

@@ -462,7 +462,7 @@ impl OwnedBrowserProcess for LiveProcess {
 
     fn request_graceful_termination(&mut self) -> Result<(), ProcessControlFailure> {
         self.request_graceful_termination_with_budget(Duration::from_millis(
-            crate::budgets::TERMINATION_GRACE_MS,
+            crate::browser::budgets::TERMINATION_GRACE_MS,
         ))
         .map(|_| ())
     }

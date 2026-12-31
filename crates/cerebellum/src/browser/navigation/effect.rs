@@ -30,7 +30,7 @@ pub(super) const KEY_EVENT: &str = "Input.dispatchKeyEvent";
 /// Runtime helpers that change selection or the viewport must pass the
 /// dispatch gate even though their command is not in CDP's Input domain.
 fn runtime_function_mutating(function: &str) -> bool {
-    if function == crate::user_browser::functions::LABELLED_CHOOSE_OPTION {
+    if function == crate::browser::functions::LABELLED_CHOOSE_OPTION {
         return true;
     }
     [

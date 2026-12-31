@@ -14,15 +14,18 @@
 use serde_json::{Map, Value};
 
 /// The action may have run, so no reason may turn into advice to repeat it.
-const UNKNOWN_EFFECT: &str = "It isn't known whether the action ran. Don't repeat it yet. First look at the result: take a snapshot of the page, or call read_state for a desktop app.";
+#[doc(hidden)]
+pub const UNKNOWN_EFFECT: &str = "It isn't known whether the action ran. Don't repeat it yet. First look at the result: take a snapshot of the page, or call read_state for a desktop app.";
 
-const NOT_SENT_IN_TIME: &str = "The time limit passed before anything was sent, so nothing was done. You can call it once more. If it runs out of time again, tell the person.";
+#[doc(hidden)]
+pub const NOT_SENT_IN_TIME: &str = "The time limit passed before anything was sent, so nothing was done. You can call it once more. If it runs out of time again, tell the person.";
 
 const RELOAD_EXTENSION: &str = "This tool and the Alfonso extension in Chrome didn't understand each other. Repeating the call won't help. Ask the person to reload the Alfonso extension in chrome://extensions, then call status.";
 
 const UNVERIFIED_CONNECTOR: &str = "The program that connects Chrome to this tool couldn't be verified, so its connection was refused. Repeating the call won't help. Tell the person, so they can check how the Alfonso extension was installed.";
 
-const NOT_CLAIMED: &str = "You have no claim on this tab. A claim reserves a tab for you, so that no other agent uses it at the same time, and every page action needs one. Call status, then claim_tab with the handle of a listed tab. If this tab isn't listed, ask the person to hand it over, or open its page again with open_tab.";
+#[doc(hidden)]
+pub const NOT_CLAIMED: &str = "You have no claim on this tab. A claim reserves a tab for you, so that no other agent uses it at the same time, and every page action needs one. Call status, then claim_tab with the handle of a listed tab. If this tab isn't listed, ask the person to hand it over, or open its page again with open_tab.";
 
 const OTHER_AGENTS_TAB: &str = "Another agent is using this tab, so you can't use it. Don't keep trying. Pick another tab from status, or open the page in a new tab with open_tab.";
 
@@ -41,10 +44,10 @@ const EXTENSION_SLOW: &str = "The Alfonso extension in Chrome didn't answer in t
 const MESSAGE_TOO_LARGE: &str = "This call was too large to send to Chrome. Split it into smaller calls, for example a long text into parts.";
 
 const BROWSER_NOT_VERIFIED: &str = "Google Chrome on this computer couldn't be verified, so it wasn't started. Repeating the call won't help. Tell the person to check the Chrome installation.";
-pub(crate) const TARGET_MOVED: &str = "The press was stopped before any button, link or field got it: the page changed at the last moment, and something else was in that place. Read the page and click again.";
-pub(crate) const WINDOW_CLOSED: &str = "The window of the Fonso's browser was closed. Call navigate with the page's address: it opens a new one. Most sign-ins in this browser are kept.";
+pub const TARGET_MOVED: &str = "The press was stopped before any button, link or field got it: the page changed at the last moment, and something else was in that place. Read the page and click again.";
+pub const WINDOW_CLOSED: &str = "The window of the Fonso's browser was closed. Call navigate with the page's address: it opens a new one. Most sign-ins in this browser are kept.";
 
-pub(crate) const CLOSED_DURING_NAVIGATION: &str = "The window of the Fonso's browser was closed while this page was loading. The site may have got the request already. If opening this address changes something there, look at another page of the site first. Otherwise call navigate again: it opens a new window.";
+pub const CLOSED_DURING_NAVIGATION: &str = "The window of the Fonso's browser was closed while this page was loading. The site may have got the request already. If opening this address changes something there, look at another page of the site first. Otherwise call navigate again: it opens a new window.";
 
 const PROFILE_UNAVAILABLE: &str = "The browser's own profile folder can't be used now, so the browser wasn't started. Repeating the call won't help. Tell the person.";
 
@@ -60,18 +63,29 @@ const SCREEN_CHANGED: &str = "The page or the view changed after the image you u
 const FIELD_NOT_READY: &str = "The field didn't get or keep the keyboard focus, so the text wasn't confirmed. Take a snapshot to see what the field holds before you type again.";
 
 /// Said in a text read too, which leaves such a page out instead of refusing.
-pub(crate) const EMBEDDED_LOCAL_PAGE: &str = "This page shows content from the person's own network, so it needs their approval for this site.";
+pub const EMBEDDED_LOCAL_PAGE: &str = "This page shows content from the person's own network, so it needs their approval for this site.";
+
+/// The extension knows no tab under this handle, which says nothing about the
+/// tab itself: a tab gets a new handle, or none, when its claim ends. `status`
+/// lists only handed-over tabs, so a tab the agent opened needs another way back.
+pub const UNKNOWN_TAB_REMEDY: &str = "This handle is no longer valid, but the tab may still be open. Call status: use claim_tab with the handle of a listed tab. A tab you opened with open_tab isn't listed once your claim on it has ended. Open its page again with open_tab, or ask the person to hand the tab over to you.";
+pub const NOT_CONNECTED_REMEDY: &str = "The Alfonso extension in Chrome isn't connected, so the person's tabs can't be reached. Ask the person to check that Chrome is open and that the Alfonso extension is turned on in chrome://extensions. Then call status.";
+pub const CDP_ERROR_REMEDY: &str = "Take a fresh snapshot, then try again. If Chrome rejects it again, don't keep repeating it: try another way, or tell the person.";
+/// Store and folder installs have the same extension ID, so name both ways to update.
+pub const EXTENSION_OUTDATED_REMEDY: &str = "The Alfonso extension in Chrome is out of date. If it came from the Chrome Web Store, Chrome updates it by itself within a few hours. To have it now, ask the person to open chrome://extensions, turn on Developer mode and press Update. If they loaded it from a folder, ask them to press its reload button there instead. Then call status.";
+pub const CLASSIFICATION_CHANGED_REMEDY: &str = "The form or target changed since the last read. Take a new snapshot and use its snapshot_id and refs.";
 
 /// Reason and outcome codes with the text for each. Keep one code once, in the
 /// group it belongs to.
 #[rustfmt::skip]
-const TEXTS: &[(&str, &str)] = &[
+#[doc(hidden)]
+pub const TEXTS: &[(&str, &str)] = &[
     // Tabs in the person's Chrome.
     ("tab_not_claimed", NOT_CLAIMED),
     ("tab_not_claimed_by_route", NOT_CLAIMED),
     ("tab_already_claimed", OTHER_AGENTS_TAB),
     ("tab_claimed_by_other_route", OTHER_AGENTS_TAB),
-    ("unknown_tab", crate::user_browser::UNKNOWN_TAB_REMEDY),
+    ("unknown_tab", UNKNOWN_TAB_REMEDY),
     ("tab_not_handed", "The person hasn't handed this tab over. claim_tab and release_tab work only on tabs the person handed to you, not on tabs an agent opened. Call status to see the tabs you can claim, or ask the person to hand one over."),
     ("tab_not_in_agent_group", "This tab isn't shared with you any more: it was closed or it left the Fonso group in Chrome. Call status to see which tabs you can use. To get this one back, ask the person to move it into the Fonso group or hand it over with the toolbar button."),
     ("tab_release_refused", "Chrome didn't take the tab out of the Fonso group, so you still have it. Call status to check. If it stays, ask the person to move the tab out of the group."),
@@ -80,11 +94,11 @@ const TEXTS: &[(&str, &str)] = &[
     ("human_in_control", "The person is using this tab after you called present. Wait until they are done, then call resume before you act on the tab."),
 
     // The connection to the extension.
-    ("not_connected", crate::user_browser_bridge::NOT_CONNECTED_REMEDY),
+    ("not_connected", NOT_CONNECTED_REMEDY),
     ("connection_lost", "The connection to the Alfonso extension in Chrome was lost, so the call was stopped. Call status. Once it says connected, claim your tab again with claim_tab and take a snapshot."),
     ("connection_busy", EXTENSION_BUSY),
     ("action_busy", EXTENSION_BUSY),
-    ("cdp_error", crate::user_browser::CDP_ERROR_REMEDY),
+    ("cdp_error", CDP_ERROR_REMEDY),
     ("debugger_busy", "Chrome refused to connect to this tab. Another program may be debugging it. Take a snapshot to try once more. If it's refused again, tell the person."),
     ("queue_deadline", "Earlier calls in the person's Chrome took too long, so this one never started. Wait a few seconds, then call again."),
     ("attach_deadline", "Chrome didn't connect to this tab in time, so nothing was done. Take a snapshot to try once more. If that fails too, tell the person."),
@@ -107,7 +121,7 @@ const TEXTS: &[(&str, &str)] = &[
     ("invalid_frame", RELOAD_EXTENSION),
     ("invalid_handshake", RELOAD_EXTENSION),
     ("invalid_contract", RELOAD_EXTENSION),
-    ("extension_outdated", crate::user_browser::EXTENSION_OUTDATED_REMEDY),
+    ("extension_outdated", EXTENSION_OUTDATED_REMEDY),
     ("extension_newer", "The Alfonso extension in Chrome is newer than this tool. Ask the person to update Browser and Computer Use, then call status."),
     ("extension_error", "The Alfonso extension in Chrome hit an unexpected error. Take a snapshot to see what the tab shows. If this happens again, ask the person to reload the extension in chrome://extensions."),
     ("extension_refused", "The Alfonso extension in Chrome refused the call without a reason we know. Take a snapshot. If this happens again, ask the person to reload the extension in chrome://extensions."),
@@ -148,7 +162,7 @@ const TEXTS: &[(&str, &str)] = &[
     ("frame_not_authorized", "The point is in an embedded frame that wasn't part of the page as it was read. Take a snapshot. If the frame's element is listed there, use its ref with click."),
 
     // Acting on an element.
-    ("classification_changed", crate::classification::CLASSIFICATION_CHANGED_REMEDY),
+    ("classification_changed", CLASSIFICATION_CHANGED_REMEDY),
     ("classification_unavailable", "It couldn't be checked what this element does, so it wasn't used. Take a new snapshot once the page has loaded, and use a ref from it. If it's refused again, ask the person to do this step."),
     ("target_not_interactive", "This element can't take that action. It may be disabled, or the wrong kind of element. Take a snapshot and choose an enabled button, link or field."),
     ("no_geometry", "This element has no visible place on the page. It may be hidden or inside something that's closed. Take a snapshot, open what contains it, then use its ref from a new snapshot."),
@@ -292,7 +306,8 @@ const TEXTS: &[(&str, &str)] = &[
 /// Why the extension stopped a call: its word (`cancelCause` in
 /// `extension/agent.mjs`), what happened, and what to do.
 #[rustfmt::skip]
-const CANCEL_CAUSES: &[(&str, &str, &str)] = &[
+#[doc(hidden)]
+pub const CANCEL_CAUSES: &[(&str, &str, &str)] = &[
     ("tab_closed", "The tab was closed during the call.", "Call status to see which tabs you still have. Open the page again with open_tab if you need it."),
     ("tab_left_group", "The tab was taken out of the Fonso group in Chrome during the call, so you can't use it any more.", "Call status to see which tabs you can use. To get this one back, ask the person to hand it over again."),
     ("tab_replaced", "Chrome replaced the page in this tab with one it had prepared, and that ended the call. Your claim on the tab is still valid.", "Take a new snapshot of the same tab and act on that."),
@@ -302,7 +317,7 @@ const CANCEL_CAUSES: &[(&str, &str, &str)] = &[
 ];
 
 /// The words a refusal's `detail.cancel_cause` may hold.
-pub(crate) fn cancel_causes() -> Vec<&'static str> {
+pub fn cancel_causes() -> Vec<&'static str> {
     CANCEL_CAUSES.iter().map(|(word, _, _)| *word).collect()
 }
 
@@ -311,7 +326,7 @@ fn of<'a>(object: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
 }
 
 /// The text for one code, for a reply that words itself.
-pub(crate) fn for_code(code: &str) -> Option<&'static str> {
+pub fn for_code(code: &str) -> Option<&'static str> {
     TEXTS
         .iter()
         .find_map(|(known, text)| (*known == code).then_some(*text))
@@ -331,7 +346,7 @@ fn cause(object: &Map<String, Value>) -> Option<(&'static str, &'static str)> {
 }
 
 /// What ended the call, for a reply that already says what to do next.
-pub(super) fn cause_line(object: &Map<String, Value>) -> Option<&'static str> {
+pub fn cause_line(object: &Map<String, Value>) -> Option<&'static str> {
     cause(object).map(|(what, _)| what)
 }
 
@@ -352,7 +367,7 @@ fn may_have_run(object: &Map<String, Value>) -> bool {
 
 /// The text for a failed reply without a remedy: what happened, then what to
 /// do. `None` when no code of the reply is known here.
-pub(crate) fn text(object: &Map<String, Value>) -> Option<String> {
+pub fn text(object: &Map<String, Value>) -> Option<String> {
     let detail = object.get("detail").and_then(Value::as_object);
     let outcome = of(object, "outcome");
     // Abilities word their own refusals, and act on neither a page nor an app.
@@ -409,6 +424,3 @@ pub(crate) fn text(object: &Map<String, Value>) -> Option<String> {
         .find_map(for_code)
         .map(str::to_owned)
 }
-
-#[cfg(test)]
-mod tests;

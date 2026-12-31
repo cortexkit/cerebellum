@@ -101,7 +101,7 @@ fn words(outcome: &str, reason: &str, stage: &str) -> (&'static str, &'static st
     }
     match reason {
         "deadline_expired" => return ("The browser didn't start in time.", ONCE_MORE),
-        "child_exit" => return (crate::tool_result::BROWSER_ENDED, ONCE_MORE),
+        "child_exit" => return (crate::browser::shared_reply::BROWSER_ENDED, ONCE_MORE),
         "no_supported_session" => {
             return (
                 "This computer shows no desktop that the browser can open its windows on, so no browser was started.",

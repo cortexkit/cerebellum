@@ -63,7 +63,7 @@ impl BrowserPlane {
         let (operation, source) = self
             .read_live_document(identity, operation, deadline_ms)
             .await?;
-        let invocation = crate::grant_enforcement::current_invocation();
+        let invocation = cerebellum_permissions::grant_enforcement::current_invocation();
         let refusals = cerebellum_permissions::ability_grants::invocation::commit::current();
         if let Some(guard) = &invocation {
             ability_reach::check_committed_site(guard, Some(&source))

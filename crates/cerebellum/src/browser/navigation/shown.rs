@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 /// Input keeps the words next to, not inside, the authorization record.
 pub type ClickExpectation<'a> = (
-    Option<&'a crate::classification::NonTypeClassificationRecord>,
+    Option<&'a cerebellum_permissions::classification::NonTypeClassificationRecord>,
     Option<&'a Shown>,
 );
 

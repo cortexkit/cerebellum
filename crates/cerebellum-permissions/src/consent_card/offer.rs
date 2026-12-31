@@ -14,6 +14,14 @@ use crate::cingulate_client::desk::Ending;
 /// already expired it.
 pub const PHONE_CONSENT_DEADLINE: Duration = Duration::from_secs(30 * 60);
 
+/// A card ready to be raised, separate from the evidence used to apply its answer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PreparedQuestion {
+    pub ask_id: String,
+    pub body: Value,
+    pub deadline: Duration,
+}
+
 /// What a consent question settled by `ask_id` is reported as on the next
 /// request for the same thing, when the carrier said it could put the question
 /// to nobody. The remedy deliberately does not say to wait or to ask again:

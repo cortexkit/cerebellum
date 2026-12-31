@@ -2,8 +2,8 @@ use super::{
     is_actionable, is_wrapper, render_with_presentation, size_text, AxRecord, NodeFacts,
     RenderInput, RenderedState, Tree, OUTLINE_NAME_CHARS,
 };
-use crate::action_result_line::Line as ResultLine;
 use cerebellum_computer::app_state::render::MAX_DIFF_BYTES;
+use cerebellum_core::action_result_line::Line as ResultLine;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};

@@ -6,7 +6,6 @@ use crate::support::source_scan;
 
 const ROOTS: &[&str] = &[
     "computer_capability",
-    "action_result_line.rs",
     "open_app_history.rs",
     "runtime/release.rs",
     "runtime/result_schema.rs",
@@ -65,10 +64,8 @@ fn violations(source: &str) -> Vec<(usize, String)> {
         paths(&tokens[i + 2..], Vec::new(), &mut |line, path| {
             if !matches!(
                 path,
-                [
-                    "computer_capability" | "action_result_line" | "open_app_history",
-                    ..
-                ] | ["runtime", "release" | "result_schema" | "servable", ..]
+                ["computer_capability" | "open_app_history", ..]
+                    | ["runtime", "release" | "result_schema" | "servable", ..]
             ) {
                 violations.push((line, format!("crate::{}", path.join("::"))));
             }

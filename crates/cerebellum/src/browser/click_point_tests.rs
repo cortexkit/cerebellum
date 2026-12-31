@@ -393,10 +393,7 @@ async fn press_guard_rechecks_the_picture_once_after_a_stopped_press() {
         assert_eq!(fixture.page.lock().unwrap().mouse_events, 4);
         if outcome == "target_moved" {
             assert_eq!(reply["detail"]["dispatched"], false, "{reply}");
-            assert_eq!(
-                reply["remedy"],
-                crate::tool_result::refusal_text::TARGET_MOVED
-            );
+            assert_eq!(reply["remedy"], cerebellum_core::refusal_text::TARGET_MOVED);
         }
     }
 }

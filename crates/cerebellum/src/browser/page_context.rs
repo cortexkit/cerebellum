@@ -1,5 +1,5 @@
 use super::*;
-use crate::{browser_session::BrowserSessions, BrowserConfig};
+use crate::{browser_config::BrowserConfig, browser_session::BrowserSessions};
 use cerebellum_core::clock::MonotonicClock;
 
 impl BrowserPlane {

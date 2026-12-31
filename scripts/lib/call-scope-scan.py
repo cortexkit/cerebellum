@@ -25,7 +25,15 @@ SLOT_PATHS = (
     "crate::ability::call::ABILITY_CALL",
     "crate::grant_enforcement::PERMISSION_CALL",
 )
-SLOTS = tuple(path.rsplit("::", 1)[-1] for path in SLOT_PATHS)
+# The mode is stamped by the inbound dispatcher and the browser arm of the
+# ability bridge. It is not derived from the terminal arbiter.
+MODE_OWNER = Path("crates/cerebellum-core/src/call_context.rs")
+MODE_INSTALLERS = {
+    MODULE / "lib.rs",
+    MODULE / "ability_runtime/bridge.rs",
+}
+MODE_SCOPE = [".", "scope", "(", "facts", ".", "call_mode", ".", "clone", "(", ")", ","]
+SLOTS = (*tuple(path.rsplit("::", 1)[-1] for path in SLOT_PATHS), "CALL_MODE")
 INSTALLERS = {"scope_call": "scope", "scope_call_sync": "sync_scope"}
 OPENERS = {"(", "[", "{"}
 
@@ -165,6 +173,7 @@ def scan(root):
         print("crates:1: no Rust source found under crates/*/src", file=sys.stderr)
         return 1
     declarations = {name: [] for name in SLOTS}
+    mode_scopes = {path: 0 for path in MODE_INSTALLERS}
     errors = list(desktop_fixture_uses(root, paths))
     for path in paths:
         relative = path.relative_to(root)
@@ -190,6 +199,8 @@ def scan(root):
             elif word == "tokio":
                 for slot in declared_slots(tokens, words, i):
                     declarations[words[slot]].append(f"{relative}:{tokens[slot][2]}")
+                    if words[slot] == "CALL_MODE" and relative != MODE_OWNER:
+                        report(slot, f"only {MODE_OWNER} may declare CALL_MODE")
                     allowed.add(slot)
 
         for i, word in enumerate(words):
@@ -200,6 +211,9 @@ def scan(root):
                 report(i, f"only {LAUNCH_OWNER} may assign a launch permit's generation")
             if word == "call_scope":
                 report(i, "call_scope! is private to the two call-scope installers")
+            elif (word == "CALL_MODE" and relative in MODE_INSTALLERS
+                    and words[i + 1:i + 1 + len(MODE_SCOPE)] == MODE_SCOPE):
+                mode_scopes[relative] += 1
             elif word in SLOTS and words[i + 1:i + 4] not in (
                     [".", "with", "("], [".", "try_with", "("]):
                 report(i, f"unexpected use of {word}; outside call_scope! only its "
@@ -207,6 +221,9 @@ def scan(root):
 
     if not (root / OWNER).is_file():
         errors.append(f"{OWNER}:1: missing call-scope owner")
+    for path, count in sorted(mode_scopes.items()):
+        if count != 1:
+            errors.append(f"{path}:1: expected one CALL_MODE scope using the accepted call mode")
     for name, locations in declarations.items():
         if not locations:
             errors.append(f"{OWNER}:1: missing tokio::task_local! declaration for {name}")
@@ -216,7 +233,8 @@ def scan(root):
     if errors:
         print("\n".join(errors), file=sys.stderr)
         return 1
-    print(f"Call-scope scan passed: {len(SLOTS)} slots, 2 installers, {len(paths)} Rust source files")
+    print(f"Call-scope scan passed: {len(SLOTS)} slots, 2 arbiter installers, "
+          f"{len(MODE_INSTALLERS)} mode installers, {len(paths)} Rust source files")
     return 0
 
 

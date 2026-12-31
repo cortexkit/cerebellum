@@ -7,7 +7,7 @@ import { deferred } from "./fake-chrome.mjs";
 import { read, route, setup, turn } from "./harness.mjs";
 
 test("cerebellum has words for every event that can stop a call", () => {
-  const rust = readFileSync(new URL("../../crates/cerebellum/src/tool_result/refusal_text.rs", import.meta.url), "utf8");
+  const rust = readFileSync(new URL("../../crates/cerebellum-core/src/refusal_text.rs", import.meta.url), "utf8");
   const words = name => [...rust.match(new RegExp(`const ${name}:[^=]*= &\\[([\\s\\S]*?)\\n\\];`))[1].matchAll(/^\s*\(\s*"([a-z_]+)"/gm)].map(match => match[1]).sort();
   const sources = ["agent", "events"].map(name => readFileSync(new URL(`../${name}.mjs`, import.meta.url), "utf8")).join("\n");
   const sent = new Set([...sources.matchAll(/(?:cancelCause \?\?= [^;]*|noteStop\([^)]*)/g)].flatMap(([text]) => [...text.matchAll(/"([a-z]+(?:_[a-z]+)+)"/g)].map(match => match[1])).filter(word => word !== "canceled_by_user"));

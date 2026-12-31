@@ -25,7 +25,6 @@
 
 use std::fmt;
 use std::future::Future;
-use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -41,12 +40,12 @@ use super::{
     map_navigation_drive_error, map_snapshot_error, refusal_detail_schema, required_string,
     string_array_schema, string_schema, BrowserCapability, BrowserError, BrowserPlane, FailureCode,
 };
-use crate::classification::{NonTypeClassificationRecord, TargetKind};
 use crate::snapshot_store::{self, BackendNodeIdentity, CommittedDocument, FrameDocument};
 use cerebellum_computer::platform::vocabulary::{
     CapabilityResultValidationError, CapabilityResultViolation,
 };
 use cerebellum_core::identity::RouteIdentity;
+use cerebellum_permissions::classification::{NonTypeClassificationRecord, TargetKind};
 
 pub const FILL_LOGIN: &str = "browser.fill_login";
 
@@ -54,18 +53,6 @@ pub const FILL_LOGIN: &str = "browser.fill_login";
 /// the live vault source and serves `browser.fill_login`. Planes built for
 /// tests get no source unless a test installs one.
 pub const FILL_LOGIN_ENABLED: bool = true;
-
-/// The live vault source. Construction does no I/O; admission remains separate.
-pub const PRODUCTION_LOGIN_MATERIAL_SOURCE: fn(PathBuf, String) -> Arc<dyn LoginMaterialSource> =
-    crate::login_capture::secret_use::production_source;
-
-/// The source a plane built for a running module is given.
-pub fn production_login_material_source(
-    path: PathBuf,
-    module_id: String,
-) -> Arc<dyn LoginMaterialSource> {
-    PRODUCTION_LOGIN_MATERIAL_SOURCE(path, module_id)
-}
 
 /// `name`, when it is `browser.fill_login` and this plane serves it.
 pub fn admitted<'a>(
@@ -427,7 +414,7 @@ pub enum FillRefusal {
     /// The person hasn't answered the vault's own card yet, and a message will
     /// tell the Fonso when they have.
     ApprovalWillBeAnnounced,
-    ApprovalServiceRefused(crate::cingulate_client::desk::SecretUseRefusal),
+    ApprovalServiceRefused(cerebellum_permissions::cingulate_client::desk::SecretUseRefusal),
 }
 
 /// The decision of a call that stopped waiting for the person's answer.
@@ -522,16 +509,16 @@ impl FillRefusal {
             }
             .detail(),
             Self::ApprovalServiceRefused(reason) => match reason {
-                crate::cingulate_client::desk::SecretUseRefusal::MissingCapability => {
+                cerebellum_permissions::cingulate_client::desk::SecretUseRefusal::MissingCapability => {
                     json!({"reason_code": "secret_use_approval_unsupported", "reason": "this version of Approvals can't ask about saved logins"})
                 }
-                crate::cingulate_client::desk::SecretUseRefusal::InvalidRequest => {
+                cerebellum_permissions::cingulate_client::desk::SecretUseRefusal::InvalidRequest => {
                     json!({"reason_code": "elicitation_invalid_request"})
                 }
-                crate::cingulate_client::desk::SecretUseRefusal::RequestConflict => {
+                cerebellum_permissions::cingulate_client::desk::SecretUseRefusal::RequestConflict => {
                     json!({"reason_code": "elicitation_request_conflict"})
                 }
-                crate::cingulate_client::desk::SecretUseRefusal::RequesterRefused => {
+                cerebellum_permissions::cingulate_client::desk::SecretUseRefusal::RequesterRefused => {
                     json!({"reason_code": "elicitation_requester_refused"})
                 }
             },
@@ -1269,7 +1256,9 @@ pub(super) fn field_origin(
     frame: Option<&FrameDocument>,
     document: &CommittedDocument,
 ) -> Result<String, &'static str> {
-    if crate::classification::canonical_grant_origin(&document.security_origin).is_none() {
+    if cerebellum_permissions::classification::canonical_grant_origin(&document.security_origin)
+        .is_none()
+    {
         return Err("origin_opaque");
     }
     let url = frame.map_or(document.url.as_str(), |frame| frame.url.as_str());
@@ -1284,11 +1273,12 @@ pub(super) fn field_origin(
         // an origin; none of them is a site the login was saved for.
         _ => return Err("origin_opaque"),
     }
-    let origin = crate::classification::canonical_origin_from_url(url).ok_or("origin_opaque")?;
+    let origin = cerebellum_permissions::classification::canonical_origin_from_url(url)
+        .ok_or("origin_opaque")?;
     {
         // A sandboxed document keeps its https URL but has an opaque origin.
         let actual_origin = frame.map_or(document.security_origin.as_str(), |frame| &frame.origin);
-        if crate::classification::canonical_grant_origin(actual_origin).as_deref()
+        if cerebellum_permissions::classification::canonical_grant_origin(actual_origin).as_deref()
             != Some(origin.as_str())
         {
             return Err("origin_opaque");
@@ -1728,8 +1718,12 @@ impl BrowserPlane {
                 *findings.entry(error.clone()).or_default() += 1;
                 drop(findings);
                 match self.result_schema_enforcement {
-                    crate::computer_capability::ResultSchemaEnforcement::DetectOnly => Ok(reply),
-                    crate::computer_capability::ResultSchemaEnforcement::Withhold => Err(error),
+                    cerebellum_core::runtime::result_schema::ResultSchemaEnforcement::DetectOnly => {
+                        Ok(reply)
+                    }
+                    cerebellum_core::runtime::result_schema::ResultSchemaEnforcement::Withhold => {
+                        Err(error)
+                    }
                 }
             }
         }
@@ -2562,31 +2556,5 @@ mod tests {
             assert_eq!(validate_fill_login_result(&reply), Ok(()), "{reply}");
         }
         assert!(validate_fill_login_result(&json!({"outcome": "ok", "password": "x"})).is_err());
-    }
-
-    /// The switch is on, and it admits `browser.fill_login` only together
-    /// with a source: the real one a running module's plane is given. A
-    /// plane built for tests has none, so it still does not serve the fill.
-    #[test]
-    fn production_switch_admits_only_with_the_real_source_installed() {
-        const { assert!(FILL_LOGIN_ENABLED) };
-        let source = production_login_material_source(
-            PathBuf::from("unread-connection-file"),
-            "cerebellum".into(),
-        );
-        assert!(source.enabled());
-        let plane = BrowserPlane::new().with_login_material_source(Some(source));
-        assert!(plane.login_material.is_some());
-        assert_eq!(admitted(FILL_LOGIN, &plane, true), Some(FILL_LOGIN));
-        // Without a configured browser there is nothing to fill into.
-        assert_eq!(admitted(FILL_LOGIN, &plane, false), None);
-
-        let test_plane = BrowserPlane::new();
-        assert!(test_plane.login_material_source().is_none());
-        assert_eq!(admitted(FILL_LOGIN, &test_plane, true), None);
-        let planes =
-            crate::isolated_test_planes(&Arc::new(cerebellum_core::health::HealthState::new()));
-        assert!(planes.browser.login_material_source().is_none());
-        assert_eq!(admitted(FILL_LOGIN, &planes.browser, true), None);
     }
 }

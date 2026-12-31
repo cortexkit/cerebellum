@@ -34,8 +34,8 @@ use crate::{
         recovery::{canonical_profile_path, CustodyLocks, WindowsOrphanProcessControl},
         teardown::{LiveProcess, WindowPresentationError},
     },
-    Value,
 };
+use serde_json::Value;
 
 use super::{
     live::{check_automatic, LiveCleanup, ProfileScope},

@@ -10,7 +10,7 @@
 pub(crate) mod budgets;
 pub(crate) mod call;
 
-use crate::tool_result::refusal_text;
+use cerebellum_core::refusal_text::{self, CDP_ERROR_REMEDY, UNKNOWN_TAB_REMEDY};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
@@ -870,11 +870,6 @@ fn refusal(reason: &str) -> Value {
     reply
 }
 
-/// The extension knows no tab under this handle, which says nothing about the
-/// tab itself: a tab gets a new handle, or none, when its claim ends. `status`
-/// lists only handed-over tabs, so a tab the agent opened needs another way back.
-pub(crate) const UNKNOWN_TAB_REMEDY: &str = "This handle is no longer valid, but the tab may still be open. Call status: use claim_tab with the handle of a listed tab. A tab you opened with open_tab isn't listed once your claim on it has ended. Open its page again with open_tab, or ask the person to hand the tab over to you.";
-
 fn type_field_refusal(record: &NonTypeClassificationRecord) -> Option<Value> {
     let reason_code = crate::classification::type_field_reason(record)?;
     let input_type = record.effective_input_type.as_deref().unwrap_or("none");
@@ -965,28 +960,6 @@ impl InputCheck {
         }
     }
 }
-
-/// Every name `classification_changed` can report in `detail.changed_fields`.
-/// The result schema closes the field over this set, so a renamed or added
-/// record field that isn't listed here is withheld rather than sent.
-pub(crate) const CLASSIFICATION_FIELD_NAMES: &[&str] = &[
-    "schema",
-    "node_identity",
-    "activation_target_identity",
-    "document_epoch",
-    "target_kind",
-    "effective_input_type",
-    "activation_invokes_form_submit",
-    "form_owner",
-    "current_top_level_origin",
-    "activation_destination_origin",
-    "target_autocomplete_tokens",
-    "target_password",
-    "associated_form_controls",
-    "required_tier",
-    "credential",
-    "financial",
-];
 
 fn classification_changed(
     expected: &NonTypeClassificationRecord,
@@ -1582,8 +1555,6 @@ fn scope_commands(frame: &FrameDocument, mut commands: Vec<Value>) -> Vec<Value>
     }
     commands
 }
-
-pub(crate) const CDP_ERROR_REMEDY: &str = "Take a fresh snapshot, then try again. If Chrome rejects it again, don't keep repeating it: try another way, or tell the person.";
 
 /// The flattened DOM read used to classify and re-verify input targets.
 /// Chrome refuses `DOM.getFlattenedDocument` with "DOM agent hasn't been
@@ -4536,9 +4507,9 @@ use revision::extension_revision_mismatch;
 #[cfg(test)]
 use revision::MINIMUM_EXTENSION_REVISION;
 pub(crate) use revision::{
-    needs_press_guard, EDIT_TEXT_MIN_REVISION, EXTENSION_OUTDATED_REMEDY, EXTENSION_REVISION,
-    FOCUS_HOLD_MIN_REVISION, LEAVE_FRAME_MIN_REVISION, NAVIGATION_GUARD_MIN_REVISION,
-    PRESS_GUARD_MIN_REVISION, RELEASE_TAB_MIN_REVISION,
+    needs_press_guard, EDIT_TEXT_MIN_REVISION, EXTENSION_REVISION, FOCUS_HOLD_MIN_REVISION,
+    LEAVE_FRAME_MIN_REVISION, NAVIGATION_GUARD_MIN_REVISION, PRESS_GUARD_MIN_REVISION,
+    RELEASE_TAB_MIN_REVISION,
 };
 mod release_tab;
 pub(crate) use release_tab::STATUS_REMEDY as RELEASE_TAB_STATUS_REMEDY;
@@ -4760,9 +4731,7 @@ fn prior_input(mut reply: Value, dispatched: bool) -> Value {
     reply
 }
 
-/// For a call that ended before the reply about its sent action arrived.
-pub(crate) const UNKNOWN_DISPATCH_REMEDY: &str =
-    "The action may already have taken effect, so don't repeat it. Take a snapshot to see what happened.";
+pub(crate) use crate::browser::shared_reply::UNKNOWN_DISPATCH_REMEDY;
 
 fn dispatched_outcome(mut reply: Value) -> Value {
     let dispatched = reply.get("input_dispatched");

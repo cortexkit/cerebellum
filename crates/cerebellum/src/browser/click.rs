@@ -1,5 +1,5 @@
 use super::*;
-use crate::classification::NonTypeClassificationRecord;
+use cerebellum_permissions::classification::NonTypeClassificationRecord;
 
 fn indeterminate_click_reply(remedy: &str) -> Value {
     json!({
@@ -262,7 +262,7 @@ impl BrowserPlane {
         // target's required severity is computed; refusing there lets the
         // refusal carry that exact value instead of a second estimate.
         let requested_severity = if key.is_some() {
-            crate::authorization::Action::Click.floor()
+            cerebellum_permissions::authorization::Action::Click.floor()
         } else {
             bounded_string(object, "intent", 0, 512)?;
             parse_severity(object)?
@@ -299,7 +299,7 @@ impl BrowserPlane {
                 .as_ref()
                 .map(|frame| frame.origin.clone())
                 .unwrap_or_else(|| snapshot.source_origin.clone());
-            if let Some(guard) = crate::grant_enforcement::current_invocation() {
+            if let Some(guard) = cerebellum_permissions::grant_enforcement::current_invocation() {
                 if let Err(error) = ability_reach::check_input_site(
                     &guard,
                     &origin,
@@ -362,7 +362,8 @@ impl BrowserPlane {
 
         let authorization = {
             let grants = self.grants.lock().await;
-            let profile_name = crate::browser_signed_in::SignedInDomains::profile_name(identity);
+            let profile_name =
+                cerebellum_permissions::browser_signed_in::SignedInDomains::profile_name(identity);
             let mut request = match classification.as_ref() {
                 Ok(classification) => AuthorizationRequest::click(
                     &identity.conversation_key,
@@ -388,9 +389,9 @@ impl BrowserPlane {
             grants
                 .authorize_document_input(request, &origin, network.is_public(&origin), key)
                 .and_then(|decision| {
-                    grants
-                        .commit(&decision)
-                        .map_err(|_| crate::authorization::AuthorizationError::NoGrant)?;
+                    grants.commit(&decision).map_err(|_| {
+                        cerebellum_permissions::authorization::AuthorizationError::NoGrant
+                    })?;
                     Ok(decision)
                 })
         };
@@ -476,7 +477,7 @@ impl BrowserPlane {
             record.bound_to_form_press = login_press.is_some();
         }
         let origin = source_origin;
-        let invocation = crate::grant_enforcement::current_invocation();
+        let invocation = cerebellum_permissions::grant_enforcement::current_invocation();
         let refusals = cerebellum_permissions::ability_grants::invocation::commit::current();
         let driven = tokio::task::spawn_blocking(move || {
             // Lock order: this callback runs inside the driver call, while the

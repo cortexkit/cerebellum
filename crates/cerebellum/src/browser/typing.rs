@@ -121,7 +121,8 @@ impl BrowserPlane {
                     .as_ref()
                     .map(|frame| frame.origin.clone())
                     .unwrap_or_else(|| snapshot.source_origin.clone());
-                if let Some(guard) = crate::grant_enforcement::current_invocation() {
+                if let Some(guard) = cerebellum_permissions::grant_enforcement::current_invocation()
+                {
                     ability_reach::check_input_site(
                         &guard,
                         &origin,
@@ -136,7 +137,8 @@ impl BrowserPlane {
                     .clone();
                 // Sensitive and unsupported controls are rejected before consuming
                 // any grant or committing input.
-                if let Some(reason_code) = crate::classification::type_field_reason(&classification)
+                if let Some(reason_code) =
+                    cerebellum_permissions::classification::type_field_reason(&classification)
                 {
                     return Err(BrowserError::TypeField {
                         reason_code,
@@ -182,13 +184,14 @@ impl BrowserPlane {
         text: &str,
         clear_first: bool,
     ) -> Result<Value, BrowserError> {
-        let profile_name = crate::browser_signed_in::SignedInDomains::profile_name(identity);
+        let profile_name =
+            cerebellum_permissions::browser_signed_in::SignedInDomains::profile_name(identity);
         {
             let grants = self.grants.lock().await;
             // Typing changes page state, so it needs at least tier 2, the same
             // floor a click on a form control gets; a field the classifier
             // ranks higher keeps its higher tier.
-            let severity = crate::authorization::Severity::new(
+            let severity = cerebellum_permissions::authorization::Severity::new(
                 dispatch.classification.required_tier.max(2),
                 false,
                 false,
@@ -200,7 +203,7 @@ impl BrowserPlane {
                 &identity.agent_project_id,
                 &dispatch.classification,
             );
-            request.action = crate::authorization::Action::Type;
+            request.action = cerebellum_permissions::authorization::Action::Type;
             request.signed_in_profile = &profile_name;
             let decision = grants
                 .authorize_document(
@@ -217,7 +220,9 @@ impl BrowserPlane {
                 .map_err(map_authorization_error)?;
             activity::at(&origin);
             grants.commit(&decision).map_err(|_| {
-                map_authorization_error(crate::authorization::AuthorizationError::NoGrant)
+                map_authorization_error(
+                    cerebellum_permissions::authorization::AuthorizationError::NoGrant,
+                )
             })?;
         }
         let mut operation = self
@@ -254,7 +259,7 @@ impl BrowserPlane {
         let route_key = identity.conversation_key.clone();
         let text = text.to_owned();
         let characters = text.chars().count();
-        let invocation = crate::grant_enforcement::current_invocation();
+        let invocation = cerebellum_permissions::grant_enforcement::current_invocation();
         let refusals = cerebellum_permissions::ability_grants::invocation::commit::current();
         let (operation, result) = tokio::task::spawn_blocking(move || {
             if let Some(guard) = &invocation {
@@ -335,9 +340,9 @@ impl BrowserPlane {
                 },
                 command_sent,
             ),
-            BrowserTypeResult::AuthorizationDenied => {
-                map_authorization_error(crate::authorization::AuthorizationError::NoGrant)
-            }
+            BrowserTypeResult::AuthorizationDenied => map_authorization_error(
+                cerebellum_permissions::authorization::AuthorizationError::NoGrant,
+            ),
             _ => BrowserError::Internal {
                 reason_code: FailureCode::InternalFailure,
             },

@@ -1,7 +1,7 @@
 //! Read sign-in evidence from the Fonso's own Chrome profile.
 
 use super::*;
-use crate::browser_signed_in::SignedInDomains;
+use cerebellum_permissions::browser_signed_in::SignedInDomains;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -262,7 +262,7 @@ fn handoff_origin(url: &str) -> Result<Option<String>, NavigationDriveError> {
         .and_then(|authority| authority.rsplit('@').next())
         .filter(|authority| authority.len() <= MAX_AUTHORITY_BYTES)
         .ok_or(NavigationDriveError::CdpFailure)?;
-    crate::classification::canonical_origin(&format!("{scheme}://{authority}"))
+    cerebellum_permissions::classification::canonical_origin(&format!("{scheme}://{authority}"))
         .map(Some)
         .ok_or(NavigationDriveError::CdpFailure)
 }
@@ -377,7 +377,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             // frames, and it may be busy. Leave time for the other reads.
             let wait = match read {
                 HistoryRead::Sample => SAMPLE_FRAMES_MS,
-                HistoryRead::Opening | HistoryRead::Ending => crate::budgets::CDP_STEP_MS,
+                HistoryRead::Opening | HistoryRead::Ending => crate::browser::budgets::CDP_STEP_MS,
             };
             let mut step = (
                 cap.0.min(Instant::now() + Duration::from_millis(wait)),

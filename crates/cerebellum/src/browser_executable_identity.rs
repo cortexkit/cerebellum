@@ -196,7 +196,7 @@ const VERIFIER_POLL_INTERVAL: Duration = Duration::from_millis(10);
 #[cfg(target_os = "macos")]
 fn signing_command(verifier: &Path, path: &Path, architecture: Option<&str>) -> Command {
     let mut command = Command::new(verifier);
-    crate::launch_nonce::without_launch_nonce(&mut command);
+    cerebellum_core::launch_nonce::without_launch_nonce(&mut command);
     command.args(["-d", "--verbose=4"]);
     if let Some(architecture) = architecture {
         command.args(["--arch", architecture]);

@@ -13,11 +13,11 @@ use serde_json::{json, Value};
 #[cfg(any(not(windows), test))]
 use super::RebindReport;
 use super::{ActiveRebindReport, ProfileLifecycle, RebindProvenance, RebindRefusal};
-use crate::cingulate_client::desk::{Ending, NoCard};
 use crate::launch_recovery::{ClearFailure, ClearPreview, LaunchRecoveryRegistry};
-use crate::management::{
-    ending_from_answer, note_reachability, previous_request_not_put_to_anyone, PreparedConsent,
-    Question, PHONE_CONSENT_DEADLINE,
+use cerebellum_permissions::cingulate_client::desk::{Ending, NoCard};
+use cerebellum_permissions::consent_card::offer::{
+    ending_from_answer, note_reachability, previous_request_not_put_to_anyone, PreparedQuestion,
+    PHONE_CONSENT_DEADLINE,
 };
 
 pub struct Profiles {
@@ -61,6 +61,32 @@ pub(crate) struct PendingLaunchRecoveryClear {
     /// one: after a restart, recovery has run again and the question no
     /// longer describes what it kept.
     incarnation: String,
+}
+
+pub struct RebindQuestion {
+    pub card: PreparedQuestion,
+    pub(crate) pending: PendingProfileRootRebind,
+}
+
+pub struct ClearQuestion {
+    pub card: PreparedQuestion,
+    pub(crate) pending: PendingLaunchRecoveryClear,
+}
+
+impl Profiles {
+    pub(crate) fn record_rebind(&self, id: &str, pending: &PendingProfileRootRebind) {
+        self.pending_profile_root_rebinds
+            .lock()
+            .unwrap()
+            .insert(id.into(), pending.clone());
+    }
+
+    pub(crate) fn record_recovery_clear(&self, id: &str, pending: &PendingLaunchRecoveryClear) {
+        self.pending_launch_recovery_clears
+            .lock()
+            .unwrap()
+            .insert(id.into(), pending.clone());
+    }
 }
 
 /// What one answer to a clear question did.
@@ -252,8 +278,10 @@ impl Profiles {
         &self,
         conversation_key: &str,
         can_raise_card: bool,
-        #[cfg(windows)] live: Option<&crate::cingulate_client::live_call::LiveCall>,
-    ) -> (Value, Option<Question>) {
+        #[cfg(windows)] live: Option<
+            &cerebellum_permissions::cingulate_client::live_call::LiveCall,
+        >,
+    ) -> (Value, Option<RebindQuestion>) {
         #[cfg(windows)]
         if let Some(reply) =
             live.and_then(|live| self.take_windows_rebind_refusal(conversation_key, live))
@@ -302,17 +330,19 @@ impl Profiles {
         }
 
         let ask_id = new_profile_root_rebind_ask_id();
-        let question = Question {
-            ask_id: ask_id.clone(),
-            prepared: PreparedConsent::Rebind(PendingProfileRootRebind {
+        let question = RebindQuestion {
+            pending: PendingProfileRootRebind {
                 conversation_key: conversation_key.to_string(),
                 preview: preview.clone(),
-            }),
-            #[cfg(not(windows))]
-            body: profile_root_rebind_question(&root_path, &preview),
-            #[cfg(windows)]
-            body: windows_profile_root_rebind_question(&root_path, &preview),
-            deadline: PHONE_CONSENT_DEADLINE,
+            },
+            card: PreparedQuestion {
+                ask_id: ask_id.clone(),
+                #[cfg(not(windows))]
+                body: profile_root_rebind_question(&root_path, &preview),
+                #[cfg(windows)]
+                body: windows_profile_root_rebind_question(&root_path, &preview),
+                deadline: PHONE_CONSENT_DEADLINE,
+            },
         };
         let mut reply = json!({
             "outcome": "consent_pending",
@@ -440,7 +470,7 @@ impl Profiles {
         agent_project_id: &str,
         sequence: Option<u64>,
         can_raise_card: bool,
-    ) -> (Value, Option<Question>) {
+    ) -> (Value, Option<ClearQuestion>) {
         let previous = self
             .launch_recovery_settlements
             .lock()
@@ -474,14 +504,16 @@ impl Profiles {
 
         let incarnation = self.launch_recovery.incarnation().to_string();
         let ask_id = new_launch_recovery_clear_ask_id();
-        let question = Question {
-            ask_id: ask_id.clone(),
-            prepared: PreparedConsent::Clear(PendingLaunchRecoveryClear {
+        let question = ClearQuestion {
+            pending: PendingLaunchRecoveryClear {
                 preview: preview.clone(),
                 incarnation,
-            }),
-            body: launch_recovery_clear_question(&preview),
-            deadline: PHONE_CONSENT_DEADLINE,
+            },
+            card: PreparedQuestion {
+                ask_id: ask_id.clone(),
+                body: launch_recovery_clear_question(&preview),
+                deadline: PHONE_CONSENT_DEADLINE,
+            },
         };
         let mut reply = described;
         reply["outcome"] = json!("consent_pending");
@@ -621,10 +653,10 @@ impl Profiles {
 fn profile_root_rebind_card(
     root_path: &str,
     record_count: usize,
-    prompt: crate::consent_card::Said,
-    scope: crate::consent_card::Scope,
+    prompt: cerebellum_permissions::consent_card::Said,
+    scope: cerebellum_permissions::consent_card::Scope,
 ) -> Value {
-    use crate::consent_card::*;
+    use cerebellum_permissions::consent_card::*;
     ConsentCard {
         title: Phrase::BrowserProfilesMoved.into(),
         prompt,
@@ -657,8 +689,8 @@ fn profile_root_rebind_card(
 
 /// The question on the Windows card, which has a second line.
 #[cfg(any(windows, test))]
-fn windows_rebind_prompt(record_count: usize) -> crate::consent_card::Said {
-    use crate::consent_card::{Phrase, Said};
+fn windows_rebind_prompt(record_count: usize) -> cerebellum_permissions::consent_card::Said {
+    use cerebellum_permissions::consent_card::{Phrase, Said};
     let count = record_count as u64;
     Said::lines([
         Phrase::AskToUseProfilesHere.into(),
@@ -686,7 +718,7 @@ pub(crate) fn profile_root_rebind_question(root_path: &str, preview: &RebindRepo
     profile_root_rebind_card(
         root_path,
         preview.record_count,
-        crate::consent_card::Phrase::AskToUseProfilesHere.into(),
+        cerebellum_permissions::consent_card::Phrase::AskToUseProfilesHere.into(),
         profile_root_rebind_scope(preview),
     )
 }
@@ -694,7 +726,7 @@ pub(crate) fn profile_root_rebind_question(root_path: &str, preview: &RebindRepo
 #[cfg(windows)]
 fn windows_profile_root_rebind_question(root_path: &str, preview: &ActiveRebindReport) -> Value {
     let facts_without_path = |pin: &crate::profile::WindowsDirectoryPin| json!({"volume_serial": pin.volume_serial, "file_id": pin.file_id, "creation_time": pin.creation_time});
-    let scope = crate::consent_card::Scope::new()
+    let scope = cerebellum_permissions::consent_card::Scope::new()
         .with("old_identity", facts_without_path(&preview.old_identity))
         .with("new_identity", facts_without_path(&preview.new_identity))
         .with("generation", preview.generation_before);
@@ -711,7 +743,9 @@ fn windows_profile_root_rebind_question(root_path: &str, preview: &ActiveRebindR
 /// generation. The root's path is left out of both identities; the rest of
 /// each is what the registry compares, and the reply already discloses them.
 #[cfg(any(not(windows), test))]
-fn profile_root_rebind_scope(preview: &RebindReport) -> crate::consent_card::Scope {
+fn profile_root_rebind_scope(
+    preview: &RebindReport,
+) -> cerebellum_permissions::consent_card::Scope {
     let facts_without_path = |facts: &crate::profile::RootIdentityFacts| {
         json!({
             "formula": facts.formula,
@@ -723,7 +757,7 @@ fn profile_root_rebind_scope(preview: &RebindReport) -> crate::consent_card::Sco
         crate::profile::ManagedRootIdentity::HashOnly(digest) => json!({ "digest": digest }),
         crate::profile::ManagedRootIdentity::Facts(facts) => facts_without_path(facts),
     };
-    crate::consent_card::Scope::new()
+    cerebellum_permissions::consent_card::Scope::new()
         .with("old_identity", old_identity)
         .with("new_identity", facts_without_path(&preview.new_identity))
         .with("generation", preview.generation_before)
@@ -731,7 +765,7 @@ fn profile_root_rebind_scope(preview: &RebindReport) -> crate::consent_card::Sco
 
 /// Evidence is checked again before clearing; consent is not proof the browser exited.
 pub(crate) fn launch_recovery_clear_question(preview: &ClearPreview) -> Value {
-    use crate::consent_card::*;
+    use cerebellum_permissions::consent_card::*;
     ConsentCard {
         title: Phrase::FixTheFonsoBrowser.into(),
         prompt: Phrase::AskToClearTheRecord.into(),
@@ -770,9 +804,9 @@ pub(crate) fn launch_recovery_clear_question(preview: &ClearPreview) -> Value {
 
 fn clearance_checks(
     evidence: &crate::launch_recovery::ProfileEvidence,
-) -> crate::consent_card::Phrase {
-    use crate::consent_card::words::{LockCheck, Phrase, ProgramCheck};
+) -> cerebellum_permissions::consent_card::Phrase {
     use crate::launch_recovery::{ProcessReading, SingletonLockReading};
+    use cerebellum_permissions::consent_card::words::{LockCheck, Phrase, ProgramCheck};
     Phrase::BrowserChecks {
         programs: match evidence.processes {
             ProcessReading::NoneNamesDirectory { .. } => ProgramCheck::NoneUsesIt,
@@ -858,7 +892,9 @@ fn rebind_refusal_reply(refusal: RebindRefusal) -> Value {
 impl PendingProfileRootRebind {
     pub(crate) fn subject(&self) -> String {
         #[cfg(not(windows))]
-        return crate::cingulate_client::subject::profile_reidentification(&self.conversation_key);
+        return cerebellum_permissions::cingulate_client::subject::profile_reidentification(
+            &self.conversation_key,
+        );
         #[cfg(windows)]
         windows_rebind_pending::subject(self)
     }
@@ -885,6 +921,9 @@ fn new_launch_recovery_clear_ask_id() -> String {
 }
 
 mod existing_profiles;
+#[cfg(any(test, windows))]
+pub(crate) const WINDOWS_REBIND_PENDING_FORMAT: cerebellum_core::format_floor::DurableFormat =
+    cerebellum_core::format_floor::DurableFormat::new("windows-profile-root-rebind-pending", 1);
 #[cfg(windows)]
 pub(crate) mod windows_rebind_pending;
 

@@ -3,7 +3,7 @@
 //!
 //! The capture tests drive the deposit through a fake vault behind the
 //! `CookieVault` seam. This one runs the production opener,
-//! `login_capture::vault::ClaustrumVault`, against the in-process daemon the
+//! `vault_transport::ClaustrumVault`, against the in-process daemon the
 //! other live tests boot, to show what only the daemon can: that the route it
 //! opens is stamped `Reserved { module_id: "cerebellum" }` when it presents the
 //! launch nonce, and `Direct` when it does not.
@@ -31,8 +31,9 @@ use std::fs;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use cerebellum::login_capture::vault::{self, ClaustrumVault, DepositEnd};
+use cerebellum::login_capture::vault::{self, DepositEnd};
 use cerebellum::login_capture::{vault_wire, CookieHeader};
+use cerebellum::vault_transport::ClaustrumVault;
 use serde_json::{json, Value};
 use subc_control::{ClientControlRequest, ClientControlResponse};
 use subc_protocol::manifest::CapabilityDeclarations;

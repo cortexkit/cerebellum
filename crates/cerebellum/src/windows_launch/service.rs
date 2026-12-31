@@ -31,7 +31,7 @@ use crate::windows_launch::{
     recovery::WindowsRecoveryClear,
     teardown::{LiveProcess, Released},
 };
-use crate::JournalPersistence;
+use cerebellum_core::journal::JournalPersistence;
 
 #[path = "capture.rs"]
 pub(crate) mod capture;
@@ -415,7 +415,7 @@ mod tests {
             (None, None),
         ] {
             let service = ProductionLaunchService::open_durable_at(
-                crate::Planes::short_test_browser_config(),
+                crate::browser_config::short_test_browser_config(),
                 &LaunchRecoveryRegistry::default(),
                 DiscoveryRoots::new(None, None, known_folder),
                 vec![("LOCALAPPDATA".into(), unrelated.clone().into_os_string())],

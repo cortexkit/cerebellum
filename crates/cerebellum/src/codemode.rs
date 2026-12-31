@@ -10,7 +10,9 @@ use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use subc_protocol::scope::{ParentState, ScopeKind, ScopeParent, ScopeStamp};
+#[cfg(test)]
+use subc_protocol::scope::ScopeKind;
+use subc_protocol::scope::{ParentState, ScopeParent, ScopeStamp};
 use subc_protocol::Principal;
 
 type CallKey = (String, String);
@@ -85,7 +87,6 @@ impl Drop for RunCall {
 }
 
 tokio::task_local! {
-    pub(crate) static CALL_MODE: subc_protocol::call_mode::CallMode;
     pub(crate) static CALL_DETAIL: RefCell<Option<Value>>;
 }
 
@@ -144,11 +145,7 @@ pub(crate) fn with_card_records<F: std::future::Future>(
     card_program::CALL_RECORDS.scope(calls, dispatch)
 }
 
-pub(crate) fn program() -> bool {
-    CALL_MODE
-        .try_with(|mode| *mode == subc_protocol::call_mode::CallMode::Codemode)
-        .unwrap_or(false)
-}
+pub(crate) use cerebellum_core::call_context::{admitted_head_scope, legacy_run, program};
 
 pub(crate) fn active() -> bool {
     CALL_DETAIL
@@ -179,15 +176,6 @@ fn note_origin(origin: &str) {
             detail["origin"] = json!(origin);
         }
     });
-}
-
-pub(crate) fn legacy_run(facts: &AcceptedBindFacts) -> bool {
-    facts.codemode_head.is_none()
-        && (facts.call_mode == subc_protocol::call_mode::CallMode::Codemode
-            || facts
-                .scope
-                .as_ref()
-                .is_some_and(|stamp| stamp.attributes.run_id.is_some()))
 }
 
 pub(crate) fn call_detail(
@@ -468,23 +456,6 @@ pub(crate) fn user_browser_route(
         None if run => Err(ParentRefusal::NoHeadToolsRoute),
         None => Ok(own),
     }
-}
-
-/// Keep direct head calls and linked runs behind the same admission checks.
-pub(crate) fn admitted_head_scope(facts: &AcceptedBindFacts) -> Option<&ScopeStamp> {
-    facts.scope.as_ref().filter(|stamp| {
-        stamp.kind == ScopeKind::Head
-            && stamp.owner_authorized
-            && cerebellum_core::principal::is_prefrontal(&stamp.owner)
-            && stamp.attributes.run_id.is_none()
-            && stamp.attributes.flow_id.is_none()
-            && (cerebellum_core::principal::admits_session_calls(&facts.principal)
-                || facts.is_runner_head_route())
-            && facts.agent_project_id_attested
-            && facts.session_kind_attested
-            && stamp.attributes.agent_id.as_deref()
-                == Some(facts.identity.agent_project_id.as_str())
-    })
 }
 
 /// One bound route of a run's head.

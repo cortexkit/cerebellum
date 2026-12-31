@@ -9,7 +9,8 @@ use std::time::Duration;
 use cerebellum_core::principal::SESSION_CALLER_MODULE_ID as AGENT_COORDINATION;
 use serde_json::{json, Value};
 
-use crate::login_capture::vault::{BoxFuture, ClaustrumVault, CookieVault, VaultReachError};
+use crate::login_capture::vault::{BoxFuture, CookieVault, VaultReachError};
+use crate::vault_transport::ClaustrumVault;
 
 const TITLE: &str = "Your Mac asks for a permission";
 const WHAT_TO_DO: &str = " Answer it at the Mac. Work that needs it waits until then.";

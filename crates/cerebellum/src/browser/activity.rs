@@ -7,8 +7,8 @@ use cerebellum_core::dispatch_witness::DispatchWitness;
 use cerebellum_core::identity::RouteIdentity;
 use serde_json::Value;
 
-use crate::grant_enforcement::{self, CallGrants};
 use cerebellum_core::call::{Call as InFlightCall, CURRENT_CALL};
+use cerebellum_permissions::grant_enforcement::{self, CallGrants};
 
 tokio::task_local! {
     static ACTIVITY: Weak<Call>;

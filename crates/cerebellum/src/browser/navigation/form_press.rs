@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 
 use super::*;
-use crate::classification::{FormEncoding, FormField, FormPress};
+use cerebellum_permissions::classification::{FormEncoding, FormField, FormPress};
 
 /// Longer names and ids aren't worth reading. A form with one gets no answer.
 const MAX_NAME_BYTES: usize = 1024;

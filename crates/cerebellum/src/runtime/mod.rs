@@ -2,7 +2,6 @@
 
 pub(crate) mod bind_facts;
 pub(crate) use cerebellum_core::runtime::{clock, error};
-pub(crate) use cerebellum_desktop::runtime::result_schema;
 pub(crate) mod release {
     #[cfg(test)]
     pub(crate) use cerebellum_desktop::for_tests::release::{

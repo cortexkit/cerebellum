@@ -14,7 +14,7 @@ pub(crate) struct DriveContext {
     pub(crate) terminal: Option<Arc<dyn Call>>,
     pub(crate) watch: Arc<DriverWatch>,
     pub(crate) activity: std::sync::Weak<crate::browser::activity::Call>,
-    pub(crate) grants: Option<Arc<crate::grant_enforcement::CallGrants>>,
+    pub(crate) grants: Option<Arc<cerebellum_permissions::grant_enforcement::CallGrants>>,
     pub(crate) witness: cerebellum_core::dispatch_witness::DispatchWitness,
 }
 
@@ -39,7 +39,7 @@ impl DriveContext {
             terminal,
             watch: Arc::clone(watch),
             activity: crate::browser::activity::current(),
-            grants: crate::grant_enforcement::current_grants(),
+            grants: cerebellum_permissions::grant_enforcement::current_grants(),
             witness,
         }
     }

@@ -63,7 +63,7 @@ where
     Fut: Future<Output = Result<Value, E>>,
 {
     let end = Instant::now() + Duration::from_millis(wait_ms.unwrap_or(0));
-    let end = crate::call_context::CALL_DEADLINE
+    let end = cerebellum_core::call_context::CALL_DEADLINE
         .try_with(|deadline| end.min(*deadline))
         .unwrap_or(end);
     loop {

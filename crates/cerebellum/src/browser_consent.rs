@@ -325,7 +325,7 @@ pub(crate) async fn raise(
             && desk.raised(&ask_id).is_some_and(|raised| {
                 management
                     .profiles
-                    .save_windows_rebind(&raised, question, delivered_deadline_ms)
+                    .save_windows_rebind(&raised, question.profile_rebind(), delivered_deadline_ms)
                     .is_ok()
             });
         if !recorded {
