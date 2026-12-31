@@ -33,7 +33,7 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, OnceLock,
     },
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use cerebellum_browser::for_tests::windows::{install_header, Fixture};
@@ -371,9 +371,7 @@ async fn windows_automatic_completes_with_held_file(swap_before_creation: bool) 
     let swaps = Arc::new(AtomicUsize::new(0));
     let reads = Arc::new(AtomicUsize::new(0));
     let hooks = hold_install_during_launch(
-        selected.clone(),
-        parked.clone(),
-        replacement.clone(),
+        (selected.clone(), parked.clone(), replacement.clone()),
         original_id,
         replacement_id,
         swaps.clone(),

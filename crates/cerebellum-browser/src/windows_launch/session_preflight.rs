@@ -87,7 +87,7 @@ mod windows {
     use std::ffi::OsString;
     use std::io;
     use std::path::Path;
-    #[cfg(any(test, browser_fixtures))]
+    #[cfg(test)]
     use std::path::PathBuf;
 
     struct KnownFolderReading {
@@ -97,9 +97,9 @@ mod windows {
 
     pub(super) struct CurrentSessionReadings {
         session: io::Result<SessionConnection>,
-        #[cfg(any(test, browser_fixtures))]
+        #[cfg(test)]
         known_folder_path: io::Result<PathBuf>,
-        #[cfg(any(test, browser_fixtures))]
+        #[cfg(test)]
         captured_local_app_data: Option<OsString>,
         known_folder: Option<Result<KnownFolderReading, OpenError>>,
         captured_local_app_data_identity: Option<Result<FileIdentity, OpenError>>,
@@ -143,9 +143,9 @@ mod windows {
             });
             Self {
                 session,
-                #[cfg(any(test, browser_fixtures))]
+                #[cfg(test)]
                 known_folder_path,
-                #[cfg(any(test, browser_fixtures))]
+                #[cfg(test)]
                 captured_local_app_data: captured_local_app_data.map(ToOwned::to_owned),
                 known_folder,
                 captured_local_app_data_identity,
@@ -175,7 +175,7 @@ mod windows {
             .map_err(WindowsSessionUnavailable::refusal)
         }
 
-        #[cfg(any(test, browser_fixtures))]
+        #[cfg(test)]
         pub(super) fn print_native_diagnostics(&self) {
             let token_owner_sid = cerebellum_windows::current_process_token_owner_sid();
             let administrators_enabled =
@@ -210,7 +210,7 @@ mod windows {
         }
     }
 
-    #[cfg(any(test, browser_fixtures))]
+    #[cfg(test)]
     fn hex_identity(identity: &FileIdentity) -> String {
         format!(
             "volume_serial_number={} file_id={:032x}",

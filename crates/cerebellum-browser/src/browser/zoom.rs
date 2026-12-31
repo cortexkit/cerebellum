@@ -51,6 +51,10 @@ pub(super) fn zoom_target(
 /// key's text but no content; counting every character would stop the climb
 /// at that span and show the key without its value.
 #[doc(hidden)]
+#[expect(
+    clippy::result_unit_err,
+    reason = "both browser adapters use the same unresolved-node result"
+)]
 pub fn enclosing_element(
     dom: &Map<String, Value>,
     backend: u64,

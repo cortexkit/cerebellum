@@ -548,23 +548,29 @@ pub(crate) mod fixture {
         clock::FakeClock,
         dispatch::{DispatchTimingState, InFlightGuard},
     };
+    #[cfg(test)]
     use cerebellum_permissions::cingulate_client::{
         card::CardRequest,
-        desk::{
-            ApplyFailed, CardLifecycle, ConsentDesk, DrainReport, FileRegistryStore, RegistryStore,
-            CINGULATE_RAISED_FILE,
-        },
-        live_call::LiveCall,
+        desk::{ApplyFailed, ConsentDesk, DrainReport},
         wire::{self, Record},
         Reply, ScriptedCingulate,
     };
+    use cerebellum_permissions::cingulate_client::{
+        desk::{CardLifecycle, FileRegistryStore, RegistryStore, CINGULATE_RAISED_FILE},
+        live_call::LiveCall,
+    };
     use cerebellum_permissions::computer_grants::AlwaysOpenRoute;
+    #[cfg(test)]
     use cerebellum_permissions::consent_drain::{AppliedSettlement, ConsentDrain, ConsentEffects};
+    #[cfg(test)]
     use serde_json::json;
-    use std::{fs, path::Path, sync::Arc};
+    #[cfg(test)]
+    use std::fs;
+    use std::{path::Path, sync::Arc};
     use subc_protocol::scope::{ScopeAttributes, ScopeKind, ScopeStamp};
     use subc_protocol::Principal;
 
+    #[cfg(test)]
     pub(crate) struct ManagementPlane {
         pub(crate) profiles: Profiles,
     }
@@ -577,6 +583,7 @@ pub(crate) mod fixture {
         Store(directory.join(DIRECTORY)).path().exists()
     }
 
+    #[cfg(test)]
     pub(crate) fn block_store_with_file(directory: &Path) {
         let store = Store(directory.join(DIRECTORY));
         fs::write(&store.0, b"not a directory").unwrap();
@@ -671,6 +678,7 @@ pub(crate) mod fixture {
         .unwrap();
     }
 
+    #[cfg(test)]
     pub(crate) fn allow(directory: &Path, plane: &ManagementPlane, now: u64) -> Apply {
         let applied = allow_id(directory, plane, "assigned-by-cingulate", now);
         assert!(
@@ -680,6 +688,7 @@ pub(crate) mod fixture {
         applied
     }
 
+    #[cfg(test)]
     pub(crate) fn allow_id(
         directory: &Path,
         plane: &ManagementPlane,
@@ -731,6 +740,7 @@ pub(crate) mod fixture {
         );
     }
 
+    #[cfg(test)]
     pub(crate) async fn raise_at(
         directory: &Path,
         question: &RebindQuestion,
@@ -770,6 +780,7 @@ pub(crate) mod fixture {
         card
     }
 
+    #[cfg(test)]
     pub(crate) fn allow_raised(
         directory: &Path,
         plane: &ManagementPlane,
@@ -786,18 +797,21 @@ pub(crate) mod fixture {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn edit_saved(directory: &Path, edit: impl FnOnce(Vec<u8>) -> Vec<u8>) {
         let path = Store(directory.join(DIRECTORY)).path();
         let bytes = fs::read(&path).unwrap();
         fs::write(path, edit(bytes)).unwrap();
     }
 
+    #[cfg(test)]
     pub(crate) fn assert_quarantined(directory: &Path) {
         let slot = Store(directory.join(DIRECTORY));
         assert!(!slot.path().exists());
         assert!(slot.0.join(QUARANTINE_FILE).is_file());
     }
 
+    #[cfg(test)]
     pub(crate) fn assert_ancestor_link_is_untouched(directory: &Path) {
         let target = directory.join("unrelated");
         fs::create_dir_all(target.join(DIRECTORY)).unwrap();
@@ -816,6 +830,7 @@ pub(crate) mod fixture {
         assert!(!target.join(DIRECTORY).join(QUARANTINE_FILE).exists());
     }
 
+    #[cfg(test)]
     pub(crate) fn assert_transient_read_retry(directory: &Path, now: u64) {
         use std::os::windows::fs::OpenOptionsExt;
 
@@ -851,6 +866,7 @@ pub(crate) mod fixture {
         assert!(!slot.path().exists());
     }
 
+    #[cfg(test)]
     pub(crate) fn assert_startup_sweep(directory: &Path, deadline: u64) {
         let slot = Store(directory.join(DIRECTORY));
         let cards = FileRegistryStore::new(directory.join(CINGULATE_RAISED_FILE))
@@ -883,6 +899,7 @@ pub(crate) mod fixture {
         assert!(!slot.path().exists());
     }
 
+    #[cfg(test)]
     pub(crate) fn assert_orphan_sweep(directory: &Path, deadline: u64) {
         let slot = Store(directory.join(DIRECTORY));
         let mut cards = FileRegistryStore::new(directory.join(CINGULATE_RAISED_FILE))
@@ -901,6 +918,7 @@ pub(crate) mod fixture {
         );
     }
 
+    #[cfg(test)]
     pub(crate) async fn drain(
         directory: &Path,
         plane: Arc<ManagementPlane>,
@@ -935,6 +953,7 @@ pub(crate) mod fixture {
         (result, peer.calls())
     }
 
+    #[cfg(test)]
     fn drain_at(directory: &Path, plane: Arc<ManagementPlane>, now: u64) -> ConsentDrain {
         struct SavedEffects(Arc<ManagementPlane>, Store, u64);
         impl ConsentEffects for SavedEffects {
@@ -967,6 +986,7 @@ pub(crate) mod fixture {
         drain
     }
 
+    #[cfg(test)]
     pub(crate) async fn replay_after_failed_mark_save(
         directory: &Path,
         plane: Arc<ManagementPlane>,

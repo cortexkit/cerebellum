@@ -10,7 +10,7 @@ use cerebellum_core::journal::LifecycleState;
 
 #[tokio::test]
 async fn windows_automatic_journal_image_is_reaped_on_startup() {
-    use super::super::{AutomaticHooks, ChosenLaunchService};
+    use super::super::ChosenLaunchService;
     use crate::browser_choice::resolution::TEST_LOCK as SERVICE_TESTS;
     use crate::browser_choice::{BrowserChoice, BrowserProduct, BrowserTiming};
     use crate::browser_launch::VerifiedExecutableIdentity;

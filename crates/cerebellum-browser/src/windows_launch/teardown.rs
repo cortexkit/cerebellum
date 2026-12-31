@@ -549,12 +549,16 @@ impl OwnedBrowserProcess for LiveProcess {
 
 #[cfg(any(test, browser_fixtures))]
 pub(super) mod test_hooks {
-    use super::{DevToolsProcess, JobDrain, PlatformLaunchError};
+    #[cfg(test)]
+    use super::PlatformLaunchError;
+    use super::{DevToolsProcess, JobDrain};
     use std::cell::Cell;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, OnceLock};
+    #[cfg(test)]
     use std::time::Instant;
 
+    #[cfg(test)]
     pub(in crate::windows_launch) fn drain_after_expired_sample(
         process: &DevToolsProcess,
     ) -> Result<(), PlatformLaunchError> {
@@ -582,6 +586,7 @@ pub(super) mod test_hooks {
             assert!(self.job.set((process, proof)).is_ok());
         }
 
+        #[cfg(test)]
         pub(in crate::windows_launch) fn terminate_and_drain(
             &self,
         ) -> Result<(), PlatformLaunchError> {
@@ -612,6 +617,7 @@ pub(super) mod test_hooks {
         }
     }
 
+    #[cfg(test)]
     pub(in crate::windows_launch) fn without_accounting<T>(run: impl FnOnce() -> T) -> T {
         struct Reset;
         impl Drop for Reset {

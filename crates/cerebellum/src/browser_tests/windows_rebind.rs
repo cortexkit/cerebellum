@@ -1,6 +1,6 @@
 use crate::{
     cingulate_client::{
-        desk::{Apply, ConsentDesk, FileRegistryStore, CINGULATE_RAISED_FILE},
+        desk::{ConsentDesk, FileRegistryStore, CINGULATE_RAISED_FILE},
         wire, Reply, ScriptedCingulate,
     },
     computer_capability::apps::PlatformResolver,

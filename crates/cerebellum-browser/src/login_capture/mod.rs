@@ -1561,7 +1561,7 @@ impl CaptureModule {
     /// directories: the launch journal's capture intents, and the process and
     /// lock readings launch recovery uses.
     #[cfg_attr(
-        not(any(target_os = "macos", target_os = "linux", test)),
+        not(any(target_os = "macos", target_os = "linux", test, browser_fixtures)),
         expect(
             dead_code,
             reason = "only the macOS and Linux launch service publishes this evidence"

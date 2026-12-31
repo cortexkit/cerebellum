@@ -92,7 +92,7 @@ fn open_checked_root(root: &Path, create_missing: bool) -> io::Result<HeldManage
 
 struct WindowsCaptureFs;
 
-#[cfg(any(test, browser_fixtures))]
+#[cfg(test)]
 pub(super) fn prepare_root_for_test(root: &Path) -> io::Result<()> {
     WindowsCaptureFs.prepare_root(root)
 }

@@ -60,7 +60,7 @@ pub use cerebellum_browser::{
     browser, browser_config, browser_crash_reports, browser_executable_identity,
 };
 mod browser_consent;
-#[cfg(test)]
+#[cfg(all(test, windows, windows_agent_browser_reviewed))]
 pub(crate) use cerebellum_browser::for_tests::browser_fixture_outline_refs;
 mod browser_held;
 #[cfg(any(
@@ -197,7 +197,7 @@ pub mod scope_watch;
 mod settings;
 pub use cerebellum_browser::snapshot_store;
 mod terminal_arbiter;
-#[cfg(test)]
+#[cfg(all(test, windows, windows_agent_browser_reviewed))]
 pub(crate) use cerebellum_browser::for_tests::test_browser;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
@@ -218,8 +218,6 @@ mod user_browser;
 pub mod user_browser_bridge;
 #[doc(hidden)]
 pub mod vault_transport;
-#[cfg(test)]
-pub(crate) use cerebellum_browser::webp;
 #[cfg(test)]
 mod website_access_tests;
 pub mod wire;

@@ -128,10 +128,12 @@ impl Verifications {
 /// copied byte for byte from claustrum 1246105f,
 /// `crates/credentials-module/tests/fixtures/deposit_cookie_wire_contract.json`.
 /// See the README beside the copy.
+#[cfg(test)]
 pub(crate) const DEPOSIT_CONTRACT: &str =
     include_str!("../../../cerebellum/tests/fixtures/deposit_cookie_wire_contract.json");
 
 /// The exact reply bytes the contract fixture gives for `case`.
+#[cfg(test)]
 pub(crate) fn contract_reply(case: &str) -> Vec<u8> {
     let fixture: Value = serde_json::from_str(DEPOSIT_CONTRACT).unwrap();
     fixture[case]
@@ -644,24 +646,10 @@ pub enum Recorded {
     /// Every candidate, as if each had its intent in the journal.
     All,
     /// Only these launch attempt ids.
-    #[cfg_attr(
-        not(unix),
-        expect(
-            dead_code,
-            reason = "the tests that name attempts use Unix directories"
-        )
-    )]
     Only(BTreeSet<String>),
     /// Exactly these intents, as a launch records them: the attempt, the
     /// profile directory and the stamp it carries as its profile uuid. A
     /// candidate is recorded only when all three match.
-    #[cfg_attr(
-        not(unix),
-        expect(
-            dead_code,
-            reason = "the tests that record intents use Unix directories"
-        )
-    )]
     Intents(BTreeMap<String, CaptureCandidate>),
 }
 
@@ -771,10 +759,6 @@ impl BlockingGate {
 
     /// Block until a call has reached the gate, giving up after thirty
     /// seconds; whether one did.
-    #[cfg_attr(
-        not(unix),
-        expect(dead_code, reason = "the tests that wait on it are Unix-only")
-    )]
     pub fn wait_entered(&self) -> bool {
         let give_up = Instant::now() + Duration::from_secs(30);
         let mut state = self.state.lock().unwrap();
@@ -1022,6 +1006,7 @@ pub struct Fixture {
     pub launcher: Arc<FakeLauncher>,
     /// The cleanup's evidence. By default every candidate has its intent in
     /// the journal and no browser uses anything.
+    #[cfg(any(test, unix))]
     pub(crate) evidence: Arc<FakeEvidence>,
     pub vault: Arc<FakeVault>,
     pub events: Events,
@@ -1116,6 +1101,7 @@ fn fixture_configuring_launcher(
         fs,
         exclusion,
         launcher,
+        #[cfg(any(test, unix))]
         evidence,
         vault,
         events,

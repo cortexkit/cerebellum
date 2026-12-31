@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 use cerebellum_core::call::{
     Call, CallStep, MutationDenied, ReleaseJob, TerminalCause, CURRENT_CALL,
 };

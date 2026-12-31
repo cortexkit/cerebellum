@@ -258,7 +258,7 @@ impl ProductionLaunchService {
         })
     }
 
-    #[cfg(any(test, browser_fixtures))]
+    #[cfg(test)]
     pub(crate) fn pending_recovery(&self) -> &[crate::browser_launch::AuthorizedLaunchIntent] {
         &self
             .startup

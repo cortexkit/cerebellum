@@ -1,7 +1,7 @@
 //! Launch preparation and suspended-process attestation for Windows Chrome.
 
 use std::cell::Cell;
-#[cfg(any(test, browser_fixtures))]
+#[cfg(test)]
 use std::ffi::OsString;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::os::windows::io::AsHandle;
@@ -70,7 +70,7 @@ pub(crate) struct PreparedWindowsLaunch {
 }
 
 impl PreparedWindowsLaunch {
-    #[cfg(any(test, browser_fixtures))]
+    #[cfg(test)]
     pub(crate) fn intent_for_test(&self) -> crate::browser_launch::AuthorizedLaunchIntent {
         self.request.durable_intent()
     }
@@ -175,7 +175,7 @@ impl PreparedWindowsLaunch {
                 }),
                 #[cfg(any(test, browser_fixtures))]
                 headful_ci,
-                #[cfg(any(test, browser_fixtures))]
+                #[cfg(test)]
                 quarantined: exact_text,
             },
         })
@@ -351,7 +351,7 @@ struct WindowsLauncher {
     prepared: Option<Prepared>,
     #[cfg(any(test, browser_fixtures))]
     headful_ci: bool,
-    #[cfg(any(test, browser_fixtures))]
+    #[cfg(test)]
     quarantined: Vec<String>,
 }
 

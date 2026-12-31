@@ -25,6 +25,10 @@ impl Fixture {
             .iter()
             .map(|record| basename(&record.target).unwrap())
     }
+    #[expect(
+        clippy::new_without_default,
+        reason = "creating a native profile fixture should be explicit"
+    )]
     pub fn new() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let scratch = std::env::temp_dir().join(format!(

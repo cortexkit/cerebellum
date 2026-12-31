@@ -21,6 +21,10 @@ use std::{
 pub struct Fixture(pub PathBuf);
 
 impl Fixture {
+    #[expect(
+        clippy::new_without_default,
+        reason = "creating native discovery directories should be explicit"
+    )]
     pub fn new() -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let path = std::env::temp_dir().join(format!(

@@ -18,6 +18,14 @@ MODE = "crates/cerebellum-core/src/call_context.rs"
 MODE_DISPATCH = "crates/cerebellum/src/lib.rs"
 MODE_BRIDGE = "crates/cerebellum/src/ability_runtime/bridge.rs"
 MODE_SCOPE = "fn install() { CALL_MODE.scope(facts.call_mode.clone(), work); }\n"
+BROWSER_TEST = "crates/cerebellum-browser/src/test_call.rs"
+BROWSER_LIB = "crates/cerebellum-browser/src/lib.rs"
+BROWSER_FIXTURE_SOURCE = """\
+#![cfg(test)]
+pub(crate) fn scope_call_sync<T>(terminal: Arc<TestCall>, work: impl FnOnce() -> T) -> T {
+    CURRENT_CALL.sync_scope(terminal, work)
+}
+"""
 
 OWNER_SOURCE = """\
 use cerebellum_core::call::CURRENT_CALL;
@@ -132,6 +140,42 @@ mod tests {
         self.write(LAUNCH_OWNER, "fn prepare() { LaunchPermit::of_generation(1); }\n")
         result = self.scan()
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_browser_unit_test_fixture_scopes_only_the_current_call(self):
+        self.complete_tree()
+        self.write(BROWSER_LIB, "#[cfg(test)]\nmod test_call;\n")
+        self.write(BROWSER_TEST, BROWSER_FIXTURE_SOURCE)
+        result = self.scan()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.write(BROWSER_TEST, BROWSER_FIXTURE_SOURCE.replace("CURRENT_CALL", "CALL_MODE"))
+        self.assert_rejected(f"{BROWSER_TEST}:3: unexpected use of CALL_MODE")
+
+    def test_browser_fixture_requires_both_unit_test_conditions(self):
+        self.complete_tree()
+        for declaration in (
+            "mod test_call;\n",
+            "#[cfg(any(test, browser_fixtures))]\nmod test_call;\n",
+            '#[cfg(test)]\nmod test_call;\n#[path = "test_call.rs"]\nmod alias;\n',
+        ):
+            with self.subTest(declaration=declaration):
+                self.write(BROWSER_LIB, declaration)
+                self.write(BROWSER_TEST, BROWSER_FIXTURE_SOURCE)
+                self.assert_rejected(f"{BROWSER_TEST}:3: unexpected use of CURRENT_CALL")
+        self.write(BROWSER_LIB, "#[cfg(test)]\nmod test_call;\n")
+        self.write(BROWSER_TEST, BROWSER_FIXTURE_SOURCE.replace("#![cfg(test)]", ""))
+        self.assert_rejected(f"{BROWSER_TEST}:3: unexpected use of CURRENT_CALL")
+
+    def test_browser_fixture_exception_does_not_allow_another_sync_scope(self):
+        self.complete_tree()
+        self.write(BROWSER_LIB, "#[cfg(test)]\nmod test_call;\n")
+        self.write(BROWSER_TEST, BROWSER_FIXTURE_SOURCE +
+                   "fn other() { CURRENT_CALL.sync_scope(terminal, work); }\n")
+        self.assert_rejected(f"{BROWSER_TEST}:5: unexpected use of CURRENT_CALL")
+
+    def test_browser_fixture_exception_does_not_follow_the_call_to_another_file(self):
+        self.complete_tree()
+        self.write(READER, BROWSER_FIXTURE_SOURCE)
+        self.assert_rejected(f"{READER}:3: unexpected use of CURRENT_CALL")
 
     def test_other_code_cannot_assign_the_launch_generation(self):
         self.complete_tree()

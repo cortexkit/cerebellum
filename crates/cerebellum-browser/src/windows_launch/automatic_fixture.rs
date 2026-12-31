@@ -51,9 +51,7 @@ pub fn discovery_count(reads: Arc<AtomicUsize>) -> AutomaticHooks {
 }
 
 pub fn hold_install_during_launch(
-    selected: PathBuf,
-    parked: PathBuf,
-    replacement: PathBuf,
+    (selected, parked, replacement): (PathBuf, PathBuf, PathBuf),
     original_id: FileIdentity,
     replacement_id: FileIdentity,
     swaps: Arc<AtomicUsize>,

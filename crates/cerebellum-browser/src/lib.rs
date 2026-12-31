@@ -106,7 +106,7 @@ mod test_call;
 #[cfg(test)]
 use cerebellum_core::call::TerminalCause;
 #[cfg(test)]
-use cerebellum_permissions::{computer_grants, consent_card};
+use cerebellum_permissions::consent_card;
 #[cfg(all(test, unix))]
 #[path = "../../cerebellum/src/content_named_fixture.rs"]
 mod content_named_fixture;

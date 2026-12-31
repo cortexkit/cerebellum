@@ -1,7 +1,7 @@
 use super::super::capture;
 use crate::browser_config::BrowserConfig;
 use cerebellum_core::journal::LifecycleState;
-use std::{fs, path::Path};
+use std::path::Path;
 use subc_protocol::{scope, BindIdentity, Principal, RouteTarget};
 
 use crate::{
@@ -10,10 +10,9 @@ use crate::{
         ExecutableIdentityChain, ExecutableIdentityCheckpoints, ExecutableIdentityClaim,
         ExecutableIdentityRecord, LaunchAttestationRecord, LaunchGenerationRecord,
         LaunchJournalPort, PreSpawnIdentityVerification, WindowsLaunchJournalInput,
-        LAUNCH_JOURNAL_FILE_NAME,
     },
     profile_custody::{FilesystemProfileCustodyJournal, KernelSupervisorLiveness},
-    windows_launch::{data_root, discovery::DiscoveryRoots},
+    windows_launch::discovery::DiscoveryRoots,
 };
 
 pub(super) fn accepted(project: &str) -> AcceptedBindFacts {
