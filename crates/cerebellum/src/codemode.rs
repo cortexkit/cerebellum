@@ -128,7 +128,7 @@ impl CardRecords for CallRecords {
 
     fn cancelled_by_frame(&self) -> bool {
         matches!(
-            CALL_MODE.try_with(Clone::clone),
+            crate::call_context::CALL_MODE.try_with(Clone::clone),
             Ok(subc_protocol::call_mode::CallMode::Classic)
         ) && crate::call_context::current_call_key().is_some()
             && REQUEST_CANCEL

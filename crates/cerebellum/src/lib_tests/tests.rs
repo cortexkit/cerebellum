@@ -124,6 +124,7 @@ fn scope_admission_nondelegating_routes_do_not_read_or_offer_standing_grants() {
 fn the_release_script_names_every_attestation_the_compiler_reads() {
     let source = concat!(
         include_str!("../lib.rs"),
+        include_str!("../browser_config.rs"),
         include_str!("../control.rs"),
         include_str!("../management_dispatch.rs"),
         include_str!("../tool_dispatch.rs"),

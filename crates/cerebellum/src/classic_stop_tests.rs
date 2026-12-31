@@ -56,7 +56,7 @@ pub(crate) fn detach_reply(card: &str) -> Reply {
 
 pub(crate) async fn check_both_stop_frames(
     planes: &Planes,
-    script: &ScriptedCingulate,
+    script: &Arc<ScriptedCingulate>,
     call: Frame,
     card: &str,
     cancel_first: bool,
@@ -137,7 +137,7 @@ pub(crate) async fn check_both_stop_frames(
 
 pub(crate) async fn check_late_answer_ignored(
     planes: &Planes,
-    script: &ScriptedCingulate,
+    script: &Arc<ScriptedCingulate>,
     route: (u16, u32),
     yes: Value,
 ) {
