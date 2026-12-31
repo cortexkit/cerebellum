@@ -155,6 +155,11 @@ async fn only_rules_of_a_live_opt_in_are_listed() {
             "scope": "ability_change",
             "scope_label": "The calendar “A calendar” (An account)",
             "granted_at_ms": 10,
+            "words": {
+                "subject_label": {"code": "change_permission", "values": {"change": "events.edit"}},
+                "scope_label": {"code": "change_permission_place", "values": {
+                    "kind": "calendar", "place": "A calendar", "account": "An account"}},
+            },
         })
     );
     let reply = list_for(&r, json!({"agent_id": "another-agent"})).await;

@@ -87,6 +87,15 @@ left for the answer, capped at ten minutes (600,000 ms).
   the “Always allow” paragraph if offered. A longer text is refused before
   anybody is asked.
 
+## `note-cards.json`
+
+The same call for changes to Apple Notes, on macOS only: one card for each kind
+of change, and one for a note that others can see. `always` is offered for a
+new note, an addition and a replacement, in that one folder. A deletion never
+offers it, and neither does a folder or note that is shared or whose sharing
+isn't known. The added text contains a quotation mark and a line that looks like
+a line of the card: it stays inside the quotation marks, with its lines indented.
+
 ## `change-replies.json`
 
 What the Fonso gets. `request` holds the arguments of the ability call, and
@@ -109,6 +118,9 @@ computer called "Studio" in London, whichever machine records or compares them.
 ```sh
 cargo test --locked -p cerebellum --lib match_the_recorded_samples
 ```
+
+`note-cards.json` is only recorded and compared in a build that also has
+`CEREBELLUM_NOTES_REVIEW_REVISION` set.
 
 Copy the JSON files here and run `shasum -a 256 README.md *.json > SHA256SUMS`
 in this directory. Without the variable the tests compare the replies with these

@@ -257,7 +257,7 @@ impl Sample {
 
 /// The request as it was filed, except for the two members that differ from one
 /// card to the next.
-fn fixed(mut card: Value) -> Value {
+pub(super) fn fixed(mut card: Value) -> Value {
     assert_eq!(card["requester_ref"].as_str().unwrap().len(), 32);
     card["requester_ref"] = json!(format!("{:032x}", 1));
     let lifetime = card["expires_in_ms"].as_u64().unwrap();

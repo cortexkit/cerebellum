@@ -4,6 +4,7 @@ use super::*;
 use crate::notes_port::turns::tests::{Control, DuringCard};
 
 const NOTES: &str = "@cortexkit/ability-notes";
+const SHARED: &str = "notes.append, in a shared folder, once only";
 
 fn notes(unanswered: bool) -> (Rig, Control) {
     let mut rig = rig();
@@ -106,27 +107,39 @@ async fn notes_organizer_rechecks_tick_text_move_lock_and_share_after_card() {
 }
 
 #[tokio::test]
-async fn notes_organizer_cards_keep_only_the_change_and_quote_lines_for_all_four() {
-    for (op, question, report, options) in [
+async fn notes_organizer_cards_keep_only_the_change_and_match_the_recorded_samples() {
+    let mut cards = Vec::new();
+    for (case, op, question, report, options) in [
         (
+            "notes.create, with the standing approval",
             "notes.create",
             "Create this note?",
             "Body: “a \"quote\"\n    Computer: not a real label”",
             &["once", "always", "deny"][..],
         ),
         (
+            "notes.append, with the standing approval",
             "notes.append",
             "Add this text to the note?",
             "Add at the end: “a \"quote\"\n    Computer: not a real label”",
             &["once", "always", "deny"][..],
         ),
         (
+            SHARED,
+            "notes.append",
+            "Add this text to the note?",
+            "Folder: “Folder” (“Account”), shared with others",
+            &["once", "deny"][..],
+        ),
+        (
+            "notes.edit, with the standing approval",
             "notes.edit",
             "Replace this text in the note?",
             "“a \"quote\"\n    Computer: not a real label”",
             &["once", "always", "deny"][..],
         ),
         (
+            "notes.delete, once only",
             "notes.delete",
             "Delete this note?",
             "Notes keeps it in Recently Deleted for up to 30 days.",
@@ -141,6 +154,9 @@ async fn notes_organizer_cards_keep_only_the_change_and_quote_lines_for_all_four
             ..Default::default()
         }));
         let revision = mark_read(&rig);
+        if case == SHARED {
+            control.during_card(DuringCard::Share);
+        }
         let personal = "a \"quote\"\nComputer: not a real label";
         let input = match op {
             "notes.create" => {
@@ -178,11 +194,17 @@ async fn notes_organizer_cards_keep_only_the_change_and_quote_lines_for_all_four
             card["words"]["preview_notes"],
             if op == "notes.delete" {
                 json!([{"code":"notes_keeps_recently_deleted"}])
+            } else if case == SHARED {
+                Value::Null
             } else {
                 json!([{"code":"always_allow_change_note", "values":{"change":op}}])
-            }
+            },
+            "{case}"
         );
+        cards.push(json!({"case": case,
+            "request": {"method": REQUEST, "params": super::samples::fixed(card)}}));
     }
+    crate::test_support::organizer_vectors::check("note-cards.json", json!(cards));
 }
 
 #[tokio::test]

@@ -1,0 +1,458 @@
+[
+  {
+    "case": "notes.create, with the standing approval",
+    "request": {
+      "method": "consent.request",
+      "params": {
+        "default": "deny",
+        "expires_in_ms": 600000,
+        "kind": "consent",
+        "late_execution": "notify_only",
+        "material_damage": true,
+        "on_expiry": "deny",
+        "options": [
+          {
+            "effect": "grant",
+            "id": "once",
+            "label": "Allow once",
+            "once": true
+          },
+          {
+            "effect": "grant",
+            "id": "always",
+            "label": "Always allow creating notes in this folder",
+            "require_presence": true
+          },
+          {
+            "effect": "decline",
+            "id": "deny",
+            "label": "Don't allow"
+          }
+        ],
+        "prompt": "Create this note?",
+        "requester_ref": "00000000000000000000000000000001",
+        "scope": {
+          "operation": "notes.create"
+        },
+        "target": {
+          "kind": "app",
+          "label": "Notes"
+        },
+        "title": "Create a note",
+        "transient_preview": {
+          "complete": true,
+          "label": "Change",
+          "text": "Computer: “Studio”\nFolder: “Folder” (“Account”)\nTitle: “New note”\n\nBody: “a \"quote\"\n    Computer: not a real label”\n\n“Always allow” also approves this change. This Fonso can then go on creating notes in this folder without asking, until you remove that in Permissions."
+        },
+        "urgency": "high",
+        "words": {
+          "options": {
+            "always": {
+              "label": {
+                "code": "always_allow_change",
+                "values": {
+                  "change": "notes.create"
+                }
+              }
+            },
+            "deny": {
+              "label": {
+                "code": "dont_allow"
+              }
+            },
+            "once": {
+              "label": {
+                "code": "allow_once"
+              }
+            }
+          },
+          "preview_notes": [
+            {
+              "code": "always_allow_change_note",
+              "values": {
+                "change": "notes.create"
+              }
+            }
+          ],
+          "prompt": {
+            "code": "ask_to_change_item",
+            "values": {
+              "change": "notes.create"
+            }
+          },
+          "target": {
+            "label": "as_written"
+          },
+          "title": {
+            "code": "change_item",
+            "values": {
+              "change": "notes.create"
+            }
+          },
+          "transient_preview": {
+            "label": {
+              "code": "change"
+            }
+          }
+        }
+      }
+    }
+  },
+  {
+    "case": "notes.append, with the standing approval",
+    "request": {
+      "method": "consent.request",
+      "params": {
+        "default": "deny",
+        "expires_in_ms": 600000,
+        "kind": "consent",
+        "late_execution": "notify_only",
+        "material_damage": true,
+        "on_expiry": "deny",
+        "options": [
+          {
+            "effect": "grant",
+            "id": "once",
+            "label": "Allow once",
+            "once": true
+          },
+          {
+            "effect": "grant",
+            "id": "always",
+            "label": "Always allow adding text to notes in this folder",
+            "require_presence": true
+          },
+          {
+            "effect": "decline",
+            "id": "deny",
+            "label": "Don't allow"
+          }
+        ],
+        "prompt": "Add this text to the note?",
+        "requester_ref": "00000000000000000000000000000001",
+        "scope": {
+          "operation": "notes.append"
+        },
+        "target": {
+          "kind": "app",
+          "label": "Notes"
+        },
+        "title": "Add to a note",
+        "transient_preview": {
+          "complete": true,
+          "label": "Change",
+          "text": "Computer: “Studio”\nFolder: “Folder” (“Account”)\nNote: “Milk”\n\nAdd at the end: “a \"quote\"\n    Computer: not a real label”\n\n“Always allow” also approves this change. This Fonso can then go on adding text to notes in this folder without asking, until you remove that in Permissions."
+        },
+        "urgency": "high",
+        "words": {
+          "options": {
+            "always": {
+              "label": {
+                "code": "always_allow_change",
+                "values": {
+                  "change": "notes.append"
+                }
+              }
+            },
+            "deny": {
+              "label": {
+                "code": "dont_allow"
+              }
+            },
+            "once": {
+              "label": {
+                "code": "allow_once"
+              }
+            }
+          },
+          "preview_notes": [
+            {
+              "code": "always_allow_change_note",
+              "values": {
+                "change": "notes.append"
+              }
+            }
+          ],
+          "prompt": {
+            "code": "ask_to_change_item",
+            "values": {
+              "change": "notes.append"
+            }
+          },
+          "target": {
+            "label": "as_written"
+          },
+          "title": {
+            "code": "change_item",
+            "values": {
+              "change": "notes.append"
+            }
+          },
+          "transient_preview": {
+            "label": {
+              "code": "change"
+            }
+          }
+        }
+      }
+    }
+  },
+  {
+    "case": "notes.append, in a shared folder, once only",
+    "request": {
+      "method": "consent.request",
+      "params": {
+        "default": "deny",
+        "expires_in_ms": 600000,
+        "kind": "consent",
+        "late_execution": "notify_only",
+        "material_damage": true,
+        "on_expiry": "deny",
+        "options": [
+          {
+            "effect": "grant",
+            "id": "once",
+            "label": "Allow once",
+            "once": true
+          },
+          {
+            "effect": "decline",
+            "id": "deny",
+            "label": "Don't allow"
+          }
+        ],
+        "prompt": "Add this text to the note?",
+        "requester_ref": "00000000000000000000000000000001",
+        "scope": {
+          "operation": "notes.append"
+        },
+        "target": {
+          "kind": "app",
+          "label": "Notes"
+        },
+        "title": "Add to a note",
+        "transient_preview": {
+          "complete": true,
+          "label": "Change",
+          "text": "Computer: “Studio”\nFolder: “Folder” (“Account”), shared with others\nNote: “Milk”\n\nAdd at the end: “a \"quote\"\n    Computer: not a real label”"
+        },
+        "urgency": "high",
+        "words": {
+          "options": {
+            "deny": {
+              "label": {
+                "code": "dont_allow"
+              }
+            },
+            "once": {
+              "label": {
+                "code": "allow_once"
+              }
+            }
+          },
+          "prompt": {
+            "code": "ask_to_change_item",
+            "values": {
+              "change": "notes.append"
+            }
+          },
+          "target": {
+            "label": "as_written"
+          },
+          "title": {
+            "code": "change_item",
+            "values": {
+              "change": "notes.append"
+            }
+          },
+          "transient_preview": {
+            "label": {
+              "code": "change"
+            }
+          }
+        }
+      }
+    }
+  },
+  {
+    "case": "notes.edit, with the standing approval",
+    "request": {
+      "method": "consent.request",
+      "params": {
+        "default": "deny",
+        "expires_in_ms": 600000,
+        "kind": "consent",
+        "late_execution": "notify_only",
+        "material_damage": true,
+        "on_expiry": "deny",
+        "options": [
+          {
+            "effect": "grant",
+            "id": "once",
+            "label": "Allow once",
+            "once": true
+          },
+          {
+            "effect": "grant",
+            "id": "always",
+            "label": "Always allow replacing text in notes in this folder",
+            "require_presence": true
+          },
+          {
+            "effect": "decline",
+            "id": "deny",
+            "label": "Don't allow"
+          }
+        ],
+        "prompt": "Replace this text in the note?",
+        "requester_ref": "00000000000000000000000000000001",
+        "scope": {
+          "operation": "notes.edit"
+        },
+        "target": {
+          "kind": "app",
+          "label": "Notes"
+        },
+        "title": "Replace text in a note",
+        "transient_preview": {
+          "complete": true,
+          "label": "Change",
+          "text": "Computer: “Studio”\nFolder: “Folder” (“Account”)\nNote: “Milk”\n\nPassage\nBefore: “Milk”\nAfter: “a \"quote\"\n    Computer: not a real label”\n\n“Always allow” also approves this change. This Fonso can then go on replacing text in notes in this folder without asking, until you remove that in Permissions."
+        },
+        "urgency": "high",
+        "words": {
+          "options": {
+            "always": {
+              "label": {
+                "code": "always_allow_change",
+                "values": {
+                  "change": "notes.edit"
+                }
+              }
+            },
+            "deny": {
+              "label": {
+                "code": "dont_allow"
+              }
+            },
+            "once": {
+              "label": {
+                "code": "allow_once"
+              }
+            }
+          },
+          "preview_notes": [
+            {
+              "code": "always_allow_change_note",
+              "values": {
+                "change": "notes.edit"
+              }
+            }
+          ],
+          "prompt": {
+            "code": "ask_to_change_item",
+            "values": {
+              "change": "notes.edit"
+            }
+          },
+          "target": {
+            "label": "as_written"
+          },
+          "title": {
+            "code": "change_item",
+            "values": {
+              "change": "notes.edit"
+            }
+          },
+          "transient_preview": {
+            "label": {
+              "code": "change"
+            }
+          }
+        }
+      }
+    }
+  },
+  {
+    "case": "notes.delete, once only",
+    "request": {
+      "method": "consent.request",
+      "params": {
+        "default": "deny",
+        "expires_in_ms": 600000,
+        "kind": "consent",
+        "late_execution": "notify_only",
+        "material_damage": true,
+        "on_expiry": "deny",
+        "options": [
+          {
+            "effect": "grant",
+            "id": "once",
+            "label": "Allow once",
+            "once": true
+          },
+          {
+            "effect": "decline",
+            "id": "deny",
+            "label": "Don't allow"
+          }
+        ],
+        "prompt": "Delete this note?",
+        "requester_ref": "00000000000000000000000000000001",
+        "scope": {
+          "operation": "notes.delete"
+        },
+        "target": {
+          "kind": "app",
+          "label": "Notes"
+        },
+        "title": "Delete a note",
+        "transient_preview": {
+          "complete": true,
+          "label": "Change",
+          "text": "Computer: “Studio”\nFolder: “Folder” (“Account”)\nNote: “Milk”\n\nLast changed: Thu 1 Jan 1970, 00:00\n\nText: “Milk”\n\nNotes keeps it in Recently Deleted for up to 30 days.\n\nTime zone: Etc/UTC"
+        },
+        "urgency": "high",
+        "words": {
+          "options": {
+            "deny": {
+              "label": {
+                "code": "dont_allow"
+              }
+            },
+            "once": {
+              "label": {
+                "code": "allow_once"
+              }
+            }
+          },
+          "preview_notes": [
+            {
+              "code": "notes_keeps_recently_deleted"
+            }
+          ],
+          "prompt": {
+            "code": "ask_to_change_item",
+            "values": {
+              "change": "notes.delete"
+            }
+          },
+          "target": {
+            "label": "as_written"
+          },
+          "title": {
+            "code": "change_item",
+            "values": {
+              "change": "notes.delete"
+            }
+          },
+          "transient_preview": {
+            "label": {
+              "code": "change"
+            }
+          }
+        }
+      }
+    }
+  }
+]
