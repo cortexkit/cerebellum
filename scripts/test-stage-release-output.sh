@@ -7,13 +7,15 @@ source "$here/lib/fail-closed-exit.sh"
 trap 'fail_closed_exit rm -rf "$scratch"' EXIT
 mkdir -p "$scratch/repo/scripts/lib" "$scratch/repo/scripts/release" "$scratch/repo/target/release" \
   "$scratch/home" "$scratch/bin" "$scratch/earlier/release" "$scratch/data"
+floor="$scratch/data/cortexkit/cerebellum/journal/format-floor.json"
+mkdir -p "${floor%/*}"
 cd "$scratch/repo"
 cp "$here/stage.sh" "$here/build-for-stage.sh" scripts/
 cp "$here/lib/fail-closed-exit.sh" "$here/lib/format-floor-gate.sh" scripts/lib/
 cp "$here/release/clean-env.sh" scripts/release/
 cat > "$scratch/bin/ambient-format-versions" <<'EOF'
 #!/usr/bin/env bash
-printf '{"supported":{"fixture":999},"floor_paths":{"fixture":"%s/format-floor.json"}}\n' "$XDG_DATA_HOME"
+printf '{"supported":{"fixture":999},"floor_paths":{"journal":"%s/cortexkit/cerebellum/journal/format-floor.json"}}\n' "$XDG_DATA_HOME"
 EOF
 cat > scripts/release-build.sh <<'EOF'
 #!/usr/bin/env bash
@@ -24,7 +26,7 @@ if [[ ${1:-} == --readers-bound || ${1:-} == --app-commands-bound ]]; then
 fi
 if [[ $# == 3 && $1 == --check-format-floor ]]; then
   [[ -z ${FORMAT_VERSIONS_BIN+x} && $3 == /*/data ]] || exit 1
-  printf '{"supported":{"fixture":1},"floor_paths":{"fixture":"%s/format-floor.json"}}\n' "$3" |
+  printf '{"supported":{"fixture":1},"floor_paths":{"journal":"%s/cortexkit/cerebellum/journal/format-floor.json"}}\n' "$3" |
     bash scripts/lib/format-floor-gate.sh "$2"
   printf '%s\n' "$RELEASE_SUCCESS_MARKER"
   exit
@@ -59,7 +61,7 @@ stage() {
     bash scripts/stage.sh "$@"
 }
 
-printf '{"version":1,"floors":{"fixture":2}}\n' > "$scratch/data/format-floor.json"
+printf '{"version":1,"floors":{"fixture":2}}\n' > "$floor"
 status=0
 output=$(stage 2>&1) || status=$?
 if [[ $status != 1 || $output != *'fixture: on disk at version 2, this build reads up to 1'* ||
@@ -67,7 +69,7 @@ if [[ $status != 1 || $output != *'fixture: on disk at version 2, this build rea
   printf 'stage did not refuse the newer floor before staging (exit %s):\n%s\n' "$status" "$output" >&2
   exit 1
 fi
-rm "$scratch/data/format-floor.json"
+rm "$floor"
 echo 'Stage format floor: ignored the ambient verifier and refused a newer floor'
 
 status=0
@@ -100,7 +102,7 @@ for binary in ck-cerebellum ck-cerebellum-native-host; do
 done
 cat > "$prebuilt/tools/format_versions" <<'EOF'
 #!/usr/bin/env bash
-printf '{"supported":{"fixture":1},"floor_paths":{"fixture":"%s/format-floor.json"}}\n' "$XDG_DATA_HOME"
+printf '{"supported":{"fixture":1},"floor_paths":{"journal":"%s/cortexkit/cerebellum/journal/format-floor.json"}}\n' "$XDG_DATA_HOME"
 EOF
 chmod +x "$prebuilt/tools/format_versions"
 echo agent_5ca1ab1e > "$prebuilt/review-copy-driver"
@@ -118,13 +120,13 @@ for commit in '' "$(printf '0%.0s' {1..40})"; do
 done
 
 git rev-parse HEAD > "$prebuilt/commit"
-printf '{"version":1,"floors":{"fixture":2}}\n' > "$scratch/data/format-floor.json"
+printf '{"version":1,"floors":{"fixture":2}}\n' > "$floor"
 output=$(stage --prebuilt "$prebuilt" 2>&1) && status=0 || status=$?
 if [[ $status != 1 || $output != *'fixture: on disk at version 2, this build reads up to 1'* ]]; then
   printf 'stage did not check the floor of a prebuilt build (exit %s):\n%s\n' "$status" "$output" >&2
   exit 1
 fi
-rm "$scratch/data/format-floor.json"
+rm "$floor"
 
 output=$(CEREBELLUM_REVIEW_COPY_DRIVER=agent_0ddba11 stage --prebuilt "$prebuilt" 2>&1) && status=0 || status=$?
 if [[ $status != 1 || $output != *"name the review copy's driver to build-for-stage.sh"* ]]; then
