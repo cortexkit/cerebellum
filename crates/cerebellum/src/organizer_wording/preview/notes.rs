@@ -13,7 +13,12 @@ impl Preview<'_> {
         let Some(ItemValues::Note(NoteValues { title, change })) = before.or(after) else {
             return Err(PreviewError::Unknown);
         };
-        head.push(Value::text(title).after("Title"));
+        // As with an event or a reminder: only a new one has no name of its own yet.
+        let named = match self.change.operation() {
+            Operation::NotesCreate => "Title",
+            _ => "Note",
+        };
+        head.push(Value::text(title).after(named));
         let mut sections = vec![head.join("\n")];
         let mut notes = Vec::new();
         match (self.change.operation(), change) {

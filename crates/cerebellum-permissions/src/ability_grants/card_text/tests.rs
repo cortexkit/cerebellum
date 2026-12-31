@@ -7,6 +7,10 @@ fn notes_picker_distinguishes_folders_by_their_account_path_line() {
     assert_eq!(words.label.english(), "Note folders it may read");
     assert_eq!(words.item_noun.english(), "note folder");
     assert_eq!(words.item_kind, "note_folder");
+    assert_eq!(
+        crate::consent_card::words::HistoryNoun::from_english("note folder"),
+        Some(crate::consent_card::words::HistoryNoun::NoteFolder)
+    );
     let rows = ["iCloud › Work", "On My Mac"].map(|detail| {
         let row = ScopeChoice {
             id: detail.into(),

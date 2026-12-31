@@ -561,6 +561,7 @@ choice! {
         ContactGroup = "noun_contact_group",
         MailCommand = "noun_mail_command",
         Mailbox = "noun_mailbox",
+        NoteFolder = "noun_note_folder",
         ReminderList = "noun_reminder_list",
         Site = "noun_site",
     }
@@ -576,6 +577,7 @@ impl HistoryNoun {
             Self::ContactGroup => "contact group",
             Self::MailCommand => "mail command",
             Self::Mailbox => "mailbox",
+            Self::NoteFolder => "note folder",
             Self::ReminderList => "reminder list",
             Self::Site => "site",
         }
@@ -590,6 +592,7 @@ impl HistoryNoun {
             Self::ContactGroup,
             Self::MailCommand,
             Self::Mailbox,
+            Self::NoteFolder,
             Self::ReminderList,
             Self::Site,
         ]
@@ -1351,6 +1354,9 @@ phrases! {
     NotAudited = "not_audited", SENTENCE,
         "The ability comes from another publisher, and CortexKit hasn't looked through it.":
         "Not audited by CortexKit.",
+    NoteFoldersItMayRead = "note_folders_it_may_read", LABEL,
+        "Above the list of folders in Apple Notes to pick from when an ability is switched on.":
+        "Note folders it may read",
     NotesKeepsRecentlyDeleted = "notes_keeps_recently_deleted", SENTENCE,
         "On a note deletion preview: Notes keeps the deleted note in its Recently Deleted folder for up to 30 days.":
         "Notes keeps it in Recently Deleted for up to 30 days.",
@@ -1378,6 +1384,9 @@ phrases! {
     NounMailbox = "noun_mailbox", VALUE,
         "One mailbox, as it stands in a sentence such as \"Choose at least one … first\".":
         "mailbox",
+    NounNoteFolder = "noun_note_folder", VALUE,
+        "One folder in Apple Notes, as it stands in a sentence such as \"Choose at least one … first\".":
+        "note folder",
     NounReminderList = "noun_reminder_list", VALUE,
         "One reminder list, as it stands in a sentence such as \"Choose at least one … first\".":
         "reminder list",
