@@ -272,7 +272,7 @@ impl Progress {
             if !image.needs_baseline || !request.is_null() {
                 return Err(Refusal::WrongRequest);
             }
-            return self.reconcile(scan, now_ms);
+            return self.reconcile(scan, now_ms, &mut mint);
         }
         if image.needs_baseline {
             return Ok(Handoff::Unchanged(Reply::NotNow(NotNow::PositionReset)));
@@ -356,7 +356,12 @@ impl Progress {
         Ok(self.propose(next, Reply::NotNow(NotNow::PositionReset)))
     }
 
-    fn reconcile(&self, scan: Scan<'_>, now_ms: u64) -> Result<Handoff, Refusal> {
+    fn reconcile(
+        &self,
+        scan: Scan<'_>,
+        now_ms: u64,
+        mint: &mut Mint<impl FnMut() -> Result<Nonce, Refusal>>,
+    ) -> Result<Handoff, Refusal> {
         if self.0.check_times(&scan, now_ms).is_err()
             || proof_expired(scan.checked_at_ms, now_ms)
             || self.0.checked.is_some_and(|times| times.now_ms > now_ms)
@@ -381,6 +386,15 @@ impl Progress {
             .chain(self.0.receipt_cutoff_second)
             .fold(now_ms / MS_PER_SECOND, u64::max);
         let mut next = self.0.clone();
+        // The baseline also retires mail received while a restart was pending.
+        // An acknowledgement of the old interval does not cover that extension.
+        if let Some(gap) = next.gap.as_mut().filter(|gap| gap.to_ms != Some(now_ms)) {
+            gap.to_ms = Some(now_ms);
+            if gap.seen {
+                gap.id = mint.nonce()?;
+                gap.seen = false;
+            }
+        }
         next.receipt_cutoff_second = Some(cutoff);
         next.checked = Some(CheckTimes {
             checked_at_ms: scan.checked_at_ms,

@@ -273,7 +273,7 @@ impl Service {
         if changed_evidence {
             self.task.recheck(id, scope.revision, false).await;
         }
-        if matches!(reply, Ok(Reply::NotNow(NotNow::PositionReset))) {
+        if progress.needs_baseline() || matches!(reply, Ok(Reply::NotNow(NotNow::PositionReset))) {
             self.task.progress_changed(id, scope.revision).await;
         }
         draw.finish(reply).await

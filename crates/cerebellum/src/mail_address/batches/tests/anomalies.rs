@@ -162,6 +162,43 @@ fn recovery_scan_expiry_boundary_preserves_the_original_gap() {
 }
 
 #[test]
+fn reconciliation_extends_the_gap_and_renews_a_seen_warning() {
+    let reset = START + BATCH_AGE_MS;
+    let restart = reset + 60_000;
+    let (state, ()) = saved(Progress::missing(scope(1), reset).unwrap());
+    let old = state.warning(scope(1)).unwrap().unwrap();
+    for seen in [false, true] {
+        let mut h = Harness::new(1);
+        h.state = if seen {
+            saved(
+                state
+                    .acknowledge_gap(scope(1), &old.gap_id)
+                    .unwrap()
+                    .unwrap(),
+            )
+            .0
+        } else {
+            state.clone()
+        };
+        nothing(
+            h.poll(
+                request(1),
+                Observation::Reconciled(Scan {
+                    checked_at_ms: restart,
+                    eligible: &[],
+                }),
+                restart,
+            ),
+            None,
+        );
+        let warning = h.warning();
+        assert_eq!(warning.from_ms, old.from_ms);
+        assert_eq!(warning.to_ms, Some(restart));
+        assert_eq!(warning.gap_id != old.gap_id, seen);
+    }
+}
+
+#[test]
 fn regressing_scan_cannot_disrupt_a_younger_pending_batch() {
     let mut h = Harness::new(1);
     let items = [item(1)];
