@@ -693,6 +693,44 @@ fn answer(service: &ScriptedCingulate, decision: &str) -> Value {
 }
 
 #[tokio::test]
+async fn classic_person_stop_closes_the_ability_card_in_both_frame_orders() {
+    use crate::call_mode_tests::classic_stop as classic;
+
+    for cancel_first in [false, true] {
+        let fixture = Fixture::new(None);
+        fixture.head();
+        fixture.service.then(
+            wire::CONSENT_REQUEST,
+            Reply::Result(json!({"elicitation_id":ASK})),
+        );
+        let request = json!({"name":ABILITY_USE,"call_key":classic::CALL_KEY,"arguments":{
+            "ability":CALENDAR,"action":"calendars.list","input":{}
+        }});
+        let call = Frame::build(
+            FrameType::Request,
+            crate::control_flags(),
+            CHANNEL,
+            1,
+            7,
+            serde_json::to_vec(&request).unwrap(),
+        )
+        .unwrap();
+        classic::check_both_stop_frames(&fixture.planes, &fixture.service, call, ASK, cancel_first)
+            .await;
+        let yes = answer(&fixture.service, "allow");
+        classic::check_late_answer_ignored(&fixture.planes, &fixture.service, (CHANNEL, 1), yes)
+            .await;
+        assert!(fixture
+            .store()
+            .snapshot(AGENT, CALENDAR)
+            .unwrap()
+            .row
+            .is_none());
+        assert!(fixture.source.scopes.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn in_call_allow_runs_once_with_the_saved_pick_decline_runs_nothing() {
     for decision in ["allow", "decline"] {
         let fixture = Fixture::new(None);

@@ -3,6 +3,8 @@
 use crate::test_support::HANG_GUARD;
 use crate::*;
 
+#[path = "classic_stop_tests.rs"]
+pub(crate) mod classic_stop;
 #[path = "held_reply_tests.rs"]
 pub(crate) mod held_reply_tests;
 use subc_protocol::call_mode::CallMode;
@@ -1582,6 +1584,38 @@ async fn run_rejects_superseded_head_routes_before_bind() {
         "a superseded route can await its GOODBYE"
     );
     refused_run(&planes, run_bind(run_stamp()), "run_parent_unavailable").await;
+}
+
+#[tokio::test]
+async fn classic_person_stop_requires_the_same_unscoped_carrier() {
+    let planes = isolated_test_planes(&Arc::new(HealthState::new()));
+    bind_head(&planes).await;
+    let mut facts = planes.routes.get(8, 3).unwrap();
+    facts.scope = None;
+    let carrier = journal::call_records::principal_label(facts.principal.as_ref());
+    let handle = CancelHandle::pending();
+    let _call = planes
+        .run_calls
+        .register(&facts, "key", Some(handle.clone().into()))
+        .unwrap();
+    let scope = journal::call_records::ScopeIdentity::from_stamp(&run_stamp());
+    assert!(planes
+        .run_calls
+        .cancellation(&carrier, "key", Some(&scope), true)
+        .is_none());
+    assert!(planes
+        .run_calls
+        .cancellation("wrong-carrier", "key", None, true)
+        .is_none());
+    assert!(planes
+        .run_calls
+        .cancellation(&carrier, "key", None, false)
+        .is_none());
+    let cancel = planes
+        .run_calls
+        .cancellation(&carrier, "key", None, true)
+        .unwrap();
+    assert!(cancel.handle.same_signal(&handle));
 }
 
 #[tokio::test]

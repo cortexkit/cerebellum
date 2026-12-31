@@ -2246,7 +2246,7 @@ impl DeskSession<'_> {
             Woke::Read(read) => read,
             Woke::GiveUp => return self.park_detach(&card).await,
             Woke::Cancelled(LetGo::Detach) => {
-                let _ = self.detach_or_withdraw(elicitation_id).await;
+                Box::pin(self.detach_after_cancel(elicitation_id)).await;
                 return (InCall::Cancelled, None);
             }
             Woke::Cancelled(LetGo::Stopping)

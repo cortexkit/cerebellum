@@ -466,8 +466,6 @@ async fn person_stop_closes_a_parked_app_card_with_or_without_the_wire_reason() 
     }
 }
 
-/// If the route the call arrived on closes while the call waits on the card,
-/// the card is withdrawn, as on cancellation.
 #[tokio::test]
 async fn person_stop_cannot_reopen_a_taken_back_card_when_approvals_returns_the_same_id() {
     let cingulate = ScriptedCingulate::new();
@@ -494,6 +492,8 @@ async fn person_stop_cannot_reopen_a_taken_back_card_when_approvals_returns_the_
     assert!(desk.open_card_for(live.session(), "app").is_none());
 }
 
+/// If the route the call arrived on closes while the call waits on the card,
+/// the card is withdrawn, as on cancellation.
 #[tokio::test]
 async fn a_closed_route_withdraws_its_card() {
     let cingulate = ScriptedCingulate::new();

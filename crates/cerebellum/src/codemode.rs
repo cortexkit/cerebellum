@@ -3,7 +3,7 @@
 use crate::cingulate_client::card::CardKind;
 use crate::cingulate_client::desk::{program as card_program, CardRecords, Ending};
 use crate::cingulate_client::route::BoxFuture;
-use crate::journal::call_records::{CallRecords, ConsentEnding};
+use crate::journal::call_records::{CallRecords, ConsentEnding, ScopeIdentity};
 use crate::request_cancellations::CallCancellation;
 use crate::{AcceptedBindFacts, RouteBindings};
 use serde_json::{json, Value};
@@ -15,11 +15,12 @@ use subc_protocol::scope::{ParentState, ScopeKind, ScopeParent, ScopeStamp};
 use subc_protocol::Principal;
 
 type CallKey = (String, String);
-type InFlight = (
-    crate::journal::call_records::ScopeIdentity,
-    CallCancellation,
-    Option<Arc<AtomicBool>>,
-);
+struct InFlight {
+    scope: Option<ScopeIdentity>,
+    program: bool,
+    cancel: CallCancellation,
+    person_stop: Option<Arc<AtomicBool>>,
+}
 
 /// Live interruption is separate from durable call history. Exact carrier keys
 /// prevent a withdrawal from discovering or cancelling another module's call.
@@ -39,9 +40,12 @@ impl RunCalls {
         key: &str,
         cancel: Option<CallCancellation>,
     ) -> Option<RunCall> {
-        facts.codemode_head.as_ref()?;
         let cancel = cancel?;
-        let scope = crate::journal::call_records::ScopeIdentity::from_stamp(facts.scope.as_ref()?);
+        let scope = facts.scope.as_ref().map(ScopeIdentity::from_stamp);
+        let program = facts.codemode_head.is_some();
+        if program && scope.is_none() {
+            return None;
+        }
         let key = (
             crate::journal::call_records::principal_label(facts.principal.as_ref()),
             key.to_owned(),
@@ -52,7 +56,15 @@ impl RunCalls {
         }
         let handle = cancel.handle.clone();
         let person_stop = card_program::PERSON_STOP.try_with(Arc::clone).ok();
-        calls.insert(key.clone(), (scope, cancel, person_stop));
+        calls.insert(
+            key.clone(),
+            InFlight {
+                scope,
+                program,
+                cancel,
+                person_stop,
+            },
+        );
         Some(RunCall {
             registry: self.clone(),
             key,
@@ -64,19 +76,19 @@ impl RunCalls {
         &self,
         carrier: &str,
         key: &str,
-        scope: Option<&crate::journal::call_records::ScopeIdentity>,
+        scope: Option<&ScopeIdentity>,
         person_stopped: bool,
     ) -> Option<CallCancellation> {
         self.0
             .lock()
             .unwrap()
             .get(&(carrier.to_owned(), key.to_owned()))
-            .filter(|(recorded, _, _)| Some(recorded) == scope)
-            .map(|(_, cancel, person_stop)| {
-                if let Some(person_stop) = person_stop.as_ref().filter(|_| person_stopped) {
+            .filter(|call| (person_stopped || call.program) && call.scope.as_ref() == scope)
+            .map(|call| {
+                if let Some(person_stop) = call.person_stop.as_ref().filter(|_| person_stopped) {
                     person_stop.store(true, Ordering::Release);
                 }
-                cancel.clone()
+                call.cancel.clone()
             })
     }
 }
@@ -86,7 +98,7 @@ impl Drop for RunCall {
         let mut calls = self.registry.0.lock().unwrap();
         if calls
             .get(&self.key)
-            .is_some_and(|(_, cancel, _)| cancel.handle.same_signal(&self.handle))
+            .is_some_and(|call| call.cancel.handle.same_signal(&self.handle))
         {
             calls.remove(&self.key);
         }
@@ -96,6 +108,7 @@ impl Drop for RunCall {
 tokio::task_local! {
     pub(crate) static CALL_MODE: subc_protocol::call_mode::CallMode;
     pub(crate) static CALL_DETAIL: RefCell<Option<Value>>;
+    pub(crate) static REQUEST_CANCEL: Option<CallCancellation>;
 }
 
 impl CardRecords for CallRecords {
@@ -110,6 +123,38 @@ impl CardRecords for CallRecords {
     fn finish_consent(&self, id: &str, ending: ConsentEnding) -> Result<(), String> {
         CallRecords::finish_consent(self, id, ending, crate::wall_clock_ms())
             .map_err(|error| error.to_string())
+    }
+
+    fn cancelled_by_frame(&self) -> bool {
+        matches!(
+            CALL_MODE.try_with(Clone::clone),
+            Ok(subc_protocol::call_mode::CallMode::Classic)
+        ) && crate::call_context::current_call_key().is_some()
+            && REQUEST_CANCEL
+                .try_with(|cancel| {
+                    cancel
+                        .as_ref()
+                        .is_some_and(CallCancellation::cancelled_by_frame)
+                })
+                .unwrap_or(false)
+    }
+
+    fn note_cancelled_wait(&self, id: &str) {
+        let Some(key) = crate::call_context::current_call_key() else {
+            return;
+        };
+        let Some(carrier) = cerebellum_core::reply_notes::RESULT_BIND
+            .try_with(|bind| {
+                bind.as_ref().map(|(_, bind)| {
+                    crate::journal::call_records::principal_label(bind.principal.as_ref())
+                })
+            })
+            .ok()
+            .flatten()
+        else {
+            return;
+        };
+        self.note_cancelled_wait(&carrier, &key, id);
     }
 }
 

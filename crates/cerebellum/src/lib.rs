@@ -3276,7 +3276,7 @@ async fn handle_frame(
             match (frame.header.channel, planes.cancellations.get_call(address)) {
                 (0, _) => {}
                 (_, Some(call)) => {
-                    call.handle.cancel();
+                    call.cancel_from_frame();
                     // A stopped turn cancels its computer call; that call's
                     // badge must not linger as if the agent were still working.
                     // Calls that drew no badge leave every badge alone.
@@ -3811,7 +3811,10 @@ async fn dispatch_resolved_route(
     let person_stop = Arc::<std::sync::atomic::AtomicBool>::default();
     let dispatch = PERSON_STOP.scope(
         Arc::clone(&person_stop),
-        dispatch_bound_route(frame, writer, planes, facts),
+        codemode::REQUEST_CANCEL.scope(
+            planes.cancellations.get_call((channel, epoch, corr)),
+            dispatch_bound_route(frame, writer, planes, facts),
+        ),
     );
     if facts.call_mode == subc_protocol::call_mode::CallMode::Codemode {
         let mut dispatch = std::pin::pin!(dispatch);

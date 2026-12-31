@@ -1,4 +1,5 @@
 use super::*;
+use crate::call_mode_tests::classic_stop as classic;
 use crate::cingulate_client::{wire, Reply};
 
 fn stop(key: &str) -> Value {
@@ -18,6 +19,100 @@ fn withdrawals(consent: &tests::ScriptedConsent) -> Vec<Value> {
         .into_iter()
         .filter_map(|(method, params)| (method == wire::CONSENT_WITHDRAW).then_some(params))
         .collect()
+}
+
+fn classic_navigation() -> Frame {
+    let mut body = navigate_request();
+    body["call_key"] = json!(classic::CALL_KEY);
+    request(8, 41, body)
+}
+
+#[tokio::test]
+async fn classic_person_stop_closes_the_site_card_in_both_frame_orders() {
+    for cancel_first in [false, true] {
+        let (planes, consent, page, _) = fixture().await;
+        classic::check_both_stop_frames(
+            &planes,
+            &consent.script,
+            classic_navigation(),
+            "browser-card",
+            cancel_first,
+        )
+        .await;
+        let yes = answered_accepted(&planes, "browser-card", "allow_30m");
+        classic::check_late_answer_ignored(&planes, &consent.script, (8, 3), yes).await;
+        assert_eq!(page.navigations.load(Ordering::SeqCst), 0);
+        let grants = planes.management.agent_grants();
+        assert!(grants.live_rows(None, grants.now_ms()).unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn classic_person_stop_leaves_a_site_card_if_only_cancelled_or_already_timed_out() {
+    for send_cancel in [false, true] {
+        let (planes, consent, page, _) = fixture().await;
+        let call = classic_navigation();
+        let (called, waiting) = tokio::sync::oneshot::channel();
+        let (_hold, reply) = tokio::sync::oneshot::channel();
+        consent
+            .script
+            .then(wire::CONSENT_AWAIT, Reply::Controlled { called, reply });
+        let (writer, mut outgoing) = mpsc::channel(8);
+        let park = Duration::from_secs(30);
+        crate::BROWSER_CONSENT_PARK_LIMIT
+            .scope(park, handle_frame_for_test(call.clone(), &writer, &planes))
+            .await
+            .unwrap();
+        tokio::time::timeout(HANG_GUARD, waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        if send_cancel {
+            // A plain withdrawal is an inquiry for a Classic call, not a cancellation.
+            consent.feed(json!([]));
+            assert_eq!(
+                classic::withdraw(&planes, &call, false).await["answer"],
+                "already_started"
+            );
+            assert!(!planes.cancellations.get((8, 3, 41)).unwrap().is_cancelled());
+        }
+        consent
+            .script
+            .then(wire::CONSENT_DETACH, classic::detach_reply("browser-card"));
+        if send_cancel {
+            handle_frame_for_test(crate::turn_stop_vectors::cancel(&call), &writer, &planes)
+                .await
+                .unwrap();
+        } else {
+            tokio::time::pause();
+            tokio::time::advance(park + Duration::from_millis(1)).await;
+            tokio::time::resume();
+        }
+        let reply = classic::next_reply(&mut outgoing).await;
+        if !send_cancel {
+            let result = decode(reply);
+            assert_eq!(result["outcome"], "consent_pending", "{result}");
+        }
+        classic::stopped(&planes, &call).await;
+
+        if !send_cancel {
+            assert_eq!(
+                classic::withdraw(&planes, &call, true).await["answer"],
+                "withdrawn"
+            );
+        }
+        let methods = consent.methods();
+        assert_eq!(
+            methods
+                .iter()
+                .filter(|m| *m == wire::CONSENT_DETACH)
+                .count(),
+            1
+        );
+        assert!(!methods.iter().any(|m| m == wire::CONSENT_WITHDRAW));
+        assert!(planes.consent.raised("browser-card").is_some());
+        assert_eq!(page.navigations.load(Ordering::SeqCst), 0);
+    }
 }
 
 #[tokio::test]

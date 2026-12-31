@@ -1629,7 +1629,11 @@ async fn handle_tool_withdraw(
             let running = planes.run_calls.cancellation(
                 &carrier,
                 &call_key,
-                stamped.as_ref(),
+                if person_stopped {
+                    snapshot.scope.as_ref()
+                } else {
+                    stamped.as_ref()
+                },
                 person_stopped,
             );
             if let Some(call) = &running {
@@ -1644,11 +1648,10 @@ async fn handle_tool_withdraw(
             }
             if person_stopped
                 && (snapshot.state == call_records::CallState::Asked
-                    || (running.is_some()
-                        && planes
-                            .calls
-                            .stoppable_consent(&carrier, &call_key)
-                            .is_some()))
+                    || planes
+                        .calls
+                        .stoppable_consent(&carrier, &call_key)
+                        .is_some())
             {
                 match consent_drain::live_call_on(&facts, planes, (channel, epoch)) {
                     Ok(live) => {

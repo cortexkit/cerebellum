@@ -33,6 +33,8 @@ pub trait CardRecords: Send + Sync {
     fn holds_consent(&self, id: &str) -> bool;
     fn has_pending_consents(&self) -> bool;
     fn finish_consent(&self, id: &str, ending: ConsentEnding) -> Result<(), String>;
+    fn cancelled_by_frame(&self) -> bool;
+    fn note_cancelled_wait(&self, id: &str);
 }
 
 pub trait ProgramWait: Send + Sync {
@@ -261,6 +263,24 @@ impl ConsentDesk {
 }
 
 impl DeskSession<'_> {
+    pub(super) async fn detach_after_cancel(&mut self, id: &str) {
+        let calls = CALL_RECORDS
+            .try_with(Arc::clone)
+            .ok()
+            .filter(|calls| calls.cancelled_by_frame());
+        if let Some(calls) = calls {
+            let settlement = self.settlement_lock();
+            let _pass = settlement.lock().await;
+            calls.note_cancelled_wait(id);
+            // Once the call names the card, a Stop can find it even if
+            // detaching has already started. Do not start a detach if a Stop
+            // is already here.
+            let _ = self.detach_or_withdraw_locked(id).await;
+        } else {
+            let _ = self.detach_or_withdraw(id).await;
+        }
+    }
+
     /// Give the card to the current call, whose caller resumes it by itself
     /// once the person answers, instead of detaching it. Called under the
     /// session's settlement lock. Does nothing for any other caller.

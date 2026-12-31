@@ -235,8 +235,17 @@ impl CallRecords {
         let entry = inner.entries.get(&(principal.into(), call_key.into()))?;
         match entry.record.handoff.as_ref() {
             Some(held) if matches!(held.phase, Phase::Pending) => held.consent.clone(),
-            None if entry.record.state == CallState::Asked => entry.ask_id.clone(),
-            _ => None,
+            _ => entry.cancelled_wait.clone(),
+        }
+    }
+
+    pub(crate) fn note_cancelled_wait(&self, principal: &str, call_key: &str, id: &str) {
+        if let Some(entry) = self
+            .lock()
+            .entries
+            .get_mut(&(principal.into(), call_key.into()))
+        {
+            entry.cancelled_wait = Some(id.to_owned());
         }
     }
 
