@@ -41,13 +41,13 @@ export class AgentGroups {
   hasWindow(windowId) { return [...this].some(group => group.windowId === windowId); }
 
   // The group a tab of this window joins: of two, the one the person touched last.
-  inWindow(windowId) { return newest([...this].filter(group => group.windowId === windowId), "touched"); }
+  inWindow(windowId) { return newest([...this].filter(group => group.demoTab === undefined && group.windowId === windowId), "touched"); }
 
   // The group a person or an agent used last, in any window.
-  latest() { return newest(this, "used"); }
+  latest() { return newest([...this].filter(group => group.demoTab === undefined), "used"); }
 
-  add({ id, windowId, touched = 0, used = 0 }) {
-    const group = { id, windowId, touched, used };
+  add({ id, windowId, touched = 0, used = 0, demoTab }) {
+    const group = { id, windowId, touched, used, ...(demoTab !== undefined && { demoTab }) };
     this.#clock = Math.max(this.#clock, touched, used);
     this.#groups.set(id, group);
     this.onChange();
@@ -78,7 +78,7 @@ export class AgentGroups {
 
   // The stored form.
   record(extra = () => ({})) {
-    return { version: RECORD_VERSION, groups: [...this].map(group => ({ ...group, ...extra(group) })) };
+    return { version: RECORD_VERSION, groups: [...this].filter(group => group.demoTab === undefined).map(group => ({ ...group, ...extra(group) })) };
   }
 }
 

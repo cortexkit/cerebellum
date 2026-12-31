@@ -27,7 +27,7 @@ export function* chunks(text) {
 }
 
 export class NativeBridge {
-  constructor(chrome, agent) {
+  constructor(chrome, agent, { beforeConnect, ownsOfflineAgent } = {}) {
     this.chrome = chrome;
     this.agent = agent;
     this.port = null;
@@ -35,6 +35,8 @@ export class NativeBridge {
     this.contract = null;
     this.entries = new Map();
     this.highestId = 0;
+    this.beforeConnect = beforeConnect;
+    this.ownsOfflineAgent = ownsOfflineAgent;
   }
 
   connect() {
@@ -45,18 +47,31 @@ export class NativeBridge {
     }
     const port = this.chrome.runtime.connectNative(NATIVE_HOST);
     this.port = port;
+    let checked;
+    this.checking = new Promise(resolve => { checked = resolve; });
     const helloTimer = setTimeout(() => { if (this.port === port && this.epoch === null) this.drop(port); }, DEADLINES.hello);
+    this.finishCheck = () => { clearTimeout(helloTimer); checked(); };
     port.onMessage.addListener(frame => {
       if (this.port !== port) return;
       try {
         if (byteLength(frame) > MAX_MESSAGE_BYTES) throw new Refusal("message_too_large");
         if (frame.type === "host_accepted") {
           if (this.epoch !== null || frame.protocol !== 1 || !Number.isSafeInteger(frame.epoch) || frame.epoch <= 0) throw new Refusal("invalid_handshake");
-          clearTimeout(helloTimer);
+          this.finishCheck();
           this.epoch = frame.epoch;
           this.highestId = 0;
           this.contract = new ServiceContract();
-          this.agent.connect(frame.epoch, this.contract);
+          const release = this.beforeConnect?.();
+          if (release) {
+            // Demo custody must be returned before even an Attach can run.
+            const ready = release.then(() => {
+              if (this.port === port) this.agent.connect(frame.epoch, this.contract);
+            });
+            this.connecting = ready;
+            void ready.catch(() => this.drop(port)).finally(() => {
+              if (this.connecting === ready) this.connecting = null;
+            });
+          } else this.agent.connect(frame.epoch, this.contract);
         } else if (frame.type === "host_refused") {
           this.drop(port);
         } else if (frame.type === "relay" && this.epoch !== null) {
@@ -67,13 +82,13 @@ export class NativeBridge {
     port.onDisconnect.addListener(() => {
       // Chrome reports an unchecked error unless lastError is read in this callback.
       void this.chrome.runtime.lastError;
-      clearTimeout(helloTimer);
       this.drop(port, false);
     });
   }
 
   drop(port = this.port, disconnect = true) {
     if (this.port !== port) return;
+    this.finishCheck?.();
     this.port = null;
     this.epoch = null;
     this.contract = null;
@@ -83,7 +98,10 @@ export class NativeBridge {
       clearTimeout(entry.timer);
     }
     this.entries.clear();
-    this.disconnecting = this.agent.disconnect().catch(() => {}).finally(() => { this.disconnecting = null; });
+    // A failed native connection attempt does not own the offline demo's Agent.
+    if (!this.ownsOfflineAgent?.()) {
+      this.disconnecting = this.agent.disconnect().catch(() => {}).finally(() => { this.disconnecting = null; });
+    }
     if (disconnect) port?.disconnect();
     // Alarms survive worker suspension; reconnecting creates a new server epoch,
     // never a retry of any old invocation or transfer.
@@ -106,7 +124,8 @@ export class NativeBridge {
       for (const entry of this.entries.values()) {
         if (entry.route.channel === body.route?.channel && entry.route.epoch === body.route?.epoch) void this.cancel(entry);
       }
-      void this.agent.goodbye(body.route).catch(() => this.drop());
+      const goodbye = () => this.epoch === message.epoch && this.agent.goodbye(body.route);
+      void (this.connecting ? this.connecting.then(goodbye) : this.agent.goodbye(body.route)).catch(() => this.drop());
       return;
     }
     if (message.id === 0) {
@@ -125,7 +144,11 @@ export class NativeBridge {
       // creating a second extension queue whose deadlines could hide a hang.
       if (this.entries.size !== 1) { void this.refuse(entry, new Refusal("action_busy")); return; }
       if (!body.route || !Number.isInteger(body.route.channel) || body.route.channel < 0 || body.route.channel > 65535 || !Number.isInteger(body.route.epoch) || body.route.epoch < 0 || body.route.epoch > 0xffffffff) { void this.refuse(entry, new Refusal("invalid_route")); return; }
-      entry.preparing = this.agent.prepare(body.route, body.command, message.epoch);
+      const prepare = () => this.agent.prepare(body.route, body.command, message.epoch);
+      entry.preparing = this.connecting ? this.connecting.then(() => {
+        if (entry.cancelled || this.epoch !== entry.epoch) throw new Refusal("cancelled");
+        return prepare();
+      }) : prepare();
       void entry.preparing.then(async state => {
         entry.state = state;
         if (entry.cancelled || this.epoch !== entry.epoch) { await this.cancel(entry); return; }

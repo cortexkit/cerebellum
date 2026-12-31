@@ -93,6 +93,7 @@
 // the first click there doesn't wait seconds or get refused.
 // Revision 46 enters ordinary text with one checked edit (Extension.editText)
 // instead of a key event for each character. Older contracts keep the keys.
+// Revision 47 adds an offline demo without changing the native plans or replies.
 // The manifest `version` cannot serve here: Chrome keeps running whatever unpacked copy it loaded, and an old copy
 // can carry the same `version` as a new one.
-export const EXTENSION_REVISION = 46;
+export const EXTENSION_REVISION = 47;

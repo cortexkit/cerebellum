@@ -836,6 +836,45 @@ jobs:
         shell: pwsh
         run: ./crates/cerebellum-native-host/tests/real_browser_ci/windows.ps1 -ClockSlewProbe
 
+  extension-demo-browser:
+    name: Offline extension demo (${{ matrix.runner }})
+    permissions:
+      contents: read
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            chrome: /usr/bin/google-chrome
+            openssl: openssl
+          - runner: windows-latest
+            chrome: C:/Program Files/Google/Chrome/Application/chrome.exe
+            openssl: C:/Program Files/Git/usr/bin/openssl.exe
+          - runner: macos-latest
+            chrome: /Applications/Google Chrome.app/Contents/MacOS/Google Chrome
+            openssl: openssl
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Run the six steps against the loopback practice page
+        shell: bash
+        env:
+          DEMO_CHROME: ${{ matrix.chrome }}
+          DEMO_OPENSSL: ${{ matrix.openssl }}
+        run: python -B scripts/extension-demo-browser-test.py --chrome "$DEMO_CHROME" --openssl "$DEMO_OPENSSL" --pictures demo-pictures
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: extension-demo-${{ matrix.runner }}
+          path: demo-pictures/*.png
+          if-no-files-found: warn
+
   debian-automatic-browser:
     name: Native Automatic launch (Debian Chromium)
     needs: real-browser

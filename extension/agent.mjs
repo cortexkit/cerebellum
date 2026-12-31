@@ -365,7 +365,8 @@ export class Agent {
   // input is in flight is the person's own action.
   inputRoute(tabId) {
     for (const state of this.active) {
-      if (state.tabId === tabId && state.input && !state.popupAttributionEnded && state.attached && this.claims.get(tabId) === state.route) return state.route;
+      // The offline demo's document scope cannot authorize a second tab.
+      if (!state.checkDocument && state.tabId === tabId && state.input && !state.popupAttributionEnded && state.attached && this.claims.get(tabId) === state.route) return state.route;
     }
     return null;
   }
@@ -533,6 +534,7 @@ export class Agent {
       tab = await this.tabs.eligible(state.tabId, state.tabRecord);
       if (state.tabRecord && (this.tabs.tabs.get(state.tabId) !== state.tabRecord || state.plan.tab && state.tabRecord.handle !== state.plan.tab)) throw notInGroup();
       if (this.claims.get(state.tabId) !== state.route) throw new Refusal("tab_not_claimed");
+      if (state.checkDocument) await state.checkDocument(tab);
     }
     this.alive(state);
     return tab;
@@ -575,13 +577,13 @@ export class Agent {
     if (tab.discarded || tab.status !== "complete") await poll(() => tab.discarded || tab.status !== "complete", until);
   }
 
-  async prepare(route, command, epoch) {
+  async prepare(route, command, epoch, checkDocument) {
     const boundNativeSelect = this.contract.has(43);
     const revision45 = this.contract.has(45);
     const revision46 = this.contract.has(46);
     const plan = validatePlan(command, boundNativeSelect, revision45, revision46);
     for (const item of plan.commands ?? []) await verifyRuntime(item);
-    const state = { plan, boundNativeSelect, revision45, revision46, route: routeKey(route), epoch, cancelled: false, input: false, attached: false };
+    const state = { plan, boundNativeSelect, revision45, revision46, route: routeKey(route), epoch, checkDocument, cancelled: false, input: false, attached: false };
     this.active.add(state);
     try {
       this.alive(state);

@@ -112,6 +112,26 @@ Chrome compatibility or frame/site authorization.
 
 ## Offline extension harness
 
+Without a native connection, a fresh normal install opens `welcome.html`.
+The demo requires both **Try the demo** on that page and the toolbar action
+in the practice tab it opens. The list is a separate extension window. The
+demo submits fixed plans to the same Agent used by native messaging, restricted
+to the main document at `https://cortexkit.io/extension-demo`. A person's page
+input stops the steps; the toolbar then returns the tab. A native connection
+first waits for the demo's temporary custody to end. Demo handles and groups
+are never saved in the extension's normal custody records.
+
+The practice page lives in `extension-demo/index.html`, outside the extension
+package. The hosted real-browser test uses a scratch, headless Chrome 149+
+and serves that file on loopback under its production address. The same test
+can save screenshots on a build runner with a headless Chrome binary:
+
+```sh
+python3 -B scripts/extension-demo-browser-test.py --chrome /path/to/chrome --pictures /path/to/pictures
+```
+
+### Node tests
+
 Run from the repository root:
 
 ```sh
