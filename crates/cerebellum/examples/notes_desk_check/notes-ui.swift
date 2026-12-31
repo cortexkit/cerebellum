@@ -104,6 +104,16 @@ let unticked: Set<String> = {
 }()
 
 /// What tells one kind of attachment from another, in the note with the formats.
+/// Where the words of a table's cells are: each element's role and texts, to `depth` levels.
+func below(_ node: AXUIElement, _ depth: Int) -> String {
+    let texts = ["AXValue", "AXTitle", "AXDescription"].compactMap { key in
+        string(node, key).map { "\(key)=\($0.prefix(40))" }
+    }
+    let inner = depth == 0 ? [] : children(node).prefix(8).map { below($0, depth - 1) }
+    return ([string(node, "AXRole") ?? "?"] + texts).joined(separator: " ")
+        + (inner.isEmpty ? "" : " (" + inner.joined(separator: "; ") + ")")
+}
+
 func describeAttachments(_ root: AXUIElement) -> Bool {
     guard let editor = walk(children(root, "AXWindows"), {
         isNoteField($0) && string($0, "AXValue")?.hasPrefix("cereb formats") == true
@@ -126,6 +136,7 @@ func describeAttachments(_ root: AXUIElement) -> Bool {
             }
             found.append("\(depth == 0 ? "ITEM" : "child") " + values.joined(separator: ", "))
         }
+        found.append("BELOW " + below(item, 6))
     }
     print(found.joined(separator: " | ").replacingOccurrences(of: "\n", with: " "))
     return !found.isEmpty

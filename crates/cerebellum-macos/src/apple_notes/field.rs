@@ -279,6 +279,27 @@ fn without_addresses(description: &str) -> String {
     rest
 }
 
+/// A cell can say its text itself or leave it to an element below. One that is
+/// empty at every level is an empty cell.
+fn cell_text(
+    element: &AxRetainedElement,
+    depth: usize,
+    deadline: Instant,
+) -> Result<Option<String>, NotesError> {
+    remaining(deadline)?;
+    if let Some(text) = element_text_value(element)?.filter(|text| !text.is_empty()) {
+        return Ok(Some(text));
+    }
+    if depth > 0 {
+        for child in element_list(element, "AXChildren", 16)? {
+            if let Some(text) = cell_text(&child, depth - 1, deadline)? {
+                return Ok(Some(text));
+            }
+        }
+    }
+    Ok(None)
+}
+
 fn read_attachment(
     element: Option<AxRetainedElement>,
     deadline: Instant,
@@ -312,16 +333,7 @@ fn read_attachment(
                 let mut cells = Vec::new();
                 for cell in element_list(&row, "AXChildren", 1024)? {
                     remaining(deadline)?;
-                    let mut text = element_text_value(&cell)?;
-                    if text.is_none() {
-                        for child in element_list(&cell, "AXChildren", 16)? {
-                            if let Some(value) = element_text_value(&child)? {
-                                text = Some(value);
-                                break;
-                            }
-                        }
-                    }
-                    cells.push(text.unwrap_or_default());
+                    cells.push(cell_text(&cell, 4, deadline)?.unwrap_or_default());
                 }
                 rows.push(cells);
             }

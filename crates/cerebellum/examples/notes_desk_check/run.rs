@@ -292,7 +292,9 @@ impl Kit {
                 Err(error) => format!("{error:?}"),
             },
         );
+        let searched = Instant::now();
         let field_one = read_field(&mut desk, &first);
+        let found_ms = searched.elapsed().as_millis();
         let field_two = read_field(&mut desk, &second);
         report.result(
             "Field identifier and duplicate note texts",
@@ -303,7 +305,7 @@ impl Kit {
                 _ => false,
             },
             format!(
-                "same title and plaintext in two fixture folders; {:?} {:?}",
+                "same title and plaintext in two fixture folders; {found_ms} ms for the first; {:?} {:?}",
                 field_one.as_ref().err(),
                 field_two.as_ref().err()
             ),
