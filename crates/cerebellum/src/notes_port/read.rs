@@ -267,7 +267,11 @@ fn get(
             let (text, objects) = render_field(&field);
             (text, objects, NoteTicks::Read, None)
         }
-        Err(reason) => (plaintext, Vec::new(), NoteTicks::NotRead, Some(reason)),
+        Err(reason) => {
+            // Plain text has one character for either, and doesn't say which.
+            let text = plaintext.replace('\u{fffc}', "[table or attachment]");
+            (text, Vec::new(), NoteTicks::NotRead, Some(reason))
+        }
     };
     check()?;
     let latest = picked_folders(source, scope, end)?;

@@ -17,7 +17,6 @@ use tokio::runtime::Handle;
 
 use crate::{
     ability::{
-        call::AbilityCall,
         serving::{ReadOperation, ReadReply, ReadRequest, ReadResult},
         Refusal,
     },
@@ -133,7 +132,7 @@ impl Source for NotesSource {
             }
             let mut session = NativeSession {
                 runtime,
-                gate: gate.as_ref(),
+                stopped: &|| gate.stopped(),
                 process,
                 words: NotesWords::read().map_err(failed)?,
             };
@@ -167,14 +166,14 @@ impl Source for NotesSource {
 
 struct NativeSession<'a> {
     runtime: Handle,
-    gate: &'a dyn AbilityCall,
+    stopped: &'a dyn Fn() -> bool,
     process: NotesProcess,
     words: NotesWords,
 }
 
 impl NativeSession<'_> {
     fn current(&self, end: Instant) -> Result<(), Refusal> {
-        if self.gate.stopped() || Instant::now() >= end {
+        if (self.stopped)() || Instant::now() >= end {
             Err(Refusal::SourceTimeout)
         } else {
             Ok(())
@@ -342,6 +341,49 @@ impl Session for NativeSession<'_> {
             .unlocked_plaintexts(folder, end)
             .map_err(failed)
     }
+}
+
+/// The whole reading path against the real Notes, for the check on a test Mac.
+/// `picks` are the ids that the picker gives.
+#[cfg(feature = "desk-probe")]
+pub fn read_for_probe(
+    op: &str,
+    args: serde_json::Value,
+    picks: &[&str],
+) -> Result<serde_json::Value, String> {
+    let args = cerebellum_ability::validate_args(Token::Notes, op, &args)
+        .map_err(|_| "the check's own arguments")?;
+    let scope = serde_json::json!({ Token::Notes.info().scope_key: picks });
+    let scope = cerebellum_ability::validate_scope(Token::Notes, &scope)
+        .map_err(|_| "the check's own picks")?;
+    probe(|session, end| read::read(session, op, &args, &scope, end, || false))?
+        .ok_or_else(|| "stopped".into())
+}
+
+/// The id, the name and the account's line of every folder that the picker offers.
+#[cfg(feature = "desk-probe")]
+pub fn choices_for_probe() -> Result<Vec<(String, String, String)>, String> {
+    let choices = probe(|session, end| session.folders(end).map(read::choices))?;
+    Ok(choices
+        .into_iter()
+        .map(|choice| (choice.id, choice.label, choice.detail.unwrap_or_default()))
+        .collect())
+}
+
+#[cfg(feature = "desk-probe")]
+fn probe<T>(
+    work: impl FnOnce(&mut NativeSession<'_>, Instant) -> Result<T, Refusal>,
+) -> Result<T, String> {
+    let runtime = tokio::runtime::Runtime::new().map_err(|_| "no runtime")?;
+    let end = Instant::now() + Duration::from_secs(10);
+    let process = NotesProcess::running_or_start_hidden(end).map_err(|e| format!("{e:?}"))?;
+    let mut session = NativeSession {
+        runtime: runtime.handle().clone(),
+        stopped: &|| false,
+        process: process.without_question(),
+        words: NotesWords::read().map_err(|e| format!("{e:?}"))?,
+    };
+    work(&mut session, end).map_err(|refusal| format!("{refusal:?}"))
 }
 
 pub(super) fn field_unavailable() -> Option<NoteTicksReason> {

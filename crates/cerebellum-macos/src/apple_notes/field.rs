@@ -108,7 +108,13 @@ impl NotesProcess {
             if seen.len() + pending.len() >= MAX_TREE {
                 return Err(NotesError::Unavailable);
             }
-            if element_string(&element, "AXRole")?.as_deref() == Some("AXTextArea") {
+            let role = element_string(&element, "AXRole")?;
+            // The text is never in the lists of folders and notes, and those can have
+            // thousands of elements, each of which costs a question.
+            if matches!(role.as_deref(), Some("AXOutline" | "AXTable" | "AXToolbar")) {
+                continue;
+            }
+            if role.as_deref() == Some("AXTextArea") {
                 if let Some(identifier) = element_identifier(&element)? {
                     if identifier.starts_with("Note[id=") || identifier == UNNAMED_FIELD {
                         if found.is_some() {
@@ -279,6 +285,32 @@ fn without_addresses(description: &str) -> String {
     rest
 }
 
+/// Notes gives a cell's text as its title. It could also be its value or stand in
+/// an element below. A cell without any of them is empty.
+fn cell_text(
+    element: &AxRetainedElement,
+    depth: usize,
+    deadline: Instant,
+) -> Result<Option<String>, NotesError> {
+    remaining(deadline)?;
+    for text in [
+        element_string(element, "AXTitle")?,
+        element_text_value(element)?,
+    ] {
+        if text.as_ref().is_some_and(|text| !text.is_empty()) {
+            return Ok(text);
+        }
+    }
+    if depth > 0 {
+        for child in element_list(element, "AXChildren", 16)? {
+            if let Some(text) = cell_text(&child, depth - 1, deadline)? {
+                return Ok(Some(text));
+            }
+        }
+    }
+    Ok(None)
+}
+
 fn read_attachment(
     element: Option<AxRetainedElement>,
     deadline: Instant,
@@ -312,16 +344,7 @@ fn read_attachment(
                 let mut cells = Vec::new();
                 for cell in element_list(&row, "AXChildren", 1024)? {
                     remaining(deadline)?;
-                    let mut text = element_text_value(&cell)?;
-                    if text.is_none() {
-                        for child in element_list(&cell, "AXChildren", 16)? {
-                            if let Some(value) = element_text_value(&child)? {
-                                text = Some(value);
-                                break;
-                            }
-                        }
-                    }
-                    cells.push(text.unwrap_or_default());
+                    cells.push(cell_text(&cell, 4, deadline)?.unwrap_or_default());
                 }
                 rows.push(cells);
             }

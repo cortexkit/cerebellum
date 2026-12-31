@@ -8,6 +8,9 @@ pub const UNNAMED_FIELD: &str = "Note Body Text View";
 
 const POLL: Duration = Duration::from_millis(20);
 const FIELD_TIME: Duration = Duration::from_secs(1);
+/// Until the chosen note is on display. A round of questions about it can take
+/// most of a second on a slow Mac.
+const FIND_TIME: Duration = Duration::from_secs(3);
 const READBACK_TIME: Duration = Duration::from_secs(3);
 const IDLE: Duration = Duration::from_secs(2);
 
@@ -180,7 +183,10 @@ fn in_field<D: NotesDesk, T>(
     if !already_selected {
         desk.select(&[id.to_owned()], read_deadline(desk.now()))?;
     }
-    let deadline = read_deadline(desk.now());
+    let found_by = desk.now() + FIND_TIME;
+    let deadline = end.map_or(found_by, |end| {
+        found_by.min(end - Duration::from_millis(500))
+    });
     let prior = remembered.as_ref();
     let result = poll_field(desk, id, text, prior, already_selected, deadline)
         // An answer that was still open when the time ended says nothing else.

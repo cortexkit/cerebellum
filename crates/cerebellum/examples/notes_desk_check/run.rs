@@ -13,10 +13,21 @@ use cerebellum_ability::notes::{
 use cerebellum_macos::apple_notes::{self, Container, NotesError, NotesProcess, NotesWords};
 
 use cerebellum::notes_port::desk::NativeDesk;
+#[cfg(notes_reviewed)]
+use cerebellum::notes_port::{choices_for_probe, read_for_probe};
+#[cfg(notes_reviewed)]
+use serde_json::{json, Value};
 
 const CHECKLIST: &str = "cereb shopping\nmilk\napples";
 const SAME: &str = "cereb twins\nidentical";
 const RICH: &str = "<h1>cereb formats</h1><div>😀 é left <b>bold-token</b> right</div><div>remove-this</div><div>tail</div><table><tr><td>red</td><td>blue</td></tr></table><div><img src=\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEUlEQVR4nGNQa32MFTEMLQkAscJjgXEJm8EAAAAASUVORK5CYII=\"></div>";
+
+const PICKER: &str = "Reading: the folders to pick from";
+const SEARCH: &str = "Reading: list and search";
+const READ_TICKS: &str = "Reading: a note with its ticks";
+const READ_TABLE: &str = "Reading: a table and an attachment";
+const UNPICKED: &str = "Reading: a note in a folder that wasn't picked";
+const READ_DELETED: &str = "Reading: a deleted note";
 
 const ROWS: &[&str] = &[
     "Background selection and exact selection id",
@@ -48,6 +59,12 @@ const ROWS: &[&str] = &[
     "Deleted note by recorded id",
     "Locked note answers",
     "Shared note answers",
+    PICKER,
+    SEARCH,
+    READ_TICKS,
+    READ_TABLE,
+    UNPICKED,
+    READ_DELETED,
     "No Notes activation while watching",
     "Fixture cleanup",
 ];
@@ -275,7 +292,26 @@ impl Kit {
                 Err(error) => format!("{error:?}"),
             },
         );
+        for round in 1..=3 {
+            let clock = Instant::now();
+            let selected = notes.selection(wait()).is_ok();
+            let selection_ms = clock.elapsed().as_millis();
+            let position = desk
+                .position(wait())
+                .is_ok_and(|position| position.is_some());
+            let position_ms = clock.elapsed().as_millis() - selection_ms;
+            let shown = desk.shown(wait()).is_ok_and(|shown| shown.is_some());
+            let shown_ms = clock.elapsed().as_millis() - selection_ms - position_ms;
+            let front = Instant::now();
+            let idle = desk.front_idle().is_ok();
+            println!(
+                "Field questions, round {round}: selection {selected} {selection_ms} ms, position {position} {position_ms} ms, text {shown} {shown_ms} ms, front app {idle} {} ms",
+                front.elapsed().as_millis()
+            );
+        }
+        let searched = Instant::now();
         let field_one = read_field(&mut desk, &first);
+        let found_ms = searched.elapsed().as_millis();
         let field_two = read_field(&mut desk, &second);
         report.result(
             "Field identifier and duplicate note texts",
@@ -286,7 +322,7 @@ impl Kit {
                 _ => false,
             },
             format!(
-                "same title and plaintext in two fixture folders; {:?} {:?}",
+                "same title and plaintext in two fixture folders; {found_ms} ms for the first; {:?} {:?}",
                 field_one.as_ref().err(),
                 field_two.as_ref().err()
             ),
@@ -366,6 +402,8 @@ impl Kit {
 
         self.guard()?;
         self.measure_events(&notes, &folder, &big, &large_text, &escape, report)?;
+        #[cfg(notes_reviewed)]
+        self.measure_reading([&first, &checklist, &rich, &escape], &subname, report);
         let hidden = self.ui("hide", &[&notes.pid().to_string()]).is_ok();
         let hidden_edit = edit(&mut desk, &rich, "tail", "saved in background");
         report.result(
@@ -415,6 +453,8 @@ impl Kit {
         report.result("Deleted note by recorded id", answered, detail);
         let (known, detail) = deleted_folder(&notes, &trash);
         report.result("Folder of a deleted note in English", known, detail);
+        #[cfg(notes_reviewed)]
+        self.measure_deleted(&trash, report);
         measure_items(
             &self.ui,
             &notes,
@@ -582,6 +622,96 @@ impl Kit {
             "asked the container, not the content",
         );
         Ok(())
+    }
+
+    /// What a Fonso gets, from the pick to the reply.
+    #[cfg(notes_reviewed)]
+    fn measure_reading(&self, notes: [&str; 4], subname: &str, report: &mut Report) {
+        let [nested, checklist, rich, escape] = notes;
+        let choices = match choices_for_probe() {
+            Ok(choices) => choices,
+            Err(error) => return report.result(PICKER, false, error),
+        };
+        let named = |name: &str| choices.iter().filter(|c| c.1 == name).collect::<Vec<_>>();
+        let (main, below) = (named(&self.nonce), named(subname));
+        let in_path = below.iter().filter(|c| c.2.ends_with(&self.nonce)).count();
+        report.result(
+            PICKER,
+            main.len() == 1 && below.len() == 2 && in_path == 1,
+            format!(
+                "{} folders; the nested one stands below its parent in {in_path} row",
+                choices.len()
+            ),
+        );
+        let [folder] = main.as_slice() else { return };
+        let picks = [folder.0.as_str()];
+        let read = |op: &str, args| {
+            let started = Instant::now();
+            let reply = read_for_probe(op, args, &picks);
+            (reply, started.elapsed().as_millis())
+        };
+
+        let ids = |reply: &Result<Value, String>| {
+            let items = reply.as_ref().ok()?["items"].as_array()?;
+            let ids = items.iter().filter_map(|item| item["id"].as_str());
+            Some(ids.map(str::to_owned).collect::<HashSet<_>>())
+        };
+        let (all, all_ms) = read("notes.list", json!({"folder": folder.0}));
+        let (found, found_ms) = read("notes.list", json!({"folder": folder.0, "query": "ÀPPLES"}));
+        let (all, found) = (ids(&all), ids(&found));
+        report.result(
+            SEARCH,
+            all.as_ref().is_some_and(|all| {
+                [checklist, rich, escape].iter().all(|id| all.contains(*id))
+                    && !all.contains(nested)
+            }) && found == Some(HashSet::from([checklist.to_owned()])),
+            format!(
+                "{:?} notes in {all_ms} ms; {:?} with the word in {found_ms} ms",
+                all.map(|ids| ids.len()),
+                found.map(|ids| ids.len())
+            ),
+        );
+
+        let (reply, ms) = read("notes.get", json!({"id": checklist}));
+        let item = reply.as_ref().map(|reply| &reply["item"]);
+        report.result(
+            READ_TICKS,
+            item.is_ok_and(|item| {
+                let text = item["text"].as_str().unwrap_or_default();
+                item["ticks"] == "read" && text.contains("[x] ") && text.contains("[ ] ")
+            }),
+            format!("{ms} ms; {item:?}"),
+        );
+        let (reply, ms) = read("notes.get", json!({"id": rich}));
+        let item = reply.as_ref().map(|reply| &reply["item"]);
+        report.result(
+            READ_TABLE,
+            item.is_ok_and(|item| {
+                let text = item["text"].as_str().unwrap_or_default();
+                text.contains("[table]")
+                    && text.contains("red | blue")
+                    && text.contains("[attachment]")
+            }),
+            format!("{ms} ms; {item:?}"),
+        );
+        let (reply, _) = read("notes.get", json!({"id": nested}));
+        report.result(
+            UNPICKED,
+            reply == Err("ItemNotFound".into()),
+            format!("in a folder below the picked one; {reply:?}"),
+        );
+    }
+
+    #[cfg(notes_reviewed)]
+    fn measure_deleted(&self, id: &str, report: &mut Report) {
+        let choices = choices_for_probe().unwrap_or_default();
+        let picks: Vec<_> = choices.iter().map(|c| c.0.as_str()).collect();
+        let reply = read_for_probe("notes.get", json!({"id": id}), &picks);
+        report.result(
+            READ_DELETED,
+            reply == Err("ItemNotFound".into()),
+            format!("with all {} folders picked; {reply:?}", picks.len()),
+        );
     }
 
     fn ui(&self, action: &str, args: &[&str]) -> Result<(), Failed> {

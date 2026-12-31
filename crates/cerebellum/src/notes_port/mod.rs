@@ -12,3 +12,5 @@ mod worker;
 
 #[cfg(notes_reviewed)]
 pub(crate) use native::source;
+#[cfg(all(notes_reviewed, feature = "desk-probe"))]
+pub use native::{choices_for_probe, read_for_probe};
