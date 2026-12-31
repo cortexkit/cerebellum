@@ -3043,107 +3043,20 @@ pub(super) async fn handle_browser_control(
             let Some(service) = planes.launch_service.clone() else {
                 return no_launch_service_refusal(&planes.browser_choice, config);
             };
-            start_browser_launch(planes, accepted, config, &browser_session_id, service)
-                .await
-                .unwrap_or_else(|_| json!({"outcome":"internal_failure"}))
+            crate::browser_launch::start_browser_launch(
+                planes.browser.clone(),
+                planes.sessions.clone(),
+                planes.lease_clock.clone(),
+                accepted,
+                config,
+                &browser_session_id,
+                service,
+            )
+            .await
+            .unwrap_or_else(|_| json!({"outcome":"internal_failure"}))
         }
         _ => json!({"outcome": "internal_failure"}),
     }
-}
-
-fn start_browser_launch(
-    planes: &Planes,
-    accepted: &AcceptedBindFacts,
-    config: &BrowserConfig,
-    session_id: &str,
-    service: Arc<dyn browser_session::BrowserSessionLauncher>,
-) -> tokio::task::JoinHandle<Value> {
-    let invocation = crate::grant_enforcement::current_invocation();
-    let identity = accepted.identity.clone();
-    let accepted = accepted.clone();
-    let config = config.clone();
-    let worker_config = config.clone();
-    let id = session_id.to_owned();
-    let session_id = id.clone();
-    let planes = planes.clone();
-    let launch = tokio::task::spawn_blocking(move || {
-        let holder = accepted
-            .flow_id
-            .as_ref()
-            .map_or_else(cortexkit_resource_busy::Holder::head, |flow_id| {
-                cortexkit_resource_busy::Holder::flow(flow_id.clone())
-            });
-        profile_custody::with_lease_holder(holder, || {
-            service.launch_cancellable(&accepted, &id, &|| {
-                invocation
-                    .as_ref()
-                    .is_some_and(|guard| guard.check().is_err())
-            })
-        })
-        .map(|browser| browser_session::PendingBrowser::new(browser, &worker_config))
-    });
-    // Dropping the caller releases its provisional slot, not responsibility
-    // for the process the blocking launcher may still return.
-    tokio::spawn(async move {
-        match launch
-            .await
-            .unwrap_or_else(|_| Err(json!({"outcome":"internal_failure"})))
-        {
-            Ok(browser) => {
-                publish_browser_launch(&planes, &identity, &config, &session_id, browser).await
-            }
-            Err(outcome) => {
-                planes
-                    .sessions
-                    .abandon_launch_attempt(&identity.conversation_key, &session_id);
-                outcome
-            }
-        }
-    })
-}
-
-async fn publish_browser_launch(
-    planes: &Planes,
-    identity: &cerebellum_core::identity::RouteIdentity,
-    config: &BrowserConfig,
-    session_id: &str,
-    mut browser: browser_session::PendingBrowser,
-) -> Value {
-    let executable_identity_checkpoints = browser.executable_identity_checkpoints;
-    let key = &identity.conversation_key;
-    let clock = planes.lease_clock.as_ref();
-    let established = planes
-        .browser
-        .publish_session_context(identity.clone(), session_id, || {
-            browser.establish(&planes.sessions, identity, session_id, config, clock)
-        })
-        .await;
-    let (id, lease, cancelled) = match established {
-        Ok(ready) => ready,
-        Err(()) => {
-            let refusal = browser.reap().await;
-            planes.sessions.abandon_launch_attempt(key, session_id);
-            return refusal;
-        }
-    };
-    if cancelled {
-        let sessions = planes.sessions.clone();
-        let route_key = key.clone();
-        let cancelled_id = id.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            sessions.wait_for_retirement(&route_key, Some(&cancelled_id));
-        })
-        .await;
-        planes.browser.end_session_context(key, session_id).await;
-        return json!({"outcome": "launch_cancelled", "browser_session_id": id});
-    }
-    json!({
-        "outcome": "launched",
-        "browser_session_id": id,
-        "profile_disposition": identity.profile_disposition.as_str(),
-        "executable_identity_checkpoints": executable_identity_checkpoints,
-        "lease": lease.as_json(clock, std::time::SystemTime::now()),
-    })
 }
 
 pub(super) fn flow_consent_refusal(reason: &str) -> Value {
