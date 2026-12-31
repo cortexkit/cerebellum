@@ -29,10 +29,12 @@ use crate::ability_grants::{AccessState, CommittedChange};
 use crate::health_sentences::{Report, Sentence};
 
 mod access_notice;
+#[cfg(test)]
 mod health;
 mod late_result;
 mod records;
-pub(crate) use health::ConnectionHealth;
+pub(crate) use cerebellum_permissions::bus_health::ConnectionHealth;
+use cerebellum_permissions::bus_health::{LiveConnections, BUS_UNREACHABLE_AFTER};
 pub(crate) use late_result::outcome as late_result_outcome;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -49,7 +51,6 @@ const OPEN_WINDOW: Duration = Duration::from_secs(5);
 const PUBLISH_WINDOW: Duration = Duration::from_secs(3);
 const QUEUE_WINDOW: Duration = Duration::from_secs(10);
 const LINGER: Duration = Duration::from_secs(30);
-pub(crate) const BUS_UNREACHABLE_AFTER: Duration = Duration::from_secs(60);
 const ABILITY_ACCESS_CHANGED_EVENT: &str = "ability_access_changed";
 
 /// The transport builds subjects with `cortexkit-bus-naming` and the credential's
@@ -145,7 +146,7 @@ pub(crate) struct Gauges {
     last_failure: AtomicU8,
     /// First and latest failed opens in the current run of recent failures.
     failed_open_run: Mutex<Option<FailedOpenRun>>,
-    live_connections: health::LiveConnections,
+    live_connections: LiveConnections,
     /// `displayRecordsHeld`: display records the store holds right now.
     display_held: AtomicU64,
     /// `displayRecordDiskWriteFailures`: display store disk operations that failed.

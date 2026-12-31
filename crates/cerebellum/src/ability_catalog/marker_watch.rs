@@ -30,7 +30,7 @@ use super::{
     reconcile::{reporting, Failure, LEGACY_REMOVAL_GRACE},
     Consumer,
 };
-use crate::module_runtime::shared_bus::{DialId, SharedBus, WatchDial};
+use cerebellum_permissions::shared_bus::{DialId, SharedBus, WatchDial};
 
 const WATCH_REFUSED: &str = "ability_install_watch_refused";
 pub(crate) const RETRY_DELAY: Duration = Duration::from_secs(30);

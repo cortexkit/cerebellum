@@ -43,7 +43,9 @@ pub mod agent_grants;
 pub mod authorization;
 pub mod browser_signed_in;
 pub mod browser_standing_grants;
+pub mod bus_health;
 pub mod cancel_handle;
+pub mod shared_bus;
 use cancel_handle::CancelHandle;
 pub mod causes;
 pub mod cingulate_client {

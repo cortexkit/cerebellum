@@ -39,7 +39,7 @@ impl<B> RegistryInputs<B> {
 #[cfg(not(test))]
 impl RegistryInputs {
     pub(super) fn production(config: &ModuleConfig) -> Self {
-        let bus = Arc::new(shared_bus::SharedBus::new(config));
+        let bus = Arc::new(shared_bus::new(config));
         Self {
             bus: bus.clone(),
             opener: Arc::new(ability_catalog::route::DaemonCatalog::from_config(config)),
@@ -117,7 +117,7 @@ impl ConnectionControl<'_> {
         }
         #[cfg(not(test))]
         if let Some(bus) = self.shared_bus {
-            bus.annotate_health(report);
+            shared_bus::annotate_health(bus, report);
         }
     }
 }

@@ -78,13 +78,13 @@ impl FakeBus {
     }
 
     pub async fn run(self, consumer: &Consumer) {
-        let bus = SharedBus::for_test(move || std::future::ready(Ok(self.dial_result())));
+        let bus = SharedBus::with_dial(move || std::future::ready(Ok(self.dial_result())));
         run(consumer, &bus).await;
     }
 
     pub async fn run_after_failed_dial(self, consumer: &Consumer, dial: Arc<Notify>) {
         let failed = AtomicBool::new(false);
-        let bus = SharedBus::for_test(move || {
+        let bus = SharedBus::with_dial(move || {
             dial.notify_one();
             std::future::ready(if failed.swap(true, Relaxed) {
                 Ok(self.dial_result())

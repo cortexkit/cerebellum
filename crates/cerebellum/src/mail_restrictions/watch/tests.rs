@@ -95,7 +95,7 @@ pub(in crate::mail_restrictions) type Dial = oneshot::Sender<Result<Connection, 
 pub(in crate::mail_restrictions) fn shared() -> (SharedBus<FakeBus>, mpsc::UnboundedReceiver<Dial>)
 {
     let (asked, asks) = mpsc::unbounded_channel();
-    let shared = SharedBus::for_test(move || {
+    let shared = SharedBus::with_dial(move || {
         let (send, receive) = oneshot::channel();
         asked.send(send).unwrap();
         async { receive.await.unwrap() }

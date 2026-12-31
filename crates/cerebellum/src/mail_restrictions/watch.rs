@@ -6,10 +6,7 @@ use std::future::Future;
 use cortexkit_bus_client::{BucketItem, BucketWatch, BusClient, ConnectionState, Error};
 use tokio::{sync::watch, time::sleep};
 
-use crate::{
-    ability_catalog::marker_watch::{Triggers, WatchDials, RETRY_DELAY},
-    module_runtime::shared_bus::SharedBus,
-};
+use crate::ability_catalog::marker_watch::{Triggers, WatchDials, RETRY_DELAY};
 
 #[cfg(test)]
 pub(super) mod tests;
@@ -150,3 +147,4 @@ async fn while_connected(bus: &impl Bus, status: &mut Status<impl FnMut(Update)>
         sleep(RETRY_DELAY).await;
     }
 }
+use cerebellum_permissions::shared_bus::SharedBus;

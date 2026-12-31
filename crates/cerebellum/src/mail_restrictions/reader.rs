@@ -18,7 +18,6 @@ use crate::{
         },
         AbilityGrants, GuardRefusal,
     },
-    module_runtime::shared_bus::SharedBus,
 };
 
 #[cfg(any(test, all(feature = "desk-probe", mail_source_reviewed)))]
@@ -528,3 +527,4 @@ impl FreshAnswers for MailAnswers {
         Box::pin(self.0.lookup_assigned(owner, cutoff))
     }
 }
+use cerebellum_permissions::shared_bus::SharedBus;

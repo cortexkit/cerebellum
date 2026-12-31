@@ -1252,7 +1252,7 @@ async fn k4_installed_broad_mail_wakes_the_bus_but_builtin_mail_does_not() {
     rig.reopen();
 
     let (dialed, mut dials) = mpsc::unbounded_channel();
-    let bus = SharedBus::for_test(move || {
+    let bus = SharedBus::with_dial(move || {
         let (changes, changed) = watch::channel(0);
         let (state, state_rx) = watch::channel(ConnectionState::Connected);
         dialed.send((changes, state)).unwrap();

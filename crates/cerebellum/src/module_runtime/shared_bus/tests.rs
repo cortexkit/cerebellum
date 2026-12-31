@@ -1,7 +1,12 @@
 use std::{
     sync::atomic::{AtomicUsize, Ordering::Relaxed},
+    sync::Arc,
     time::Duration,
 };
+
+use cerebellum_permissions::bus_health::BUS_UNREACHABLE_AFTER;
+use cortexkit_bus_client::ConnectionState;
+use tokio::{sync::watch, time::Instant};
 
 use super::*;
 
@@ -10,11 +15,13 @@ struct FakeConnection {
     changes: watch::Sender<u64>,
 }
 
-fn connected() -> (Connected<()>, FakeConnection) {
+type TestDial = ((), watch::Receiver<u64>, watch::Receiver<ConnectionState>);
+
+fn connected() -> (TestDial, FakeConnection) {
     let (state, state_rx) = watch::channel(ConnectionState::Connected);
     let (changes, changes_rx) = watch::channel(0);
     (
-        Connected::new((), changes_rx, state_rx),
+        ((), changes_rx, state_rx),
         FakeConnection { state, changes },
     )
 }
