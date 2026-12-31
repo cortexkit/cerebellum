@@ -325,7 +325,8 @@ expect_refused 'committed backup catalog edit' 'the key is stale' reader_build -
 picture_anchor='# macOS picture-text review binding (leave unbound until reviewed).'
 cat "$unbound" > "$release_script"
 cat >> crates/cerebellum/fixture.rs <<'EOF'
-#[cfg(all(target_os = "macos", not(macos_picture_text_reviewed)))]
+// The app command rows further down bind the readers without the picture key.
+#[cfg(all(target_os = "macos", not(macos_picture_text_reviewed), not(no_picture_key_here)))]
 compile_error!("the paired fixture did not bind the picture review key");
 #[cfg(all(not(target_os = "macos"), macos_picture_text_reviewed))]
 compile_error!("the picture review key admitted another platform");
@@ -607,7 +608,7 @@ joint() {
     CEREBELLUM_PHOTOSHOP_EXPORT_REVIEW_REVISION="$joint_photoshop" "$@"
 }
 module_check() {
-  CARGO_BUILD_BUILD_DIR="$build_output" \
+  CARGO_ENCODED_RUSTFLAGS=$'--cfg\x1fno_picture_key_here' CARGO_BUILD_BUILD_DIR="$build_output" \
     cargo check --color never --target-dir "$build_output" -p reader-key-fixture --lib --offline --locked --verbose "$@"
 }
 both_accept() {
@@ -760,7 +761,8 @@ expect_fixtures yes 'the same build again, without any key'
 # Read the inputs at the consumers, not at the build script being checked.
 # The fixture library is empty, so only a build-script subscription can make
 # these changes dirty in this otherwise identical Cargo invocation.
-mapfile -t desktop_inputs < <(grep -Eho 'CEREBELLUM_[A-Z0-9_]+' \
+desktop_inputs=()
+while IFS= read -r input; do desktop_inputs+=("$input"); done < <(grep -Eho 'CEREBELLUM_[A-Z0-9_]+' \
   crates/cerebellum-desktop/src/runtime/release.rs \
   crates/cerebellum-desktop/src/computer_capability/linux.rs | sort -u)
 if [[ ${#desktop_inputs[@]} != 27 ]]; then

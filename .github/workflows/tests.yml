@@ -561,7 +561,8 @@ jobs:
       options: ${{ matrix.container_options }}
     # On a cold Windows runner, the frame privacy tests and signed process
     # checks each need a separate optimized build of cerebellum.
-    timeout-minutes: ${{ matrix.runner == 'windows-latest' && 60 || 40 }}
+    # A slow Windows machine took over an hour for what usually takes 50 minutes.
+    timeout-minutes: ${{ matrix.runner == 'windows-latest' && 85 || 40 }}
     strategy:
       fail-fast: false
       matrix:

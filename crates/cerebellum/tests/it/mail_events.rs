@@ -687,21 +687,25 @@ fn only_the_production_entry_and_the_attended_programs_open_apple_events() {
 
     let mut module = users("open_events_for_module");
     module.retain(|path| !OPENER_TESTS.contains(&path.as_str()));
-    assert_eq!(module, [SWITCH, SEAM, ENTRY]);
+    assert_eq!(module, [SWITCH, SEAM, NOTES_SEAM, ENTRY]);
     let entry = code(ENTRY);
     // Without this call neither Mail nor Photoshop would work in a release.
     let production = function_body(&entry, "pub async fn run_entry()");
     assert!(production.contains("open_events_for_module();"));
-    // A build without a review key for Mail or Photoshop must not even compile
+    // A build without a review key for Mail, Photoshop or Notes must not even compile
     // the call, and every build with one of those keys needs it.
     let source = std::fs::read_to_string(workspace().join(ENTRY)).expect("read source");
     assert!(source.contains(
         "#[cfg(all(target_os = \"macos\", any_app_commands_reviewed))]\n    \
          cerebellum_macos::apple_mail::open_events_for_module();"
     ));
+    // Notes has a key of its own, which only its own call may stand behind.
+    assert!(source.contains(
+        "#[cfg(notes_reviewed)]\n    cerebellum_macos::apple_notes::open_events_for_module();"
+    ));
     assert_eq!(
         entry.matches("open_events_for_module").count(),
-        1,
+        2,
         "the entry tests use must leave Apple Events closed"
     );
 
