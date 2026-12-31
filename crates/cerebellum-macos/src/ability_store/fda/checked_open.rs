@@ -78,6 +78,10 @@ impl CheckedFile {
             file,
         })
     }
+
+    pub(super) fn still_named(&self, path: &CStr) -> bool {
+        path.to_bytes() == self.path && still_named(path, self.identity)
+    }
 }
 
 thread_local! {
@@ -104,9 +108,8 @@ unsafe extern "C" fn open(path: *const c_char, flags: c_int, mode: c_int) -> c_i
     unsafe {
         if let Some(checked) = STORE_FILE.get().as_ref() {
             if !path.is_null()
-                && CStr::from_ptr(path).to_bytes() == checked.path
                 && flags & (libc::O_ACCMODE | libc::O_CREAT | libc::O_TRUNC) == libc::O_RDONLY
-                && still_named(path, checked.identity)
+                && checked.still_named(CStr::from_ptr(path))
             {
                 // SQLite owns the duplicate. Keep the preflight copy until the
                 // connection has closed so it cannot release a live POSIX lock.
@@ -157,12 +160,12 @@ unsafe extern "C" fn close(fd: c_int) -> c_int {
     }
 }
 
-unsafe fn still_named(path: *const c_char, identity: Identity) -> bool {
+fn still_named(path: &CStr, identity: Identity) -> bool {
     let mut stat = MaybeUninit::<libc::stat>::uninit();
     // SAFETY: the caller passes a live C string. lstat does not open the path or
     // follow a final symlink and initializes the stat output only on success.
     unsafe {
-        if libc::lstat(path, stat.as_mut_ptr()) != 0 {
+        if libc::lstat(path.as_ptr(), stat.as_mut_ptr()) != 0 {
             return false;
         }
         let stat = stat.assume_init();

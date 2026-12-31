@@ -1603,6 +1603,30 @@ mod tests {
     }
 
     #[test]
+    fn envelope_index_with_an_empty_wal_can_list_mailboxes() {
+        let fx = Fixture::new();
+        let id = "local:///Inbox";
+        fx.database(MAIL_DB, Token::Mail)
+            .execute("INSERT INTO mailboxes VALUES (1, ?1)", [id])
+            .unwrap();
+        checkpoint_to_empty_wal(&fx.home.join(MAIL_DB));
+
+        let mut helper = fx.start();
+        assert_eq!(
+            helper.call(
+                Token::Mail,
+                "mailboxes.list",
+                json!({}),
+                json!({"mailbox":[id]}),
+            ),
+            json!({"type":"result","value":{"items":[
+                {"id":id,"title":"Inbox","account":"On My Mac","truncated":[]}
+            ]}}),
+        );
+        helper.close();
+    }
+
+    #[test]
     fn closed_wal_is_granted_but_unreadable_without_affecting_messages() {
         let fx = Fixture::new();
         let mail = fx.database(MAIL_DB, Token::Mail);
@@ -3411,11 +3435,19 @@ mod tests {
             fx.database(CHAT_DB, Token::Messages)
                 .execute_batch(BASE_CHAT)
                 .unwrap();
+            let mut writer = Self::open(&fx.home.join(CHAT_DB));
+            writer.execute(&format!(
+                "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;\n{COMMITTED}"
+            ));
+            writer
+        }
+
+        fn open(path: &Path) -> Self {
             // SQLite connections in the same process can share file descriptors
             // and locks. Give the fixture writer its own process and locks.
             let mut process = Command::new("/usr/bin/sqlite3")
                 .args(["-batch", "-bail", "-init", "/dev/null"])
-                .arg(fx.home.join(CHAT_DB))
+                .arg(path)
                 .env_clear()
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -3423,11 +3455,7 @@ mod tests {
                 .spawn()
                 .unwrap();
             let output = BufReader::new(process.stdout.take().unwrap());
-            let mut writer = Self { process, output };
-            writer.execute(&format!(
-                "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;\n{COMMITTED}"
-            ));
-            writer
+            Self { process, output }
         }
 
         fn execute(&mut self, sql: &str) {
@@ -3451,6 +3479,35 @@ mod tests {
             let _ = self.process.kill();
             let _ = self.process.wait();
         }
+    }
+
+    fn checkpoint_to_empty_wal(path: &Path) {
+        let mut writer = WalWriter::open(path);
+        writer.execute(
+            "PRAGMA journal_mode=WAL; PRAGMA user_version=1; PRAGMA wal_checkpoint(TRUNCATE);",
+        );
+        // A clean SQLite close would remove the sidecars. Leave the same files
+        // a reader would find after a truncate checkpoint while the app is open.
+        drop(writer);
+        let sidecar = |suffix| {
+            let mut name = path.as_os_str().to_os_string();
+            name.push(suffix);
+            PathBuf::from(name)
+        };
+        assert_eq!(&fs::read(path).unwrap()[18..20], &[2, 2]);
+        assert_eq!(fs::metadata(sidecar("-wal")).unwrap().len(), 0);
+        assert_eq!(fs::metadata(sidecar("-shm")).unwrap().len(), 32_768);
+    }
+
+    #[test]
+    fn chat_db_with_an_empty_wal_can_list_messages() {
+        let fx = Fixture::new();
+        fx.database(CHAT_DB, Token::Messages)
+            .execute_batch(&format!("{BASE_CHAT}\n{COMMITTED}"))
+            .unwrap();
+        checkpoint_to_empty_wal(&fx.home.join(CHAT_DB));
+
+        assert_eq!(fixture_chat(&mut fx.store()).unwrap(), committed_page());
     }
 
     #[test]

@@ -364,17 +364,27 @@ unsafe extern "C" fn access(
     // SAFETY: SQLite passes the live VFS, a NUL-terminated path and output slot.
     unsafe {
         let state = context(vfs);
-        let path = CStr::from_ptr(name).to_bytes();
+        let name_ref = CStr::from_ptr(name);
+        let path = name_ref.to_bytes();
         let sidecar = state.files.wal.as_ref().filter(|wal| {
             flags == ffi::SQLITE_ACCESS_EXISTS && (path == wal.wal.path || path == wal.shm.path)
         });
-        #[cfg(any(test, feature = "test-support"))]
-        if sidecar.is_some_and(|wal| path == wal.wal.path) {
+        if let Some(wal) = sidecar.filter(|wal| path == wal.wal.path) {
+            #[cfg(any(test, feature = "test-support"))]
             if let Some(hook) = state.before_wal_access.take() {
                 if hook().is_err() {
                     return state.fail(ffi::SQLITE_IOERR_ACCESS);
                 }
             }
+            // Unix xAccess treats an empty WAL as absent. A truncate checkpoint
+            // leaves it empty, and a writer can append to it at any time. Report
+            // the checked file as present so SQLite opens it and uses its WAL
+            // locks, rather than reading the main file alone.
+            if !wal.wal.still_named(name_ref) {
+                return state.fail(ffi::SQLITE_IOERR_ACCESS);
+            }
+            *out = 1;
+            return ffi::SQLITE_OK;
         }
         let Some(delegate) = (*state.unix).xAccess else {
             return state.fail(ffi::SQLITE_IOERR_ACCESS);
