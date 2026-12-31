@@ -3,14 +3,8 @@ use crate::ability::serving::{ScopeChoice, SourceRead, SourceRecord};
 use cerebellum_ability::{filter::TaggedItem, items::*, time::ReminderDue, Item};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[path = "eds_source_tests.rs"]
-mod eds_source_tests;
 #[path = "helper_tests.rs"]
 mod helper_tests;
-#[path = "outlook_guard_tests.rs"]
-mod outlook_guard_tests;
-#[path = "outlook_source_tests.rs"]
-mod outlook_source_tests;
 #[path = "reader_cases.rs"]
 mod reader_cases;
 #[path = "source_admission_tests.rs"]
@@ -100,12 +94,12 @@ fn setup(data: Data, platform: Platform) -> (Planes, Arc<Data>) {
     (fixture(source.clone(), platform), source)
 }
 
-fn call(token: Token, op: &str, args: Value) -> Value {
+pub(crate) fn call(token: Token, op: &str, args: Value) -> Value {
     json!({"method":CALL,"params":{"key":format!("{}-first", token.as_str()),"token":token.as_str(),"op":op,"args":args,
         "scope":{token.info().scope_key:["bound"]}}})
 }
 
-async fn reserved(planes: &Planes, request_body: Value) -> Frame {
+pub(crate) async fn reserved(planes: &Planes, request_body: Value) -> Frame {
     let method = request_body["method"].as_str().unwrap();
     let route = if method == CALL {
         flow()
@@ -158,7 +152,7 @@ fn item(token: Token, id: &str, container: &str) -> Item {
     }
 }
 
-fn list(token: Token, limit: usize) -> Value {
+pub(crate) fn list(token: Token, limit: usize) -> Value {
     match token {
         Token::Calendar => call(
             token,

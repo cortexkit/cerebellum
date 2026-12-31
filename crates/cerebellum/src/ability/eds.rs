@@ -27,7 +27,7 @@ use crate::ability::call::AbilityCall;
 // EDS build config names Calendar8 and AddressBook10; packaged EDS service
 // definitions (Fedora/Azure Linux evolution-data-server.spec) name Sources5.
 // Accept only these interface generations, not an arbitrary version suffix.
-pub(super) const ACCEPTED_BUS_NAMES: [&str; 3] = [
+pub(crate) const ACCEPTED_BUS_NAMES: [&str; 3] = [
     "org.gnome.evolution.dataserver.Sources5",
     "org.gnome.evolution.dataserver.Calendar8",
     "org.gnome.evolution.dataserver.AddressBook10",
@@ -39,7 +39,7 @@ const BUS_PREFIXES: [&str; 3] = [
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum Kind {
+pub(crate) enum Kind {
     Calendar,
     TaskList,
     AddressBook,
@@ -57,7 +57,7 @@ impl Kind {
 }
 
 #[derive(Clone)]
-pub(super) struct Source {
+pub(crate) struct Source {
     pub uid: String,
     pub kind: Kind,
     pub label: String,
@@ -66,7 +66,7 @@ pub(super) struct Source {
 
 /// No activation operation is exposed. The native implementation must set
 /// NO_AUTO_START on every EDS call, even after its owner check succeeds.
-pub(super) trait BusFactory: Send + Sync + 'static {
+pub(crate) trait BusFactory: Send + Sync + 'static {
     fn connect(&self) -> Result<Box<dyn Bus>, Refusal>;
     fn connect_for_call(
         &self,
@@ -76,7 +76,7 @@ pub(super) trait BusFactory: Send + Sync + 'static {
     }
 }
 
-pub(super) trait Bus {
+pub(crate) trait Bus {
     /// ListNames/GetNameOwner evidence only, never ListActivatableNames.
     fn owned_names(&self) -> Result<Vec<String>, Refusal>;
     fn system_iana_zone(&self) -> Option<String>;
@@ -86,7 +86,7 @@ pub(super) trait Bus {
 
 /// A client is attached to exactly one EDS source. Its identity comes from that
 /// attachment, not from the request scope or from a scope-wide multi-source view.
-pub(super) trait Client {
+pub(crate) trait Client {
     fn source_uid(&self) -> &str;
     /// Each string is one object as EDS returned it: a vCard, or a calendar
     /// component with or without a VCALENDAR around it. All together they hold
@@ -97,7 +97,7 @@ pub(super) trait Client {
     fn time_zone(&mut self, id: &str) -> Result<Option<String>, Refusal>;
 }
 
-pub(super) struct EdsSource {
+pub(crate) struct EdsSource {
     factory: Option<Arc<dyn BusFactory>>,
 }
 
@@ -110,7 +110,7 @@ impl EdsSource {
         Self::new(factory)
     }
 
-    pub(super) fn new(factory: Option<Arc<dyn BusFactory>>) -> Self {
+    pub(crate) fn new(factory: Option<Arc<dyn BusFactory>>) -> Self {
         Self { factory }
     }
 
@@ -469,7 +469,7 @@ fn identified(source: &str, mut item: Item) -> Result<SourceRecord, Refusal> {
 
 /// Include the actual source UID because EDS object UIDs need not be unique
 /// across sources. The local event id retains the iCalendar occurrence's identity.
-pub(super) fn encode_id(source: &str, local: &str) -> Result<String, Refusal> {
+pub(crate) fn encode_id(source: &str, local: &str) -> Result<String, Refusal> {
     validate_id("source", source).map_err(|_| Refusal::SourceFailed)?;
     validate_id("id", local).map_err(|_| Refusal::SourceFailed)?;
     let id = format!(

@@ -57,6 +57,8 @@ mod ability_catalog;
 pub mod ability_helper;
 mod ability_runtime;
 pub mod ability_source;
+#[cfg(test)]
+mod ability_tests;
 mod ability_use;
 pub use cerebellum_desktop::action_result_line;
 mod agent_data;

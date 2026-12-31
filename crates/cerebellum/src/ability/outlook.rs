@@ -4,7 +4,7 @@
 // host-neutral seam is exercised by fakes, without opening an operator's profile.
 #![cfg_attr(not(test), allow(dead_code))]
 
-pub(super) mod source;
+pub(crate) mod source;
 pub(super) mod zones;
 
 use super::{serving, Availability, Refusal, StatusSource};

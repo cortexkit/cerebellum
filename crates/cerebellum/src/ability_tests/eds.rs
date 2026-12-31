@@ -1,9 +1,30 @@
-use super::*;
-use crate::ability::eds::{
-    self, Bus, BusFactory, Client, EdsSource, Kind, Source as EdsContainer, ACCEPTED_BUS_NAMES,
+use crate::{
+    ability::{
+        for_readers::{
+            assert_refusal, body, facts, fixture, request, reserved, CALL, DESCRIBE, SCOPE_CHOICES,
+        },
+        for_tests::{
+            eds::{
+                self, Bus, BusFactory, Client, EdsSource, Kind, Source as EdsContainer,
+                ACCEPTED_BUS_NAMES,
+            },
+            unavailable_reason, StatusSource,
+        },
+        Refusal,
+    },
+    ability_grants::card_picks::{PickError, PickRequest},
+    Planes, TerminalArbiter,
 };
-use cerebellum_ability::events::occurrence_id;
-use std::collections::BTreeMap;
+use cerebellum_ability::{
+    events::occurrence_id,
+    tokens::{Platform, Token},
+};
+use serde_json::{json, Value};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Mutex},
+};
+use subc_protocol::Frame;
 
 #[derive(Clone)]
 struct FakeData {
@@ -275,7 +296,7 @@ async fn eds_source_owner_only_preflight_never_activates_absent_services() {
     }
     let absent = EdsSource::new(None);
     for (_, status) in StatusSource::status(&absent, Platform::Linux.tokens()).unwrap() {
-        assert_eq!(status.unavailable_reason, Some("data_service_missing"));
+        assert_eq!(unavailable_reason(status), Some("data_service_missing"));
     }
 }
 
@@ -333,7 +354,7 @@ async fn eds_source_availability_and_interface_versions_are_per_token() {
     );
 }
 
-/// The apps say it with the sentence that they have for a Mac without the data.
+/// A card uses the same missing-source reason when the EDS service is absent.
 #[tokio::test]
 async fn a_card_without_the_data_service_says_that_the_source_is_missing() {
     let mut fake = FakeData::default();
@@ -452,7 +473,7 @@ async fn eds_source_filters_actual_source_before_paging_and_get_for_three_tokens
 #[tokio::test]
 async fn eds_source_unsupported_shared_corpus_reaches_handler_row_13() {
     let corpus: Value = serde_json::from_str(include_str!(
-        "../../../tests/fixtures/eds/unsupported-events.json"
+        "../../tests/fixtures/eds/unsupported-events.json"
     ))
     .unwrap();
     for case in corpus.as_array().unwrap() {

@@ -1,8 +1,28 @@
-use super::*;
 use crate::outlook_guard::{
     required_locations, AntivirusHealth, Bitness, GuardEnvironment, GuardInput, GuardValue,
     GuardValues, Guarded, Hive, Installation, InstallationIdentity, InstallationKind, LocationRead,
     Setting,
+};
+use crate::{
+    ability::{
+        for_readers::{
+            assert_refusal, body, call, exchange, fixture, flow, list, reserved, DESCRIBE,
+            SCOPE_CHOICES,
+        },
+        for_tests::{available, Availability, SourceRead, StatusSource},
+        Refusal,
+    },
+    Planes,
+};
+use cerebellum_ability::{
+    page::ScopeChoice,
+    tokens::{Platform, Token},
+    BoundScope, ValidatedArgs,
+};
+use serde_json::json;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc, Mutex,
 };
 
 struct OutlookMembers {
@@ -23,17 +43,7 @@ impl StatusSource for OutlookMembers {
         if self.invalidate_after_status {
             self.input.lock().unwrap().installation = InstallationIdentity::Unknown;
         }
-        Ok(tokens
-            .iter()
-            .map(|&token| {
-                (
-                    token,
-                    Availability {
-                        unavailable_reason: None,
-                    },
-                )
-            })
-            .collect())
+        Ok(tokens.iter().map(|&token| (token, available())).collect())
     }
 
     fn choices(&self, _: Token) -> Result<Vec<ScopeChoice>, Refusal> {

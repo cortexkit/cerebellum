@@ -153,3 +153,19 @@ pub(in crate::ability) fn iana_zone(windows_id: &str) -> Option<&'static str> {
         .ok()
         .map(|index| WINDOWS_ZONES[index].1)
 }
+
+#[test]
+fn outlook_source_windows_zones_are_known_iana_names() {
+    use cerebellum_ability::time::SourceTimeZone;
+    use std::collections::BTreeSet;
+    assert_eq!(WINDOWS_ZONES.len(), 139);
+    let mut seen = BTreeSet::new();
+    for &(windows, iana) in WINDOWS_ZONES {
+        assert!(seen.insert(windows));
+        assert_eq!(iana_zone(windows), Some(iana));
+        SourceTimeZone::from_iana_name(Some(iana)).unwrap();
+    }
+    assert_eq!(iana_zone("Eastern Standard Time"), Some("America/New_York"));
+    assert_eq!(iana_zone("UTC"), Some("Etc/UTC"));
+    assert_eq!(iana_zone("unknown"), None);
+}

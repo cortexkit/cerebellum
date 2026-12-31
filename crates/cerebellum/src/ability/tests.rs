@@ -17,16 +17,23 @@ use subc_protocol::{
 
 mod retired_wire;
 mod serving_tests;
+pub(crate) mod for_readers {
+    pub(crate) use super::serving_tests::{call, list, reserved};
+    pub(crate) use super::{
+        assert_refusal, body, exchange, facts, fixture, flow, request, Block, Release, CALL,
+        DESCRIBE, SCOPE_CHOICES,
+    };
+}
 mod use_tool;
 pub(crate) use use_tool::counting_mail_plane;
 pub(crate) use use_tool::fake_calendar_plane;
 #[cfg(all(app_commands_reviewed, mail_reviewed))]
 pub(crate) use use_tool::CommandHarness;
 
-const DESCRIBE: &str = "fixture.status";
-const SCOPE_CHOICES: &str = "fixture.choices";
+pub(crate) const DESCRIBE: &str = "fixture.status";
+pub(crate) const SCOPE_CHOICES: &str = "fixture.choices";
 const SETUP: &str = "fixture.setup";
-const CALL: &str = "fixture.read";
+pub(crate) const CALL: &str = "fixture.read";
 
 fn principal(name: &str) -> Option<Principal> {
     Some(Principal::Reserved {
@@ -34,7 +41,7 @@ fn principal(name: &str) -> Option<Principal> {
     })
 }
 
-fn facts(name: &str) -> AcceptedBindFacts {
+pub(crate) fn facts(name: &str) -> AcceptedBindFacts {
     AcceptedBindFacts::from_bind(
         &BindIdentity::new("ability-test", "session"),
         principal(name),
@@ -52,7 +59,7 @@ fn stamp(kind: ScopeKind, attrs: ScopeAttributes) -> ScopeStamp {
         .with_attributes(attrs)
 }
 
-fn flow() -> AcceptedBindFacts {
+pub(crate) fn flow() -> AcceptedBindFacts {
     facts("basal").with_scope(Some(stamp(
         ScopeKind::Ephemeral,
         ScopeAttributes::new().with_flow_id(Some("flow-test".into())),
@@ -68,10 +75,10 @@ struct FakeStatus {
 }
 
 #[derive(Default)]
-struct Block {
-    started: tokio::sync::Notify,
-    done: Mutex<bool>,
-    wake: Condvar,
+pub(crate) struct Block {
+    pub(crate) started: tokio::sync::Notify,
+    pub(crate) done: Mutex<bool>,
+    pub(crate) wake: Condvar,
 }
 impl Block {
     fn release(&self) {
@@ -79,7 +86,7 @@ impl Block {
         self.wake.notify_all();
     }
 }
-struct Release(Arc<Block>);
+pub(crate) struct Release(pub(crate) Arc<Block>);
 impl Drop for Release {
     fn drop(&mut self) {
         self.0.release();
@@ -272,7 +279,7 @@ impl AbilityPlane {
     }
 }
 
-fn fixture(source: Arc<dyn StatusSource>, platform: Platform) -> Planes {
+pub(crate) fn fixture(source: Arc<dyn StatusSource>, platform: Platform) -> Planes {
     let mut planes = crate::isolated_test_planes(&Arc::new(HealthState::new()));
     let mut management = crate::management::ManagementPlane::new(Arc::new(
         crate::computer_capability::apps::PlatformResolver::new(),
@@ -295,7 +302,7 @@ async fn wait_for_status_to_release(unit: &SourceUnit) {
     }
 }
 
-fn request(body: Value) -> Frame {
+pub(crate) fn request(body: Value) -> Frame {
     Frame::build(
         FrameType::Request,
         crate::control_flags(),
@@ -359,7 +366,7 @@ async fn dispatch(
         .map(|result| result.map(wire_read))
 }
 
-async fn exchange(planes: &Planes, facts: &AcceptedBindFacts, inputs: Value) -> Frame {
+pub(crate) async fn exchange(planes: &Planes, facts: &AcceptedBindFacts, inputs: Value) -> Frame {
     let frame = request(inputs.clone());
     let gate = Arc::new(TerminalArbiter::new(frame.clone()));
     let result = dispatch(
@@ -401,10 +408,10 @@ async fn respond(
     }
 }
 
-fn body(frame: &Frame) -> Value {
+pub(crate) fn body(frame: &Frame) -> Value {
     serde_json::from_slice(&frame.body).unwrap()
 }
-fn assert_refusal(frame: &Frame, code: &str) {
+pub(crate) fn assert_refusal(frame: &Frame, code: &str) {
     assert_eq!(frame.header.ty, FrameType::Error, "{}", body(frame));
     let body = body(frame);
     assert_eq!(body["code"], code);

@@ -147,7 +147,7 @@ fn map_capability(value: &str) -> Option<String> {
 
 /// Adapters return owned records, tagged from their own containers, never from
 /// the requested scope. A read opens and drops its session on one pool thread.
-trait StatusSource: Send + Sync + 'static {
+pub(crate) trait StatusSource: Send + Sync + 'static {
     fn status(&self, tokens: &'static [Token]) -> Result<Vec<(Token, Availability)>, ()>;
 
     /// Thread-affine adapters override this to keep preflight and the read in
@@ -183,7 +183,7 @@ trait StatusSource: Send + Sync + 'static {
 }
 
 #[derive(Clone, Copy)]
-struct Availability {
+pub(crate) struct Availability {
     unavailable_reason: Option<&'static str>,
 }
 
@@ -713,9 +713,13 @@ impl Refusal {
 }
 
 #[cfg(test)]
+pub(crate) mod for_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 pub(crate) use tests::counting_mail_plane;
+#[cfg(test)]
+pub(crate) use tests::for_readers;
 
 #[cfg(all(test, target_os = "macos"))]
 #[test]

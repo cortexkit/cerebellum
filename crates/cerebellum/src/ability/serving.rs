@@ -30,7 +30,7 @@ pub(crate) enum ReadReply {
 
 pub(crate) type ReadResult = Result<Option<ReadReply>, Refusal>;
 
-pub(super) struct SourceRead {
+pub(crate) struct SourceRead {
     /// All currently existing containers, including empty ones. Check every
     /// bound id before inspecting items, so a stale scope cannot yield a partial page.
     pub containers: BTreeSet<String>,
@@ -43,7 +43,7 @@ pub(super) struct SourceRead {
     pub omitted: usize,
 }
 
-pub(super) struct SourceRecord {
+pub(crate) struct SourceRecord {
     pub tagged: TaggedItem,
     /// A source's floating/date-only due value. Already-resolved reminder
     /// instants may instead be carried in the item's due_ms.

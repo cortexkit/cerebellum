@@ -26,19 +26,19 @@ use crate::{
 /// StoreID and EntryID are the bytes of Outlook's strings, not hex-decoded MAPI
 /// identifiers. Folder ids have exactly two unpadded base64url components.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(in crate::ability) struct Id {
+pub(crate) struct Id {
     pub store: Vec<u8>,
     pub entry: Vec<u8>,
 }
 
 impl Id {
-    pub(in crate::ability) fn encode(&self) -> Result<String, Refusal> {
+    pub(crate) fn encode(&self) -> Result<String, Refusal> {
         windows_id(&self.store, &self.entry).map_err(|_| Refusal::SourceFailed)
     }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(in crate::ability) enum AttachError {
+pub(crate) enum AttachError {
     Unregistered,
     NotRunning,
     Failed,
@@ -57,12 +57,12 @@ impl AttachError {
 /// The native implementation initializes COM on the calling pool thread and
 /// attaches through the running-object table only. No activation operation is
 /// exposed. Drop releases all interfaces before uninitializing COM there.
-pub(in crate::ability) trait SessionFactory: Send + Sync + 'static {
+pub(crate) trait SessionFactory: Send + Sync + 'static {
     fn attach_running(&self) -> Result<Box<dyn Session>, AttachError>;
 }
 
 #[derive(Clone, Debug)]
-pub(in crate::ability) struct Folder {
+pub(crate) struct Folder {
     pub id: Id,
     pub token: Token,
     pub title: Option<String>,
@@ -70,7 +70,7 @@ pub(in crate::ability) struct Folder {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(in crate::ability) enum Class {
+pub(crate) enum Class {
     Appointment,
     Task,
     Contact,
@@ -91,7 +91,7 @@ impl Class {
 }
 
 #[derive(Clone, Debug)]
-pub(in crate::ability) struct Header {
+pub(crate) struct Header {
     pub id: Id,
     /// Read from the item's Parent, never copied from the folder being queried.
     pub parent: Id,
@@ -113,7 +113,7 @@ impl Header {
 }
 
 #[derive(Clone, Debug)]
-pub(in crate::ability) enum Body {
+pub(crate) enum Body {
     /// MailItem.Body, even when the original message is HTML. Never HTMLBody.
     Text(String),
     /// DownloadState says only the header has been downloaded; do not read Body.
@@ -126,7 +126,7 @@ pub(in crate::ability) enum Body {
 /// ignored and replaced from Header. Task due and mail body are normalized here,
 /// rather than trusting an adapter's precomputed wire state.
 #[derive(Clone)]
-pub(in crate::ability) enum Fields {
+pub(crate) enum Fields {
     Appointment(Event),
     Task(Reminder, Option<ReminderDue>),
     Contact(Contact),
@@ -135,7 +135,7 @@ pub(in crate::ability) enum Fields {
 
 /// Deliberately not Send or Sync: the entire session, including Drop, stays in
 /// one blocking closure. All returned data is owned and contains no COM handles.
-pub(in crate::ability) trait Session {
+pub(crate) trait Session {
     /// Uses process, registry and Windows Security Center evidence only, without
     /// invoking an Outlook member.
     fn guard_input(&self) -> GuardInput;
@@ -150,12 +150,12 @@ pub(in crate::ability) trait Session {
     fn fields(&mut self, header: &Header, include_body: bool) -> Result<Fields, Refusal>;
 }
 
-pub(in crate::ability) struct OutlookSource {
+pub(crate) struct OutlookSource {
     factory: Option<Arc<dyn SessionFactory>>,
 }
 
 impl OutlookSource {
-    pub(in crate::ability) fn new(factory: Option<Arc<dyn SessionFactory>>) -> Self {
+    pub(crate) fn new(factory: Option<Arc<dyn SessionFactory>>) -> Self {
         Self { factory }
     }
 
