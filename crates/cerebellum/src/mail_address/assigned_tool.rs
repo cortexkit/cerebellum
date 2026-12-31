@@ -165,7 +165,7 @@ impl Header<'_> {
             self.subject
         };
         let time = std::time::UNIX_EPOCH + std::time::Duration::from_millis(self.received_at_ms);
-        let received = crate::browser_session::render_rfc3339_millis(time);
+        let received = cerebellum_core::wall_time::render_rfc3339_millis(time);
         format!("{} · {received} · {sender} · {subject}", self.message_ref)
     }
 }

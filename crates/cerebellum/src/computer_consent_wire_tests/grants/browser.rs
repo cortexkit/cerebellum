@@ -213,7 +213,7 @@ async fn new_import_endings_pass_result_schema_enforcement() {
 
 #[tokio::test]
 async fn revoked_login_cards_cannot_reappear_after_registry_restart() {
-    let fixture = crate::login_capture::test_support::fixture();
+    let fixture = cerebellum_browser::for_tests::capture_fixture::fixture();
     let planes = crate::tests::capture_planes(&fixture);
     planes
         .management
@@ -429,7 +429,7 @@ async fn capture_endings_keep_their_reply_words_and_no_agent_is_not_withheld() {
         ),
         ("unscoped", "consent_unavailable", Some("no_agent_session")),
     ] {
-        let fixture = crate::login_capture::test_support::fixture();
+        let fixture = cerebellum_browser::for_tests::capture_fixture::fixture();
         let planes = crate::tests::capture_planes(&fixture);
         let service = planes.consent_test.as_ref().unwrap();
         if ending == "unscoped" {

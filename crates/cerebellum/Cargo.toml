@@ -70,6 +70,7 @@ cortexkit-causes = "=0.1.3"
 cortexkit-cli-output = { workspace = true }
 cortexkit-resource-busy = { workspace = true }
 cerebellum-bridge-protocol = { path = "../cerebellum-bridge-protocol" }
+cerebellum-browser = { path = "../cerebellum-browser" }
 cortexkit-fleet-guard = { workspace = true }
 cingulate-grant = { workspace = true }
 cortexkit-paths = "=0.1.3"
@@ -128,6 +129,7 @@ cerebellum-native-host = { path = "../cerebellum-native-host" }
 cerebellum-core = { path = "../cerebellum-core", features = ["test-support"] }
 cerebellum-computer = { path = "../cerebellum-computer", features = ["test-support"] }
 # Only asks for the fixtures; that crate's build.rs decides.
+cerebellum-browser = { path = "../cerebellum-browser", features = ["test-support"] }
 cerebellum-desktop = { path = "../cerebellum-desktop", features = ["test-support"] }
 cerebellum-permissions = { path = "../cerebellum-permissions", features = ["test-support"] }
 async-trait = "0.1"

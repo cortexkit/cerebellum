@@ -195,8 +195,7 @@ mod tests {
     };
     use crate::test_support::HANG_GUARD;
     use crate::{
-        budgets, computer_grants, handle_frame, login_capture, management, route_limits,
-        ProfileDisposition,
+        budgets, computer_grants, handle_frame, management, route_limits, ProfileDisposition,
     };
     use serde_json::json;
     use std::collections::BTreeSet;
@@ -793,7 +792,7 @@ mod tests {
     /// window, but the call replies promptly without waiting for that sign-in.
     #[tokio::test(start_paused = true)]
     async fn a_capture_with_near_limit_consent_replies_pending_before_sign_in_ends() {
-        let fixture = login_capture::test_support::fixture_with(|env| {
+        let fixture = cerebellum_browser::for_tests::capture_fixture::fixture_with(|env| {
             env.handoff_duration = Duration::from_millis(browser_session::HANDOFF_DURATION_MS);
             env.poll_interval = Duration::from_millis(browser_session::HANDOFF_POLL_INTERVAL_MS);
         });

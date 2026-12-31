@@ -1,0 +1,54 @@
+[package]
+name = "cerebellum-browser"
+version = "0.4.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/cortexkit/cerebellum"
+publish = false
+description = "Owned browser sessions, profiles, and page actions for cerebellum."
+
+[features]
+default = []
+test-support = ["cerebellum-permissions/test-support", "dep:cortexkit-test-support"]
+
+[dependencies]
+base64 = "0.22"
+cerebellum-computer = { path = "../cerebellum-computer" }
+cerebellum-core = { path = "../cerebellum-core" }
+cerebellum-permissions = { path = "../cerebellum-permissions" }
+cortexkit-resource-busy = { workspace = true }
+cortexkit-test-support = { version = "=0.1.20", optional = true }
+getrandom = "=0.2.17"
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+subc-os = { workspace = true }
+subc-jsonc = { workspace = true }
+subc-protocol = { workspace = true }
+tokio = { workspace = true }
+zeroize = "=1.9.1"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.4", features = ["fs", "process"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+cerebellum-linux = { path = "../cerebellum-linux" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+cerebellum-macos = { path = "../cerebellum-macos" }
+
+[target.'cfg(windows)'.dependencies]
+cerebellum-windows = { path = "../cerebellum-windows" }
+
+[dev-dependencies]
+cerebellum-computer = { path = "../cerebellum-computer", features = ["test-support"] }
+cerebellum-core = { path = "../cerebellum-core", features = ["test-support"] }
+cerebellum-permissions = { path = "../cerebellum-permissions", features = ["test-support"] }
+cortexkit-test-support = "=0.1.20"
+tokio = { workspace = true, features = ["test-util"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+cerebellum-windows = { path = "../cerebellum-windows", features = ["picture-text-fixture", "spawn-test-fixtures"] }
+cortexkit-lease = { version = "=0.1.16", features = ["test-support"] }
+cortexkit-windows-program-info = "=0.1.2"
+subc-transport = { workspace = true }

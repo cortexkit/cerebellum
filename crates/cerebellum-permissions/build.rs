@@ -31,6 +31,8 @@ mod release_cargo_config;
 #[allow(dead_code)]
 #[path = "../cerebellum/review_keys.rs"]
 mod review_keys;
+#[path = "../windows-agent-browser-review.rs"]
+mod windows_agent_browser_review;
 
 use review_keys::MacReviewRevisions;
 
@@ -54,8 +56,8 @@ fn main() {
     );
     bind(
         "windows_agent_browser_reviewed",
-        review_keys::windows_agent_browser_reviewed(&revision(
-            review_keys::WINDOWS_AGENT_BROWSER_KEY,
+        windows_agent_browser_review::windows_agent_browser_reviewed(&revision(
+            windows_agent_browser_review::WINDOWS_AGENT_BROWSER_KEY,
         )),
     );
     bind_mail_reviews(module_test_support);

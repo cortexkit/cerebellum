@@ -357,8 +357,11 @@ fn stale_duplicate_and_referenced_exclusions_are_refused() {
                 "crates/cerebellum/src/no_such_reader_review_module",
                 "A stale entry.",
             ),
-            ("crates/cerebellum/src/browser", ""),
-            ("crates/cerebellum/src/browser", "Named by the crate root."),
+            ("crates/cerebellum/src/tool_dispatch", ""),
+            (
+                "crates/cerebellum/src/tool_dispatch",
+                "Named by the crate root.",
+            ),
         ],
     );
     for expected in [

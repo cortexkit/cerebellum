@@ -41,7 +41,7 @@ async fn text_zoom_shows_the_key_value_line_and_outline_zoom_stays_on_text() {
             {"nodeId":"key","ignored":false,"role":{"value":"StaticText"},"name":{"value":"event"},"backendDOMNodeId":5},
             {"nodeId":"value","ignored":false,"role":{"value":"button"},"name":{"value":"request"},"backendDOMNodeId":6}
         ]}));
-        state.dom_override = Some(json!(crate::browser::zoom::key_value_fixture()));
+        state.dom_override = Some(json!(cerebellum_browser::for_tests::key_value_fixture()));
         state.outer_html.insert(("main".into(), 3), markup.into());
     }
     let tab = fixture.claim(1).await;

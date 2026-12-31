@@ -12,6 +12,7 @@ pub(crate) const WORKSPACE_CRATES: &[&str] = &[
     "crates/cerebellum-ability-host",
     "crates/cerebellum-ability-pim",
     "crates/cerebellum-bridge-protocol",
+    "crates/cerebellum-browser",
     "crates/cerebellum-computer",
     // Includes src/launch_nonce.rs, the startup nonce reader shared by the planes.
     "crates/cerebellum-core",
@@ -34,6 +35,7 @@ pub(crate) const OTHER_INPUTS: &[&str] = &[
     "crates/build-provenance.rs",
     "crates/fixture-build.rs",
     "crates/release-cargo-config.rs",
+    "crates/windows-agent-browser-review.rs",
     "crates/cerebellum-linux/Cargo.toml",
     "crates/cerebellum-native-host/Cargo.toml",
     "crates/cerebellum-windows/Cargo.toml",

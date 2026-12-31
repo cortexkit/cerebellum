@@ -17,6 +17,7 @@ SPEC.loader.exec_module(RUST)
 OWNER = Path("crates/cerebellum/src/terminal_arbiter.rs")
 LAUNCH_OWNER = Path("crates/cerebellum/src/terminal_arbiter/desktop_launch.rs")
 MODULE = OWNER.parent
+BROWSER_TEST = Path("crates/cerebellum-browser/src/test_call.rs")
 SLOT_PATHS = (
     "CALL_TERMINAL",
     "CURRENT_CALL",
@@ -53,6 +54,13 @@ fn inherit_mode(task: BoxFuture<'static, ()>) -> BoxFuture<'static, ()> {
         Err(_) => task,
     }
 }
+"""))
+
+BROWSER_TEST_CFG = words_of(RUST.tokenize("#![cfg(test)]"))
+BROWSER_TEST_INSTALLER = words_of(RUST.tokenize("""
+    pub(crate) fn scope_call_sync<T>(terminal: Arc<TestCall>, work: impl FnOnce() -> T) -> T {
+        CURRENT_CALL.sync_scope(terminal, work)
+    }
 """))
 
 
@@ -164,8 +172,7 @@ def declared_slots(tokens, words, start):
             yield i + 1
 
 
-def desktop_fixture_uses(root, paths):
-    files = [path for path in paths if path.relative_to(root).is_relative_to(MODULE)]
+def production_paths(files):
     scans = {path.resolve(): RUST.scan_structure(path, strict_test=True) for path in files}
     # A test module gives its descendants the same cfg restriction. If a file
     # is also included through a non-test path, check its own attributes.
@@ -185,11 +192,33 @@ def desktop_fixture_uses(root, paths):
         if path not in production:
             production.add(path)
             pending.extend(child for child, in_test in children[path] if not in_test)
+    return scans, production
+
+
+def fixture_uses(root, paths):
+    files = [path for path in paths if path.relative_to(root).is_relative_to(MODULE)]
+    scans, production = production_paths(files)
     for path in sorted(production):
         scan = scans[path]
         for i, (kind, word, line) in enumerate(scan.tokens):
             if kind == "ident" and word == "for_tests" and not RUST.scan_in_regions(scan, i):
-                yield f"{scan.path.relative_to(root)}:{line}: desktop for_tests requires cfg(test)"
+                yield f"{scan.path.relative_to(root)}:{line}: for_tests requires cfg(test)"
+
+
+def browser_test_use(root, paths, tokens, words):
+    # Browser unit tests supply a fake current call without the dispatcher's
+    # call-lifetime checks. A build linked by another crate's tests must still
+    # use the real dispatcher, even when browser fixtures are enabled.
+    if words[:len(BROWSER_TEST_CFG)] != BROWSER_TEST_CFG or words.count("sync_scope") != 1:
+        return set()
+    files = [path for path in paths if path.relative_to(root).is_relative_to(BROWSER_TEST.parent)]
+    _, production = production_paths(files)
+    if (root / BROWSER_TEST).resolve() in production:
+        return set()
+    for i in level_indices(tokens, words, 0, len(words)):
+        if words[i:i + len(BROWSER_TEST_INSTALLER)] == BROWSER_TEST_INSTALLER:
+            return {i + BROWSER_TEST_INSTALLER.index("CURRENT_CALL")}
+    return set()
 
 
 def scan(root):
@@ -199,7 +228,7 @@ def scan(root):
         return 1
     declarations = {name: [] for name in SLOTS}
     mode_scopes = {path: 0 for path in MODE_INSTALLERS}
-    errors = list(desktop_fixture_uses(root, paths))
+    errors = list(fixture_uses(root, paths))
     for path in paths:
         relative = path.relative_to(root)
         try:
@@ -220,6 +249,8 @@ def scan(root):
         allowed = owner_uses(tokens, words, report) if relative == OWNER else set()
         if relative == FILING_OWNER:
             allowed.update(filing_mode_uses(tokens, words, report))
+        if relative == BROWSER_TEST:
+            allowed.update(browser_test_use(root, paths, tokens, words))
         for i, word in enumerate(words):
             if word == "use":
                 allowed.update(imported_slots(tokens, words, i))

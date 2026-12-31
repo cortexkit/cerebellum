@@ -5,10 +5,10 @@
 
 use super::HANG_GUARD;
 use super::*;
+use cerebellum_browser::for_tests::capture_fixture::{fixture, BlockingGate, Fixture};
 use journal::call_records::{
     CallRecordError, CallRecordStorage, CallRecords, InMemoryCallRecordStorage,
 };
-use login_capture::test_support::{fixture, BlockingGate, Fixture};
 use std::sync::atomic::Ordering;
 
 fn cancel_frame(corr: u64) -> Frame {
@@ -150,7 +150,9 @@ async fn a_cancel_during_the_browser_launch_ends_the_capture_before_presenting()
     );
     assert!(events.contains(&"browser_closed".to_string()), "{events:?}");
     assert_nothing_stored_and_profile_gone(&fixture);
-    assert!(!planes.capture.is_detached());
+    assert!(!cerebellum_browser::for_tests::capture_is_detached(
+        &planes.capture
+    ));
     assert_eq!(fixture.launcher.launches.load(Ordering::SeqCst), 1);
 }
 
@@ -193,7 +195,7 @@ struct HoldCaptureSave {
 
 impl HoldCaptureSave {
     fn before_write(&self, bytes: &[u8]) {
-        if login_capture::test_support::contains_bytes(bytes, "\"capture\":true")
+        if cerebellum_browser::for_tests::capture_fixture::contains_bytes(bytes, "\"capture\":true")
             && !self.held.swap(true, Ordering::SeqCst)
         {
             self.gate.pass();
@@ -267,5 +269,7 @@ async fn a_cancel_while_the_hold_is_saved_settles_it_interrupted_and_stores_noth
         "the cancelled capture kept observing sign-in: {events:?}"
     );
     assert_nothing_stored_and_profile_gone(&fixture);
-    assert!(!planes.capture.is_detached());
+    assert!(!cerebellum_browser::for_tests::capture_is_detached(
+        &planes.capture
+    ));
 }

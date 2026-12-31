@@ -11,7 +11,7 @@ use super::{
 use crate::ability::call::AbilityCall;
 use crate::{
     ability_grants::{invocation::CommitRefused, InvocationGuard},
-    browser::{navigate_request::NavigateRequest, BrowserError, NAVIGATE},
+    browser::{BrowserError, NAVIGATE},
     flat_tools::FlatDispatch,
     RouteIdentity,
 };
@@ -147,7 +147,10 @@ impl OwnBrowser {
         if capability != NAVIGATE {
             return self.check_action_site(guard).await;
         }
-        let request = NavigateRequest::parse(&self.services.browser, arguments)
+        let url = self
+            .services
+            .browser
+            .validated_navigation_url(arguments)
             .await
             .map_err(|error| match error {
                 BrowserError::InvalidRequest { field, reason_code } => {
@@ -158,7 +161,7 @@ impl OwnBrowser {
                     "could not validate the browser navigation",
                 ),
             })?;
-        check_url(guard, request.url).map_err(abort_site)?;
+        check_url(guard, url).map_err(abort_site)?;
 
         let needs_launch = match &*self.session.lock().unwrap() {
             Session::Unlaunched => true,

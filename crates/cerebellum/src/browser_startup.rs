@@ -45,9 +45,7 @@ pub(super) fn publish_startup(planes: &Planes, timing: BrowserTiming, real_modul
         // directory's cleanup still reads this recovery's journal and
         // path-free process evidence.
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        planes
-            .capture
-            .set_scratch_evidence(service.capture_scratch_evidence());
+        service.install_capture_scratch_reader(&planes.capture);
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         drop(service);
     });

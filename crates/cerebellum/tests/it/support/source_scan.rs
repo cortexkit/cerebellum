@@ -26,8 +26,8 @@ use std::path::{Path, PathBuf};
 /// string literal marks nothing, and brackets inside either do not count
 /// towards an item's extent. `cfg(test)` and `cfg(all(test, ..))` mark an item
 /// test-only; `cfg(any(test, ..))` and `cfg(not(test))` code ships and is kept.
-/// The fixture cfgs count as `test`, because the permissions and desktop build
-/// scripts set them only for the tests of other crates.
+/// The fixture cfgs count as `test`, because build scripts set them only for the
+/// tests of other crates.
 ///
 /// An out-of-line test module (`#[cfg(test)] mod tests;`) loads a whole file;
 /// [`test_only_module_files`] finds those files so a walk can leave them out.
@@ -366,7 +366,7 @@ fn test_attribute_end(code: &[char], index: usize) -> Option<usize> {
 fn is_test_only(predicate: &str) -> bool {
     if matches!(
         predicate,
-        "test" | "permission_fixtures" | "desktop_fixtures"
+        "test" | "permission_fixtures" | "desktop_fixtures" | "browser_fixtures"
     ) {
         return true;
     }

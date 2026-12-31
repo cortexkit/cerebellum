@@ -945,35 +945,37 @@ impl Planes {
         (Self, Arc<browser_launch_service::ProductionLaunchService>),
         browser_launch::BrowserLaunchRecoveryFailure,
     > {
-        let service = Arc::new(
-            browser_launch_service::ProductionLaunchService::open_test_root(
-                config.clone(),
-                home,
-                roots,
-                environment,
-            )?,
-        );
-        let planes = Self::with_browser_state_impl(
-            health,
-            JournalPersistence::Isolated,
-            None,
-            None,
-            PlaneInputs {
-                timing: BrowserTiming::from_config(&config),
+        let service = Arc::new(cerebellum_browser::for_tests::windows::open_test_root(
+            config.clone(),
+            home,
+            roots,
+            environment,
+        )?);
+        let timing = BrowserTiming::from_config(&config);
+        let mut input = PlaneInputs::new(
+            browser_choice::BrowserSettings {
+                timing,
                 choice: BrowserChoice::Explicit(BrowserSurface::Available(config)),
-                real_module: false,
-                hooks: Some(crate::browser_choice::ConstructionHooks {
-                    open_launch: Some(Box::new({
-                        let service = Arc::clone(&service);
-                        move |_, _, registry| {
-                            service.publish_recovery(registry);
-                            service
-                        }
-                    })),
-                    windows_automatic: None,
-                }),
+            },
+            false,
+        );
+        cerebellum_browser::for_tests::set_hooks(
+            &mut input,
+            cerebellum_browser::for_tests::ConstructionHooks {
+                open_launch: Some(Box::new({
+                    let service = Arc::clone(&service);
+                    move |_, _, registry| {
+                        cerebellum_browser::for_tests::windows::publish_recovery(
+                            &service, registry,
+                        );
+                        service
+                    }
+                })),
+                ..Default::default()
             },
         );
+        let planes =
+            Self::with_browser_state_impl(health, JournalPersistence::Isolated, None, None, input);
         Ok((planes, service))
     }
 }

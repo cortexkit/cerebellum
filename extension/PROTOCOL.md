@@ -790,7 +790,7 @@ executable and documented lists, hashes the declarations independently, and
 refuses a one-byte change. The extension's internal `HAS_FOCUS` and `CHOOSE_OPTION`
 functions are not admitted in caller `Runtime.callFunctionOn` plans. The browser
 adapter uses the matching declarations in `crates/cerebellum/src/user_browser/functions.rs`
-and `crates/cerebellum/src/browser/functions.rs`. All admitted function calls are
+and `crates/cerebellum-browser/src/browser/functions.rs`. All admitted function calls are
 treated as modifying steps and require a fresh input baseline.
 
 | Function | SHA-256 |

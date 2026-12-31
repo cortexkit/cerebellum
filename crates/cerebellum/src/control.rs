@@ -646,7 +646,7 @@ fn add_process_gauges(report: &mut Report) {
         #[cfg(unix)]
         metrics.insert(
             "profileRegistryUnlockFailures".into(),
-            json!(crate::profile::registry_unlock_failures()),
+            json!(cerebellum_browser::registry_unlock_failures()),
         );
         #[cfg(target_os = "linux")]
         metrics.insert(
@@ -672,7 +672,7 @@ fn add_process_gauges(report: &mut Report) {
             );
             metrics.insert(
                 "browserTeardownUnseenJobProcesses".into(),
-                json!(crate::windows_launch::teardown::unseen_job_processes()),
+                json!(crate::windows_launch::unseen_job_processes()),
             );
         }
         metrics.insert(

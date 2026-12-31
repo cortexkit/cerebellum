@@ -23,7 +23,7 @@ grep -v -E '^export CEREBELLUM_(MACOS_ABILITY_READERS|MACOS_PICTURE_TEXT|APP_COM
   "$here/release-build.sh" > scripts/release-build.sh
 cat > Cargo.toml <<'EOF'
 [workspace]
-members = ["crates/cerebellum", "crates/cerebellum-ability-fda", "crates/cerebellum-ability-pim", "crates/cerebellum-desktop", "crates/cerebellum-permissions"]
+members = ["crates/cerebellum", "crates/cerebellum-ability-fda", "crates/cerebellum-ability-pim", "crates/cerebellum-browser", "crates/cerebellum-desktop", "crates/cerebellum-permissions"]
 resolver = "2"
 EOF
 cat > crates/cerebellum/Cargo.toml <<'EOF'
@@ -80,6 +80,18 @@ test-support = []
 path = "fixture.rs"
 EOF
 : > crates/cerebellum-desktop/fixture.rs
+cat > crates/cerebellum-browser/Cargo.toml <<'EOF'
+[package]
+name = "cerebellum-browser"
+version = "0.0.0"
+edition = "2021"
+autotests = false
+[features]
+test-support = []
+[lib]
+path = "fixture.rs"
+EOF
+: > crates/cerebellum-browser/fixture.rs
 for role in fda pim; do
   cat > "crates/cerebellum-ability-$role/Cargo.toml" <<EOF
 [package]
@@ -578,6 +590,10 @@ desktop_check() {
   CARGO_BUILD_BUILD_DIR="$build_output" \
     cargo check --color never --target-dir "$build_output" -p cerebellum-desktop --lib --offline --locked --verbose "$@"
 }
+browser_check() {
+  CARGO_BUILD_BUILD_DIR="$build_output" \
+    cargo check --color never --target-dir "$build_output" -p cerebellum-browser --lib --offline --locked --verbose "$@"
+}
 expect_fresh() {
   local label=$1 output
   shift
@@ -721,14 +737,15 @@ for package in "module_check --features test-support" "rules_check --features mo
     'test-support cannot be combined with a reviewed ability package host' $package
 done
 
-# The feature only asks for the fixtures; either build script can refuse it.
+# The feature only asks for the fixtures; the owning build script can refuse it.
 expect_fixtures() {
   local wanted=$1 label=$2 cfg checker output found
   shift 2
-  for cfg in permission_fixtures desktop_fixtures; do
+  for cfg in permission_fixtures desktop_fixtures browser_fixtures; do
     case $cfg in
       permission_fixtures) checker=rules_check ;;
       desktop_fixtures) checker=desktop_check ;;
+      browser_fixtures) checker=browser_check ;;
     esac
     found=no
     output=$("$checker" --features test-support --message-format=json "$@")
@@ -757,6 +774,19 @@ CEREBELLUM_APP_COMMANDS_REVIEW_REVISION=app-commands-ci \
   CEREBELLUM_PRIVATE_INPUT_ROUTE_REVIEW_REVISION="private-input-route-review/v1@$tip" \
   expect_fixtures no 'a key of the tests beside a real review'
 expect_fixtures yes 'the same build again, without any key'
+
+# The empty fixture library cannot observe option_env! changes on its own.
+browser_input=CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION
+unset "$browser_input"
+browser_check > /dev/null 2>&1
+expect_fresh "browser build before $browser_input changes" browser_check
+change=$(export "$browser_input=windows-browser-ci"; browser_check 2>&1)
+if [[ $change == *"the env variable $browser_input changed"* ]]; then
+  printf 'ok   browser rebuilds when %s changes\n' "$browser_input"
+else
+  printf 'FAIL browser build did not notice %s:\n%s\n' "$browser_input" "$change" >&2
+  failures=$((failures + 1))
+fi
 
 # Read the inputs at the consumers, not at the build script being checked.
 # The fixture library is empty, so only a build-script subscription can make

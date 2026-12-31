@@ -5470,7 +5470,7 @@ async fn concurrent_reads_omit_the_note_only_on_a_tabs_second_read() {
 async fn a_person_browser_screenshot_carries_a_resolvable_handle() {
     let fixture = Fixture::new();
     fixture.state.lock().unwrap().screenshot_images =
-        [crate::webp::tests::LOSSLESS.to_owned()].into();
+        [cerebellum_browser::for_tests::webp_fixture::LOSSLESS.to_owned()].into();
     let tab = fixture.claim(1).await;
     let frame = fixture
         .finish_frame(fixture.start(

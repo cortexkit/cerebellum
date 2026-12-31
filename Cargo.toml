@@ -7,6 +7,7 @@ members = [
     "crates/cerebellum-ability-host",
     "crates/cerebellum-ability-pim",
     "crates/cerebellum-bridge-protocol",
+    "crates/cerebellum-browser",
     "crates/cerebellum-core",
     "crates/cerebellum-computer",
     "crates/cerebellum-desktop",
@@ -63,7 +64,7 @@ debug = "line-tables-only"
 
 # The Windows Chrome checks exercise private code in the library test
 # executable, optimized like a release, but never in a packaging directory. The
-# tests need the fixtures of cerebellum-permissions and cerebellum-desktop,
+# tests need the fixtures of cerebellum-permissions, cerebellum-desktop and cerebellum-browser,
 # which only their unoptimized development builds have. This profile comes
 # from `dev`, sets what a release sets, and leaves those libraries unoptimized.
 [profile.test-optimized]
@@ -79,4 +80,7 @@ codegen-units = 16
 opt-level = 0
 
 [profile.test-optimized.package.cerebellum-desktop]
+opt-level = 0
+
+[profile.test-optimized.package.cerebellum-browser]
 opt-level = 0

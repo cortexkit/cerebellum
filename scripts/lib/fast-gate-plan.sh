@@ -299,6 +299,7 @@ cerebellum_tests = {
 # them selects the library tests of both crates.
 permission_root = "crates/cerebellum-permissions/"
 desktop_root = "crates/cerebellum-desktop/"
+browser_root = "crates/cerebellum-browser/"
 
 
 def select_module():
@@ -327,6 +328,15 @@ if any(path.startswith((desktop_root, *permission_inputs)) or path in (
         selected_packages.add("cerebellum-desktop")
     if cerebellum_tests:
         select_module()
+if any(path.startswith((browser_root, "crates/cerebellum/tests/fixtures/",
+                        "crates/cerebellum/tests/vectors/")) or path in (
+           "crates/fixture-build.rs", "crates/cerebellum-permissions/fixture_request.rs",
+           "crates/windows-agent-browser-review.rs",
+       ) for path in files):
+    if "cerebellum-browser" in test_targets:
+        selected_packages.add("cerebellum-browser")
+    if cerebellum_tests:
+        select_module()
 # These common helpers also exercise cerebellum's dispatch and lifecycle suites.
 core_lifecycle = {"runtime/clock.rs", "runtime/error.rs", "runtime/result_schema.rs"}
 core_dispatch = core_lifecycle | {"blocking_permits.rs", "call.rs", "call_context.rs", "call_queue.rs"}
@@ -348,12 +358,13 @@ if core_sources & core_lifecycle:
     ) if suite in cerebellum_tests)
 all_cerebellum_suites = workspace_wide or any(
     path in files for path in ("crates/cerebellum/Cargo.toml", permission_root + "Cargo.toml",
-                               desktop_root + "Cargo.toml")
+                               desktop_root + "Cargo.toml", browser_root + "Cargo.toml")
 )
-# Permission and desktop sources kept their paths below src/ and their suites.
+# Extracted sources kept their paths below src/ and their suites.
 module_sources = {
     path.removeprefix(prefix) for path in files
-    for prefix in ("crates/cerebellum/src/", permission_root + "src/", desktop_root + "src/")
+    for prefix in ("crates/cerebellum/src/", permission_root + "src/", desktop_root + "src/",
+                   browser_root + "src/")
     if path.startswith(prefix)
 }
 module_sources.update({path.replace("desktop_tests/", "computer_capability/", 1)
@@ -522,6 +533,11 @@ if "ability_helper_signing" in cerebellum_tests and any(
     for prefix, patterns in signing_dependency_sources.items()
 ):
     selected_suites.add(("cerebellum", "ability_helper_signing"))
+
+# The browser's native launch adapter also uses this entry point. Its old
+# module source selected the consolidated checks when this dependency changed.
+if "crates/cerebellum-macos/src/launch.rs" in files and cerebellum_tests:
+    select_module()
 
 # The observer gauge is implemented in the macOS dependency, not in its
 # cerebellum consumer. A dependency-only change must still exercise that gauge.
