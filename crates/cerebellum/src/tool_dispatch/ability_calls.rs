@@ -5,6 +5,37 @@ use crate::{AcceptedBindFacts, Frame, ModuleError, Planes, Value};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
+use crate::ability::call::{CallNotes, NoteKey};
+use crate::ability_grants::{mail_limit::RecordedMail, CommittedChange};
+use crate::journal::call_records::CallRecords;
+
+impl CallNotes for CallRecords {
+    fn bind_ability_grant(&self, principal: String, key: String, grant: KeptGrant) {
+        CallRecords::bind_ability_grant(self, principal, key, grant);
+    }
+
+    fn bind_mail_admission(&self, principal: String, key: String, mail: RecordedMail) {
+        CallRecords::bind_mail_admission(self, principal, key, mail);
+    }
+
+    fn bind_mail_reply_policy(
+        &self,
+        key: &NoteKey,
+        mail: &RecordedMail,
+        policy: release::mail::Policy,
+    ) {
+        CallRecords::bind_mail_reply_policy(self, key, mail, policy);
+    }
+
+    fn keep_safe_mail_reply(&self, key: &NoteKey, mail: &RecordedMail, template: Frame) {
+        CallRecords::keep_safe_mail_reply(self, key, mail, template);
+    }
+
+    fn ability_access_changed(&self, change: CommittedChange) {
+        self.events.ability_access_changed(change);
+    }
+}
+
 #[cfg(any(mail_command_worker, test, organizer_changes_reviewed))]
 impl crate::ability::call::MoveHold for crate::agent_data::released::Hold {}
 
@@ -27,7 +58,7 @@ impl Planes {
             activity: &self.activity,
             #[cfg(any(mail_command_worker, test, organizer_changes_reviewed))]
             hold_move: Box::new(|facts| Box::new(self.agent_data.extend_call(facts))),
-            calls: &self.calls,
+            calls: self.calls.clone(),
             cancel_for: Box::new(|address| self.cancellations.get(address)),
             consent: &self.consent,
             consent_drain: &self.consent_drain,
@@ -55,7 +86,11 @@ impl Planes {
                         .is_none_or(|terminal| !terminal.gate.stopped())
                 })
             }),
-            send_stored: Box::new(move |reply| Box::pin(reply.send(writer, self))),
+            send_stored: Box::new(move |reply| {
+                Box::pin(crate::egress::StoredReply::from(reply).send(writer, self))
+            }),
+            send_frame: Box::new(move |frame| Box::pin(crate::send(writer, frame))),
+            build_reply,
             #[cfg(ability_package_host_reviewed)]
             invocation: Box::new(move || self.ability_invocation()),
         }
@@ -72,13 +107,19 @@ pub(crate) async fn handle(
 ) -> Result<(), ModuleError> {
     Box::pin(ability_use::handle(
         frame,
-        writer,
         facts,
         &planes.ability_services(frame, facts, writer),
         arguments,
         ingress,
     ))
     .await
+}
+
+fn build_reply(
+    (ver, channel, epoch, corr): release::ReplyAddress,
+    reply: Value,
+) -> Result<Frame, ModuleError> {
+    crate::tool_response_frame(ver, channel, epoch, corr, reply)
 }
 
 pub(crate) async fn send_replay(
@@ -90,16 +131,18 @@ pub(crate) async fn send_replay(
     kept: Option<KeptGrant>,
     key: String,
 ) -> Result<(), ModuleError> {
-    let send = |reply: crate::egress::StoredReply| -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<(), ModuleError>> + Send + '_>,
-    > { Box::pin(reply.send(writer, planes)) };
+    let send = |reply: release::StoredDelivery| -> release::ReplyFuture<'_> {
+        Box::pin(crate::egress::StoredReply::from(reply).send(writer, planes))
+    };
+    let send_frame = |frame| -> release::ReplyFuture<'_> { Box::pin(crate::send(writer, frame)) };
     release::send_replay(
         release::Services {
             grants: planes.management.abilities.ability_grants.as_ref(),
             send: &send,
+            send_frame: &send_frame,
+            build_reply,
         },
         facts,
-        writer,
         address,
         reply,
         kept,
@@ -241,7 +284,7 @@ pub(super) async fn send_mail_replay(
             cutoff,
             grant,
             grant_precheck,
-            record: Some((Arc::clone(&planes.calls), key)),
+            record: Some((planes.calls.clone(), key)),
             activity: None,
             admission: None,
             replay: flight,

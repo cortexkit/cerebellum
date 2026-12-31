@@ -20,8 +20,7 @@ use cerebellum_ability::changes::{self, target::GrantGeneration, DecodeError};
 use cerebellum_core::call::{indeterminate, CallState};
 use serde_json::Value;
 
-use super::{lookup, AbilityVersion, KeptGrant, Replay, Stamp};
-use crate::{Planes, TerminalArbiter};
+use super::{lookup, AbilityVersion, KeptGrant, LookupServices, Replay, Stamp};
 
 impl KeptGrant {
     /// The grant and opt-in a change runs under. Bind it to the call record
@@ -58,7 +57,7 @@ pub(crate) fn is_change(kept: Option<&KeptGrant>, body: Option<&Value>) -> bool 
 }
 
 pub(crate) fn check(
-    planes: &Planes,
+    lookup: LookupServices<'_>,
     agent: &str,
     body: Option<&Value>,
     state: CallState,
@@ -79,7 +78,7 @@ pub(crate) fn check(
         None if state == CallState::Refused => return Replay::Kept,
         None => true,
     };
-    if kept.is_some_and(|kept| still_holds(planes, agent, kept)) {
+    if kept.is_some_and(|kept| still_holds(lookup, agent, kept)) {
         Replay::Kept
     } else if uncertain {
         Replay::OutcomeUnknown
@@ -89,18 +88,13 @@ pub(crate) fn check(
 }
 
 /// Anything that can't be read counts as no longer holding.
-fn still_holds(planes: &Planes, agent: &str, kept: &KeptGrant) -> bool {
-    let lookup = planes.ability_lookup();
+fn still_holds(lookup: LookupServices<'_>, agent: &str, kept: &KeptGrant) -> bool {
     let (Some(generation), Some(store)) = (kept.change, &lookup.abilities.ability_grants) else {
         return false;
     };
     // Loading can finish an interrupted save, which a stopped call must not do.
-    let terminal = TerminalArbiter::current();
-    let live = || {
-        !terminal
-            .as_ref()
-            .is_some_and(|terminal| terminal.gate.stopped())
-    };
+    let terminal = super::ABILITY_CALL.try_with(std::sync::Arc::clone).ok();
+    let live = || !terminal.as_ref().is_some_and(|terminal| terminal.stopped());
     let Some(resolved) = lookup::find(lookup.catalog, lookup.abilities, &kept.ability) else {
         return false;
     };

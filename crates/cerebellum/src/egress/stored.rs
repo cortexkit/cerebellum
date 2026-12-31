@@ -3,6 +3,7 @@
 //! the route chooses which reply to deliver.
 
 use super::{ConnectionDeadlines, DeliveryId, FlushAck, TerminalDelivery};
+use crate::ability_use::release::{DeliveryCheck, StoredDelivery};
 use crate::ability_use::DeliveryGrant;
 use crate::grant_enforcement::reply_release::PageProof;
 use crate::{ModuleError, Planes, TerminalArbiter};
@@ -17,6 +18,22 @@ mod mail;
 pub(crate) struct StoredReply {
     pub(crate) frame: Frame,
     pub(crate) check: Disclosure,
+}
+
+impl From<StoredDelivery> for StoredReply {
+    fn from(delivery: StoredDelivery) -> Self {
+        let check = match delivery.check {
+            DeliveryCheck::Ability { grant, fallback } => Disclosure::Ability {
+                grant,
+                fallback: Some(fallback),
+            },
+            DeliveryCheck::Mail(mail) => Disclosure::Mail(mail),
+        };
+        Self {
+            frame: delivery.frame,
+            check,
+        }
+    }
 }
 
 /// A proxy gets an opaque marker instead of the frame it must not disclose.
@@ -142,17 +159,6 @@ impl StoredReply {
             check: Disclosure::Image {
                 website,
                 agent_id,
-                fallback: Some(fallback),
-            },
-        }
-    }
-
-    /// `fallback` takes the place of `frame` if the permission has ended.
-    pub(crate) fn ability(frame: Frame, grant: DeliveryGrant, fallback: Frame) -> Self {
-        Self {
-            frame,
-            check: Disclosure::Ability {
-                grant,
                 fallback: Some(fallback),
             },
         }

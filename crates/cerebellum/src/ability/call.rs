@@ -32,6 +32,43 @@ pub(crate) trait CheckedMutation: Send {
 #[cfg(any(mail_command_worker, test, organizer_changes_reviewed))]
 pub(crate) trait MoveHold: Send + Sync {}
 
+pub(crate) type NoteKey = (String, String);
+
+/// Writes about an already admitted call. The module owns the record and its
+/// lock; an ability supplies only the facts it learned while serving it.
+pub(crate) trait CallNotes:
+    cerebellum_permissions::cingulate_client::desk::CardRecords
+{
+    fn bind_ability_grant(
+        &self,
+        principal: String,
+        key: String,
+        grant: crate::ability_use::KeptGrant,
+    );
+    fn bind_mail_admission(
+        &self,
+        principal: String,
+        key: String,
+        mail: cerebellum_permissions::ability_grants::mail_limit::RecordedMail,
+    );
+    fn bind_mail_reply_policy(
+        &self,
+        key: &NoteKey,
+        mail: &cerebellum_permissions::ability_grants::mail_limit::RecordedMail,
+        policy: crate::ability_use::release::mail::Policy,
+    );
+    fn keep_safe_mail_reply(
+        &self,
+        key: &NoteKey,
+        mail: &cerebellum_permissions::ability_grants::mail_limit::RecordedMail,
+        template: subc_protocol::Frame,
+    );
+    fn ability_access_changed(
+        &self,
+        change: cerebellum_permissions::ability_grants::CommittedChange,
+    );
+}
+
 pub(crate) trait AbilityCall: Call {
     fn answered_by_cancel(&self) -> bool;
     fn begin_own_browser_startup(&self) -> bool;

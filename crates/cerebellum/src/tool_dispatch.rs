@@ -777,7 +777,13 @@ async fn dispatch_keyed_tool_request(
                     .map(|body| body.get("structuredContent").unwrap_or(body));
                 if change_replay::is_change(kept.as_ref(), body) {
                     let address = (ver, channel, epoch, corr);
-                    match change_replay::check(planes, agent, body, state, kept.as_ref()) {
+                    match change_replay::check(
+                        planes.ability_lookup(),
+                        agent,
+                        body,
+                        state,
+                        kept.as_ref(),
+                    ) {
                         Replay::Kept => {}
                         Replay::NotRetained => {
                             return send_not_retained(writer, address, reply.outcome()).await

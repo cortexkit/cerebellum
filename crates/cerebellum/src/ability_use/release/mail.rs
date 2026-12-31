@@ -4,14 +4,12 @@ use cerebellum_core::activity::{ActivityLog, Code, Detail, Place, Who};
 use serde_json::{json, Value};
 use tokio::time::Instant;
 
+use crate::ability::call::{CallNotes, NoteKey};
 use crate::ability_grants::{
     mail_limit::{hold_cutoff, AdmittedCall, RecordedMail, ReplayHold, SafeReply},
     AbilityGrants, GuardRefusal, Stamp,
 };
-use crate::{
-    ability_runtime::{Failure, Progress},
-    journal::call_records::CallRecords,
-};
+use crate::ability_runtime::{Failure, Progress};
 
 pub(crate) fn error_frame(
     (ver, channel, epoch, corr): (u8, u16, u32, u64),
@@ -20,7 +18,7 @@ pub(crate) fn error_frame(
     crate::Frame::build_with_version(
         ver,
         subc_protocol::FrameType::Error,
-        crate::control_flags(),
+        cerebellum_permissions::permission_scope::correlations::control_flags(),
         channel,
         epoch,
         corr,
@@ -94,7 +92,7 @@ pub(crate) fn content_v1() -> bool {
     cerebellum_core::reply_notes::RESULT_BIND
         .try_with(|binding| {
             binding.as_ref().is_some_and(|(tool, bind)| {
-                crate::flat_tools::answers_in_declared_format(tool)
+                crate::ability::operations::answers_in_declared_format(tool)
                     && cortexkit_role_tool_provider::consumer_reads_tool_result_v1(
                         bind.consumer_capabilities(),
                     )
@@ -195,7 +193,7 @@ pub(crate) struct Delivery {
     pub(crate) cutoff: Instant,
     pub(crate) grant: Option<(String, Stamp)>,
     pub(crate) grant_precheck: Option<GuardRefusal>,
-    pub(crate) record: Option<(Arc<CallRecords>, (String, String))>,
+    pub(crate) record: Option<(Arc<dyn CallNotes>, NoteKey)>,
     pub(crate) activity: Option<Activity>,
     pub(crate) admission: Option<Arc<AdmittedCall>>,
     pub(crate) replay: Option<ReplayHold>,

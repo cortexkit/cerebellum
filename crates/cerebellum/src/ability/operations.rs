@@ -5,6 +5,16 @@ use serde_json::{json, Value};
 
 use crate::ability_catalog::{lookup::ResolutionError, wording::refusal_text};
 
+pub const ABILITY_USE: &str = "ability_use";
+pub const ABILITY_USE_CAPABILITY: &str = "ability.use/v1";
+
+/// Other tools keep their plain bodies even on routes that read tool.result/v1.
+pub(crate) fn answers_in_declared_format(name: &str) -> bool {
+    use cerebellum_browser::browser_tool_schema::BROWSER_USE;
+    use cerebellum_core::reply_notes::COMPUTER_USE;
+    matches!(name, BROWSER_USE | COMPUTER_USE | ABILITY_USE)
+}
+
 pub(crate) const CHOICES: &str = "ability_access.choices";
 pub(crate) const GRANT: &str = "ability_access.grant";
 pub(crate) const REVOKE: &str = "ability_access.revoke";

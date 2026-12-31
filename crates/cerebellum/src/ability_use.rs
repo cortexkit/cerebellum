@@ -18,9 +18,9 @@ use cerebellum_ability::package::Package;
 use cerebellum_core::activity::{CallLog, Code, Place};
 use serde_json::{json, Value};
 use subc_protocol::scope::ScopeKind;
-use tokio::{sync::mpsc, time::Instant};
+use tokio::time::Instant;
 
-use crate::ability::call::{AbilityCall, ABILITY_CALL};
+use crate::ability::call::{AbilityCall, CallNotes, ABILITY_CALL};
 use crate::{
     ability::{
         activity,
@@ -62,20 +62,12 @@ type ListUnknown<'a> = dyn Fn(
     + Send
     + Sync
     + 'a;
-pub(crate) type SendStored<'a> = dyn Fn(
-        crate::egress::StoredReply,
-    )
-        -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), ModuleError>> + Send + 'a>>
-    + Send
-    + Sync
-    + 'a;
-
 pub(crate) struct Services<'a> {
     pub(crate) lookup: LookupServices<'a>,
     pub(crate) activity: &'a cerebellum_core::activity::ActivityLog,
     #[cfg(any(mail_command_worker, test, organizer_changes_reviewed))]
     pub(crate) hold_move: Box<HoldMove<'a>>,
-    pub(crate) calls: &'a Arc<crate::journal::call_records::CallRecords>,
+    pub(crate) calls: Arc<dyn CallNotes>,
     pub(crate) cancel_for: Box<CancelFor<'a>>,
     pub(crate) consent: &'a Arc<crate::cingulate_client::desk::ConsentDesk>,
     pub(crate) consent_drain: &'a Arc<crate::consent_drain::ConsentDrain>,
@@ -88,7 +80,9 @@ pub(crate) struct Services<'a> {
     pub(crate) flow_consent_refusal: fn(&str) -> Value,
     pub(crate) consent_context: Box<ConsentContext<'a>>,
     pub(crate) list_unknown: Box<ListUnknown<'a>>,
-    pub(crate) send_stored: Box<SendStored<'a>>,
+    pub(crate) send_stored: Box<release::SendStored<'a>>,
+    pub(crate) send_frame: Box<release::SendFrame<'a>>,
+    pub(crate) build_reply: release::BuildReply,
     #[cfg(ability_package_host_reviewed)]
     pub(crate) invocation:
         Box<dyn Fn() -> crate::ability_runtime::InvocationServices + Send + Sync + 'a>,
@@ -106,7 +100,7 @@ impl Services<'_> {
 /// The tools whose calls run under an ability's permission. Their replies are
 /// kept with that permission, which is checked again before a resend.
 pub(crate) fn runs_under_grant(tool: Option<&str>) -> bool {
-    tool == Some(crate::flat_tools::ABILITY_USE)
+    tool == Some(crate::ability::operations::ABILITY_USE)
 }
 
 /// Calls that run under an ability's permission. They decide themselves whether
@@ -291,7 +285,6 @@ pub(super) fn agent(facts: &AcceptedBindFacts) -> Option<&str> {
 
 pub(super) async fn handle<'a, 'services>(
     frame: &'a Frame,
-    writer: &'a mpsc::Sender<Frame>,
     facts: &'a AcceptedBindFacts,
     planes: &'a Services<'services>,
     arguments: Option<&Value>,
@@ -409,12 +402,11 @@ pub(super) async fn handle<'a, 'services>(
         }
         Err(Failure::CommitInProgress) => {
             let h = &frame.header;
-            return crate::tool_provider::send_error(
-                reconcile::retryable_error(),
+            let frame = release::mail::error_frame(
                 (h.ver, h.channel, h.epoch, h.corr),
-                writer,
-            )
-            .await;
+                reconcile::retryable_error(),
+            )?;
+            return (planes.send_frame)(frame).await;
         }
         Err(Failure::Stopped) => return Ok(()),
         Err(Failure::Reply(reply)) => reply,
@@ -479,7 +471,7 @@ pub(super) async fn handle<'a, 'services>(
         });
         let policy =
             release::mail::Policy::ability(audit.progress, command).preserves_refusal(&reply);
-        let record = key.map(|key| (Arc::clone(planes.calls), (principal, key)));
+        let record = key.map(|key| (Arc::clone(&planes.calls), (principal, key)));
         if let Some((calls, key)) = &record {
             calls.bind_mail_reply_policy(key, &call_facts, policy.clone());
         }
@@ -488,11 +480,11 @@ pub(super) async fn handle<'a, 'services>(
             .map(|grant| (grant.ability, grant.stamp));
         let reply = match wire_error {
             Some(error) => release::mail::error_frame(address, error)?,
-            None => crate::tool_response_frame(h.ver, h.channel, h.epoch, h.corr, reply)?,
+            None => (planes.build_reply)(address, reply)?,
         };
-        return (planes.send_stored)(crate::egress::StoredReply {
+        return (planes.send_stored)(release::StoredDelivery {
             frame: reply,
-            check: crate::egress::Disclosure::Mail(Box::new(release::mail::Delivery {
+            check: release::DeliveryCheck::Mail(Box::new(release::mail::Delivery {
                 store: Arc::clone(store),
                 call: call_facts,
                 cutoff: release::mail::cutoff(ready, call.deadline, policy.is_command()),
@@ -517,9 +509,10 @@ pub(super) async fn handle<'a, 'services>(
             release::Services {
                 grants: planes.lookup.abilities.ability_grants.as_ref(),
                 send: planes.send_stored.as_ref(),
+                send_frame: planes.send_frame.as_ref(),
+                build_reply: planes.build_reply,
             },
             facts,
-            writer,
             address,
             reply,
             kept,
@@ -527,7 +520,8 @@ pub(super) async fn handle<'a, 'services>(
         ))
         .await;
     }
-    crate::send_tool_response(writer, h.ver, h.channel, h.epoch, h.corr, reply).await
+    let frame = (planes.build_reply)(address, reply)?;
+    (planes.send_frame)(frame).await
 }
 
 #[cfg(all(test, ability_package_host_reviewed))]
@@ -622,7 +616,7 @@ impl Call<'_, '_> {
             .ok_or(StoreError::DataHomeUnavailable)?;
         store.check_usable()?;
 
-        let publish = |change| self.planes.calls.events.ability_access_changed(change);
+        let publish = |change| self.planes.calls.ability_access_changed(change);
         let choices = self
             .planes
             .ability_pick_source()
@@ -1209,7 +1203,7 @@ impl Audit {
     fn label(&self) -> &str {
         self.operation
             .as_deref()
-            .unwrap_or(crate::flat_tools::ABILITY_USE)
+            .unwrap_or(crate::ability::operations::ABILITY_USE)
     }
 
     fn place(&self) -> Place {

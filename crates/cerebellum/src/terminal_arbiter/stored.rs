@@ -90,11 +90,12 @@ impl TerminalArbiter {
             frame,
             serde_json::to_vec(safe.body()).expect("typed Mail stop reply"),
         );
-        let record = pending
+        let record: Option<(Arc<dyn crate::ability::call::CallNotes>, _)> = pending
             .and_then(|pending| pending.ticket.as_ref())
             .map(|ticket| {
                 let key = ticket.identity().clone();
-                (planes.calls.clone(), key)
+                let notes: Arc<dyn crate::ability::call::CallNotes> = planes.calls.clone();
+                (notes, key)
             });
         if let Some((calls, key)) = &record {
             calls.bind_mail_reply_policy(key, &call, policy.clone());
@@ -162,3 +163,4 @@ impl TerminalArbiter {
         }
     }
 }
+use std::sync::Arc;
