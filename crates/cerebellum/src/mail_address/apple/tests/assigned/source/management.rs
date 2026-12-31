@@ -503,6 +503,27 @@ async fn expired_notice_allows_a_null_restart_and_later_notices() {
 }
 
 #[tokio::test]
+async fn impossible_inbox_dates_do_not_stop_the_check() {
+    let registry = first().await;
+    let rig = served(
+        &registry,
+        vec![
+            sample("a", 1, -1),
+            sample(
+                "a",
+                2,
+                (crate::mail_address::LAST_MAIL_MS / 1_000 + 1) as i64,
+            ),
+            sample("a", 3, 10),
+        ],
+        12_000,
+    );
+    let reply = rig.settled_batch(Json::Null).await;
+    assert_eq!(reply["result"]["outcome"], "batch", "{reply}");
+    assert_eq!(reply["result"]["count"], 1);
+}
+
+#[tokio::test]
 async fn a_year_of_clock_skew_reconciles_but_ten_minutes_only_pauses() {
     let registry = first().await;
     let ahead = 365 * 24 * 3_600_000_u64;

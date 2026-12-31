@@ -134,7 +134,7 @@ impl<R: RawMail> Session<'_, R> {
             match second {
                 None => dated = false,
                 Some(second) if !(0..=(LAST_MAIL_MS / 1_000) as i64).contains(&second) => {
-                    return Ok(Piece::ClockWrong);
+                    dated = false;
                 }
                 Some(second) if (edge < second as u64) && (second as u64 <= moment / 1_000) => {
                     ordered.push((number, second as u64));
