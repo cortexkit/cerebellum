@@ -14,9 +14,8 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use subc_protocol::{Frame, FrameType};
 
-#[allow(dead_code)]
-#[path = "../support/turn_stop_vectors.rs"]
-mod turn_stop_vectors;
+#[path = "../support/turn_stop_cancel.rs"]
+mod turn_stop_cancel;
 
 const APP: &str = "com.example.Editor";
 const CALL_KEY: &str = "pf:stopped-typing";
@@ -105,7 +104,7 @@ async fn a_stopped_typing_call_says_how_many_key_events_were_sent() {
         ),
         _ = tokio::time::sleep(HANG_GUARD) => panic!("the scripted typing never paused"),
     }
-    cerebellum::handle_frame_for_test(turn_stop_vectors::cancel(&request), &tx, &planes)
+    cerebellum::handle_frame_for_test(turn_stop_cancel::cancel(&request), &tx, &planes)
         .await
         .unwrap();
 

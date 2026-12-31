@@ -1677,14 +1677,11 @@ async fn frame_loop_takeover_chord_registers_cleanup_and_posts_through_the_brack
     );
     Arc::make_mut(&mut planes.computer_admitted).insert("computer.keys".into());
     let (tx, mut rx) = tokio::sync::mpsc::channel(8);
-    let facts = cerebellum::for_tests::route_facts(&planes, 7, 1).unwrap();
+    let (conversation, agent) =
+        cerebellum::for_tests::desktop_route_identity(&planes, 7, 1).unwrap();
     let carrier = support::ScriptedCarrier::answering(&["computer_30m"]);
     let mut consent = support::relayed(&carrier);
-    consent.caller = cerebellum::computer_grants::GrantCaller::new(
-        facts.identity.conversation_key.clone(),
-        facts.identity.agent_project_id.clone(),
-        false,
-    );
+    consent.caller = cerebellum::computer_grants::GrantCaller::new(conversation, agent, false);
     planes
         .management
         .apps

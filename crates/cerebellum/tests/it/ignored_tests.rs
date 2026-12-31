@@ -172,14 +172,15 @@ impl Coverage {
                     | "x11 two-screens"
                     | "x11 two-displays"
                     | "x11 window-manager"
-            ) && self
-                .runners
-                .get(X11_RUNNER)
-                .is_some_and(|runner| runner.contains("\"--ignored\", \"--list\""))
-                && (path.starts_with("crates/cerebellum/src/")
-                    || path.starts_with("crates/cerebellum-computer/src/")
-                    || path.starts_with("crates/cerebellum-linux/src/")
-                    || path == "crates/cerebellum/examples/linux_desk_check.rs");
+            ) && self.runners.get(X11_RUNNER).is_some_and(|runner| {
+                runner.contains("\"--ignored\", \"--list\"")
+                    && (path.starts_with("crates/cerebellum-computer/src/")
+                        || path.starts_with("crates/cerebellum-linux/src/")
+                        || path == "crates/cerebellum/examples/linux_desk_check.rs"
+                        || (path.starts_with("crates/cerebellum/tests/desktop/")
+                            && runner.contains(r#"DESKTOP = "desktop""#)
+                            && runner.contains(r#"["-p", "cerebellum", "--test", DESKTOP,"#)))
+            });
         }
 
         let windows_lib = path

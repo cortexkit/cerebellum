@@ -244,13 +244,13 @@ def _attribute_enables_test(content: List[Token]) -> bool:
     return bool(path) and path[-1] == "test"
 
 
-def _requires_test(predicate: List[Token]) -> bool:
-    """Whether every enabled branch of this predicate requires cfg(test)."""
+def _requires_test(predicate: List[Token], test_cfgs: Tuple[str, ...]) -> bool:
+    """Whether every enabled branch requires one of the selected test cfgs."""
     if not predicate:
         return False
     name = predicate[0][1]
     if len(predicate) == 1:
-        return name == "test"
+        return name in test_cfgs
     if name not in ("all", "any") or predicate[1][1] != "(" or predicate[-1][1] != ")":
         return False
     branches = []
@@ -260,17 +260,17 @@ def _requires_test(predicate: List[Token]) -> bool:
         if text == "(":
             index = _matching(predicate, index)
         elif text == ",":
-            branches.append(_requires_test(predicate[start:index]))
+            branches.append(_requires_test(predicate[start:index], test_cfgs))
             start = index + 1
         index += 1
     if start < index:
-        branches.append(_requires_test(predicate[start:index]))
+        branches.append(_requires_test(predicate[start:index], test_cfgs))
     return any(branches) if name == "all" else bool(branches) and all(branches)
 
 
-def _attribute_requires_test(content: List[Token]) -> bool:
+def _attribute_requires_test(content: List[Token], test_cfgs: Tuple[str, ...]) -> bool:
     if content and content[0][1] == "cfg":
-        return _requires_test(content[2:-1])
+        return _requires_test(content[2:-1], test_cfgs)
     return _attribute_enables_test(content)
 
 
@@ -287,7 +287,9 @@ class FileScan:
         self.modules: List[Tuple[str, Optional[str], bool, Tuple[str, ...]]] = []
 
 
-def scan_structure(path: Path, *, strict_test: bool = False) -> FileScan:
+def scan_structure(
+    path: Path, *, strict_test: bool = False, strict_test_cfgs: Tuple[str, ...] = ("test",)
+) -> FileScan:
     tokens = tokenize(path.read_text(encoding="utf-8", errors="replace"))
     scan = FileScan(path, tokens)
     i = 0
@@ -310,8 +312,9 @@ def scan_structure(path: Path, *, strict_test: bool = False) -> FileScan:
             if bracket < len(tokens) and tokens[bracket][1] == "[":
                 close = _matching(tokens, bracket)
                 content = tokens[bracket + 1 : close]
-                is_test = _attribute_requires_test if strict_test else _attribute_enables_test
-                if is_test(content):
+                is_test = (_attribute_requires_test(content, strict_test_cfgs) if strict_test
+                           else _attribute_enables_test(content))
+                if is_test:
                     if inner:
                         scan.regions.append((i, len(tokens)))
                     elif pending_test_start is None:

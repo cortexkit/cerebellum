@@ -463,7 +463,7 @@ fn rig(second_conversation: bool, slowed: Option<SlowDispatch>) -> Rig {
         presses: AtomicUsize::new(0),
         press_released: (Mutex::new(false), Condvar::new()),
     });
-    let mut planes = desktop_planes(Arc::new(HealthState::default()), None);
+    let mut planes = desktop_planes(Arc::new(HealthState::default()));
     planes.management = Arc::new(management::ManagementPlane::new(Arc::new(Running {
         desk: desk.clone(),
     })));
@@ -564,10 +564,8 @@ impl Rig {
 
     fn move_request(&self, channel: u16, corr: u64) -> Frame {
         use cerebellum_computer::app_state::{image::ImageMapping, session::RegisteredImage};
-        let conversation = cerebellum::for_tests::route_facts(&self.planes, channel, 1)
-            .unwrap()
-            .identity
-            .conversation_key;
+        let (conversation, _) =
+            cerebellum::for_tests::desktop_route_identity(&self.planes, channel, 1).unwrap();
         let image = self
             .planes
             .management
@@ -764,10 +762,8 @@ impl Rig {
         use cerebellum_computer::app_state::source::{
             ElementValue, FixtureElementToken, RawElement,
         };
-        let conversation = cerebellum::for_tests::route_facts(&self.planes, channel, 1)
-            .unwrap()
-            .identity
-            .conversation_key;
+        let (conversation, _) =
+            cerebellum::for_tests::desktop_route_identity(&self.planes, channel, 1).unwrap();
         let button = |token: u64| RawElement {
             handle: Arc::new(FixtureElementToken(token)),
             role: Some("AXButton".into()),

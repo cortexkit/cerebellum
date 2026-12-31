@@ -4759,14 +4759,12 @@ async fn native_x11_two_conversations_and_two_processes_serialize_the_seat() {
         &subc_protocol::RouteTarget::ToolProvider { module_id: "cerebellum".into() },
     ).with_scope(Some(cerebellum_permissions::computer_grants::tests::stamp("test-project"))));
     assert_ne!(
-        cerebellum::for_tests::route_facts(&rig.wire, 7, 1)
+        cerebellum::for_tests::desktop_route_identity(&rig.wire, 7, 1)
             .unwrap()
-            .identity
-            .conversation_key,
-        cerebellum::for_tests::route_facts(&rig.wire, 8, 1)
+            .0,
+        cerebellum::for_tests::desktop_route_identity(&rig.wire, 8, 1)
             .unwrap()
-            .identity
-            .conversation_key
+            .0
     );
     let seen = second_conversation_call(&rig.wire, "read_state", json!({"target":PEER_NAME})).await;
     assert!(state_text(&seen).contains("button Apply"));

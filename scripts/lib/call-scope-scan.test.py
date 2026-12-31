@@ -236,6 +236,26 @@ use cerebellum_desktop::{for_tests::root};
 ''')
         self.assert_rejected(f"{path}:2: for_tests requires cfg(test)")
 
+    def test_module_fixtures_can_import_fixture_code(self):
+        self.complete_tree()
+        self.write("crates/cerebellum/src/lib.rs", '''\
+#[cfg(any(test, module_fixtures))]
+pub mod for_tests;
+''' + MODE_SCOPE)
+        self.write("crates/cerebellum/src/for_tests.rs",
+                   "pub use cerebellum_desktop::for_tests::root;\n")
+        result = self.scan()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_module_fixture_import_is_refused_when_a_product_branch_can_use_it(self):
+        self.complete_tree()
+        path = "crates/cerebellum/src/lib.rs"
+        self.write(path, '''\
+#[cfg(any(test, module_fixtures, windows))]
+use cerebellum_desktop::for_tests::root;
+''')
+        self.assert_rejected(f"{path}:2: for_tests requires cfg(test) or cfg(module_fixtures)")
+
     def test_desktop_fixture_file_cannot_also_be_included_as_product_code(self):
         self.complete_tree()
         self.write("crates/cerebellum/src/lib.rs", '''\

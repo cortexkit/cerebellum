@@ -1893,7 +1893,7 @@ fn consent_context(
 /// all, because the process re-raises the signal once teardown has finished.
 pub async fn run_entry() -> Result<(), ModuleError> {
     #[cfg(module_fixtures)]
-    std::hint::black_box("CEREBELLUM_MODULE_FIXTURES_V1");
+    std::hint::black_box("CEREBELLUM_WHOLE_MODULE_FIXTURES_V1");
     // First, before anything can spawn a process: loading the browser
     // configuration can already run a browser probe, and a child started
     // before adoption would inherit the registration socket or launch-nonce pipe.

@@ -67,10 +67,7 @@ fn rig_configured(
     history: cerebellum::open_app_history::LaunchHistory,
     activity: ActivityLog,
 ) -> (cerebellum::Planes, support::Desk) {
-    let mut planes = desktop_planes(
-        Arc::new(cerebellum_core::health::HealthState::default()),
-        None,
-    );
+    let mut planes = desktop_planes(Arc::new(cerebellum_core::health::HealthState::default()));
     let desk = support::Desk::new(Vec::new());
     desk.state().installed.apps = vec![installed("Safari", "com.apple.Safari")];
     planes.management = Arc::new(cerebellum::management::ManagementPlane::new(Arc::new(

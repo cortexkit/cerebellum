@@ -75,7 +75,7 @@ mod tests {
         session: LinuxSession,
         driver: impl Fn(&Arc<LinuxSession>) -> LinuxDriver + Send + Sync + 'static,
     ) -> cerebellum::Planes {
-        let mut planes = cerebellum::for_tests::desktop_planes(Arc::default(), None);
+        let mut planes = cerebellum::for_tests::desktop_planes(Arc::default());
         planes.computer_admitted = linux_admissions(&session).clone();
         let session = Arc::new(session);
         let refusing_plane = ComputerPlane::with_synthetic_driver_and_result_schema_enforcement(
@@ -833,7 +833,7 @@ mod tests {
             takeover_dispatch_review_revision: Some("non-linux-review".into()),
             ..Default::default()
         };
-        let mut planes = cerebellum::for_tests::desktop_planes(Arc::default(), None);
+        let mut planes = cerebellum::for_tests::desktop_planes(Arc::default());
         bind_fixture(&planes);
         planes.computer_admitted = Arc::default();
         planes.computer = plane(

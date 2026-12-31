@@ -265,10 +265,9 @@ fn rig(
     resolver: Arc<dyn cerebellum::computer_capability::apps::TargetResolver>,
     override_source: Option<Arc<dyn AppStateSource>>,
 ) -> cerebellum::Planes {
-    let mut planes = cerebellum::for_tests::desktop_planes(
-        Arc::new(cerebellum_core::health::HealthState::default()),
-        None,
-    );
+    let mut planes = cerebellum::for_tests::desktop_planes(Arc::new(
+        cerebellum_core::health::HealthState::default(),
+    ));
     planes.management = Arc::new(cerebellum::management::ManagementPlane::new(resolver));
     let (bracket, app_use_fronting, pointer, _) =
         cerebellum_computer::platform::windows::picture::fronting_flags(

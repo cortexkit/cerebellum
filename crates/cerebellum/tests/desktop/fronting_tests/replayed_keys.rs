@@ -32,9 +32,9 @@ fn chord(channel: u16, corr: u64) -> subc_protocol::Frame {
 async fn a_repeated_chord_still_says_its_keys_were_sent_in_the_other_reply_format() {
     let mut planes = cerebellum::for_tests::consent_planes();
     cerebellum::for_tests::bind_content_reader(&planes);
-    let mut facts = cerebellum::for_tests::route_facts(&planes, CONTENT, 1).unwrap();
-    facts.consumer_capabilities = vec!["elicitation".into()];
-    planes.routes.insert_for_test(PLAIN, 1, facts.clone());
+    let (conversation, agent) =
+        cerebellum::for_tests::desktop_route_identity(&planes, CONTENT, 1).unwrap();
+    cerebellum::for_tests::bind_plain_reply_reader(&planes, CONTENT, PLAIN);
     let desk = mail_desk();
     let screen = Screen::new(&desk);
     let driver_screen = screen.clone();
@@ -64,11 +64,8 @@ async fn a_repeated_chord_still_says_its_keys_were_sent_in_the_other_reply_forma
     Arc::make_mut(&mut planes.computer_admitted).insert("computer.keys".into());
     let carrier = support::ScriptedCarrier::answering(&["computer_30m"]);
     let mut consent = support::relayed(&carrier);
-    consent.caller = cerebellum_permissions::computer_grants::GrantCaller::new(
-        facts.identity.conversation_key.clone(),
-        facts.identity.agent_project_id.clone(),
-        false,
-    );
+    consent.caller =
+        cerebellum_permissions::computer_grants::GrantCaller::new(conversation, agent, false);
     planes
         .management
         .apps

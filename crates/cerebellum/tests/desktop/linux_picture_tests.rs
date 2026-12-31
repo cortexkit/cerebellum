@@ -62,10 +62,7 @@ fn decoded_pixel_frame(
     assert_eq!(image["mime"], "image/jpeg");
     assert_eq!(image["width_px"], CLIENT.width);
     assert_eq!(image["height_px"], CLIENT.height);
-    let conversation = cerebellum::for_tests::route_facts(planes, 7, 1)
-        .unwrap()
-        .identity
-        .conversation_key;
+    let (conversation, _) = cerebellum::for_tests::desktop_route_identity(planes, 7, 1).unwrap();
     assert_eq!(
         planes
             .management

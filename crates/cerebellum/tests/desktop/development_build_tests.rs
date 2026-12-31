@@ -882,7 +882,7 @@ fn caller_from_scope(attributes: subc_protocol::scope::ScopeAttributes) -> Conse
         },
     )
     .with_scope(Some(stamp));
-    let planes = desktop_planes(Arc::new(cerebellum::HealthState::default()), None);
+    let planes = desktop_planes(Arc::new(cerebellum::HealthState::default()));
     let (writer, _frames) = tokio::sync::mpsc::channel(1);
     consent_context(&planes, &facts, &writer, 7, 1)
 }

@@ -489,7 +489,7 @@ impl Rig {
             ResultSchemaEnforcement::Withhold,
             move || scripted_linux_driver(&driver),
         );
-        let mut planes = cerebellum::for_tests::desktop_planes(Arc::default(), None);
+        let mut planes = cerebellum::for_tests::desktop_planes(Arc::default());
         planes.computer_admitted = linux_admissions(&session).clone();
         planes.computer = Ok(Arc::new(with_scripted_linux_session(plane, session)));
         super::tests::bind_fixture(&planes);

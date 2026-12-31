@@ -28,7 +28,7 @@ pub mod windows_desktop {
     pub fn planes_with_review_inputs(
         context: &crate::ComputerCapabilityAdvertisementContext,
     ) -> crate::Planes {
-        super::desktop_planes(std::sync::Arc::new(crate::HealthState::new()), None)
+        super::desktop_planes(std::sync::Arc::new(crate::HealthState::new()))
             .with_windows_desktop(context)
     }
 }
@@ -39,13 +39,10 @@ pub(crate) use routes::management_bound_planes_with_admission_facts;
 pub use routes::{bind_content_reader, management_bound_planes};
 
 /// Fixtures use in-memory state and must supply a scripted macOS desktop before serving a call.
-pub fn desktop_planes(
-    health: Arc<crate::HealthState>,
-    browser: Option<crate::BrowserConfig>,
-) -> crate::Planes {
+pub fn desktop_planes(health: Arc<crate::HealthState>) -> crate::Planes {
     guard_desktop(crate::Planes::with_browser_config_journaling(
         health,
-        browser,
+        None,
         crate::JournalPersistence::Isolated,
     ))
 }
@@ -67,12 +64,21 @@ pub fn route_terminal(frame: subc_protocol::Frame) -> Arc<crate::TerminalArbiter
     Arc::new(crate::TerminalArbiter::new(frame))
 }
 
-pub fn route_facts(
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub fn desktop_route_identity(
     planes: &crate::Planes,
     channel: u16,
     epoch: u32,
-) -> Option<crate::AcceptedBindFacts> {
-    planes.routes.get(channel, epoch)
+) -> Option<(String, String)> {
+    let identity = planes.routes.get(channel, epoch)?.identity;
+    Some((identity.conversation_key, identity.agent_project_id))
+}
+
+#[cfg(target_os = "macos")]
+pub fn bind_plain_reply_reader(planes: &crate::Planes, content_reader: u16, plain_reader: u16) {
+    let mut facts = planes.routes.get(content_reader, 1).unwrap();
+    facts.consumer_capabilities = vec!["elicitation".into()];
+    planes.routes.insert(plain_reader, 1, facts);
 }
 
 pub fn with_process_gauges(report: crate::ModuleControlResponse) -> crate::ModuleControlResponse {
@@ -205,14 +211,14 @@ mod desktop_safety {
     #[test]
     #[should_panic(expected = "a desktop fixture tried to use the native desktop")]
     fn a_fixture_without_substitute_readers_cannot_enter_the_native_plane() {
-        let planes = desktop_planes(Arc::default(), None);
+        let planes = desktop_planes(Arc::default());
         let plane =
             RunningComputerPlane::with_synthetic_driver(NativeComputerPlatformDriver::default);
         assert_substitute_desktop(planes.desktop_fixture, &plane);
     }
 
     fn with_substitutes() -> crate::Planes {
-        let mut planes = desktop_planes(Arc::default(), None);
+        let mut planes = desktop_planes(Arc::default());
         install_substitute_desktop(
             &mut planes,
             RunningComputerPlane::with_synthetic_driver(NativeComputerPlatformDriver::default),
@@ -233,5 +239,13 @@ mod desktop_safety {
     fn substitute_readers_do_not_allow_native_capture() {
         let planes = with_substitutes();
         assert_not_native_desktop(planes.desktop_fixture);
+    }
+
+    #[test]
+    fn desktop_planes_have_no_browser_session_or_admission() {
+        let planes = desktop_planes(Arc::default());
+        assert!(planes.browser_config.is_none());
+        assert!(planes.runtime_browser.is_none());
+        assert!(!planes.browser_dispatch_admitted());
     }
 }

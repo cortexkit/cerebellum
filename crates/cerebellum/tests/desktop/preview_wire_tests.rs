@@ -1202,10 +1202,7 @@ fn planes_serving_a_read(
     rig: Rig,
     release: Arc<tokio::sync::Notify>,
 ) -> (Planes, tokio::sync::mpsc::Receiver<()>, Arc<Rig>) {
-    let mut planes = desktop_planes(
-        Arc::new(cerebellum_core::health::HealthState::default()),
-        None,
-    );
+    let mut planes = desktop_planes(Arc::new(cerebellum_core::health::HealthState::default()));
     let cursor = rig.plane.cursor();
     let rig = Arc::new(rig);
     let (read, read_rx) = tokio::sync::mpsc::channel(4);

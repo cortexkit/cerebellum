@@ -160,7 +160,7 @@ fn rig_with(
     } else {
         plane
     };
-    let mut planes = cerebellum::for_tests::desktop_planes(Arc::default(), None);
+    let mut planes = cerebellum::for_tests::desktop_planes(Arc::default());
     planes.computer_admitted = admitted;
     planes.computer = Ok(Arc::new(with_scripted_linux_session(plane, session)));
     bind_fixture(&planes);

@@ -174,8 +174,9 @@ def declared_slots(tokens, words, start):
             yield i + 1
 
 
-def production_paths(files):
-    scans = {path.resolve(): RUST.scan_structure(path, strict_test=True) for path in files}
+def production_paths(files, test_cfgs=("test",)):
+    scans = {path.resolve(): RUST.scan_structure(path, strict_test=True, strict_test_cfgs=test_cfgs)
+             for path in files}
     # A test module gives its descendants the same cfg restriction. If a file
     # is also included through a non-test path, check its own attributes.
     children = {path: [] for path in scans}
@@ -199,12 +200,14 @@ def production_paths(files):
 
 def fixture_uses(root, paths):
     files = [path for path in paths if path.relative_to(root).is_relative_to(MODULE)]
-    scans, production = production_paths(files)
+    # build.rs admits module_fixtures only for tests, not in shipping builds.
+    scans, production = production_paths(files, ("test", "module_fixtures"))
     for path in sorted(production):
         scan = scans[path]
         for i, (kind, word, line) in enumerate(scan.tokens):
             if kind == "ident" and word == "for_tests" and not RUST.scan_in_regions(scan, i):
-                yield f"{scan.path.relative_to(root)}:{line}: for_tests requires cfg(test)"
+                yield (f"{scan.path.relative_to(root)}:{line}: "
+                       "for_tests requires cfg(test) or cfg(module_fixtures)")
 
 
 def browser_test_use(root, paths, tokens, words):
