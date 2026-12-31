@@ -612,7 +612,9 @@ async fn k5_bus_reconnect_keeps_the_native_drain_and_failed_settlement() {
         "only the other owner confirmed across reconnect"
     );
     assert!(command.admitted().flights_for_test() > 0);
-    assert_eq!(module.store.mail_refusal(OWNER), LIMITED);
+    // A's confirmation can come before this owner's access is read again. Until
+    // then the owner is refused as unknown.
+    until(|| module.store.mail_refusal(OWNER) == LIMITED).await;
 
     records.fail.store(true, Ordering::Release);
     command.cancel(&writer).await;
