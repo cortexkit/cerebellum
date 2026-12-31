@@ -109,10 +109,6 @@ impl NotesProcess {
             if same_hash.iter().any(|known| known.same_element(&element)) {
                 continue;
             }
-            #[cfg(feature = "desk-probe")]
-            if !same_hash.is_empty() {
-                println!("Two elements of the window have one hash");
-            }
             same_hash.push(AxRetainedElement(element.0.clone()));
             count += 1;
             if count + pending.len() >= MAX_TREE {
