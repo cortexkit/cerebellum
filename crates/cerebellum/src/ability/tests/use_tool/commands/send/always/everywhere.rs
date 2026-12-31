@@ -779,7 +779,7 @@ async fn a_restored_mail_rule_cannot_send_for_a_limited_fonso() {
     let fake = Fake::sole_owner();
     let (f, phone) = paired(&fake).await;
     let id = phone.allow(30, vec![sending(AGENT, SENDER, ZOE)]).await;
-    assert_eq!(in_force(&f).await, [id.clone()]);
+    assert_eq!(in_force(&f).await, std::slice::from_ref(&id));
     phone.begin_a_pause().await;
     assert!(in_force(&f).await.is_empty());
     f.store()
