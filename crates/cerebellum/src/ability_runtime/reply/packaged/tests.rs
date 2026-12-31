@@ -130,7 +130,7 @@ fn inner_errors_keep_only_the_code_and_a_bounded_message() {
     all(windows, windows_agent_browser_reviewed)
 ))]
 fn browser_launch_budget_expiry_reads_as_a_host_deadline_not_an_unverified_install() {
-    let launch = crate::browser_choice::attempt::Refusal::Deadline.as_json();
+    let launch = cerebellum_browser::for_tests::resolution::launch_deadline_refusal();
     let Failure::Reply(reply) = Ending::browser_launch(&launch).failure else {
         panic!("expected a refusal");
     };

@@ -104,7 +104,7 @@ pub struct OpenImportProfile {
 
 #[cfg(unix)]
 impl OpenImportProfile {
-    pub fn new() -> Self {
+    pub fn create() -> Self {
         let root = TestRoot::new("open-session");
         let chrome = source("chrome", "Chrome", root.path());
         let data = root.path().join("data");

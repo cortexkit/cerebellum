@@ -172,7 +172,7 @@ impl BrowserScreen {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, browser_fixtures))]
     pub(super) fn for_test() -> Self {
         Self {
             argument: "--ozone-platform=x11",

@@ -66,7 +66,7 @@ fn residue_reply(path: &Path) -> Value {
 /// profile and goes ahead.
 #[tokio::test]
 async fn an_in_use_profile_survives_both_cleanups_until_its_browser_is_gone() {
-    let tree = Tree::new();
+    let tree = Tree::create();
     let stale = tree.profile(STALE_PROFILE);
     // Spelled like a profile, but outside the capture root.
     let outside = Tree::directory(&tree.base.join(STALE_PROFILE));
@@ -102,7 +102,7 @@ async fn an_in_use_profile_survives_both_cleanups_until_its_browser_is_gone() {
 /// even read. With the intent recorded, the same directory is removed.
 #[tokio::test]
 async fn a_correctly_named_profile_without_its_intent_is_kept() {
-    let tree = Tree::new();
+    let tree = Tree::create();
     let stale = tree.profile(STALE_PROFILE);
     let fixture = host_fixture(&tree);
     set_recorded(&fixture, &["capture-18f3a2b4c5d6e7f8-1a2b-4"]);
@@ -131,7 +131,7 @@ async fn a_correctly_named_profile_without_its_intent_is_kept() {
 /// left over can be proved removable.
 #[test]
 fn no_published_evidence_keeps_everything() {
-    let tree = Tree::new();
+    let tree = Tree::create();
     let stale = tree.profile(STALE_PROFILE);
     let template = fixture();
     let module = CaptureModule::new(CaptureEnv {
@@ -171,7 +171,7 @@ async fn unknown_or_partial_process_evidence_keeps_the_profile() {
         }),
     ];
     for reading in readings {
-        let tree = Tree::new();
+        let tree = Tree::create();
         let stale = tree.profile(STALE_PROFILE);
         let fixture = host_fixture(&tree);
         set_use(&fixture, reading.clone());
@@ -189,7 +189,7 @@ async fn unknown_or_partial_process_evidence_keeps_the_profile() {
 /// the journal or the process table, and nothing else is deleted.
 #[tokio::test]
 async fn entries_not_shaped_like_a_profile_are_kept_unread() {
-    let tree = Tree::new();
+    let tree = Tree::create();
     let victim = Tree::directory(&tree.base.join("victim"));
     let link = tree.root.join(STALE_PROFILE);
     symlink(&victim, &link).unwrap();
@@ -223,7 +223,7 @@ async fn entries_not_shaped_like_a_profile_are_kept_unread() {
 #[tokio::test]
 async fn an_unproven_capture_root_keeps_everything() {
     for symlinked in [true, false] {
-        let tree = Tree::new();
+        let tree = Tree::create();
         let stale = tree.profile(STALE_PROFILE);
         let root = if symlinked {
             let link = tree.base.join("linked-root");
@@ -270,7 +270,7 @@ enum Swap {
 #[test]
 fn a_swap_after_the_checks_keeps_everything() {
     for swap in [Swap::Profile, Swap::ProfileForLink, Swap::Root] {
-        let tree = Tree::new();
+        let tree = Tree::create();
         let stale = tree.profile(STALE_PROFILE);
         let moved_profile = tree.base.join("moved-profile");
         let moved_root = tree.base.join("moved-root");
@@ -328,7 +328,7 @@ fn a_swap_after_the_checks_keeps_everything() {
 /// alone: the capture runs the same cleanup itself.
 #[test]
 fn a_running_capture_keeps_the_startup_cleanup_away() {
-    let tree = Tree::new();
+    let tree = Tree::create();
     let stale = tree.profile(STALE_PROFILE);
     let fixture = host_fixture(&tree);
     let held = fixture.module.try_begin().expect("the capture slot");
@@ -345,7 +345,7 @@ fn a_running_capture_keeps_the_startup_cleanup_away() {
 /// starts and the startup cleanup stays away. Once it ends, captures go on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_dropped_capture_keeps_the_slot_until_its_cleanup_ends() {
-    let tree = Tree::new();
+    let tree = Tree::create();
     let stale = tree.profile(STALE_PROFILE);
     let fixture = host_fixture(&tree);
     let gate = Arc::new(BlockingGate::default());
@@ -401,7 +401,7 @@ async fn a_dropped_capture_keeps_the_slot_until_its_cleanup_ends() {
 /// the witness and everything after it are kept.
 #[test]
 fn one_cleanup_reads_a_bounded_number_of_entries() {
-    let tree = Tree::new();
+    let tree = Tree::create();
     for index in 0..MAX_CLEANUP_ENTRIES + 5 {
         tree.profile(&format!("profile-a-b-{:x}", 0x100 + index));
     }
@@ -432,7 +432,7 @@ fn one_cleanup_reads_a_bounded_number_of_entries() {
 /// The report never grows past the bound plus the witness.
 #[test]
 fn a_report_holds_at_most_the_bound_and_one_witness() {
-    let tree = Tree::new();
+    let tree = Tree::create();
     for index in 0..MAX_CLEANUP_ENTRIES + 5 {
         tree.profile(&format!("profile-stale-{index}"));
     }
@@ -480,7 +480,7 @@ impl CaptureLauncher for RetainingLauncher {
 /// holds the intent its launch recorded.
 #[tokio::test]
 async fn a_failed_close_keeps_the_profile_until_the_browser_is_shown_gone() {
-    let tree = Tree::new();
+    let tree = Tree::create();
     let fixture = host_fixture(&tree);
     set_recorded(&fixture, &[]);
     fixture
@@ -539,7 +539,7 @@ fn record_launch_intents(fixture: &Fixture) {
 /// evidence is never even read.
 #[tokio::test]
 async fn a_profile_this_process_made_without_its_intent_is_kept() {
-    let tree = Tree::new();
+    let tree = Tree::create();
     let fixture = host_fixture(&tree);
     set_recorded(&fixture, &[]);
     let (retained, attempt) = retained_profile(&fixture).await;
@@ -586,7 +586,7 @@ async fn a_profile_this_process_made_without_its_intent_is_kept() {
 /// earlier run made.
 #[tokio::test]
 async fn a_profile_made_before_a_restart_needs_its_intent() {
-    let tree = Tree::new();
+    let tree = Tree::create();
     let fixture = host_fixture(&tree);
     set_recorded(&fixture, &[]);
     fixture
@@ -609,7 +609,7 @@ async fn a_profile_made_before_a_restart_needs_its_intent() {
 /// looked at, and the startup cleanup reads and deletes nothing.
 #[tokio::test]
 async fn an_unsupported_platform_never_reads_or_deletes_the_directory() {
-    let tree = Tree::new();
+    let tree = Tree::create();
     let stale = tree.profile(STALE_PROFILE);
     let unrelated = tree.root.join("unrelated-file");
     std::fs::write(&unrelated, b"synthetic").unwrap();
@@ -692,7 +692,7 @@ async fn retained_profile(fixture: &Fixture) -> (PathBuf, String) {
 /// starts. Without the swap, the same record lets the cleanup remove it.
 #[tokio::test]
 async fn a_replaced_directory_is_kept_despite_a_matching_record() {
-    let tree = Tree::new();
+    let tree = Tree::create();
     let fixture = host_fixture(&tree);
     let (retained, attempt) = retained_profile(&fixture).await;
     std::fs::write(retained.join(MARKER), b"synthetic").unwrap();
@@ -710,7 +710,7 @@ async fn a_replaced_directory_is_kept_despite_a_matching_record() {
     assert!(retained.join(MARKER).exists());
     assert_eq!(use_reads(&fixture), Vec::<PathBuf>::new());
 
-    let unswapped = Tree::new();
+    let unswapped = Tree::create();
     let fixture = host_fixture(&unswapped);
     let (retained, attempt) = retained_profile(&fixture).await;
     set_recorded(&fixture, &[&attempt]);
@@ -725,7 +725,7 @@ async fn a_replaced_directory_is_kept_despite_a_matching_record() {
 /// it was.
 #[test]
 fn profile_directory_creation_never_adopts_an_existing_path() {
-    let tree = Tree::new();
+    let tree = Tree::create();
     let existing = tree.profile(STALE_PROFILE);
     let error = HostFs.create_profile_dir(&existing).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
@@ -748,7 +748,7 @@ fn profile_directory_creation_never_adopts_an_existing_path() {
 /// volume, or with the stable identity missing, nothing is removed.
 #[test]
 fn removal_requires_the_complete_recorded_identity() {
-    let tree = Tree::new();
+    let tree = Tree::create();
     let name = std::ffi::OsStr::new(STALE_PROFILE);
     let created = HostFs.create_profile(&tree.root, name).unwrap();
     let directory = tree.root.join(STALE_PROFILE);
@@ -797,7 +797,7 @@ fn removal_requires_the_complete_recorded_identity() {
 /// and the next sign-in starts no browser.
 #[tokio::test]
 async fn a_created_profile_with_a_different_stable_identity_is_kept() {
-    let tree = Tree::new();
+    let tree = Tree::create();
     let fixture = host_fixture(&tree);
     let (retained, _) = retained_profile(&fixture).await;
     {
@@ -867,7 +867,7 @@ fn arm_vanishing(directory: &Path, away: &Path) {
 #[tokio::test]
 async fn an_entry_vanishing_mid_removal_is_never_reported_as_removed() {
     let _guard = HookGuard::take().await;
-    let tree = Tree::new();
+    let tree = Tree::create();
     let fixture = host_fixture(&tree);
     let name = std::ffi::OsStr::new(STALE_PROFILE);
     let created = HostFs.create_profile(&tree.root, name).unwrap();
@@ -918,7 +918,7 @@ async fn the_first_entry_that_stays_is_reported_and_the_rest_goes() {
     const FOLDER: &str = "stays-folder-7c41e2-";
     const INSIDE: &str = "stays-inside-7c41e2";
     let _guard = HookGuard::take().await;
-    let tree = Tree::new();
+    let tree = Tree::create();
     let profile = tree.root.join(STALE_PROFILE);
     for number in ["1", "2"] {
         let folder = profile.join(format!("{FOLDER}{number}"));
@@ -1005,7 +1005,7 @@ fn tree_of(profile: &Path) -> Vec<PathBuf> {
 #[tokio::test]
 async fn a_second_reading_at_the_removal_gate_keeps_the_whole_tree() {
     let _guard = HookGuard::take().await;
-    let tree = Tree::new();
+    let tree = Tree::create();
     let profile = gate_order_profile(&tree);
     let before = tree_of(&profile);
     let fixture = host_fixture(&tree);
@@ -1050,7 +1050,7 @@ async fn a_second_reading_at_the_removal_gate_keeps_the_whole_tree() {
 /// unlinked, and kept when that reading is short of proof.
 #[test]
 fn an_empty_profile_is_kept_when_the_second_reading_refuses() {
-    let tree = Tree::new();
+    let tree = Tree::create();
     let profile = tree.root.join(STALE_PROFILE);
     cerebellum_core::private_fs::create_dir(&profile).unwrap();
     let fixture = host_fixture(&tree);
@@ -1067,7 +1067,7 @@ fn an_empty_profile_is_kept_when_the_second_reading_refuses() {
 /// refusal leaves every entry, nested ones included, as it was.
 #[test]
 fn a_refused_gate_removes_nothing_and_a_gate_runs_once() {
-    let tree = Tree::new();
+    let tree = Tree::create();
     for nested in [true, false] {
         let name = std::ffi::OsStr::new(STALE_PROFILE);
         let created = HostFs.create_profile(&tree.root, name).unwrap();
@@ -1146,7 +1146,7 @@ impl CaptureLauncher for MarkingLauncher {
 #[tokio::test]
 async fn a_creating_capture_disposes_only_on_close_or_absence_proof() {
     for case in ["closed", "never_started", "close_failed", "handle_lost"] {
-        let tree = Tree::new();
+        let tree = Tree::create();
         let fixture = host_fixture(&tree);
         fixture.module.set_launcher(Arc::new(MarkingLauncher {
             inner: Arc::clone(&fixture.launcher),

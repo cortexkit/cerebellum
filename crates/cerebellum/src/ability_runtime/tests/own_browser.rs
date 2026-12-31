@@ -44,27 +44,31 @@ fn pass(gate: &Option<Arc<Semaphore>>) {
     }
 }
 
-impl BrowserSessionLauncher for Arc<Launcher> {
+struct SharedLauncher(Arc<Launcher>);
+
+impl BrowserSessionLauncher for SharedLauncher {
     fn launch(&self, facts: &AcceptedBindFacts, id: &str) -> Result<LaunchedBrowser, Value> {
+        let launcher = &self.0;
         let route = facts.identity.conversation_key.clone();
-        self.launches
+        launcher
+            .launches
             .lock()
             .unwrap()
             .push((facts.identity.clone(), id.into()));
-        self.launched.notify_one();
-        pass(&self.launch_gate);
-        if self.refuse {
+        launcher.launched.notify_one();
+        pass(&launcher.launch_gate);
+        if launcher.refuse {
             return Err(
                 json!({"outcome":"internal_failure", "stage":"spawn", "browser_session_id":id}),
             );
         }
         Ok(LaunchedBrowser {
             process: Box::new(Driver {
-                launcher: self.clone(),
+                launcher: launcher.clone(),
                 url: "about:blank".into(),
             }),
             cleanup: Box::new(Cleanup {
-                launcher: self.clone(),
+                launcher: launcher.clone(),
                 route,
             }),
             executable_identity_checkpoints:
@@ -291,7 +295,7 @@ async fn own_browser_launch_is_lazy_and_does_not_replace_the_outer_tab() {
     };
     let mut planes = planes();
     let launcher = Arc::new(Launcher::default());
-    planes.launch_service = Some(Arc::new(launcher.clone()));
+    planes.launch_service = Some(Arc::new(SharedLauncher(launcher.clone())));
     let mut facts = attended_facts();
     facts.identity.session_kind = SessionKind::Subagent;
     facts.identity.profile_disposition = ProfileDisposition::Disposable;
@@ -440,7 +444,7 @@ async fn own_browser_launch_refusal_stops_the_guest_and_keeps_the_host_stage() {
         refuse: true,
         ..Launcher::default()
     });
-    planes.launch_service = Some(Arc::new(launcher.clone()));
+    planes.launch_service = Some(Arc::new(SharedLauncher(launcher.clone())));
     let facts = attended_facts();
     planes.routes.insert(REQUEST.0, REQUEST.1, facts.clone());
     let Err(Failure::Reply(reply)) =
@@ -478,7 +482,7 @@ async fn own_browser_launch_refusal_stops_the_guest_and_keeps_the_host_stage() {
 async fn own_browser_closes_after_a_guest_trap() {
     let mut planes = planes();
     let launcher = Arc::new(Launcher::default());
-    planes.launch_service = Some(Arc::new(launcher.clone()));
+    planes.launch_service = Some(Arc::new(SharedLauncher(launcher.clone())));
     let facts = attended_facts();
     planes.routes.insert(REQUEST.0, REQUEST.1, facts.clone());
     let mut trapping = BROWSER_GUEST.to_vec();
@@ -530,7 +534,7 @@ async fn own_browser_closes_on_cancel_and_suppression() {
             navigation_gate: Some(gate.clone()),
             ..Launcher::default()
         });
-        planes.launch_service = Some(Arc::new(launcher.clone()));
+        planes.launch_service = Some(Arc::new(SharedLauncher(launcher.clone())));
         let facts = attended_facts();
         planes.routes.insert(REQUEST.0, REQUEST.1, facts.clone());
         let job = tokio::spawn({
@@ -566,7 +570,7 @@ async fn held_past_grace(hold_launch: bool, revoke: bool) {
         navigation_gate: (!hold_launch).then(|| gate.clone()),
         ..Launcher::default()
     });
-    planes.launch_service = Some(Arc::new(launcher.clone()));
+    planes.launch_service = Some(Arc::new(SharedLauncher(launcher.clone())));
     let facts = attended_facts();
     planes.routes.insert(REQUEST.0, REQUEST.1, facts.clone());
     let frame = request();
@@ -690,7 +694,7 @@ fn consent_planes_with_grants(
 ) -> (Planes, Arc<Launcher>) {
     let mut planes = planes();
     let launcher = Arc::new(Launcher::default());
-    planes.launch_service = Some(Arc::new(launcher.clone()));
+    planes.launch_service = Some(Arc::new(SharedLauncher(launcher.clone())));
     let mut management = crate::ManagementPlane::new(Arc::new(
         crate::computer_capability::apps::PlatformResolver::new(),
     ));

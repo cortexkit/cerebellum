@@ -15,6 +15,17 @@ pub(crate) struct NavigateRequest<'a> {
     pub(crate) requested_severity: Severity,
 }
 
+impl BrowserPlane {
+    /// Validate the navigation before the caller checks the destination's site grant.
+    #[doc(hidden)]
+    pub async fn validated_navigation_url<'a>(
+        &self,
+        args: &'a Value,
+    ) -> Result<&'a str, BrowserError> {
+        Ok(NavigateRequest::parse(self, args).await?.url)
+    }
+}
+
 impl<'a> NavigateRequest<'a> {
     pub(crate) async fn parse(plane: &BrowserPlane, args: &'a Value) -> Result<Self, BrowserError> {
         let object = plane

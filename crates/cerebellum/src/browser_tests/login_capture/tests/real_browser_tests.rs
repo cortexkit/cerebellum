@@ -244,11 +244,14 @@ pub(crate) async fn a_page_that_never_answers_is_slow_and_not_a_hung_browser(
 #[ignore = "ci: requires the hosted Ubuntu Chrome Stable package and private Xvfb display"]
 async fn linux_browser_real_capture_tells_a_silent_page_from_a_hung_browser() {
     use crate::browser_choice::{
-        resolution::{ResolutionWorkers, TEST_LOCK},
         BrowserChoice, BrowserProduct, BrowserSettings, ConstructionHooks, PlaneInputs,
     };
     use crate::{HealthState, JournalPersistence, Planes};
-    use cerebellum_browser::for_tests::capture_fixture::{PrivateTree, SharedFakeVault};
+    use cerebellum_browser::for_tests::capture_fixture::{
+        capture_env_with_real_profile, PrivateTree, SharedFakeVault,
+    };
+    use cerebellum_browser::for_tests::resolution::{ResolutionWorkers, TEST_LOCK};
+    use cerebellum_browser::for_tests::set_hooks;
 
     let _serial = TEST_LOCK.lock().await;
     assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
@@ -257,35 +260,33 @@ async fn linux_browser_real_capture_tells_a_silent_page_from_a_hung_browser() {
         Ok("github-hosted"),
         "run only on a provisioned, disposable runner"
     );
-    let tree = PrivateTree::new();
+    let tree = PrivateTree::create();
     let fakes = fixture();
     // A capture is refused on Linux because no backup exclusion can be proven
     // there. The browser and the profile are real; only that proof is faked.
-    let env = CaptureEnv {
-        platform_supported: true,
-        exclusion: fakes.exclusion.clone(),
-        ..CaptureEnv::production_with_root(LOAD_DEADLINE_MS, Some(tree.root.clone()))
-    };
+    let env = capture_env_with_real_profile(&fakes, LOAD_DEADLINE_MS, &tree.root);
+    let mut input = PlaneInputs::new(
+        BrowserSettings {
+            choice: BrowserChoice::Automatic {
+                product: BrowserProduct::ChromeStable,
+            },
+            ..BrowserSettings::default()
+        },
+        true,
+    );
+    set_hooks(
+        &mut input,
+        ConstructionHooks {
+            capture_env: Some(env),
+            ..ConstructionHooks::default()
+        },
+    );
     let planes = Planes::with_browser_state_impl(
         Arc::new(HealthState::new()),
         JournalPersistence::Isolated,
         None,
         None,
-        PlaneInputs {
-            hooks: Some(ConstructionHooks {
-                capture_env: Some(env),
-                ..ConstructionHooks::default()
-            }),
-            ..PlaneInputs::new(
-                BrowserSettings {
-                    choice: BrowserChoice::Automatic {
-                        product: BrowserProduct::ChromeStable,
-                    },
-                    ..BrowserSettings::default()
-                },
-                true,
-            )
-        },
+        input,
     );
     planes
         .capture

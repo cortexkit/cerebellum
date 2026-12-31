@@ -57,6 +57,19 @@ pub fn capture_env(fixture: &Fixture) -> CaptureEnv {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub fn capture_env_with_real_profile(
+    fixture: &Fixture,
+    deadline_ms: u64,
+    root: &Path,
+) -> CaptureEnv {
+    CaptureEnv {
+        platform_supported: true,
+        exclusion: fixture.exclusion.clone(),
+        ..CaptureEnv::production_with_root(deadline_ms, Some(root.to_path_buf()))
+    }
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub fn lose_capture_use_evidence(fixture: &Fixture) {
     *fixture.evidence.profile_use.lock().unwrap() = None;
@@ -1133,7 +1146,7 @@ pub(crate) const MARKER: &str = "synthetic-marker";
 
 #[cfg(unix)]
 impl PrivateTree {
-    pub fn new() -> Self {
+    pub fn create() -> Self {
         use std::os::unix::fs::MetadataExt;
         for _ in 0..16 {
             let mut random = [0_u8; 12];

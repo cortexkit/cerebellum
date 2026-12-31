@@ -793,7 +793,7 @@ mod scratch_evidence_tests {
     /// and the next sign-in starts no browser.
     #[tokio::test]
     async fn only_a_profile_whose_recovered_intent_carries_its_stamp_is_removed() {
-        let tree = PrivateTree::new();
+        let tree = PrivateTree::create();
         let (stamped, stamp) = created_with_stamp(&tree, "profile-18f3a2b4c5d6e7f8-1a2b-3");
         let (legacy, _) = created_with_stamp(&tree, "profile-18f3a2b4c5d6e7f8-1a2b-4");
         let (unrecorded, _) = created_with_stamp(&tree, "profile-18f3a2b4c5d6e7f8-1a2b-5");
@@ -827,7 +827,7 @@ mod scratch_evidence_tests {
     #[tokio::test]
     async fn a_directory_swapped_before_a_restart_is_kept_despite_its_intent() {
         for swapped in [Swapped::Directory, Swapped::Root] {
-            let tree = PrivateTree::new();
+            let tree = PrivateTree::create();
             let (directory, stamp) = created_with_stamp(&tree, "profile-18f3a2b4c5d6e7f8-1a2b-3");
             let moved = tree.base.join("moved");
             match swapped {

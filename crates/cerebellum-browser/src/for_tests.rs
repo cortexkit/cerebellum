@@ -232,6 +232,15 @@ pub mod resolution {
     pub use crate::browser_choice::resolution::{
         ResolutionBudget, ResolutionFailure, ResolutionWorkers, TEST_LOCK,
     };
+
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        all(windows, windows_agent_browser_reviewed)
+    ))]
+    pub fn launch_deadline_refusal() -> serde_json::Value {
+        crate::browser_choice::attempt::Refusal::Deadline.as_json()
+    }
 }
 pub use crate::browser_launch::module_worker::fixtures::{
     publish_pending_browser, PendingBrowserFixture,

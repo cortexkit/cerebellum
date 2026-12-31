@@ -36,7 +36,6 @@ pub enum BrowserProduct {
     #[default]
     ChromeStable,
     #[cfg(target_os = "linux")]
-    #[cfg_attr(not(test), expect(dead_code, reason = "settings cutover"))]
     DebianChromium,
 }
 

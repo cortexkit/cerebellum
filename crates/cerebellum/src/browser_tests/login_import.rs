@@ -91,7 +91,7 @@ async fn open_import_case(
     fail: bool,
     granted: bool,
 ) -> (Value, Value, String, Vec<&'static str>) {
-    let profile = OpenImportProfile::new();
+    let profile = OpenImportProfile::create();
     let mut planes = crate::tests::management_bound_planes_with_admission_facts(
         4,
         1,
