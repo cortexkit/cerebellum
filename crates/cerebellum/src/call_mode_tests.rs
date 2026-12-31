@@ -3,6 +3,8 @@
 use crate::test_support::HANG_GUARD;
 use crate::*;
 
+#[path = "classic_stop_tests.rs"]
+pub(crate) mod classic_stop;
 #[path = "held_reply_tests.rs"]
 pub(crate) mod held_reply_tests;
 use subc_protocol::call_mode::CallMode;
@@ -1200,6 +1202,40 @@ async fn withdraw(planes: &Planes, channel: u16, key: &str, carrier: Option<&str
     serde_json::from_slice(&reply.body).unwrap()
 }
 
+#[tokio::test]
+async fn withdraw_ignores_unknown_members_and_non_stop_reasons() {
+    let planes = bound_run().await;
+    let args = json!({"call_key":"no-such-call"});
+    let ordinary = exchange(
+        &planes,
+        9,
+        40,
+        json!({"name":"tool.withdraw","arguments":args}),
+    )
+    .await;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&ordinary.body).unwrap(),
+        json!({"answer":"unknown_call"})
+    );
+    for (field, value) in [
+        ("reason", json!("person_stopped")),
+        ("reason", json!("some_future_reason")),
+        ("reason", json!(42)),
+        ("some_future_member", json!({"nested":true})),
+    ] {
+        let mut args = args.clone();
+        args[field] = value;
+        let answer = exchange(
+            &planes,
+            9,
+            40,
+            json!({"name":"tool.withdraw","arguments":args}),
+        )
+        .await;
+        assert_eq!(answer.body, ordinary.body, "argument {field}");
+    }
+}
+
 async fn bind_carrier(planes: &Planes, module: &str, scope: ScopeStamp) {
     let mut bind = run_bind(scope);
     if let ModuleControlRequest::RouteBind {
@@ -1304,6 +1340,32 @@ async fn withdraw_cannot_cancel_another_carriers_matching_key() {
     assert_eq!(answer["code"], "withdraw_carrier_mismatch", "{answer}");
     assert!(!cancel.is_cancelled());
     withdraw(&planes, 9, "shared-key", None).await;
+    drop(lane);
+}
+
+#[tokio::test]
+async fn person_stop_cannot_cancel_another_carriers_call() {
+    let planes = bound_run().await;
+    bind_carrier(&planes, "aft", run_stamp()).await;
+    let (lane, _) = planes
+        .browser_queue
+        .arrive("head-conversation".into(), None)
+        .acquire()
+        .await;
+    let (_replies, cancel) = start_queued_run(&planes, "not-afts-call").await;
+    let reply = exchange(
+        &planes,
+        10,
+        40,
+        json!({"name":"tool.withdraw","arguments":{
+            "call_key":"not-afts-call", "carrier":"reserved:basal", "reason":"person_stopped"
+        }}),
+    )
+    .await;
+    let answer: Value = serde_json::from_slice(&reply.body).unwrap();
+    assert_eq!(answer["code"], "withdraw_carrier_mismatch");
+    assert!(!cancel.is_cancelled());
+    withdraw(&planes, 9, "not-afts-call", None).await;
     drop(lane);
 }
 
@@ -1525,6 +1587,38 @@ async fn run_rejects_superseded_head_routes_before_bind() {
 }
 
 #[tokio::test]
+async fn classic_person_stop_requires_the_same_unscoped_carrier() {
+    let planes = isolated_test_planes(&Arc::new(HealthState::new()));
+    bind_head(&planes).await;
+    let mut facts = planes.routes.get(8, 3).unwrap();
+    facts.scope = None;
+    let carrier = journal::call_records::principal_label(facts.principal.as_ref());
+    let handle = CancelHandle::pending();
+    let _call = planes
+        .run_calls
+        .register(&facts, "key", Some(handle.clone().into()))
+        .unwrap();
+    let scope = journal::call_records::ScopeIdentity::from_stamp(&run_stamp());
+    assert!(planes
+        .run_calls
+        .cancellation(&carrier, "key", Some(&scope), true)
+        .is_none());
+    assert!(planes
+        .run_calls
+        .cancellation("wrong-carrier", "key", None, true)
+        .is_none());
+    assert!(planes
+        .run_calls
+        .cancellation(&carrier, "key", None, false)
+        .is_none());
+    let cancel = planes
+        .run_calls
+        .cancellation(&carrier, "key", None, true)
+        .unwrap();
+    assert!(cancel.handle.same_signal(&handle));
+}
+
+#[tokio::test]
 async fn live_run_cancellation_is_bound_to_its_record_scope() {
     let planes = bound_run().await;
     let facts = planes.routes.get(9, 3).unwrap();
@@ -1544,7 +1638,7 @@ async fn live_run_cancellation_is_bound_to_its_record_scope() {
     let scope = journal::call_records::ScopeIdentity::from_stamp(facts.scope.as_ref().unwrap());
     let keyed = planes
         .run_calls
-        .cancellation("reserved:basal", "scope-key", Some(&scope))
+        .cancellation("reserved:basal", "scope-key", Some(&scope), false)
         .unwrap();
     let by_correlation = planes.cancellations.get_call(request_key).unwrap();
     assert_eq!(keyed.cursor_agent().as_deref(), Some("active-agent"));
@@ -1559,10 +1653,10 @@ async fn live_run_cancellation_is_bound_to_its_record_scope() {
     wrong.scope_epoch += 1;
     assert!(planes
         .run_calls
-        .cancellation("reserved:basal", "scope-key", Some(&wrong))
+        .cancellation("reserved:basal", "scope-key", Some(&wrong), false)
         .is_none());
     assert!(planes
         .run_calls
-        .cancellation("reserved:basal", "scope-key", None)
+        .cancellation("reserved:basal", "scope-key", None, false)
         .is_none());
 }

@@ -290,6 +290,30 @@ async fn a_cancel_releases_a_parked_call_and_keeps_the_question_for_the_conversa
 }
 
 #[tokio::test]
+async fn classic_person_stop_closes_the_app_card_in_both_frame_orders() {
+    use crate::call_mode_tests::classic_stop as classic;
+
+    let card = "classic-app-card";
+    for cancel_first in [false, true] {
+        let consent = tests::ScriptedConsent::new();
+        consent.raises(card);
+        consent.script.advertise_answer_uptime();
+        let planes = consent.wire(planes_without_cards(), CHANNEL, EPOCH);
+        let mut body: Value = serde_json::from_slice(&wait_request().body).unwrap();
+        body["name"] = json!("computer_use");
+        body["call_key"] = json!(classic::CALL_KEY);
+        body["arguments"]["action"] = json!("wait");
+        let call = frame(FrameType::Request, CHANNEL, CORR, body);
+        classic::check_both_stop_frames(&planes, &consent.script, call, card, cancel_first).await;
+        let grants = planes.management.agent_grants();
+        let yes = json!({"elicitation_id":card,"state":"answered","answered_choice_id":"allow_30m",
+            "answered_at_ms":grants.now_ms(),"answered_uptime_ms":grants.accepted_uptime_ms()});
+        classic::check_late_answer_ignored(&planes, &consent.script, (CHANNEL, EPOCH), yes).await;
+        assert!(grants.live_rows(None, grants.now_ms()).unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn turn_stop_cancel_computer_app_card_accepts_empty_and_legacy_bodies() {
     let mut replies = Vec::new();
     for legacy_body in [false, true] {

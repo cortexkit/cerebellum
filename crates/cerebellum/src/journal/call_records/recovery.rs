@@ -59,6 +59,7 @@ impl Entry {
             record,
             conversation_key: String::new(),
             ask_id: None,
+            cancelled_wait: None,
             reply: None,
             reply_bytes: 0,
             cached_at: None,

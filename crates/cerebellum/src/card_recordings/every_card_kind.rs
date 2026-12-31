@@ -443,6 +443,7 @@ fn assert_login_card_life(kind: &str, card: &CardDetails) {
                     history_removals: None,
                     history_given: None,
                     card_words: false,
+                    withdraw_person_stopped: false,
                 });
         let params = &negotiated.params;
         assert_eq!(params["expires_in_ms"], 1_800_000, "{kind}: expires_in_ms");

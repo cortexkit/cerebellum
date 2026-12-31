@@ -428,6 +428,38 @@ async fn a_card_that_was_taken_back_allows_nothing_after_a_restart_either() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn person_stop_retries_a_lost_reply_after_restart_without_allowing_a_late_yes() {
+    for answered in [true, false] {
+        let computer = Computer::new(true);
+        let planes = computer.start();
+        ask_and_leave(&planes).await;
+        computer.approvals.lose_next(wire::CONSENT_WITHDRAW);
+        with_live(async {
+            let facts = planes.routes.get(1, 1).unwrap();
+            let live = crate::consent_drain::live_call_on(&facts, &planes, (1, 1)).unwrap();
+            let lock = planes.consent.settlement_lock(live.session());
+            let _pass = lock.lock().await;
+            assert!(planes
+                .consent
+                .mark_person_stop(live.session(), Some("el_1"), None, || {}));
+            let mut session = planes.consent.session(&live).await.unwrap();
+            session.send_person_stop("el_1").await.unwrap_err();
+        })
+        .await;
+        if answered {
+            computer.answer("el_1", "allow_always");
+        }
+        drop(planes);
+
+        let planes = computer.start();
+        read_all(&planes).await;
+        assert_eq!(allowed(&planes), []);
+        assert!(computer.approvals.unacknowledged().is_empty());
+        assert!(computer.approvals.open().is_empty());
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_yes_for_a_deleted_fonso_allows_nothing() {
     let computer = Computer::new(true);
     let planes = computer.start();

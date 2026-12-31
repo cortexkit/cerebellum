@@ -130,6 +130,89 @@ async fn unsupported_turn_on_refuses_before_reading_any_personal_store_or_filing
 }
 
 #[tokio::test]
+async fn person_stop_takes_back_an_ability_card_and_the_next_call_asks_again() {
+    use crate::cingulate_client::{
+        card,
+        desk::{program::PERSON_STOP, InCall, LetGo},
+        wire, Reply,
+    };
+    use cerebellum_ability::package::{builtin_manifest, parse_builtin};
+
+    let package = parse_builtin(builtin_manifest(Token::Calendar)).unwrap();
+    let (planes, _) = fixture_helper(Config {
+        result: json!({"choices":[{"id":"EDS-Calendar-UID", "label":"Work"}]}),
+        ..Config::default()
+    });
+    let picks = offer(&planes, PickRequest::AttendedCall).await.unwrap();
+    let before = rows(&planes).await;
+    let peer = ScriptedCingulate::new();
+    peer.report_features(Some(CingulateFeatures {
+        card_picks: true,
+        card_presence: true,
+        ..Default::default()
+    }));
+    peer.then(
+        wire::CONSENT_REQUEST,
+        Reply::Result(json!({"elicitation_id":"old-card"})),
+    )
+    .then(wire::CONSENT_AWAIT, Reply::Hang)
+    .then(
+        wire::CONSENT_WITHDRAW,
+        Reply::Result(json!({"elicitation_id":"old-card","state":"withdrawn"})),
+    )
+    .then(
+        wire::CONSENT_ANSWERS,
+        Reply::Result(json!({"cursor":1,"records":[{
+            "elicitation_id":"old-card", "state":"answered", "answered_choice_id":"allow"
+        }]})),
+    )
+    .then(wire::CONSENT_ACK, Reply::Result(json!({"cursor":1})))
+    .then(
+        wire::CONSENT_REQUEST,
+        Reply::Result(json!({"elicitation_id":"new-card"})),
+    );
+    let desk = ConsentDesk::new(Arc::new(peer.clone()));
+    let (live, _guard) = live_call("sc_test");
+    let mut session = desk.session(&live).await.unwrap();
+    let (subject, request) = card::ability_turn_on("agent-alf", None, &package, &picks);
+    let id = session.raise(request, &subject).await.unwrap();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let wait = session.park(&id, std::time::Duration::from_secs(60), async {
+        stop.store(true, Ordering::Release);
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        LetGo::Detach
+    });
+    assert_eq!(
+        PERSON_STOP.scope(Arc::clone(&stop), wait).await,
+        InCall::Cancelled
+    );
+    assert!(desk.raised(&id).is_none());
+    let late = session
+        .drain_answers(&mut |_, _, _| panic!("a stopped card cannot be applied"))
+        .await
+        .unwrap();
+    assert_eq!(late.ignored, [id]);
+    assert_eq!(
+        rows(&planes).await,
+        before,
+        "a stopped card must not add a grant"
+    );
+    let (subject, request) = card::ability_turn_on("agent-alf", None, &package, &picks);
+    assert_eq!(session.raise(request, &subject).await.unwrap(), "new-card");
+    assert_eq!(
+        peer.methods(),
+        [
+            wire::CONSENT_REQUEST,
+            wire::CONSENT_AWAIT,
+            wire::CONSENT_WITHDRAW,
+            wire::CONSENT_ANSWERS,
+            wire::CONSENT_ACK,
+            wire::CONSENT_REQUEST
+        ]
+    );
+}
+
+#[tokio::test]
 async fn ability_turn_on_matches_the_pinned_cingulate_request() {
     use crate::cingulate_client::{card, wire, Reply};
     use cerebellum_ability::package::{builtin_manifest, parse_builtin};

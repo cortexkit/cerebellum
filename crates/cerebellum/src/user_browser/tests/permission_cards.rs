@@ -967,8 +967,10 @@ async fn a_cancelled_site_card_never_grants_whatever_the_withdrawal_says() {
             "a later call must not join the cancelled card"
         );
 
+        // The next pass retries taking back the card. Even an answered reply
+        // to that retry cannot restore the cancelled offer's grant intent.
         script
-            .then(wire::CONSENT_GET, Reply::Result(answered.clone()))
+            .then(wire::CONSENT_WITHDRAW, Reply::Result(answered.clone()))
             .then(
                 wire::CONSENT_ANSWERS,
                 Reply::Result(json!({"records":[answered],"cursor":1})),
@@ -1371,6 +1373,7 @@ async fn route_goodbye_waits_for_confirmed_session_end_without_revoking_the_save
         history_removals: None,
         history_given: None,
         card_words: false,
+        withdraw_person_stopped: false,
     }));
     fixture
         .call(3, json!({"browser":"user","action":"status"}), "")

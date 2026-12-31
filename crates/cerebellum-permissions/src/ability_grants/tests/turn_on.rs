@@ -105,6 +105,7 @@ fn cingulate_with(card_check_setting: bool) -> Arc<ScriptedCingulate> {
         history_removals: None,
         history_given: None,
         card_words: false,
+        withdraw_person_stopped: false,
     }));
     service
 }

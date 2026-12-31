@@ -105,6 +105,7 @@ fn exported() -> Vec<(String, FixtureCard)> {
                         history_removals: None,
                         history_given: None,
                         card_words: false,
+                        withdraw_person_stopped: false,
                     },
                 );
                 result.push((

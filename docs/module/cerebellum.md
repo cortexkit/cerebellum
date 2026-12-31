@@ -83,6 +83,8 @@ Chrome 137 and later ignores the `--load-extension` command-line switch, so don'
 
 Approval cards appear in the Alfonso apps. A site card names the access level. The levels are the same in both browsers, but approvals for the Fonso's browser and your Chrome are separate.
 
+When you stop a Fonso, its open approval cards close unless another action still needs the same answer. If the Fonso runs out of time or a program ends on its own, you can still answer its cards before they expire.
+
 - **Browse:** Read pages, follow links and click ordinary buttons.
 - **Edit:** Also type and change form fields.
 - **Full site access:** Also make lasting changes, such as saving, sending and posting. This includes submitting sign-in and payment forms and forms the browser couldn't check for sensitive fields. The Fonso still can't type directly into password or payment fields.

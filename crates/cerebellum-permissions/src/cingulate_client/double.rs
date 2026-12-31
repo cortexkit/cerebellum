@@ -142,6 +142,7 @@ impl ScriptedCingulate {
             history_removals: Some(false),
             history_given: Some(false),
             card_words: false,
+            withdraw_person_stopped: false,
         }));
         service
     }

@@ -604,6 +604,7 @@ mod tests {
                         history_removals: Some(false),
                         history_given: Some(false),
                         card_words: false,
+                        withdraw_person_stopped: false,
                     }),
                     "answer-uptime-only" => test_answer_uptime(),
                     "single-use-only" => Some(CingulateFeatures {

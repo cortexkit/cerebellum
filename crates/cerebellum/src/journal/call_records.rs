@@ -1002,6 +1002,9 @@ struct Entry {
     record: CallRecord,
     conversation_key: String,
     ask_id: Option<String>,
+    // A Cancel frame detached this call's card. If the process restarts before
+    // the matching Stop arrives, the card can stay open like any other detach.
+    cancelled_wait: Option<String>,
     reply: Option<CachedReply>,
     reply_bytes: usize,
     cached_at: Option<Instant>,
@@ -1658,6 +1661,7 @@ impl CallRecords {
             record,
             conversation_key: conversation_key.to_string(),
             ask_id: None,
+            cancelled_wait: None,
             reply: None,
             reply_bytes: 0,
             cached_at: None,

@@ -232,6 +232,7 @@ impl CingulateRoute for ServiceRoute {
             history_removals: None,
             history_given: None,
             card_words: false,
+            withdraw_person_stopped: false,
         })
     }
     fn call<'a>(

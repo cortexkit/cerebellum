@@ -251,9 +251,10 @@ impl ConsentDesk {
         }
     }
 
-    /// Whether this card belongs to another chat than `session`. Two chats can have the
-    /// same conversation, one after the other.
-    pub(crate) fn is_of_another_chat(&self, id: &str, session: &SessionKey) -> bool {
-        self.raised(id).is_some_and(|card| card.session != *session)
+    /// Two chats can have the same conversation, one after the other. A card
+    /// from the earlier chat, or one taken back, cannot answer the new call.
+    pub(crate) fn can_join(&self, id: &str, session: &SessionKey) -> bool {
+        self.raised(id)
+            .is_some_and(|card| card.session == *session && !self.is_lost_to_a_call(&card))
     }
 }

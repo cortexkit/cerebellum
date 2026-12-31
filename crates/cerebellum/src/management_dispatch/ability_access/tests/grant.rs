@@ -801,6 +801,7 @@ async fn settings_grant_and_an_open_turn_on_card_only_commit_once_in_either_orde
             history_removals: None,
             history_given: None,
             card_words: false,
+            withdraw_person_stopped: false,
         }));
         let desk = ConsentDesk::new(Arc::new(service.clone()));
         let scope = ScopeStamp::new(

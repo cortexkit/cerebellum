@@ -149,10 +149,22 @@ impl ConsentDesk {
         }
     }
 
+    /// Approvals confirmed that the answer beat the first withdrawal. Let the
+    /// ordinary settlement path read it; a retry cannot give this permission.
+    pub(super) fn restore_answer_before_stop(&self, id: &str) {
+        if let Some(card) = lock(&self.registry).get_mut(id) {
+            card.lifecycle.taken_back = false;
+            if card.kind != CardKind::UserBrowserSite {
+                card.lifecycle.program_waits = false;
+            }
+        }
+        let _ = self.save();
+    }
+
     /// Whether a call must not wait on this card, because an answer to it can't
     /// count any more.
     pub fn is_lost_to_a_call(&self, card: &RaisedCard) -> bool {
-        self.reads_own_cards() && card.lifecycle.taken_back
+        card.lifecycle.taken_back
     }
 
     pub(super) fn begin_filing(&self) -> Filing<'_> {
@@ -283,11 +295,11 @@ impl DeskSession<'_> {
                 .as_ref()
                 .is_some_and(|choice| choice != "allow_once" && card.grant_ids.contains(choice))
         };
-        self.own.is_some()
-            && (card.lifecycle.ended
-                || card.lifecycle.taken_back
-                || !same_agent(record, card)
-                || (card.lifecycle.chat_over && !grants_the_fonso()))
+        card.lifecycle.taken_back
+            || (self.own.is_some()
+                && (card.lifecycle.ended
+                    || !same_agent(record, card)
+                    || (card.lifecycle.chat_over && !grants_the_fonso())))
     }
 }
 

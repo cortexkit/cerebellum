@@ -339,12 +339,17 @@ pub(super) async fn handle_admitted_keyed_tool_request(
     );
     let request = cerebellum_core::reply_notes::INPUT_POSTED.scope(
         cerebellum_core::reply_notes::InputPosted::default(),
-        Box::pin(dispatch_keyed_tool_request(
-            frame,
-            writer,
-            planes,
-            original.as_deref(),
-        )),
+        cingulate_client::desk::program::PERSON_STOP.scope(
+            cingulate_client::desk::program::PERSON_STOP
+                .try_with(Arc::clone)
+                .unwrap_or_default(),
+            Box::pin(dispatch_keyed_tool_request(
+                frame,
+                writer,
+                planes,
+                original.as_deref(),
+            )),
+        ),
     );
     // Keep the keyed handler out of the picture scope's stack frame. Otherwise
     // the wrapper holds both the captured handler and its active await state.
@@ -415,13 +420,17 @@ pub(super) async fn handle_keyed_tool_request_inner(
         Ok(body) => body,
         Err(()) => return refuse_ability_envelope(&frame, writer).await,
     };
-    Box::pin(dispatch_keyed_tool_request(
-        frame,
-        writer,
-        planes,
-        original.as_deref(),
-    ))
-    .await
+    cingulate_client::desk::program::PERSON_STOP
+        .scope(
+            Arc::default(),
+            Box::pin(dispatch_keyed_tool_request(
+                frame,
+                writer,
+                planes,
+                original.as_deref(),
+            )),
+        )
+        .await
 }
 
 fn original_ability_body(frame: &Frame) -> Result<Option<Vec<u8>>, ()> {
@@ -1438,7 +1447,7 @@ pub(super) async fn record_reply(out: &Frame, pending: &mut PendingSettlement, p
     }
 }
 
-/// `tool.withdraw {call_key, scope?, carrier?}`: what became of a recorded
+/// `tool.withdraw {call_key, scope?, carrier?, reason?}`: what became of a recorded
 /// call, interrupting a live codemode call after authorization. Only a record
 /// that merely asked a person guarantees its action will never run. The
 /// question may still record a grant for a future call.
@@ -1478,13 +1487,6 @@ async fn handle_tool_withdraw(
             Some(Value::Object(arguments)) => arguments,
             Some(_) => return invalid("arguments", "wrong_type"),
         };
-        if let Some(field) = arguments
-            .keys()
-            .filter(|field| !matches!(field.as_str(), "call_key" | "scope" | "carrier"))
-            .min()
-        {
-            return Err((format!("arguments.{field}"), "unknown_field"));
-        }
         let call_key = match arguments.get("call_key") {
             None => return invalid("arguments.call_key", "missing_field"),
             Some(Value::String(key)) if call_records::valid_call_key(key) => key.clone(),
@@ -1517,9 +1519,11 @@ async fn handle_tool_withdraw(
             Some(Value::String(carrier)) if !carrier.is_empty() => Some(carrier.clone()),
             Some(_) => return invalid("arguments.carrier", "wrong_type"),
         };
-        Ok((call_key, named_scope, carrier))
+        let person_stopped =
+            arguments.get("reason").and_then(Value::as_str) == Some("person_stopped");
+        Ok((call_key, named_scope, carrier, person_stopped))
     })();
-    let (call_key, named_scope, carrier) = match checked {
+    let (call_key, named_scope, carrier, person_stopped) = match checked {
         Ok(checked) => checked,
         Err((field, reason)) => {
             return tool_provider::send_error(
@@ -1612,7 +1616,7 @@ async fn handle_tool_withdraw(
     }
     match lookup {
         Lookup::Own(mut snapshot) => {
-            if snapshot.state == call_records::CallState::Asked {
+            if !person_stopped && snapshot.state == call_records::CallState::Asked {
                 let _ = planes
                     .calls
                     .abandon_held_call(&carrier, &call_key, wall_clock_ms());
@@ -1622,14 +1626,44 @@ async fn handle_tool_withdraw(
                     Box::pin(consent_drain::detach_ended_programs(planes, &live)).await;
                 }
             }
-            if let Some(call) = planes
-                .run_calls
-                .cancellation(&carrier, &call_key, stamped.as_ref())
-            {
+            let running = planes.run_calls.cancellation(
+                &carrier,
+                &call_key,
+                if person_stopped {
+                    snapshot.scope.as_ref()
+                } else {
+                    stamped.as_ref()
+                },
+                person_stopped,
+            );
+            if let Some(call) = &running {
                 planes.browser_resumes.cancel_handle(&call.handle);
                 call.handle.cancel();
                 if let (Some(agent), Some(cursor)) = (call.cursor_agent(), planes_cursor(planes)) {
                     cursor.end(&agent);
+                }
+            }
+            if person_stopped {
+                planes.calls.prevent_consent_resume(&carrier, &call_key);
+            }
+            if person_stopped
+                && (snapshot.state == call_records::CallState::Asked
+                    || planes
+                        .calls
+                        .stoppable_consent(&carrier, &call_key)
+                        .is_some())
+            {
+                match consent_drain::live_call_on(&facts, planes, (channel, epoch)) {
+                    Ok(live) => {
+                        Box::pin(consent_drain::stop_call(planes, &live, &carrier, &call_key)).await
+                    }
+                    Err(_) if snapshot.state == call_records::CallState::Asked => {
+                        let _ =
+                            planes
+                                .calls
+                                .abandon_held_call(&carrier, &call_key, wall_clock_ms());
+                    }
+                    Err(_) => {}
                 }
             }
             let answer = call_records::withdraw_answer(&snapshot);

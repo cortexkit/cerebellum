@@ -15,6 +15,8 @@ use std::sync::{atomic::AtomicUsize, Mutex};
 
 #[path = "held_browser_approval_snapshot_tests.rs"]
 mod approval_snapshot;
+#[path = "held_browser_stop_tests.rs"]
+mod person_stop;
 #[path = "held_browser_press_key_tests.rs"]
 pub(crate) mod press_key;
 #[path = "held_browser_website_pending_tests.rs"]

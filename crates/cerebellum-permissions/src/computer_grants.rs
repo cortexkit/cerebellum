@@ -2298,7 +2298,15 @@ impl ComputerGrants {
                 if let Some(answer) = state.login_answers.get(&subject) {
                     return LoginConsent::Ended(answer.answer.clone());
                 }
-                join_open(&mut state, &(subject.clone(), false))
+                let key = (subject.clone(), false);
+                if state
+                    .open_by_subject
+                    .get(&key)
+                    .is_some_and(|id| !desk.can_join(id, live.session()))
+                {
+                    state.open_by_subject.remove(&key);
+                }
+                join_open(&mut state, &key)
             };
             let (ask_id, id, settled, completion) = match joined {
                 Some(joined) => joined,
@@ -2623,7 +2631,7 @@ impl ComputerGrants {
             // that chat could wait on it.
             let mut state = lock(&self.state);
             let open = state.open_by_subject.get(&subject_key);
-            if open.is_some_and(|id| carrier.desk().is_of_another_chat(id, live.session())) {
+            if open.is_some_and(|id| !carrier.desk().can_join(id, live.session())) {
                 state.open_by_subject.remove(&subject_key);
             }
         }

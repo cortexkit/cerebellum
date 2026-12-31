@@ -1,4 +1,5 @@
 use super::{CancelHandle, TerminalArbiter, TerminalCause};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
 type RequestKey = (u16, u32, u64);
@@ -8,6 +9,7 @@ type RequestCancelMap = std::collections::BTreeMap<RequestKey, CallCancellation>
 pub(crate) struct CallCancellation {
     pub(crate) handle: CancelHandle,
     terminal: Arc<OnceLock<Weak<TerminalArbiter>>>,
+    frame_cancel: Arc<AtomicBool>,
 }
 
 impl From<CancelHandle> for CallCancellation {
@@ -15,11 +17,21 @@ impl From<CancelHandle> for CallCancellation {
         Self {
             handle,
             terminal: Arc::new(OnceLock::new()),
+            frame_cancel: Arc::default(),
         }
     }
 }
 
 impl CallCancellation {
+    pub(super) fn cancel_from_frame(&self) {
+        self.frame_cancel.store(true, Ordering::Release);
+        self.handle.cancel();
+    }
+
+    pub(crate) fn cancelled_by_frame(&self) -> bool {
+        self.frame_cancel.load(Ordering::Acquire)
+    }
+
     #[cfg(test)]
     pub(crate) fn terminal_for_test(&self) -> Option<Arc<TerminalArbiter>> {
         self.terminal.get().and_then(Weak::upgrade)

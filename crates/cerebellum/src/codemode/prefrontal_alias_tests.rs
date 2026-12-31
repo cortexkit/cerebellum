@@ -83,19 +83,19 @@ fn rename_run_cancellation_follows_scope_alias_but_not_another_ref_or_epoch() {
             scope_epoch: 7,
         };
         assert!(calls
-            .cancellation("reserved:basal", "call", Some(&scope))
+            .cancellation("reserved:basal", "call", Some(&scope), false)
             .is_none());
         scope.reference = "run".into();
         scope.scope_epoch += 1;
         assert!(calls
-            .cancellation("reserved:basal", "call", Some(&scope))
+            .cancellation("reserved:basal", "call", Some(&scope), false)
             .is_none());
         scope.scope_epoch -= 1;
         assert!(calls
-            .cancellation("reserved:aft", "call", Some(&scope))
+            .cancellation("reserved:aft", "call", Some(&scope), false)
             .is_none());
         calls
-            .cancellation("reserved:basal", "call", Some(&scope))
+            .cancellation("reserved:basal", "call", Some(&scope), false)
             .expect("the renamed scope can cancel its held call")
             .handle
             .cancel();

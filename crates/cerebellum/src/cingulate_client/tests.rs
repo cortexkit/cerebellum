@@ -449,6 +449,7 @@ fn single_use_is_negotiated_only_for_login_cards_across_all_kinds() {
                     history_removals: None,
                     history_given: None,
                     card_words: false,
+                    withdraw_person_stopped: false,
                 },
             ] {
                 let card = request_for(kind, &body, deadline).for_features(features);
@@ -697,6 +698,7 @@ async fn single_use_login_answers_stay_attached_and_timeouts_detach_before_pendi
         history_removals: None,
         history_given: None,
         card_words: false,
+        withdraw_person_stopped: false,
     });
 
     let cingulate = ScriptedCingulate::new();

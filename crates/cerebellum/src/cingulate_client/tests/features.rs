@@ -141,6 +141,7 @@ async fn old_or_unknown_cingulate_receives_only_safe_options_and_records_only_sa
             history_removals: Some(false),
             history_given: Some(false),
             card_words: false,
+            withdraw_person_stopped: false,
         }),
         false,
     )
@@ -169,6 +170,7 @@ async fn supporting_cingulate_receives_the_full_card_and_records_danger_answers(
             history_removals: Some(false),
             history_given: Some(false),
             card_words: false,
+            withdraw_person_stopped: false,
         }),
         true,
     )
