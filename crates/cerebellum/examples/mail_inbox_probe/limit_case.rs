@@ -5,7 +5,7 @@ use cerebellum_ability::package::mail_address_texts::{NO_MORE_ANSWERS, NO_MORE_E
 use serde_json::{json, Value};
 
 /// The commands refuse from this number on.
-#[cfg(all(target_os = "macos", mail_address_reviewed))]
+#[cfg(any(test, all(target_os = "macos", mail_address_reviewed)))]
 pub const NEARLY: u32 = 48;
 
 /// The three calls that make an email, and the three that read.
