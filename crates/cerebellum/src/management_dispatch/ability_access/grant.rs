@@ -455,7 +455,7 @@ impl Call<'_> {
                             self.facts,
                             agent_id,
                             [(&*ability, history)],
-                            self.pressed_at,
+                            (self.pressed_at, !checked.pure_withdrawal),
                         );
                         for row in &saved.rows {
                             self.planes.calls.events.ability_access_changed(row.clone());
@@ -494,7 +494,7 @@ impl Call<'_> {
                     self.facts,
                     agent_id,
                     [(&*ability, history)],
-                    self.pressed_at,
+                    (self.pressed_at, !checked.pure_withdrawal),
                 );
                 let state = change.state.as_str();
                 if let (Some(catalog), Some(identity)) = (catalog, identity) {
@@ -667,7 +667,14 @@ impl Call<'_> {
                 Ok(saved) => saved,
                 Err(reply) => return Ok(reply),
             };
-        history::report_save(self.planes, self.facts, agent_id, history, self.pressed_at);
+        let asked = !items.iter().all(|item| item.checked.pure_withdrawal);
+        history::report_save(
+            self.planes,
+            self.facts,
+            agent_id,
+            history,
+            (self.pressed_at, asked),
+        );
         let results: Vec<_> = items
             .iter()
             .zip(&saved.changes)

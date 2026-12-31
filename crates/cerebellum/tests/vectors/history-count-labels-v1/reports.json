@@ -1,0 +1,90 @@
+[
+  {
+    "method": "permissions.report_removed",
+    "params": {
+      "by": {
+        "place": "this_computer"
+      },
+      "id": "00000000000000000000000000000001",
+      "pressed": "ability_reduced",
+      "removed_at_ms": 1798700000000,
+      "rows": [
+        {
+          "holder": {
+            "agent_id": "settings-agent",
+            "kind": "agent"
+          },
+          "id": "@cortexkit/ability-calendar",
+          "scope_label": "Calendar: 1 calendar"
+        }
+      ],
+      "scope": "this_computer"
+    }
+  },
+  {
+    "method": "permissions.report_removed",
+    "params": {
+      "by": {
+        "place": "this_computer"
+      },
+      "id": "00000000000000000000000000000001",
+      "pressed": "ability_reduced",
+      "removed_at_ms": 1798700000000,
+      "rows": [
+        {
+          "holder": {
+            "agent_id": "settings-agent",
+            "kind": "agent"
+          },
+          "id": "@cortexkit/ability-calendar",
+          "scope_label": "Calendar: 2 calendars"
+        }
+      ],
+      "scope": "this_computer"
+    }
+  },
+  {
+    "method": "permissions.report_removed",
+    "params": {
+      "by": {
+        "place": "this_computer"
+      },
+      "id": "00000000000000000000000000000001",
+      "pressed": "ability_reduced",
+      "removed_at_ms": 1798700000000,
+      "rows": [
+        {
+          "holder": {
+            "agent_id": "settings-agent",
+            "kind": "agent"
+          },
+          "id": "@cortexkit/ability-reminders",
+          "scope_label": "Reminders: 1 reminder list"
+        }
+      ],
+      "scope": "this_computer"
+    }
+  },
+  {
+    "method": "permissions.report_removed",
+    "params": {
+      "by": {
+        "place": "this_computer"
+      },
+      "id": "00000000000000000000000000000001",
+      "pressed": "ability_reduced",
+      "removed_at_ms": 1798700000000,
+      "rows": [
+        {
+          "holder": {
+            "agent_id": "settings-agent",
+            "kind": "agent"
+          },
+          "id": "@cortexkit/ability-reminders",
+          "scope_label": "Reminders: 2 reminder lists"
+        }
+      ],
+      "scope": "this_computer"
+    }
+  }
+]

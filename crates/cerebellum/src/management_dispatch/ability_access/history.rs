@@ -397,12 +397,14 @@ pub(super) fn change(
     }
 }
 
+/// `checked` says whether the person was asked about this very save. A save that
+/// only takes something away asks nobody.
 pub(super) fn report_save<'a>(
     planes: &Planes,
     facts: &AcceptedBindFacts,
     agent_id: &str,
     changes: impl IntoIterator<Item = (&'a str, Change)>,
-    pressed_at: u64,
+    (pressed_at, checked): (u64, bool),
 ) {
     let changes: Vec<_> = changes.into_iter().collect();
     let has_given = changes.iter().any(|(_, change)| change.given.is_some());
@@ -431,10 +433,13 @@ pub(super) fn report_save<'a>(
         (1, 0) => SavePressed::Widened,
         _ => SavePressed::Changed,
     };
-    planes
-        .consent_drain
-        .history
-        .record_save(agent_id, pressed, by(facts, true), pressed_at, rows);
+    planes.consent_drain.history.record_save(
+        agent_id,
+        pressed,
+        by(facts, checked),
+        pressed_at,
+        rows,
+    );
 }
 
 #[cfg(test)]
