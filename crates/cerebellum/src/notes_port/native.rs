@@ -226,6 +226,8 @@ impl Session for NativeSession<'_> {
                     raw_id: folder.id,
                     title: folder.name,
                     account: account.name.clone(),
+                    #[cfg(organizer_changes_reviewed)]
+                    account_id: account.id.clone(),
                     picker_detail: detail,
                     shared: folder.shared,
                 });

@@ -27,6 +27,28 @@ pub fn expected_result(change: &Change, inspection: &Inspection) -> Result<Expec
         _ => return Err(Refuse::Projection),
     };
     let values = match (change.operation(), change.data(), before) {
+        #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+        (NotesDelete, _, Some(ItemValues::Note(_))) => return Ok(ExpectedResult::Deleted),
+        #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+        (NotesAppend | NotesEdit, _, Some(ItemValues::Note(values))) => {
+            ItemValues::Note(values.clone())
+        }
+        #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+        (NotesCreate, ChangeData::Notes(fields), None)
+            if matches!(
+                inspection.subject,
+                InspectedSubject::Create {
+                    destination: target::Destination::Notes
+                }
+            ) =>
+        {
+            ItemValues::Note(NoteValues {
+                title: Text::new(fields.title.as_deref()),
+                change: NotePreview::Create {
+                    body: Text::new(fields.body.as_deref()),
+                },
+            })
+        }
         (RemindersDelete, _, Some(ItemValues::Reminder(_)))
         | (EventsDelete, _, Some(ItemValues::Event(_)))
         | (ContactsDelete, _, Some(ItemValues::Contact(_))) => return Ok(ExpectedResult::Deleted),

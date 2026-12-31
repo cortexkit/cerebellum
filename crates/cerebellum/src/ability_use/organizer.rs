@@ -16,7 +16,7 @@ pub(crate) mod approval;
 mod handover;
 pub(crate) mod reads;
 pub(crate) mod replies;
-mod source;
+pub(crate) mod source;
 
 use std::{
     collections::BTreeSet,
@@ -494,7 +494,7 @@ impl Admission {
         let frame = self.inspect_frame(token, picks)?;
         let reply = self
             .turns
-            .inspect(&frame, self.deadline, self.terminal.as_ref())
+            .inspect(&frame, self.deadline, &self.terminal)
             .await
             .map_err(|stop| self.stopped_by(stop))?;
         read(reply)
@@ -524,6 +524,8 @@ impl Admission {
             ChangeStop::Cancelled => self.stopped(),
             ChangeStop::Expired => Refusal::new("expired"),
             ChangeStop::HelperUnavailable => Refusal::new("helper_unavailable"),
+            #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+            ChangeStop::SourceRefused(code) => Refusal::new(code),
         }
     }
 }

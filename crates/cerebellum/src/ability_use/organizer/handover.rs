@@ -95,6 +95,8 @@ impl Finalized {
                 ChangeStop::Cancelled => "cancelled",
                 ChangeStop::Expired => "expired",
                 ChangeStop::HelperUnavailable => "helper_unavailable",
+                #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+                ChangeStop::SourceRefused(code) => code,
             })),
         };
         if let Some(begun) = begun {
@@ -134,7 +136,7 @@ impl Admission {
                 .open_session(self.terminal.as_ref())
                 .await
                 .map_err(stopped)?;
-            let reply = session.inspect(&frame, self.terminal.as_ref()).await;
+            let reply = session.inspect(&frame, &self.terminal).await;
             Ok((session, read(reply.map_err(stopped)?)?))
         };
         looked.await.map_err(|refusal| {

@@ -343,6 +343,8 @@ impl Preview<'_> {
                 Field::list("Alerts", self.alerts(&item.alerts)?),
             ],
             ItemValues::Contact(item) => contact_fields(item),
+            #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+            ItemValues::Note(_) => return Err(PreviewError::Unknown),
         })
     }
 

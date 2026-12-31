@@ -18,31 +18,45 @@ use crate::{
     },
 };
 
-pub(super) struct ChangeRequest {
+#[derive(Clone)]
+pub(crate) struct ChangeRequest {
     pub token: Token,
     pub op: String,
     pub input: Value,
     pub scope: BTreeSet<String>,
 }
 
+#[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+use crate::notes_port::turns::{NotesSession, NotesTurn, NotesTurns};
+
 pub(crate) enum ChangeSource {
     Helper(Arc<ChangeTurns>),
+    #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+    Notes(Arc<NotesTurns>),
 }
 
 pub(super) enum InspectChange {
     Helper(InspectFrame),
+    #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+    Notes(ChangeRequest),
 }
 
 pub(super) enum ApplyChange {
     Helper(ApplyFrame),
+    #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+    Notes(ExpectedResult),
 }
 
 pub(super) enum ChangeTurnSource {
     Helper(ChangeTurn),
+    #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+    Notes(NotesTurn),
 }
 
 pub(crate) enum OpenChange {
     Helper(ChangeSession),
+    #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+    Notes(NotesSession),
 }
 
 impl ChangeSource {
@@ -50,18 +64,14 @@ impl ChangeSource {
         &self,
         request: ChangeRequest,
     ) -> Result<InspectChange, FrameError> {
-        let ChangeRequest {
-            token,
-            op,
-            input,
-            scope,
-        } = request;
         match self {
+            #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+            Self::Notes(_) => Ok(InspectChange::Notes(request)),
             Self::Helper(_) => InspectFrame::new(&PimChangeRequest::Inspect {
-                token,
-                op,
-                args: input,
-                scope: json!({token.info().scope_key: scope}),
+                token: request.token,
+                op: request.op,
+                args: request.input,
+                scope: json!({request.token.info().scope_key: request.scope}),
             })
             .map(InspectChange::Helper),
         }
@@ -71,12 +81,18 @@ impl ChangeSource {
         &self,
         request: &InspectChange,
         deadline: ChangeDeadline,
-        gate: &dyn AbilityCall,
+        gate: &Arc<dyn AbilityCall>,
     ) -> Result<InspectReply, ChangeStop> {
         match (self, request) {
             (Self::Helper(turns), InspectChange::Helper(frame)) => {
-                turns.inspect(frame, deadline, gate).await
+                turns.inspect(frame, deadline, gate.as_ref()).await
             }
+            #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+            (Self::Notes(turns), InspectChange::Notes(request)) => {
+                turns.inspect(request.clone(), deadline, gate.clone()).await
+            }
+            #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+            _ => Err(ChangeStop::SourceRefused("internal_error")),
         }
     }
 
@@ -90,6 +106,11 @@ impl ChangeSource {
                 .take(deadline, gate)
                 .await
                 .map(ChangeTurnSource::Helper),
+            #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+            Self::Notes(turns) => turns
+                .take(deadline, gate)
+                .await
+                .map(ChangeTurnSource::Notes),
         }
     }
 
@@ -117,6 +138,8 @@ impl ChangeSource {
                 scope: json!({token.info().scope_key: scope}),
             })
             .map(ApplyChange::Helper),
+            #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+            Self::Notes(_) => Ok(ApplyChange::Notes(expected)),
         }
     }
 }
@@ -128,6 +151,8 @@ impl ChangeTurnSource {
     ) -> Result<OpenChange, ChangeStop> {
         match self {
             Self::Helper(turn) => turn.open_session(gate).await.map(OpenChange::Helper),
+            #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+            Self::Notes(turn) => Ok(OpenChange::Notes(turn.open_session())),
         }
     }
 }
@@ -136,12 +161,18 @@ impl OpenChange {
     pub(super) async fn inspect(
         &mut self,
         request: &InspectChange,
-        gate: &dyn AbilityCall,
+        gate: &Arc<dyn AbilityCall>,
     ) -> Result<InspectReply, ChangeStop> {
         match (self, request) {
             (Self::Helper(session), InspectChange::Helper(frame)) => {
-                session.inspect(frame, gate).await
+                session.inspect(frame, gate.as_ref()).await
             }
+            #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+            (Self::Notes(session), InspectChange::Notes(request)) => {
+                session.inspect(request.clone(), gate.clone()).await
+            }
+            #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+            _ => Err(ChangeStop::SourceRefused("internal_error")),
         }
     }
 
@@ -154,6 +185,14 @@ impl OpenChange {
             (Self::Helper(session), ApplyChange::Helper(frame)) => {
                 session.apply(frame, commit).await
             }
+            #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+            (Self::Notes(session), ApplyChange::Notes(expected)) => {
+                session.apply(expected, commit).await
+            }
+            #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+            _ => Err(NotSent::Stopped(ChangeStop::SourceRefused(
+                "internal_error",
+            ))),
         }
     }
 }

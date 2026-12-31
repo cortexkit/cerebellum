@@ -145,14 +145,104 @@ pub fn change_field<D: NotesDesk>(
         if desk.write_once(&element, &plan, deadline).is_err() {
             return Ok(ChangeResult::Uncertain);
         }
+        let proof_end = desk.now() + READBACK_TIME;
         Ok(
-            if readback(desk, id, &before.field.identifier, &plan).unwrap_or(false) {
+            if readback(desk, id, &before.field.identifier, &plan, proof_end)
+                .is_ok_and(|value| value.is_some())
+            {
                 ChangeResult::Done(plan.added_as)
             } else {
                 ChangeResult::Uncertain
             },
         )
     })
+}
+
+/// A field proved to show the requested note while its original position is held.
+#[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+pub struct HeldField<'a, D: NotesDesk> {
+    desk: &'a mut D,
+    id: &'a str,
+    before: Shown<D::Element>,
+    already_selected: bool,
+}
+
+#[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+impl<D: NotesDesk> HeldField<'_, D> {
+    pub fn field(&self) -> &Field {
+        &self.before.field
+    }
+
+    /// Marks the exact text to replace, rechecks it, and asks for the commit.
+    /// `sent` is called just before the only text write; an error after that
+    /// point is indeterminate. The next desk work only reads back or restores
+    /// the original appearance of the window.
+    pub fn apply(
+        self,
+        plan: &EditPlan,
+        last_start: Instant,
+        end: Instant,
+        commit: impl FnOnce(&mut D) -> bool,
+        sent: impl FnOnce(),
+    ) -> Result<Option<FieldReadback>, DeskError> {
+        let Self {
+            desk,
+            id,
+            before,
+            already_selected,
+        } = self;
+        let deadline = (desk.now() + FIELD_TIME).min(last_start);
+        let current = unchanged(desk, id, &before.field, deadline)?;
+        allow_use(desk, already_selected)?;
+        desk.set_range(&current.element, plan.range, deadline)?;
+        let selected = unchanged(desk, id, &before.field, deadline)?;
+        if selected.field.caret != Some(plan.range) {
+            return Err(DeskError::FieldChanged);
+        }
+        allow_use(desk, already_selected)?;
+        if desk.now() >= deadline || !commit(desk) {
+            return Err(DeskError::NoCommit);
+        }
+        allow_use(desk, already_selected)?;
+        if desk.now() >= last_start || desk.now() >= end {
+            return Err(DeskError::NoCommit);
+        }
+        sent();
+        if desk.write_once(&selected.element, plan, end).is_err() {
+            return Ok(None);
+        }
+        Ok(readback(desk, id, &before.field.identifier, plan, end).unwrap_or(None))
+    }
+}
+
+/// Observed field and app text after both agreed with the single planned write.
+pub struct FieldReadback {
+    pub field: Field,
+    pub plaintext: String,
+}
+
+#[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+pub fn with_change_field<D: NotesDesk, T>(
+    desk: &mut D,
+    id: &str,
+    plaintext: &str,
+    end: Instant,
+    work: impl FnOnce(HeldField<'_, D>) -> T,
+) -> Result<T, DeskError> {
+    in_field(
+        desk,
+        id,
+        Some(plaintext),
+        Some(end),
+        |desk, before, already_selected| {
+            Ok(work(HeldField {
+                desk,
+                id,
+                before,
+                already_selected,
+            }))
+        },
+    )
 }
 
 fn in_field<D: NotesDesk, T>(
@@ -282,30 +372,38 @@ fn readback<D: NotesDesk>(
     id: &str,
     identifier: &str,
     plan: &EditPlan,
-) -> Result<bool, DeskError> {
-    let deadline = desk.now() + READBACK_TIME;
+    end: Instant,
+) -> Result<Option<FieldReadback>, DeskError> {
+    let deadline = (desk.now() + READBACK_TIME).min(end);
     while desk.now() < deadline {
         if !only_id(&desk.selection(deadline)?, id) {
-            return Ok(false);
+            return Ok(None);
         }
         if let Some(shown) = desk.shown(deadline)? {
             if shown.field.identifier != identifier {
-                return Ok(false);
+                return Ok(None);
             }
-            if plan.matches(&shown.field)
-                && same_text(&desk.plaintext(id, deadline)?, &plan.expected_text)
-            {
-                let observed = desk.shown(deadline)?.is_some_and(|again| {
-                    again.field.identifier == identifier && plan.matches(&again.field)
-                });
-                return Ok(observed
-                    && only_id(&desk.selection(deadline)?, id)
-                    && desk.now() <= deadline);
+            if plan.matches(&shown.field) {
+                let plaintext = desk.plaintext(id, deadline)?;
+                if same_text(&plaintext, &plan.expected_text) {
+                    let observed = desk.shown(deadline)?.filter(|again| {
+                        again.field.identifier == identifier && plan.matches(&again.field)
+                    });
+                    if let Some(again) = observed {
+                        if only_id(&desk.selection(deadline)?, id) && desk.now() <= deadline {
+                            return Ok(Some(FieldReadback {
+                                field: again.field,
+                                plaintext,
+                            }));
+                        }
+                    }
+                    return Ok(None);
+                }
             }
         }
         desk.pause(POLL.min(deadline.saturating_duration_since(desk.now())));
     }
-    Ok(false)
+    Ok(None)
 }
 
 fn restore<D: NotesDesk>(

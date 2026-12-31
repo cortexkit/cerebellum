@@ -66,6 +66,47 @@ pub enum ItemValues {
     Reminder(ReminderValues),
     Event(EventValues),
     Contact(Box<ContactValues>),
+    #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+    Note(NoteValues),
+}
+
+/// Only what the person needs to see, not the note's expected full text or runs.
+#[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NoteValues {
+    pub title: Text,
+    pub change: NotePreview,
+}
+
+#[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum NotePreview {
+    Create {
+        body: Text,
+    },
+    Append {
+        added: Text,
+        as_item: Option<NoteListItem>,
+    },
+    Edit {
+        before: Text,
+        after: Text,
+    },
+    Delete {
+        changed_ms: Option<i64>,
+        text: Text,
+        omitted: usize,
+    },
+}
+
+#[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoteListItem {
+    ListItem,
+    UntickedItem,
 }
 
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]

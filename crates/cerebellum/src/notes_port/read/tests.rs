@@ -45,6 +45,8 @@ impl Session for Fake<'_> {
                 raw_id: id.into(),
                 title: id.into(),
                 account: "Account".into(),
+                #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+                account_id: "account".into(),
                 picker_detail: if id == "child" {
                     "Account › picked"
                 } else {

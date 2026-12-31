@@ -12,11 +12,14 @@ use serde_json::{json, Value};
 
 use crate::ability::Refusal;
 
+#[derive(Clone, Eq, PartialEq)]
 pub(super) struct Folder {
     pub id: String,
     pub raw_id: String,
     pub title: String,
     pub account: String,
+    #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+    pub account_id: String,
     pub picker_detail: String,
     pub shared: Option<bool>,
 }

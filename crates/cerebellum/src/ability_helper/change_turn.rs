@@ -71,6 +71,11 @@ impl ChangeDeadline {
         self.last_start
     }
 
+    #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+    pub(crate) fn call_end(self) -> Instant {
+        self.call
+    }
+
     /// The end of an exchange that starts now and must leave time to apply.
     fn inspect_by(self) -> Instant {
         self.last_start.min(Instant::now() + SOURCE_LIMIT)
@@ -91,6 +96,8 @@ pub(crate) enum ChangeStop {
     Cancelled,
     Expired,
     HelperUnavailable,
+    #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
+    SourceRefused(&'static str),
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -221,13 +228,24 @@ impl Handoff for ChangeHandoff {
     }
 }
 
-struct Registered<H: Handoff> {
+pub(crate) struct Registered<H: Handoff> {
     handoff: Option<H>,
     sent: bool,
 }
 
 impl<H: Handoff> Registered<H> {
-    fn end(mut self, end: HandoffEnd) {
+    pub(crate) fn new(handoff: H) -> Self {
+        Self {
+            handoff: Some(handoff),
+            sent: false,
+        }
+    }
+
+    pub(crate) fn mark_sent(&mut self) {
+        self.sent = true;
+    }
+
+    pub(crate) fn end(mut self, end: HandoffEnd) {
         if let Some(handoff) = self.handoff.take() {
             handoff.ended(end);
         }
@@ -418,10 +436,7 @@ impl ChangeSession {
         frame: ApplyFrame,
         commit: impl Future<Output = Result<H, E>> + Send,
     ) -> Result<ApplyOutcome, NotSent<E>> {
-        let mut registered = Registered {
-            handoff: Some(commit.await.map_err(NotSent::Commit)?),
-            sent: false,
-        };
+        let mut registered = Registered::new(commit.await.map_err(NotSent::Commit)?);
         let ChangeDeadline { call, last_start } = self.turn.deadline;
         if Instant::now() >= last_start {
             return Err(NotSent::Stopped(ChangeStop::Expired));
@@ -445,7 +460,7 @@ impl ChangeSession {
                 }));
             }
         };
-        registered.sent = true;
+        registered.mark_sent();
         let deadline = call.min(Instant::now() + SOURCE_LIMIT);
         let (answer, answered) = oneshot::channel();
         tokio::spawn(self.finish(registered, frame, written, deadline, answer));

@@ -95,6 +95,8 @@ pub fn compare(operation: Operation, requested: &str, fresh: &str) -> Comparison
         {
             Comparison::Same
         }
+        // Notes reports whole seconds by Apple Event. Checking a list item in
+        // the same second as the read can leave this comparison unchanged.
         Operation::NotesDelete if wanted_plain == plain => Comparison::Same,
         _ => Comparison::Stale,
     }
