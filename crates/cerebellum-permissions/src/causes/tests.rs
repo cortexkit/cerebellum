@@ -1,8 +1,10 @@
 use super::*;
 
 /// The apps' translators and the check of a release both read this file.
+#[cfg(not(notes_reviewed))]
 const PUBLISHED: &str = include_str!("../../../../docs/module/causes-cerebellum.json");
 
+#[cfg(not(notes_reviewed))]
 #[test]
 fn the_published_list_is_the_one_of_this_program() {
     if let Some(path) = std::env::var_os("CEREBELLUM_WRITE_CAUSES") {

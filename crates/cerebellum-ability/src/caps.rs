@@ -295,6 +295,7 @@ mod tests {
                 let cap = match *field {
                     "sender" => 256,
                     "body" => 256 * 1024,
+                    "text" if kind == ItemKind::Note => 256 * 1024,
                     _ => 16 * 1024,
                 };
                 assert_eq!(json_bytes(value[field].as_str().unwrap()), cap, "{field}");

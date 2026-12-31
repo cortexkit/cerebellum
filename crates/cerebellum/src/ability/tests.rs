@@ -576,6 +576,11 @@ async fn default_adapters_never_advertise_available_and_manifest_is_unchanged() 
             platform.tokens().len()
         );
         for token in reply["tokens"].as_array().unwrap() {
+            // Notes has no reader to ask; only a read finds out whether it answers.
+            if token["token"] == Token::Notes.as_str() {
+                assert_eq!(token["available"], true);
+                continue;
+            }
             assert_eq!(token["available"], false);
             assert!(token["unavailable_reason"].is_string());
         }

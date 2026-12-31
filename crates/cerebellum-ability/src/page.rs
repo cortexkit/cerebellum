@@ -561,6 +561,7 @@ mod tests {
             Item::Contact(v) => v.groups = vec![container.into()],
             Item::Message(v) => v.conversation = container.into(),
             Item::MailSummary(v) => v.mailbox = container.into(),
+            Item::NoteSummary(v) => v.folder = container.into(),
             _ => {}
         }
         TaggedItem::new(item, [container.into()])
@@ -589,6 +590,7 @@ mod tests {
                         | crate::ItemKind::Group
                         | crate::ItemKind::Mailbox
                         | crate::ItemKind::Conversation
+                        | crate::ItemKind::NoteFolder
                 );
                 let bound_ids = if container_listing {
                     vec!["01", "02", "04", "05", "07"]
@@ -601,6 +603,7 @@ mod tests {
                     ArgsKind::Window => json!({"from_ms": i64::MIN, "to_ms": i64::MIN + 1}),
                     ArgsKind::Conversation => json!({"conversation": "bound"}),
                     ArgsKind::Mailbox => json!({"mailbox": "bound"}),
+                    ArgsKind::NoteFolder => json!({"folder": "bound"}),
                     _ => json!({}),
                 };
                 // Keep the template's event within this test's query window.

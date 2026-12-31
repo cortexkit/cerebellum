@@ -168,7 +168,12 @@ fn manifest_has_no_plane_dependencies() {
     }
 }
 
-/// Recursively read and concatenate every `.rs` source file under a directory.
+/// The words for each reason that a call can be refused with. The browser's reasons
+/// are named there as text, which makes the crate depend on nothing.
+const REFUSAL_WORDS: &str = "refusal_text.rs";
+
+/// Recursively read and concatenate every `.rs` source file under a directory,
+/// except the table of refusal words.
 fn read_all_sources(dir: &std::path::Path) -> String {
     let mut combined = String::new();
     let mut stack = vec![dir.to_path_buf()];
@@ -177,7 +182,9 @@ fn read_all_sources(dir: &std::path::Path) -> String {
             let path = entry.expect("read directory entry").path();
             if path.is_dir() {
                 stack.push(path);
-            } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+            } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs")
+                && path != dir.join(REFUSAL_WORDS)
+            {
                 combined.push_str(&std::fs::read_to_string(&path).expect("read source file"));
                 combined.push('\n');
             }
