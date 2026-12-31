@@ -92,6 +92,42 @@ impl Directory {
         }
     }
 
+    pub(super) fn prune(
+        &self,
+        candidate: impl Fn(&str) -> bool,
+        current: impl Fn() -> bool,
+    ) -> io::Result<()> {
+        const MAX_ENTRIES: usize = 20_000;
+        let mut candidates = Vec::new();
+        for entry in fs::read_dir(&self.path)?.take(MAX_ENTRIES) {
+            let entry = entry?;
+            if let Ok(name) = entry.file_name().into_string() {
+                if candidate(&name) && entry.file_type()?.is_file() {
+                    candidates.push(name);
+                }
+            }
+        }
+        if candidates.is_empty() || !current() {
+            return Ok(());
+        }
+        let _lock = self.lock()?;
+        for name in candidates {
+            let is_regular = self
+                .open_entry(&name)
+                .and_then(|file| file.metadata())
+                .is_ok_and(|metadata| regular_file(&metadata));
+            if is_regular {
+                self.recheck()?;
+                if !current() {
+                    break;
+                }
+                self.unlink(&name)?;
+                self.sync()?;
+            }
+        }
+        Ok(())
+    }
+
     #[cfg(unix)]
     pub(super) fn replace(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
         use std::{

@@ -30,7 +30,7 @@ pub(super) struct Scope {
     pub(super) revision: u64,
 }
 
-pub(super) struct Item {
+pub(crate) struct Item {
     pub(super) identity: Fingerprint,
     pub(super) evidence: Fingerprint,
     pub(super) received_at_ms: u64,

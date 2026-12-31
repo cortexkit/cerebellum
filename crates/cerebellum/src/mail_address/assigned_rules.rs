@@ -24,6 +24,25 @@ pub(super) struct Rules {
 }
 
 impl Rules {
+    pub(super) fn for_check(
+        row: &crate::ability_grants::mail_limit::replies::Assignment,
+    ) -> Option<(Self, u64)> {
+        let effective = row.effective_ms()?;
+        let earlier: Vec<Earlier> = serde_json::from_value(row.history().clone()).ok()?;
+        let activation = earlier
+            .first()
+            .map_or(effective, |first| first.effective_ms);
+        let rule = serde_json::from_value(row.rule().clone()).ok()?;
+        let rules = Self::new(
+            row.address(),
+            earlier,
+            row.revision().to_string(),
+            effective,
+            rule,
+        )?;
+        Some((rules, activation / 1_000))
+    }
+
     /// The registry can drop an old prefix, skip pending edits and collapse
     /// edits in the same millisecond. Times must join; numbers need not.
     pub(super) fn new(

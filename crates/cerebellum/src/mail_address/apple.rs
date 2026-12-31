@@ -1,7 +1,11 @@
 //! The mail of Apple Mail, read through Mail's own scripting interface.
 
 mod asking;
-#[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+#[cfg(any(
+    test,
+    mail_source_reviewed,
+    all(feature = "desk-probe", target_os = "macos")
+))]
 pub(super) mod assigned;
 mod inbox;
 #[cfg(target_os = "macos")]
@@ -132,11 +136,16 @@ fn message_id(facts: &mut Facts) -> Option<Option<String>> {
     Some(message_id.filter(|message_id| !message_id.is_empty()))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum QuestionMode {
     Legacy,
-    #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+    #[cfg(any(
+        test,
+        mail_source_reviewed,
+        all(feature = "desk-probe", target_os = "macos")
+    ))]
     Assigned,
+    #[cfg(any(test, mail_source_reviewed))]
+    Source(super::source::checks::Gate),
 }
 
 pub(crate) struct AppleMail<R: RawMail> {
@@ -153,9 +162,17 @@ pub(crate) struct AppleMail<R: RawMail> {
     /// The question for the permission that macOS hasn't answered yet, and the run
     /// of Mail it is about.
     asked_state: Option<(R::Process, mpsc::Receiver<State>)>,
-    #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+    #[cfg(any(
+        test,
+        mail_source_reviewed,
+        all(feature = "desk-probe", target_os = "macos")
+    ))]
     assigned_permission: Option<(R::Process, mpsc::Receiver<State>)>,
-    #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+    #[cfg(any(
+        test,
+        mail_source_reviewed,
+        all(feature = "desk-probe", target_os = "macos")
+    ))]
     attended_process: Option<R::Process>,
     /// Set by a test to let the start of every thread fail, as it does when the
     /// computer has no room for another one.
@@ -178,9 +195,17 @@ impl<R: RawMail> AppleMail<R> {
             slow: SlowMails::default(),
             used_up: None,
             asked_state: None,
-            #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+            #[cfg(any(
+                test,
+                mail_source_reviewed,
+                all(feature = "desk-probe", target_os = "macos")
+            ))]
             assigned_permission: None,
-            #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+            #[cfg(any(
+                test,
+                mail_source_reviewed,
+                all(feature = "desk-probe", target_os = "macos")
+            ))]
             attended_process: None,
             #[cfg(test)]
             no_threads: false,
@@ -262,6 +287,12 @@ impl<R: RawMail> AppleMail<R> {
         completed: impl FnOnce(&T) -> bool,
         ask: impl FnOnce(&mut Self, &Asking<'_, R>) -> Result<T, SourceError>,
     ) -> Result<T, SourceError> {
+        #[cfg(any(test, mail_source_reviewed))]
+        let open = match &mode {
+            QuestionMode::Source(open) if !open() => return Err(SourceError::Deadline),
+            QuestionMode::Source(open) => Some(Arc::clone(open)),
+            _ => None,
+        };
         let raw = Arc::clone(&self.raw);
         let used_up = |mail: R::Process| {
             let read = raw.worker_threads(mail, deadline);
@@ -287,7 +318,7 @@ impl<R: RawMail> AppleMail<R> {
             EventError::TimedOut => SourceError::Deadline,
             EventError::Unreadable | EventError::Os(_) => SourceError::Internal,
         })?;
-        let legacy = mode == QuestionMode::Legacy;
+        let legacy = matches!(mode, QuestionMode::Legacy);
         if legacy && self.process != Some(mail) {
             self.process = Some(mail);
             self.inboxes.clear();
@@ -310,6 +341,8 @@ impl<R: RawMail> AppleMail<R> {
             unanswered: Cell::new(None),
             slow_mail: RefCell::default(),
             hidden_error: Cell::new(None),
+            #[cfg(any(test, mail_source_reviewed))]
+            open,
         };
         let answer = ask(self, &asking);
         let unanswered = asking.unanswered.get();
@@ -738,6 +771,15 @@ fn visible_or_silent<R: RawMail>(
 }
 
 impl<R: RawMail> MailSource for AppleMail<R> {
+    #[cfg(any(test, mail_source_reviewed))]
+    fn source_piece(
+        &mut self,
+        query: super::source::checks::Question,
+        deadline: Instant,
+    ) -> super::assigned::Result<super::source::checks::Piece> {
+        self.check_piece(query, deadline)
+    }
+
     #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
     fn assigned_picker(
         &mut self,

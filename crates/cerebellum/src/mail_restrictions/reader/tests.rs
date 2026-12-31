@@ -29,6 +29,7 @@ mod commands;
 mod confirmations;
 #[cfg(mail_address_reviewed)]
 mod release;
+pub(super) mod source_support;
 #[cfg(mail_address_reviewed)]
 mod startup;
 

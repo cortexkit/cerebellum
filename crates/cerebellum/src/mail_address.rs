@@ -10,13 +10,17 @@
 )]
 
 pub(crate) mod apple;
-#[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
+#[cfg(any(
+    test,
+    mail_source_reviewed,
+    all(feature = "desk-probe", target_os = "macos")
+))]
 mod assigned;
 #[cfg(any(test, mail_source_reviewed))]
 mod assigned_fields;
 #[cfg(test)]
 mod assigned_notice;
-#[cfg(test)]
+#[cfg(any(test, mail_source_reviewed))]
 mod assigned_rules;
 #[cfg(test)]
 pub(crate) mod assigned_tool;
@@ -279,6 +283,15 @@ pub(crate) enum Lookup {
 /// they are for, an inbox of the same account got in any second. This is a known
 /// limit.
 pub(crate) trait MailSource: Send + 'static {
+    #[cfg(any(test, mail_source_reviewed))]
+    fn source_piece(
+        &mut self,
+        _query: source::checks::Question,
+        _deadline: Instant,
+    ) -> assigned::Result<source::checks::Piece> {
+        Err(assigned::Failure::Inventory)
+    }
+
     #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
     fn assigned_picker(
         &mut self,

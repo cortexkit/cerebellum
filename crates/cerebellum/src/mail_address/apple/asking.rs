@@ -46,6 +46,8 @@ pub(super) struct Asking<'a, R: RawMail> {
     pub passed_over: HashSet<slow::Slow>,
     /// The error that the caller only sees as a missing mail.
     pub hidden_error: Cell<Option<SourceError>>,
+    #[cfg(any(test, mail_source_reviewed))]
+    pub open: Option<crate::mail_address::source::checks::Gate>,
 }
 
 /// The facts to read of one mail.
@@ -93,6 +95,10 @@ impl Facts {
 
 impl<R: RawMail> Asking<'_, R> {
     pub(super) fn left(&self) -> Duration {
+        #[cfg(any(test, mail_source_reviewed))]
+        if self.open.as_ref().is_some_and(|open| !open()) {
+            return Duration::ZERO;
+        }
         self.deadline.saturating_duration_since(Instant::now())
     }
 

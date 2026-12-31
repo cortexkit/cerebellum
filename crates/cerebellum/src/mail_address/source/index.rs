@@ -7,6 +7,7 @@ use std::{
 };
 
 use futures_util::{stream, StreamExt};
+use sha2::{Digest, Sha256};
 
 use crate::ability_grants::{
     mail_limit::{replies::Inventory, CheckedAccess, WatchStamp},
@@ -19,8 +20,18 @@ pub(crate) struct Index {
     store: Weak<AbilityGrants>,
     inventory: Weak<Inventory>,
     stamp: WatchStamp,
-    routes: BTreeMap<String, String>,
+    routes: BTreeMap<String, Route>,
     complete: bool,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Route {
+    pub(super) owner: String,
+    pub(super) revision: u64,
+    pub(super) address: [u8; 32],
+    pub(super) active: bool,
+    pub(super) here: bool,
+    pub(super) elsewhere: bool,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -46,17 +57,24 @@ impl Index {
         let mut ambiguous = BTreeSet::new();
         let mut complete = true;
         while let Some((owner, answer)) = reads.next().await {
-            let Some(ids) = answer.and_then(|access| access.assignment_ids(inventory)) else {
+            let Some(rows) = answer.and_then(|access| access.assignment_routes(inventory)) else {
                 complete = false;
                 continue;
             };
-            for id in ids {
-                if ambiguous.contains(&id) {
+            for row in rows {
+                if ambiguous.contains(&row.id) {
                     continue;
                 }
-                match routes.entry(id) {
+                match routes.entry(row.id) {
                     Entry::Vacant(slot) => {
-                        slot.insert(owner.clone());
+                        slot.insert(Route {
+                            owner: owner.clone(),
+                            revision: row.revision,
+                            address: Sha256::digest(row.address_id).into(),
+                            active: row.active,
+                            here: row.here,
+                            elsewhere: row.elsewhere,
+                        });
                     }
                     Entry::Occupied(slot) => {
                         // A conflicted id cannot route to whichever reply won the race.
@@ -78,8 +96,8 @@ impl Index {
     pub(crate) fn lookup(&self, assignment: &str) -> Lookup<'_> {
         if !self.current() {
             Lookup::Unknown
-        } else if let Some(owner) = self.routes.get(assignment) {
-            Lookup::Owner(owner)
+        } else if let Some(route) = self.routes.get(assignment) {
+            Lookup::Owner(&route.owner)
         } else if self.complete {
             Lookup::NotCurrent
         } else {
@@ -89,6 +107,10 @@ impl Index {
 
     pub(crate) fn complete(&self) -> bool {
         self.complete && self.current()
+    }
+
+    pub(super) fn routes(&self) -> Option<(&BTreeMap<String, Route>, bool)> {
+        self.current().then_some((&self.routes, self.complete))
     }
 
     fn current(&self) -> bool {

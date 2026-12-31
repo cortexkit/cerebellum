@@ -9,3 +9,7 @@ pub(crate) mod watch;
 pub(crate) mod wire;
 
 pub(crate) use reader::start;
+#[cfg(test)]
+pub(crate) use reader::SourceRegistry;
+#[cfg(any(test, mail_source_reviewed))]
+pub(crate) use reader::{AssignmentUpdates, Task};
