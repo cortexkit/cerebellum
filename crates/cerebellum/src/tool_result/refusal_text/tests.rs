@@ -1,5 +1,5 @@
-use super::*;
-use serde_json::json;
+use super::refusal_text::*;
+use serde_json::{json, Value};
 
 fn told(reply: Value) -> String {
     let bytes = crate::tool_result::encode(reply).expect("the reply renders");

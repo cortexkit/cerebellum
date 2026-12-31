@@ -32,7 +32,10 @@ use cerebellum_core::reply_notes::{Posted, INPUT_POSTED};
 use sha2::{Digest, Sha256};
 
 mod plain;
-pub(crate) mod refusal_text;
+pub(crate) use cerebellum_core::refusal_text;
+#[cfg(test)]
+#[path = "tool_result/refusal_text/tests.rs"]
+mod refusal_text_tests;
 
 pub(crate) const BROWSER_ENDED: &str = "The browser ended by itself before it was ready.";
 const GENERIC_SUCCESS_FALLBACK: &str = "Done.";

@@ -1180,7 +1180,7 @@ user-browser target and `connection_epoch` in cerebellum's user-browser adapter.
 Plan refusals use the bridge's `refused` message. Its `reason` string encodes JSON
 `{"reason":<machine reason>,"remedy":<human remedy>,...}`. `remedy` is present only
 when it says more than the reason: for every other reason cerebellum has one text
-in `crates/cerebellum/src/tool_result/refusal_text.rs`, and a test fails for a reason
+in `crates/cerebellum-core/src/refusal_text.rs`, and a test fails for a reason
 without one. `cancelled` names the event that ended the plan as `cancel_cause`, if
 it is known: `tab_closed`, `tab_left_group`, `tab_replaced`,
 `debugging_ended_by_person`, `debugger_detached` or `tabs_released`. An

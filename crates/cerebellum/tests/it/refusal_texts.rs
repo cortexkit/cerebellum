@@ -2,7 +2,7 @@
 //! what happened and what to do.
 //!
 //! A reply without a `remedy` is worded from one table by its reason or
-//! outcome code (`src/tool_result/refusal_text.rs`). A code added without a
+//! outcome code (`cerebellum-core/src/refusal_text.rs`). A code added without a
 //! row there reaches the agent as the bare words of the code, and agents then
 //! repeat the refused call. This scan collects the codes from the sources that
 //! build such replies, the Chrome extension included, and fails for a code
@@ -110,13 +110,15 @@ fn crate_root() -> &'static Path {
 }
 
 /// The sources of the crates that word replies to an agent.
-fn source_roots() -> [PathBuf; 2] {
+fn source_roots() -> [PathBuf; 3] {
     let rules = crate_root().join("../cerebellum-permissions/src");
     assert!(
         rules.is_dir(),
         "the permission rules are gone; update source_roots"
     );
-    [crate_root().join("src"), rules]
+    let desktop = crate_root().join("../cerebellum-desktop/src");
+    assert!(desktop.is_dir(), "desktop reply sources are missing");
+    [crate_root().join("src"), rules, desktop]
 }
 
 fn rust_files(directory: &Path, files: &mut Vec<PathBuf>) {
@@ -262,8 +264,9 @@ fn extension_codes(source: &str, phases: &[&str]) -> BTreeSet<String> {
 
 /// The codes the table has a text for, read from its source.
 fn worded_codes() -> BTreeSet<String> {
-    let table = std::fs::read_to_string(crate_root().join("src/tool_result/refusal_text.rs"))
-        .expect("read the refusal texts");
+    let table =
+        std::fs::read_to_string(crate_root().join("../cerebellum-core/src/refusal_text.rs"))
+            .expect("read the refusal texts");
     let rows = after(&table, "const TEXTS").next().expect("the table");
     let rows = &rows[..rows.find("\n];").expect("the table ends")];
     let codes: Vec<_> = rows
@@ -366,7 +369,7 @@ fn every_refusal_reason_has_its_own_remedy_or_a_text() {
     assert!(
         missing.is_empty(),
         "these reason codes reach an agent with neither a remedy nor a text; add a row to \
-         TEXTS in src/tool_result/refusal_text.rs that says what happened and what to do: \
+         TEXTS in cerebellum-core/src/refusal_text.rs that says what happened and what to do: \
          {missing:#?}"
     );
     assert!(

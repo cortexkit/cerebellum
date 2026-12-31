@@ -181,7 +181,7 @@ pub struct ActionOutcome {
     pub remedy: Option<&'static str>,
 }
 
-pub(crate) const NOT_CONNECTED_REMEDY: &str = "The Alfonso extension in Chrome isn't connected, so the person's tabs can't be reached. Ask the person to check that Chrome is open and that the Alfonso extension is turned on in chrome://extensions. Then call status.";
+use cerebellum_core::refusal_text::NOT_CONNECTED_REMEDY;
 const LISTENER_STARTING_REMEDY: &str =
     "The connection for the Alfonso extension isn't ready yet. Try again in a minute.";
 const LISTENER_UNSUPPORTED_REMEDY: &str =
