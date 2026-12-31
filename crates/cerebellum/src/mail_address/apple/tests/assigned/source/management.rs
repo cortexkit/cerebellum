@@ -177,17 +177,17 @@ async fn filed_away_is_not_a_gap_but_renumbering_is_acknowledgeable_elsewhere() 
         vec![sample("a", 1, 10), sample("a", 2, 11)],
         12_000,
     );
-    assert_eq!(rig.batch(Json::Null).await["result"]["count"], 2);
+    assert_eq!(rig.settled_batch(Json::Null).await["result"]["count"], 2);
     rig.trial.change(|mail| mail.letters.clear());
     assert_eq!(
-        rig.batch(Json::Null).await["result"]["state"]["code"],
+        rig.settled_batch(Json::Null).await["result"]["state"]["code"],
         "batch_changed"
     );
     assert!(rig.state().await["result"].get("gap").is_none());
     rig.trial
         .change(|mail| mail.letters = vec![sample("a", 11, 10), sample("a", 12, 11)]);
     assert_eq!(
-        rig.batch(Json::Null).await["result"]["state"]["code"],
+        rig.settled_batch(Json::Null).await["result"]["state"]["code"],
         "position_reset"
     );
     let gap = rig.wait_gap().await;
@@ -299,6 +299,23 @@ impl Rig {
         decoded(self.call(BASAL, REQUEST, draw(ONE, 2, position)).await)
     }
 
+    /// Ask again after "not now, unknown", as Automations does. A draw joins a
+    /// check that is already running, and a test that changes the mailbox or the
+    /// clock during that check makes it end without a result.
+    async fn settled_batch(&self, position: Json) -> Json {
+        timeout(crate::test_support::HANG_GUARD, async {
+            loop {
+                let answer = self.batch(position.clone()).await;
+                if answer["result"]["state"]["code"] != "unknown" {
+                    return answer;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap()
+    }
+
     async fn state(&self) -> Json {
         decoded(
             self.call(
@@ -392,25 +409,28 @@ async fn a_year_of_clock_skew_reconciles_but_ten_minutes_only_pauses() {
         vec![sample("a", 1, (ahead / 1_000 - 1) as i64)],
         ahead,
     );
-    assert_eq!(rig.batch(Json::Null).await["result"]["count"], 1);
+    assert_eq!(rig.settled_batch(Json::Null).await["result"]["count"], 1);
     rig.now.store(ahead - 600_000, Ordering::Release);
     assert_eq!(
-        rig.batch(Json::Null).await["result"]["state"],
+        rig.settled_batch(Json::Null).await["result"]["state"],
         json!({"code":"clock_wrong"})
     );
     assert!(rig.state().await["result"].get("gap").is_none());
 
     rig.now.store(12_000, Ordering::Release);
     assert_eq!(
-        rig.batch(Json::Null).await["result"]["state"],
+        rig.settled_batch(Json::Null).await["result"]["state"],
         json!({"code":"position_reset"})
     );
     let gap = rig.wait_gap().await;
-    assert_eq!(rig.batch(Json::Null).await["result"]["outcome"], "nothing");
+    assert_eq!(
+        rig.settled_batch(Json::Null).await["result"]["outcome"],
+        "nothing"
+    );
     rig.trial
         .change(|mail| mail.letters.push(sample("a", 2, 13)));
     rig.now.store(14_000, Ordering::Release);
-    assert_eq!(rig.batch(Json::Null).await["result"]["count"], 1);
+    assert_eq!(rig.settled_batch(Json::Null).await["result"]["count"], 1);
     assert_eq!(rig.wait_gap().await, gap);
 }
 

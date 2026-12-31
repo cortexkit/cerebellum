@@ -256,6 +256,17 @@ async fn index_only_reports_removal_from_a_current_complete_inventory() {
 }
 
 #[tokio::test]
+async fn a_store_that_is_busy_does_not_make_the_index_outdated() {
+    let peer = Peer::default();
+    let rig = current(&peer, true, Some(ID)).await;
+    let index = rig.reader.assignment_index(cutoff()).await.unwrap();
+    let mail = assigned(&rig).await.ok().unwrap();
+    // The closure runs under the store's lock, as another operation would.
+    let seen = mail.check(&rig.store, || (index.complete(), index.lookup("gone")));
+    assert_eq!(seen, Ok((true, Lookup::NotCurrent)));
+}
+
+#[tokio::test]
 async fn index_never_routes_a_duplicated_id_or_treats_a_mixed_snapshot_as_complete() {
     let peer = Peer::default();
     peer.inventory(inventory(1, &[(A, 1, true), (B, 1, true)]));

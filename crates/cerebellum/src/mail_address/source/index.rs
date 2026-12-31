@@ -8,6 +8,7 @@ use std::{
 
 use futures_util::{stream, StreamExt};
 use sha2::{Digest, Sha256};
+use tokio::sync::watch;
 
 use crate::ability_grants::{
     mail_limit::{replies::Inventory, CheckedAccess, WatchStamp},
@@ -19,6 +20,7 @@ const MAX_READS: usize = 4;
 pub(crate) struct Index {
     store: Weak<AbilityGrants>,
     inventory: Weak<Inventory>,
+    lease: watch::Receiver<WatchStamp>,
     stamp: WatchStamp,
     routes: BTreeMap<String, Route>,
     complete: bool,
@@ -45,7 +47,7 @@ impl Index {
     pub(crate) async fn build<F>(
         store: &Arc<AbilityGrants>,
         inventory: &Arc<Inventory>,
-        stamp: WatchStamp,
+        (lease, stamp): (watch::Receiver<WatchStamp>, WatchStamp),
         live: impl FnMut(String) -> F,
     ) -> Self
     where
@@ -87,6 +89,7 @@ impl Index {
         Self {
             store: Arc::downgrade(store),
             inventory: Arc::downgrade(inventory),
+            lease,
             stamp,
             routes,
             complete,
@@ -128,10 +131,12 @@ impl Index {
         }
     }
 
+    /// Doesn't ask for the store's lock: "busy" must not look like "outdated",
+    /// or a check would stop until the registry's next change.
     pub(super) fn current(&self) -> bool {
-        self.store
-            .upgrade()
-            .zip(self.inventory.upgrade())
-            .is_some_and(|(store, inventory)| store.mail_inventory_current(self.stamp, &inventory))
+        self.store.strong_count() > 0
+            && self.stamp.open()
+            && self.inventory.upgrade().is_some_and(|held| held.held())
+            && *self.lease.borrow() == self.stamp
     }
 }

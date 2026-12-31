@@ -192,9 +192,19 @@ impl Limits {
         self.lifts.clear();
     }
 
+    fn hold_inventory(&mut self, next: Option<Arc<Inventory>>) {
+        if let Some(former) = &self.inventory {
+            former.set_held(false);
+        }
+        if let Some(next) = &next {
+            next.set_held(true);
+        }
+        self.inventory = next;
+    }
+
     fn update_watch(&mut self, stamp: WatchStamp) {
         if self.seen_watch != stamp {
-            self.inventory = None;
+            self.hold_inventory(None);
             self.advance_observations();
             for owner in self.owners.values_mut() {
                 if self.seen_watch.hard_end != stamp.hard_end {
@@ -425,7 +435,7 @@ impl AbilityGrants {
                 }
             }
         }
-        mail.inventory = inventory;
+        mail.hold_inventory(inventory);
         true
     }
 

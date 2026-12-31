@@ -150,23 +150,6 @@ pub struct AssignmentRoute {
 }
 
 impl AbilityGrants {
-    /// An index may only make negative claims about the still-published inventory.
-    pub fn mail_inventory_current(&self, stamp: WatchStamp, inventory: &Arc<Inventory>) -> bool {
-        self.grants.try_lock().is_some_and(|state| {
-            let mail = &state.mail;
-            stamp.open
-                && mail.seen_watch == stamp
-                && mail
-                    .watch
-                    .as_ref()
-                    .is_some_and(|watch| *watch.borrow() == stamp)
-                && mail
-                    .inventory
-                    .as_ref()
-                    .is_some_and(|published| Arc::ptr_eq(published, inventory))
-        })
-    }
-
     pub async fn assigned_mail(
         &self,
         owner: &str,

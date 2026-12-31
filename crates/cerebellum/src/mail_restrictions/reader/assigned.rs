@@ -77,7 +77,7 @@ impl Reader {
             let index = tokio::select! {
                 biased;
                 _ = lease.changed() => return None,
-                index = Index::build(&store, &inventory, stamp, |owner| async move {
+                index = Index::build(&store, &inventory, (self.lease.clone(), stamp), |owner| async move {
                     let reply = self.live(stamp, &owner, cutoff).await;
                     (owner, reply)
                 }) => Arc::new(index),

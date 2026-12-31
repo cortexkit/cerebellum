@@ -151,41 +151,50 @@ impl Service {
         if !open() {
             return wire::source_unavailable(State::Unknown);
         }
-        let (index, route) = match self.routed(id, revision, end).await {
-            Ok(routed) => routed,
-            Err(NotChecked::NotCurrent) => return wire::changed_since_review(),
-            Err(NotChecked::Unavailable(state)) => return wire::source_unavailable(state),
-        };
-        let Ok(file) = self.file(id, &route) else {
-            return wire::source_unavailable(State::Unknown);
-        };
-        let gap_id = request.gap_id.to_owned();
-        let write = tokio::task::spawn_blocking(move || {
-            let _serial = serial;
-            let open = || open() && index.current();
-            if !open() {
-                return Err(());
-            }
-            let Some(progress) = file.read().map_err(|_| ())? else {
-                return Ok(None);
+        // The registry can move on between finding the route and writing. That
+        // says nothing about this warning, so look again while there's time.
+        let write = loop {
+            let (index, route) = match self.routed(id, revision, end).await {
+                Ok(routed) => routed,
+                Err(NotChecked::NotCurrent) => return wire::changed_since_review(),
+                Err(NotChecked::Unavailable(state)) => return wire::source_unavailable(state),
             };
-            if progress.revision() > revision {
-                return Ok(None);
-            }
-            // The route pins the current revision. A rule edit can leave the
-            // same warning on older progress until Automations next reads it.
-            let proposal = match progress.acknowledge_gap(file.scope(progress.revision()), &gap_id)
-            {
-                Ok(proposal) => proposal,
-                Err(_) => return Ok(None),
+            let Ok(file) = self.file(id, &route) else {
+                return wire::source_unavailable(State::Unknown);
             };
-            if let Some(proposal) = proposal {
-                proposal.commit_if(&file, open).map_err(|_| ())?;
-                return Ok(Some(true));
+            let gap_id = request.gap_id.to_owned();
+            let (serial, asked, looked) = (serial.clone(), open.clone(), Arc::clone(&index));
+            let write = tokio::task::spawn_blocking(move || {
+                let _serial = serial;
+                let open = || asked() && looked.current();
+                if !open() {
+                    return Err(());
+                }
+                let Some(progress) = file.read().map_err(|_| ())? else {
+                    return Ok(None);
+                };
+                if progress.revision() > revision {
+                    return Ok(None);
+                }
+                // The route pins the current revision. A rule edit can leave the
+                // same warning on older progress until Automations next reads it.
+                let proposal =
+                    match progress.acknowledge_gap(file.scope(progress.revision()), &gap_id) {
+                        Ok(proposal) => proposal,
+                        Err(_) => return Ok(None),
+                    };
+                if let Some(proposal) = proposal {
+                    proposal.commit_if(&file, open).map_err(|_| ())?;
+                    return Ok(Some(true));
+                }
+                Ok(Some(false))
+            })
+            .await;
+            if !matches!(write, Ok(Err(()))) || index.current() || !open() {
+                break write;
             }
-            Ok(Some(false))
-        })
-        .await;
+            tokio::task::yield_now().await;
+        };
         match write {
             Ok(Ok(Some(changed))) => {
                 if changed {

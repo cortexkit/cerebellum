@@ -1,6 +1,10 @@
 //! Decode restriction evidence independently of the optional assignment view.
 
-use std::{collections::BTreeSet, num::NonZeroU64};
+use std::{
+    collections::BTreeSet,
+    num::NonZeroU64,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use serde_json::Value;
 
@@ -10,9 +14,24 @@ use super::limits_file::Decision;
 pub struct Inventory {
     pub(super) position: u64,
     pub(super) rows: Vec<Decision>,
+    /// Whether the store holds this one. Only the store changes it, under its
+    /// lock; reading it needs no lock.
+    held: AtomicBool,
 }
 
 impl Inventory {
+    pub(super) fn set_held(&self, held: bool) {
+        self.held.store(held, Ordering::Release);
+    }
+
+    /// Whether the store still goes by this inventory. A store that is busy for
+    /// a moment doesn't change the answer. An index built from an inventory may
+    /// only say "not there" while this holds.
+    #[cfg(any(test, permission_fixtures, mail_source_reviewed))]
+    pub fn held(&self) -> bool {
+        self.held.load(Ordering::Acquire)
+    }
+
     pub fn position(&self) -> u64 {
         self.position
     }
@@ -148,6 +167,7 @@ impl InventoryPages {
         let inventory = self.inventory.get_or_insert_with(|| Inventory {
             position,
             rows: Vec::new(),
+            held: AtomicBool::new(false),
         });
         if inventory.position != position {
             return Some(Page::Changed);
