@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::Value;
+use tokio::sync::watch;
 use tokio::time::Instant;
 
 use super::store::{is_computer_id, Computer};
@@ -19,7 +20,35 @@ use crate::agent_grants::AgentGrants;
 const FIRST_PAUSE: Duration = Duration::from_secs(1);
 const LAST_PAUSE: Duration = Duration::from_secs(60);
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MailMembership {
+    pub(crate) machine: String,
+    pub(crate) group: String,
+    pub(crate) membership: String,
+    generation: u64,
+}
+
+pub(super) struct MailMembershipWatch(watch::Sender<Option<MailMembership>>);
+
+impl Default for MailMembershipWatch {
+    fn default() -> Self {
+        Self(watch::Sender::new(None))
+    }
+}
+
 impl Records {
+    fn mail_membership(&self) -> Option<MailMembership> {
+        if !self.current_group {
+            return None;
+        }
+        Some(MailMembership {
+            machine: self.computer_id.clone()?,
+            group: self.book.fleet_id()?.to_owned(),
+            membership: self.book.env("", 0).membership?.to_owned(),
+            generation: self.group_changes,
+        })
+    }
+
     /// This computer and its group, as far as Connected Devices has ever said. The
     /// group stays known when the watch ends.
     pub(super) fn computer(&self) -> Option<Computer> {
@@ -87,6 +116,21 @@ impl Records {
 }
 
 impl Fleet {
+    pub fn mail_membership(&self) -> watch::Receiver<Option<MailMembership>> {
+        self.mail_membership.0.subscribe()
+    }
+
+    fn publish_mail_membership(&self, records: &Records) {
+        let next = records.mail_membership();
+        self.mail_membership.0.send_if_modified(|current| {
+            if *current == next {
+                return false;
+            }
+            *current = next;
+            true
+        });
+    }
+
     pub(crate) fn awaiting_first_book(&self) -> bool {
         let records = self.records();
         records.book.awaits_first_book() && !records.paused && records.saved.is_some()
@@ -113,6 +157,7 @@ impl Fleet {
         Arc::make_mut(&mut records.book).lost();
         records.current_group = false;
         records.group_changes += 1;
+        self.publish_mail_membership(&records);
         records.asked = None;
         // The lost watch invalidated the question. Its retry delay must not
         // postpone the first question on the replacement watch.
@@ -166,6 +211,7 @@ impl AgentGrants {
             let mut records = self.fleet.records();
             let waiting = records.book.awaits_first_book();
             records.hear(message);
+            self.fleet.publish_mail_membership(&records);
             if records.look_again {
                 let step = self.fleet_step_locked(&mut mail, &mut records, None, |_| Ok(()));
                 if step.is_err() && records.book.hold().is_some() {

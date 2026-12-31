@@ -74,6 +74,13 @@ pub(crate) fn take_over(data: &Path, now: u64) -> io::Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     };
+    // A restore can put back data older than the last complete list of Mail limits.
+    let mark = data.join(crate::ability_grants::mail_limit::MailListMark::FILE);
+    match fs::remove_file(mark) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
     let note = Note::read(file);
     let earlier = note.as_ref().ok().map(Note::earlier).transpose();
     let earlier = earlier.ok().flatten();

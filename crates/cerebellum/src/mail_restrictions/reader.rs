@@ -13,8 +13,8 @@ use crate::{
     ability_catalog::{marker_watch::RETRY_DELAY, route::MailOpener, Consumer},
     ability_grants::{
         mail_limit::{
-            replies::Inventory, CheckedAccess, FreshAnswer, FreshAnswers, Permit, WatchLease,
-            WatchStamp, CHECK_READ_BUDGET,
+            replies::Inventory, CheckedAccess, FreshAnswer, FreshAnswers, MailListMark, Permit,
+            WatchLease, WatchStamp, CHECK_READ_BUDGET,
         },
         AbilityGrants, GuardRefusal,
     },
@@ -58,6 +58,7 @@ struct Reader {
     attempts_done: AtomicU64,
     order: AtomicU64,
     limit: Option<usize>,
+    mark: Option<Arc<MailListMark>>,
     #[cfg(any(test, mail_source_reviewed))]
     index_build: tokio::sync::Mutex<()>,
 }
@@ -103,8 +104,9 @@ pub(crate) fn start<B: super::watch::Bus + Send + Sync + 'static>(
     catalog: Option<Arc<Consumer>>,
     route: Arc<dyn MailOpener>,
     machine_id: Option<&str>,
+    mark: Option<MailListMark>,
 ) -> Option<Task> {
-    let (reader, lease, inventory) = Reader::attach(&store, route, machine_id, None)?;
+    let (reader, lease, inventory) = Reader::attach(&store, route, machine_id, None, mark)?;
     let events = lease.0.clone();
     #[cfg(any(test, mail_source_reviewed))]
     let index_reader = Arc::clone(&reader);
@@ -131,7 +133,7 @@ pub(crate) async fn start_attended(
     route: Arc<dyn MailOpener>,
     machine: &str,
 ) -> Option<Arc<Task>> {
-    let (reader, lease, inventory) = Reader::attach(store, route, Some(machine), None)?;
+    let (reader, lease, inventory) = Reader::attach(store, route, Some(machine), None, None)?;
     lease.update(Update::Opened);
     let events = Arc::clone(&lease.0);
     let mut lease_view = lease.subscribe();
@@ -164,6 +166,7 @@ impl Reader {
         route: Arc<dyn MailOpener>,
         machine_id: Option<&str>,
         limit: Option<usize>,
+        mark: Option<MailListMark>,
     ) -> Option<(Arc<Self>, Lease, watch::Sender<Published>)> {
         let lease = Arc::new(WatchLease::default());
         let events = lease.subscribe();
@@ -188,6 +191,7 @@ impl Reader {
             attempts_done: AtomicU64::new(0),
             order: AtomicU64::new(0),
             limit,
+            mark: mark.map(Arc::new),
             #[cfg(any(test, mail_source_reviewed))]
             index_build: Default::default(),
         });
@@ -248,6 +252,10 @@ impl Reader {
         let mut lease = self.lease.clone();
         let mut last = published.borrow().clone();
         let mut retry_at = Instant::now();
+        let mut members = self.mark.as_ref().map(|mark| mark.members());
+        let mut last_member = None;
+        let mut began_in = None;
+        let mut written = self.writes_done.subscribe();
         loop {
             let stamp = *lease.borrow_and_update();
             let changed = stamp != last.stamp;
@@ -263,8 +271,25 @@ impl Reader {
                 }
             }
             let requested = self.wanted.load(Ordering::Relaxed) > last.attempt;
+            let member = members
+                .as_mut()
+                .and_then(|members| members.borrow_and_update().clone());
+            let joined = stamp.open() && member != last_member && member.is_some();
+            last_member.clone_from(&member);
+            let needs_list = if joined && !changed && !requested {
+                let mark = Arc::clone(self.mark.as_ref().expect("membership watch has a mark"));
+                let member = member.clone().expect("joined membership");
+                spawn_blocking(move || !mark.matches(&member))
+                    .await
+                    .unwrap_or(false)
+            } else {
+                false
+            };
             if stamp.open()
-                && (changed || requested || last.inventory.is_none() && Instant::now() >= retry_at)
+                && (changed
+                    || requested
+                    || needs_list
+                    || last.inventory.is_none() && Instant::now() >= retry_at)
             {
                 let Some(store) = self.store.upgrade() else {
                     return;
@@ -318,6 +343,8 @@ impl Reader {
                     assignment_index: Default::default(),
                 };
                 published.send_replace(last.clone());
+                began_in = member;
+                self.remember_list(&last, began_in.as_ref()).await;
                 self.confirm.notify_one();
                 retry_at = Instant::now() + RETRY_DELAY;
                 continue;
@@ -325,6 +352,7 @@ impl Reader {
             if changed {
                 last.stamp = stamp;
                 last.inventory = None;
+                began_in = None;
                 #[cfg(any(test, mail_source_reviewed))]
                 {
                     last.assignment_index = Default::default();
@@ -334,8 +362,30 @@ impl Reader {
             tokio::select! {
                 result = lease.changed() => if result.is_err() { return },
                 () = self.refresh.notified() => {},
+                () = membership_changed(&mut members) => {},
+                Ok(()) = written.changed(), if began_in.is_some() => {
+                    self.remember_list(&last, began_in.as_ref()).await;
+                },
                 () = tokio::time::sleep_until(retry_at), if stamp.open() && last.inventory.is_none() => {},
             }
+        }
+    }
+
+    async fn remember_list(
+        &self,
+        published: &Published,
+        began: Option<&crate::fleet_permissions::MailMembership>,
+    ) {
+        if let (Some(store), Some(mark), Some(inventory), Some(member)) = (
+            self.store.upgrade(),
+            self.mark.clone(),
+            published.inventory.clone(),
+            began.cloned(),
+        ) {
+            let stamp = published.stamp;
+            let _ =
+                spawn_blocking(move || store.remember_mail_list(&inventory, stamp, &mark, &member))
+                    .await;
         }
     }
 
@@ -362,6 +412,17 @@ impl Reader {
             retry = pending.then(|| Instant::now() + RETRY_DELAY);
         }
     }
+}
+
+async fn membership_changed(
+    members: &mut Option<watch::Receiver<Option<crate::fleet_permissions::MailMembership>>>,
+) {
+    if let Some(watch) = members {
+        if watch.changed().await.is_ok() {
+            return;
+        }
+    }
+    std::future::pending().await
 }
 
 async fn wait_for_retry(at: Option<Instant>) {

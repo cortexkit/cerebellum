@@ -6,8 +6,10 @@ pub mod disk;
 mod disk_files;
 mod drain;
 mod limits_file;
+mod list_mark;
 mod registry;
 pub mod replies;
+pub use list_mark::MailListMark;
 
 #[cfg(test)]
 mod tests;

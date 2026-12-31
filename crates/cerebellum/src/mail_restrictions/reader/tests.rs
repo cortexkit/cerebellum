@@ -25,6 +25,7 @@ mod assigned;
 #[cfg(all(app_commands_reviewed, mail_reviewed))]
 mod commands;
 mod confirmations;
+mod list_mark;
 pub(super) mod source_support;
 mod startup;
 
@@ -259,13 +260,27 @@ impl Rig {
         identity: Option<&str>,
         limit: Option<usize>,
     ) -> Self {
+        Self::attach_mark(home, store, peer, identity, limit, None, true)
+    }
+
+    fn attach_mark(
+        home: Arc<ScratchDir>,
+        store: Arc<AbilityGrants>,
+        peer: Peer,
+        identity: Option<&str>,
+        limit: Option<usize>,
+        mark: Option<MailListMark>,
+        open: bool,
+    ) -> Self {
         let (reader, lease, published) =
-            Reader::attach(&store, Arc::new(peer.clone()), identity, limit).unwrap();
+            Reader::attach(&store, Arc::new(peer), identity, limit, mark).unwrap();
         let task = tokio::spawn({
             let reader = Arc::clone(&reader);
             async move { reader.drive_inventory(published).await }
         });
-        lease.update(Update::Opened);
+        if open {
+            lease.update(Update::Opened);
+        }
         Self {
             home,
             store,
@@ -712,7 +727,7 @@ async fn u10_u11_lower_true_and_unpaired_high_false_retire_earlier_work() {
     ));
     store.mail_call_records_opened(true).unwrap();
     let (reader, lease, snapshots) =
-        Reader::attach(&store, Arc::new(peer.clone()), Some(ID), None).unwrap();
+        Reader::attach(&store, Arc::new(peer.clone()), Some(ID), None, None).unwrap();
     let handle = tokio::spawn(async move { reader.drive_inventory(snapshots).await });
     lease.update(Update::Opened);
     higher["log_position"] = json!("4");
