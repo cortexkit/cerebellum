@@ -3744,7 +3744,7 @@ async fn handle_route_request(
                         std::cell::RefCell::new(detail),
                         codemode::with_program_wait(
                             Arc::clone(&planes.calls),
-                            codemode::CALL_MODE.scope(
+                            call_context::CALL_MODE.scope(
                                 facts.call_mode.clone(),
                                 dispatch_resolved_route(frame, writer, planes, &facts, skip_sweep),
                             ),

@@ -336,7 +336,7 @@ impl Invocation<'_> {
                                 observation: &observation,
                             };
                             if matches!(kind, Kind::OwnBrowser) {
-                                crate::codemode::CALL_MODE
+                                crate::call_context::CALL_MODE
                                     .scope(
                                         facts.call_mode.clone(),
                                         crate::tool_dispatch::BROWSER_CONSENT_PARK_LIMIT.scope(

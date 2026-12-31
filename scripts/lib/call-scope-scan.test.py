@@ -14,6 +14,10 @@ LAUNCH_OWNER = "crates/cerebellum/src/terminal_arbiter/desktop_launch.rs"
 READER = "crates/another-crate/src/platform/nested/reader.rs"
 ABILITY = "crates/cerebellum/src/ability/call.rs"
 PERMISSIONS = "crates/cerebellum-permissions/src/grant_enforcement.rs"
+MODE = "crates/cerebellum-core/src/call_context.rs"
+MODE_DISPATCH = "crates/cerebellum/src/lib.rs"
+MODE_BRIDGE = "crates/cerebellum/src/ability_runtime/bridge.rs"
+MODE_SCOPE = "fn install() { CALL_MODE.scope(facts.call_mode.clone(), work); }\n"
 
 OWNER_SOURCE = """\
 use cerebellum_core::call::CURRENT_CALL;
@@ -73,8 +77,11 @@ class CallScopeScanTests(unittest.TestCase):
             ("crates/cerebellum/src/user_browser/call.rs", "CHROME_CALL"),
             (ABILITY, "ABILITY_CALL"),
             (PERMISSIONS, "PERMISSION_CALL"),
+            (MODE, "CALL_MODE"),
         ):
             self.write(path, f"::tokio::task_local! {{ pub(crate) static {name}: usize; }}\n")
+        self.write(MODE_DISPATCH, MODE_SCOPE)
+        self.write(MODE_BRIDGE, MODE_SCOPE)
 
     def scan(self):
         return subprocess.run([sys.executable, str(SCANNER), str(self.root)],
@@ -99,11 +106,23 @@ mod windows {
 mod tests {
     fn check() { cerebellum_core::call::r#CURRENT_CALL.with(|_| ()); }
     fn permission() { crate::grant_enforcement::PERMISSION_CALL.try_with(|_| ()); }
+    fn mode() { cerebellum_core::call_context::CALL_MODE.try_with(|_| ()); }
 }
 ''')
         result = self.scan()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("6 slots, 2 installers, 7 Rust source files", result.stdout)
+        self.assertIn("7 slots, 2 arbiter installers, 2 mode installers, 10 Rust source files", result.stdout)
+
+    def test_only_the_two_mode_installers_can_scope_the_accepted_mode(self):
+        self.complete_tree()
+        self.write(READER, MODE_SCOPE)
+        self.assert_rejected(f"{READER}:1: unexpected use of CALL_MODE")
+        self.write(READER, "")
+        for path in [MODE_DISPATCH, MODE_BRIDGE]:
+            with self.subTest(path=path):
+                self.write(path, MODE_SCOPE.replace("facts.call_mode.clone()", "default_mode()"))
+                self.assert_rejected(f"{path}:1: expected one CALL_MODE scope using the accepted call mode")
+                self.write(path, MODE_SCOPE)
 
     def test_empty_tree_fails(self):
         self.assert_rejected("crates:1: no Rust source found")
@@ -126,7 +145,7 @@ mod tests {
 mod outer;
 #[cfg(any(all(test, unix), all(test, windows)))]
 use cerebellum_desktop::for_tests::root;
-''')
+''' + MODE_SCOPE)
         self.write("crates/cerebellum/src/outer.rs", "mod nested;\n")
         self.write("crates/cerebellum/src/outer/nested.rs",
                    "use cerebellum_desktop::for_tests::fronting;\n")
