@@ -252,7 +252,7 @@ example="$5/debug/examples/format_versions"
 mkdir -p "${example%/*}"
 cat > "$example" <<'EXAMPLE'
 #!/usr/bin/env bash
-printf '{"supported":{"fixture":1},"floor_paths":{"fixture":"%s/format-floor.json"}}\n' "$XDG_DATA_HOME"
+printf '{"supported":{"fixture":1},"floor_paths":{"journal":"%s/cortexkit/cerebellum/journal/format-floor.json"}}\n' "$XDG_DATA_HOME"
 EXAMPLE
 chmod +x "$example"
 EOF
@@ -264,7 +264,7 @@ output=$(PATH="$scratch/format-cargo:$release_path" HOME="$scratch/machine-home"
   CARGO_TARGET_DIR="$scratch/old-target" CARGO_BUILD_BUILD_DIR="$scratch/old-build" \
   XDG_DATA_HOME="$scratch/ambient-data" FORMAT_VERSIONS_BIN=/unused \
   release_build --check-format-floor "$scratch/receipt.json" "$scratch/format-data" 2>&1) || status=$?
-if [[ $status != 0 || $output != *"fixture=$scratch/format-data/format-floor.json"* ||
+if [[ $status != 0 || $output != *"journal=$scratch/format-data/cortexkit/cerebellum/journal/format-floor.json"* ||
       ! -f $scratch/receipt.json || $(<"$scratch/receipt.json") != '{"fixture": 1}' ]]; then
   printf 'Expected the release format-floor check to use a private build and the requested data home, got status %s:\n%s\n' \
     "$status" "$output" >&2
