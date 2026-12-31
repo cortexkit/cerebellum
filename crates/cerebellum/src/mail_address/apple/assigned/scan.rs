@@ -1,7 +1,5 @@
 use std::time::{Duration, Instant};
 
-#[cfg(any(test, mail_source_reviewed))]
-use super::tool::Selection;
 #[cfg(any(test, all(feature = "desk-probe", target_os = "macos")))]
 use super::AppleMail;
 use super::{Failure, Loopback, RawMail, Result, Session, INBOX_LEAST};
@@ -9,6 +7,11 @@ use crate::mail_address::{
     assigned::scan::{Continuation, Reference, ReleasedPage, Row, Scan, ScanPage},
     page::{Direction, Position},
     PAGE_SIZE, SCAN_LIMIT,
+};
+#[cfg(any(test, mail_source_reviewed))]
+use {
+    super::{tool::Selection, Candidate},
+    crate::mail_address::source::tool::NonMatch,
 };
 
 /// Initial estimate: about 2.5 seconds for the facts of 25 messages.
@@ -121,19 +124,28 @@ impl<R: RawMail> Session<'_, R> {
             let started = self.scan_now();
             #[cfg(any(test, mail_source_reviewed))]
             let read = if selection.is_some() {
-                let mut permanent = false;
-                let read = bound.read_with(
+                let until =
+                    self.asking.deadline - (release_time + reads_time * pending.len() as u32);
+                match bound.candidate(
                     &listing.inbox,
                     number,
                     position.received_second,
                     decide,
-                    |property| bound.fact(&listing.inbox, number, property),
-                    Some(&mut permanent),
-                );
-                if permanent {
-                    excluded.push((number, position.received_second));
+                    until,
+                ) {
+                    Ok(Candidate::Match(mail)) => Ok(Some(mail)),
+                    Ok(other) => {
+                        let fact = match other {
+                            Candidate::Excluded => NonMatch::Excluded,
+                            Candidate::Retry => NonMatch::Retry,
+                            Candidate::Junk => NonMatch::Junk,
+                            Candidate::Match(_) => unreachable!(),
+                        };
+                        excluded.push((number, position.received_second, fact));
+                        Ok(None)
+                    }
+                    Err(reason) => Err(reason),
                 }
-                read
             } else {
                 bound.read(&listing, number, decide)
             };
@@ -178,9 +190,9 @@ impl<R: RawMail> Session<'_, R> {
         {
             selection.learn(
                 scan.binding.account_id(),
-                excluded
-                    .into_iter()
-                    .filter(|(number, second)| released.dates.get(number) == Some(&Some(*second))),
+                excluded.into_iter().filter(|(number, second, _)| {
+                    released.dates.get(number) == Some(&Some(*second))
+                }),
             );
         }
         let rows = pending

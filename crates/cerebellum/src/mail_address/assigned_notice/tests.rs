@@ -33,6 +33,7 @@ fn mail(n: u8) -> Item {
 
 fn checked(at: u64, eligible: &[Item]) -> Observation<'_> {
     Observation::Complete(Scan {
+        oldest_undecided: None,
         checked_at_ms: at,
         eligible,
     })

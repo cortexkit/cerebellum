@@ -67,6 +67,7 @@ struct Driver {
     services: Arc<Services>,
     restrictions: Weak<mail_restrictions::Task>,
     index: Option<Arc<Index>>,
+    retry_index_at: Option<Instant>,
     slots: BTreeMap<String, Slot>,
     jobs: FuturesUnordered<BoxFuture<'static, Finished>>,
     page: watch::Sender<Page>,
@@ -84,6 +85,7 @@ pub(super) async fn run(
         services: Arc::new(services),
         restrictions,
         index: None,
+        retry_index_at: None,
         slots: BTreeMap::new(),
         jobs: FuturesUnordered::new(),
         page,
@@ -96,6 +98,7 @@ pub(super) async fn run(
             .values()
             .filter(|slot| slot.work.is_none())
             .filter_map(|slot| slot.due)
+            .chain(driver.retry_index_at)
             .min();
         tokio::select! {
             biased;
@@ -166,6 +169,7 @@ async fn sleep(at: Option<Instant>) {
 impl Driver {
     async fn refresh(&mut self, deadline: Option<Instant>, changed: bool) {
         let Some(reader) = self.restrictions.upgrade() else {
+            self.retry_index_at = None;
             return;
         };
         let cutoff = run::cap(
@@ -174,6 +178,11 @@ impl Driver {
         );
         let next = reader.assignment_index(cutoff).await;
         drop(reader);
+        // An incomplete index might contain no assignments to wake the driver.
+        self.retry_index_at = next
+            .as_ref()
+            .is_none_or(|index| !index.complete())
+            .then(|| Instant::now() + Duration::from_secs(60));
         let Some((index, routes, complete)) = next.as_ref().and_then(|index| {
             let (routes, complete) = index.routes()?;
             Some((index, routes, complete))
@@ -390,6 +399,7 @@ impl Driver {
             }
             Err(NotChecked::Unavailable(state)) => *state,
             Err(NotChecked::NotCurrent) => State::Unknown,
+            Err(NotChecked::ClockReset) => State::ClockWrong,
         };
         if self
             .index

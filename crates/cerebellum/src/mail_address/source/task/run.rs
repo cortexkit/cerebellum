@@ -14,7 +14,7 @@ use crate::{
 
 use super::{
     super::{
-        checks::{Known, Piece, Question},
+        checks::{Fact, Key, Known, Piece, Question, Retry, MEMORY_LIMIT},
         index::Route,
     },
     *,
@@ -26,6 +26,7 @@ pub(in crate::mail_address::source) const UNKNOWN: NotChecked =
 #[derive(Clone, Default)]
 pub(super) struct Memory {
     known: Arc<Known>,
+    retries: Arc<HashMap<Key, Retry>>,
     moment: Option<u64>,
     offered: HashMap<[u8; 32], u64>,
     lost: Option<u64>,
@@ -35,6 +36,7 @@ pub(super) struct Memory {
 impl Memory {
     pub(super) fn revise(&mut self) {
         self.known = Arc::default();
+        self.retries = Arc::default();
         self.offered.clear();
     }
 
@@ -43,6 +45,18 @@ impl Memory {
             self.loss_offered = true;
         } else {
             self.offered.extend(found.new.iter().copied());
+        }
+    }
+
+    fn bound_retries(&mut self) {
+        if self.retries.len() > MEMORY_LIMIT {
+            let retries = Arc::make_mut(&mut self.retries);
+            let mut keys: Vec<_> = retries.keys().copied().collect();
+            // Keep the oldest receipts, which would otherwise fall out of the window first.
+            keys.select_nth_unstable_by_key(MEMORY_LIMIT, |&(number, second)| (second, number));
+            for key in &keys[MEMORY_LIMIT..] {
+                retries.remove(key);
+            }
         }
     }
 }
@@ -76,6 +90,7 @@ pub(super) async fn check(
         &mut memory,
     )
     .await;
+    memory.bound_retries();
     Answer { result, memory }
 }
 
@@ -92,6 +107,9 @@ async fn observe(
         Arc::new(move || !ended.load(Ordering::Acquire) && !cancelled.load(Ordering::Acquire));
     let mut anchor: Option<Arc<AssignedMail>> = None;
     let mut prepared = None;
+    let previous = Arc::clone(&memory.known);
+    let previous_retries = Arc::clone(&memory.retries);
+    let mut attempted = Arc::new(HashSet::new());
     loop {
         if !open() {
             return Err(UNKNOWN);
@@ -113,8 +131,14 @@ async fn observe(
         if effective_ms > crate::mail_address::LAST_MAIL_MS {
             return Err(NotChecked::Unavailable(State::ClockWrong));
         }
-        if ((services.wall)()).is_none_or(|ms| ms < effective_ms) {
+        let Some(now) = (services.wall)().filter(|&ms| ms >= effective_ms) else {
             return Err(NotChecked::Unavailable(State::ClockWrong));
+        };
+        if memory
+            .moment
+            .is_some_and(|previous| batches::clock_ahead(previous, now))
+        {
+            return Err(NotChecked::ClockReset);
         }
 
         let (_file, progress, rules, activation) = match &prepared {
@@ -154,6 +178,10 @@ async fn observe(
             activation: *activation,
             progress: Arc::clone(progress),
             known: Arc::clone(&memory.known),
+            previous: Arc::clone(&previous),
+            previous_retries: Arc::clone(&previous_retries),
+            retries: Arc::clone(&memory.retries),
+            attempted: Arc::clone(&attempted),
             wall: Arc::clone(&services.wall),
             not_before_ms: memory.moment,
             open: open.clone(),
@@ -186,17 +214,36 @@ async fn observe(
                 memory.moment = Some(moment);
                 let known = Arc::make_mut(&mut memory.known);
                 known.retain(|&(_, second), _| second > edge);
-                known.extend(facts);
+                let retries = Arc::make_mut(&mut memory.retries);
+                retries.retain(|&(_, second), _| second > edge);
+                for (key, fact) in facts {
+                    match fact {
+                        Fact::Unreadable => {
+                            Arc::make_mut(&mut attempted).insert(key);
+                            let retry = Retry::attempted(retries.get(&key).copied(), moment);
+                            retries.insert(key, retry);
+                        }
+                        _ => {
+                            retries.remove(&key);
+                            known.insert(key, fact);
+                        }
+                    }
+                }
             }
             Ok(Some(Piece::Complete {
                 moment,
                 edge,
                 eligible,
                 lost_at_second,
+                oldest_undecided,
             })) => {
                 memory.moment = Some(moment);
                 Arc::make_mut(&mut memory.known).retain(|&(_, second), _| second > edge);
                 memory.offered.retain(|_, second| *second > edge);
+                let retries = Arc::make_mut(&mut memory.retries);
+                retries.retain(|&(_, second), retry| {
+                    second > edge && retry.holds_edge(second, moment)
+                });
                 if !progress.needs_baseline() {
                     memory.lost = memory.lost.max(lost_at_second);
                 }
@@ -231,6 +278,7 @@ async fn observe(
                         checked_at_ms: moment,
                         proof_lost,
                         eligible,
+                        oldest_undecided,
                     }),
                 });
             }

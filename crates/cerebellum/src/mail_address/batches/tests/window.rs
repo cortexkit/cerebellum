@@ -218,6 +218,7 @@ fn lost_identity_proof_needs_one_gap_but_an_empty_complete_inbox_does_not() {
     assert_eq!(h.warning().gap_id, gap);
     let renumbered = [received(2, FIRST)];
     let reconciled = Observation::Reconciled(Scan {
+        oldest_undecided: None,
         eligible: &renumbered,
         checked_at_ms: later,
     });

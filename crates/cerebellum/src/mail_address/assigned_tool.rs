@@ -1,6 +1,8 @@
 //! The assigned reader has no account selector or outgoing actions. The tool
 //! arguments describe a search within an assignment, not authority to use it.
 
+use std::borrow::Cow;
+
 use cerebellum_ability::{caps, items::Address};
 use cortexkit_role_tool_provider::result::{self, ContentPart, ToolResult};
 use serde_json::{json, Map, Value};
@@ -134,7 +136,6 @@ impl Header<'_> {
             || self.received_at_ms == 0
             || self.received_at_ms > super::LAST_MAIL_MS
             || self.subject.contains(['\n', '\r', '\0'])
-            || caps::serialized_string_bytes(self.subject) > caps::FREE_TEXT_BYTES
             || self.from.is_some_and(|sender| {
                 sender.address.is_empty()
                     || !sender.address.bytes().all(|b| b.is_ascii_graphic())
@@ -161,7 +162,7 @@ impl Header<'_> {
             value
         });
         fields.insert("from".into(), from.unwrap_or(Value::Null));
-        fields.insert("subject".into(), json!(self.subject));
+        fields.insert("subject".into(), json!(self.display_subject()));
         fields.insert("received_at_ms".into(), json!(self.received_at_ms));
         fields
     }
@@ -169,13 +170,22 @@ impl Header<'_> {
     fn line(&self) -> String {
         let sender = self.from.map_or("Sender not known", |from| &from.address);
         let subject = if self.subject.is_empty() {
-            "No subject"
+            Cow::Borrowed("No subject")
         } else {
-            self.subject
+            self.display_subject()
         };
         let time = std::time::UNIX_EPOCH + std::time::Duration::from_millis(self.received_at_ms);
         let received = cerebellum_core::wall_time::render_rfc3339_millis(time);
         format!("{} · {received} · {sender} · {subject}", self.message_ref)
+    }
+
+    fn display_subject(&self) -> Cow<'_, str> {
+        if caps::string_prefix(self.subject, caps::FREE_TEXT_BYTES) == self.subject {
+            return Cow::Borrowed(self.subject);
+        }
+        let ellipsis = "…";
+        let prefix = caps::string_prefix(self.subject, caps::FREE_TEXT_BYTES - ellipsis.len());
+        Cow::Owned(format!("{prefix}{ellipsis}"))
     }
 }
 
@@ -232,10 +242,21 @@ pub(super) fn open(
         text.push_str("\nThe message was shortened.");
     }
     text.push_str("\nMessage text:");
-    for line in prefix.split('\n') {
+    let breaks = [
+        '\n', '\r', '\u{85}', '\u{2028}', '\u{2029}', '\u{b}', '\u{c}',
+    ];
+    let mut rest = prefix;
+    while let Some(at) = rest.find(breaks) {
         text.push_str("\n> ");
-        text.push_str(line);
+        text.push_str(&rest[..at]);
+        let line_break = rest[at..].chars().next().unwrap();
+        rest = &rest[at + line_break.len_utf8()..];
+        if line_break == '\r' {
+            rest = rest.strip_prefix('\n').unwrap_or(rest);
+        }
     }
+    text.push_str("\n> ");
+    text.push_str(rest);
     checked(text, fields)
 }
 

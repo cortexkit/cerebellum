@@ -548,6 +548,58 @@ async fn exclusions_only_skip_checked_nonmatches_until_number_or_rule_changes() 
 }
 
 #[tokio::test]
+async fn a_list_slice_with_no_progress_gets_the_remaining_call_budget() {
+    let registry = first().await;
+    let fixture = Fixture::new(&registry, vec![sample("a", 1, 10)]);
+    fixture.change(|mail| {
+        mail.scan_clock = Some(Instant::now());
+        mail.hook = Some(Box::new(|event, mail| {
+            if matches!(event, Event::Dates(_)) {
+                *mail.scan_clock.as_mut().unwrap() += Duration::from_millis(3_500);
+            }
+            None
+        }));
+    });
+    assert_eq!(list_refs(&fixture.call(list_args(2)).await).len(), 1);
+    assert_eq!(
+        fixture
+            .events()
+            .iter()
+            .filter(|e| **e == Event::Fact(1, Fact::Headers))
+            .count(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn unprovable_recipients_do_not_block_or_repeat_on_list() {
+    let registry = first().await;
+    let fixture = Fixture::new(
+        &registry,
+        std::iter::once(sample("a", 1, 10))
+            .chain((2..=61).map(|id| Letter {
+                headers: "From: ada@example.com\r\nTo: undisclosed-recipients:;\r\nSubject: Hello",
+                ..sample("a", id, 10 + id as i64)
+            }))
+            .collect(),
+    );
+    assert_eq!(list_refs(&fixture.call(list_args(2)).await).len(), 1);
+    assert_eq!(
+        fixture
+            .events()
+            .iter()
+            .filter(|e| matches!(e, Event::Fact(2..=61, Fact::Headers)))
+            .count(),
+        60
+    );
+    assert_eq!(list_refs(&fixture.call(list_args(2)).await).len(), 1);
+    assert!(!fixture
+        .events()
+        .iter()
+        .any(|e| matches!(e, Event::Fact(2..=61, _))));
+}
+
+#[tokio::test]
 async fn changing_junk_status_does_not_need_a_new_number_or_rule() {
     let registry = first().await;
     let fixture = Fixture::new(
@@ -560,6 +612,38 @@ async fn changing_junk_status_does_not_need_a_new_number_or_rule() {
     assert!(list_refs(&fixture.call(list_args(2)).await).is_empty());
     fixture.change(|mail| mail.letters[0].junk = false);
     assert_eq!(list_refs(&fixture.call(list_args(2)).await).len(), 1);
+}
+
+#[tokio::test]
+async fn list_matches_the_full_subject_but_shows_only_a_bounded_prefix() {
+    let subject = format!("{}needle", "ñ".repeat(9_000));
+    let headers = Box::leak(
+        format!("From: ada@example.com\r\nTo: billing@example.com\r\nSubject: {subject}")
+            .into_boxed_str(),
+    );
+    let mut assignment = row(A, ONE, "a", ADDRESS, 2);
+    assignment["rule"] = json!({"subject_contains":"needle"});
+    let registry = Registry::new(&[(A, 1, true)], &[(A, reply(1, assignment))]).await;
+    let fixture = Fixture::new(
+        &registry,
+        vec![Letter {
+            headers,
+            ..sample("a", 1, 10)
+        }],
+    );
+    fixture.change(|mail| {
+        mail.fact_overrides
+            .insert((1, Fact::Subject), Value::Text(Some(subject.clone())));
+    });
+    let page = fixture.call(list_args(2)).await;
+    assert_eq!(list_refs(&page).len(), 1);
+    let shown = page["structuredContent"]["messages"][0]["subject"]
+        .as_str()
+        .unwrap();
+    let prefix = shown.strip_suffix('…').unwrap();
+    assert!(subject.starts_with(prefix));
+    assert!(shown.len() <= cerebellum_ability::caps::FREE_TEXT_BYTES);
+    assert!(!shown.contains("needle"));
 }
 
 #[tokio::test]

@@ -77,6 +77,7 @@ impl Service {
             Ok(routed) => routed,
             Err(NotChecked::NotCurrent) => return wire::notice(Err(Refusal::StaleRevision)),
             Err(NotChecked::Unavailable(state)) => return unavailable(state),
+            Err(NotChecked::ClockReset) => return unavailable(State::ClockWrong),
         };
         let initial = task::initial(&route);
         if initial != State::Starting {
@@ -158,6 +159,7 @@ impl Service {
                 Ok(routed) => routed,
                 Err(NotChecked::NotCurrent) => return wire::changed_since_review(),
                 Err(NotChecked::Unavailable(state)) => return wire::source_unavailable(state),
+                Err(NotChecked::ClockReset) => return wire::source_unavailable(State::ClockWrong),
             };
             let Ok(file) = self.file(id, &route) else {
                 return wire::source_unavailable(State::Unknown);

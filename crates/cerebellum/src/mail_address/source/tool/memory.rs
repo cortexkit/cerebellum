@@ -4,12 +4,26 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use super::{super::index::Route, Proof};
+use super::{
+    super::{
+        checks::{Retry, MEMORY_LIMIT},
+        index::Route,
+    },
+    Proof,
+};
 use crate::mail_address::assigned::scan::Continuation;
 
 const MESSAGES: usize = 1_000;
 const CURSORS: usize = 50;
-const EXCLUSIONS: usize = 50_000;
+
+#[derive(Clone, Copy)]
+pub(crate) enum NonMatch {
+    Excluded,
+    Retry,
+    Junk,
+}
+
+pub(in crate::mail_address) type Learned = Vec<([u8; 32], NonMatch)>;
 
 #[derive(Default)]
 pub(in crate::mail_address) struct Memory(Mutex<BTreeMap<String, Entry>>);
@@ -75,7 +89,7 @@ impl Memory {
 pub(in crate::mail_address) struct Slot {
     messages: Fifo<String, Proof>,
     cursors: Fifo<String, Cursor>,
-    excluded: Fifo<[u8; 32], ()>,
+    excluded: Fifo<[u8; 32], Option<Retry>>,
 }
 
 impl Slot {
@@ -91,13 +105,36 @@ impl Slot {
             .cloned()
     }
 
-    pub(in crate::mail_address) fn excludes(&self, digest: &[u8; 32]) -> bool {
-        self.excluded.values.contains_key(digest)
+    pub(in crate::mail_address) fn excludes(&self, digest: &[u8; 32], now: u64) -> bool {
+        self.excluded
+            .values
+            .get(digest)
+            .is_some_and(|retry| retry.is_none_or(|retry| !retry.due(now)))
     }
 
-    pub(super) fn learn(&mut self, excluded: Vec<[u8; 32]>) {
-        for digest in excluded {
-            self.excluded.insert(digest, (), EXCLUSIONS);
+    pub(super) fn learn(&mut self, excluded: Learned, now: u64) {
+        for (digest, fact) in excluded {
+            match fact {
+                NonMatch::Excluded => {
+                    if let Some(old) = self.excluded.values.get_mut(&digest) {
+                        *old = None;
+                    } else {
+                        self.excluded.insert(digest, None, MEMORY_LIMIT);
+                    }
+                }
+                NonMatch::Retry => match self.excluded.values.get_mut(&digest) {
+                    Some(Some(retry)) => *retry = Retry::attempted(Some(*retry), now),
+                    Some(None) => {}
+                    None => {
+                        self.excluded.insert(
+                            digest,
+                            Some(Retry::attempted(None, now)),
+                            MEMORY_LIMIT,
+                        );
+                    }
+                },
+                NonMatch::Junk => {}
+            }
         }
     }
 }

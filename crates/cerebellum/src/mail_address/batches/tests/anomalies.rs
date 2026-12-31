@@ -123,6 +123,7 @@ fn recovery_scan_expiry_boundary_preserves_the_original_gap() {
     let before = h.state.clone();
     let stale = || {
         Observation::Reconciled(Scan {
+            oldest_undecided: None,
             checked_at_ms: START,
             eligible: &items,
         })
@@ -149,6 +150,7 @@ fn recovery_scan_expiry_boundary_preserves_the_original_gap() {
         h.poll(
             request(1),
             Observation::Reconciled(Scan {
+                oldest_undecided: None,
                 checked_at_ms: START + 1,
                 eligible: &items,
             }),
@@ -159,6 +161,44 @@ fn recovery_scan_expiry_boundary_preserves_the_original_gap() {
     assert!(!h.state.0.needs_baseline);
     assert!(h.state.0.pending.is_none());
     assert!(h.warning().gap_id == warning.gap_id);
+}
+
+#[test]
+fn reconciliation_extends_the_gap_and_renews_a_seen_warning() {
+    let reset = START + BATCH_AGE_MS;
+    let restart = reset + 60_000;
+    let (state, ()) = saved(Progress::missing(scope(1), reset).unwrap());
+    let old = state.warning(scope(1)).unwrap().unwrap();
+    for seen in [false, true] {
+        let mut h = Harness::new(1);
+        h.state = if seen {
+            saved(
+                state
+                    .acknowledge_gap(scope(1), &old.gap_id)
+                    .unwrap()
+                    .unwrap(),
+            )
+            .0
+        } else {
+            state.clone()
+        };
+        nothing(
+            h.poll(
+                request(1),
+                Observation::Reconciled(Scan {
+                    oldest_undecided: None,
+                    checked_at_ms: restart,
+                    eligible: &[],
+                }),
+                restart,
+            ),
+            None,
+        );
+        let warning = h.warning();
+        assert_eq!(warning.from_ms, old.from_ms);
+        assert_eq!(warning.to_ms, Some(restart));
+        assert_eq!(warning.gap_id != old.gap_id, seen);
+    }
 }
 
 #[test]
@@ -318,6 +358,7 @@ fn reversed_or_unknown_clock_and_missing_history_deny_even_a_null_retry() {
         h.poll(
             request(1),
             Observation::Reconciled(Scan {
+                oldest_undecided: None,
                 checked_at_ms: START,
                 eligible: &items,
             }),
@@ -330,6 +371,7 @@ fn reversed_or_unknown_clock_and_missing_history_deny_even_a_null_retry() {
         h.poll(
             request(1),
             Observation::Reconciled(Scan {
+                oldest_undecided: None,
                 checked_at_ms: START + 100,
                 eligible: &items,
             }),
@@ -338,7 +380,13 @@ fn reversed_or_unknown_clock_and_missing_history_deny_even_a_null_retry() {
         None,
     );
     not_now(
-        h.poll(request(1), Observation::ClockUncertain, START + 101),
+        h.poll(
+            request(1),
+            Observation::ClockUncertain {
+                far_in_memory: false,
+            },
+            START + 101,
+        ),
         NotNow::PositionReset,
     );
     assert!(h.warning().gap_id != clock_gap.gap_id);
@@ -438,6 +486,7 @@ fn full_seen_set_refuses_instead_of_evicting_and_recovery_requires_a_new_cutoff(
         h.poll(
             request(1),
             Observation::Reconciled(Scan {
+                oldest_undecided: None,
                 checked_at_ms: START + 3,
                 eligible: &all,
             }),

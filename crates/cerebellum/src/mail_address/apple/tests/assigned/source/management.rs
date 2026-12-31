@@ -172,6 +172,37 @@ async fn picker_coalesces_in_flight_inventory_and_never_uses_an_old_result() {
 }
 
 #[tokio::test]
+async fn filing_one_of_two_previously_checked_mails_in_the_same_second_is_not_a_gap() {
+    let registry = first().await;
+    let rig = served(
+        &registry,
+        vec![
+            sample("a", 1, 10),
+            Letter {
+                headers: "To: receipts@example.com\r\nSubject: Other",
+                ..sample("a", 2, 10)
+            },
+        ],
+        12_000,
+    );
+    let original = rig.settled_batch(Json::Null).await;
+    assert_eq!(original["result"]["count"], 1);
+    let position = original["result"]["position"].clone();
+    assert_eq!(
+        rig.settled_batch(position.clone()).await["result"]["outcome"],
+        "nothing"
+    );
+    rig.trial
+        .change(|mail| mail.letters.retain(|letter| letter.number != 1));
+    rig.now.store(13_000, Ordering::Release);
+    assert_eq!(
+        rig.settled_batch(position).await["result"]["outcome"],
+        "nothing"
+    );
+    assert!(rig.state().await["result"].get("gap").is_none());
+}
+
+#[tokio::test]
 async fn filed_away_is_not_a_gap_but_renumbering_is_acknowledgeable_elsewhere() {
     let registry = first().await;
     let rig = served(
@@ -475,6 +506,156 @@ async fn concurrent_calls_and_a_lost_reply_keep_one_frozen_batch() {
     assert_eq!(
         next["result"],
         json!({"outcome":"nothing","position":result["position"],"more":false})
+    );
+}
+
+#[tokio::test]
+async fn a_failed_fact_on_the_oldest_mail_does_not_stop_notices() {
+    for failure in [EventError::Unreadable, EventError::TimedOut] {
+        let registry = first().await;
+        let rig = served(&registry, vec![], 12_000);
+        assert_eq!(
+            rig.settled_batch(Json::Null).await["result"]["outcome"],
+            "nothing"
+        );
+        rig.trial.change(|mail| {
+            mail.letters = vec![sample("a", 1, 13), sample("a", 2, 14)];
+            mail.hook = Some(Box::new(move |event, _| {
+                (*event == Event::Fact(1, Fact::Headers)).then_some(failure)
+            }));
+        });
+        rig.now.store(15_000, Ordering::Release);
+        assert_eq!(
+            rig.batch(Json::Null).await["result"]["count"],
+            1,
+            "{failure:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn headers_that_arrive_on_the_third_check_are_announced_once() {
+    let registry = first().await;
+    let rig = served(&registry, vec![], 12_000);
+    assert_eq!(
+        rig.settled_batch(Json::Null).await["result"]["outcome"],
+        "nothing"
+    );
+    rig.trial.change(|mail| {
+        mail.letters.push(sample("a", 1, 13));
+        mail.fact_overrides
+            .insert((1, Fact::Headers), Value::Text(None));
+    });
+    for now in [15_000, 75_000] {
+        rig.now.store(now, Ordering::Release);
+        assert_eq!(
+            rig.settled_batch(Json::Null).await["result"]["outcome"],
+            "nothing"
+        );
+        assert!(rig.trial.events().contains(&Event::Fact(1, Fact::Headers)));
+    }
+    rig.trial.change(|mail| {
+        mail.fact_overrides.remove(&(1, Fact::Headers));
+    });
+    rig.now.store(135_000, Ordering::Release);
+    let reply = rig.settled_batch(Json::Null).await;
+    assert_eq!(reply["result"]["count"], 1);
+    let position = reply["result"]["position"].clone();
+    assert_eq!(
+        rig.settled_batch(position.clone()).await["result"]["outcome"],
+        "nothing"
+    );
+    assert_eq!(
+        rig.settled_batch(position).await["result"]["outcome"],
+        "nothing"
+    );
+}
+
+#[tokio::test]
+async fn expired_notice_allows_a_null_restart_and_later_notices() {
+    let registry = first().await;
+    let rig = served(&registry, vec![sample("a", 1, 10)], 12_000);
+    let batch = rig.settled_batch(Json::Null).await;
+    assert_eq!(batch["result"]["count"], 1);
+
+    let later = 12_000 + 31 * DAY;
+    rig.now.store(later, Ordering::Release);
+    assert_eq!(
+        rig.settled_batch(batch["result"]["position"].clone()).await["result"]["state"],
+        json!({"code":"position_reset"})
+    );
+    assert_eq!(
+        rig.settled_batch(Json::Null).await["result"]["outcome"],
+        "nothing"
+    );
+
+    rig.trial.change(|mail| {
+        mail.letters
+            .push(sample("a", 2, (later / 1_000 + 1) as i64))
+    });
+    rig.now.store(later + 2_000, Ordering::Release);
+    assert_eq!(rig.settled_batch(Json::Null).await["result"]["count"], 1);
+}
+
+#[tokio::test]
+async fn impossible_inbox_dates_do_not_stop_the_check() {
+    let registry = first().await;
+    let rig = served(
+        &registry,
+        vec![
+            sample("a", 1, -1),
+            sample(
+                "a",
+                2,
+                (crate::mail_address::LAST_MAIL_MS / 1_000 + 1) as i64,
+            ),
+            sample("a", 3, 10),
+        ],
+        12_000,
+    );
+    let reply = rig.settled_batch(Json::Null).await;
+    assert_eq!(reply["result"]["outcome"], "batch", "{reply}");
+    assert_eq!(reply["result"]["count"], 1);
+}
+
+#[tokio::test]
+async fn recovery_after_a_clock_reversal_with_only_an_in_memory_check() {
+    let registry = first().await;
+    let ahead = 3 * DAY;
+    let rig = served(&registry, vec![], ahead);
+    assert_eq!(
+        rig.wait_state("ok").await["result"]["last_checked_ms"],
+        ahead
+    );
+    rig.now.store(12_000, Ordering::Release);
+    assert_eq!(
+        rig.settled_batch(Json::Null).await["result"]["state"],
+        json!({"code":"position_reset"})
+    );
+    assert_eq!(
+        rig.settled_batch(Json::Null).await["result"]["outcome"],
+        "nothing"
+    );
+}
+
+#[tokio::test]
+async fn recovery_after_a_clock_reversal_with_a_saved_future_gap() {
+    let registry = first().await;
+    let ahead = 3 * DAY;
+    let rig = served(&registry, vec![], ahead);
+    assert_eq!(
+        rig.settled_batch(json!("lost-position")).await["result"]["state"],
+        json!({"code":"position_reset"})
+    );
+    assert_eq!(rig.state().await["result"]["gap"]["to_ms"], ahead);
+    rig.now.store(12_000, Ordering::Release);
+    assert_eq!(
+        rig.settled_batch(Json::Null).await["result"]["state"],
+        json!({"code":"position_reset"})
+    );
+    assert_eq!(
+        rig.settled_batch(Json::Null).await["result"]["outcome"],
+        "nothing"
     );
 }
 
