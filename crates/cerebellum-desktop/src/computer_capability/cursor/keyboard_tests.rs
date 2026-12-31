@@ -120,7 +120,18 @@ impl Rig {
         }
     }
 
+    /// The badge drops a picture whose window read took longer than its 50 ms.
+    /// A busy machine can need longer, so ask again, as the next action would.
     async fn picture(&mut self, kind: CursorKind, focused: bool) -> [f64; 2] {
+        for _ in 0..10 {
+            if let Some(place) = self.try_picture(kind, focused).await {
+                return place;
+            }
+        }
+        panic!("no keyboard badge was drawn");
+    }
+
+    async fn try_picture(&mut self, kind: CursorKind, focused: bool) -> Option<[f64; 2]> {
         let identity = Identity::for_test(AGENT, None, None);
         let grant = ProcessGrant {
             bundle_identity: "fixture.app".into(),
@@ -151,7 +162,7 @@ impl Rig {
             self.cursor
                 .schedule(identity, kind, grant, self.geometry.clone(), element, point);
         }
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(1), async {
             loop {
                 match self.receiver.recv().await.expect("cursor channel") {
                     CursorLine::Picture(event) if self.preview.is_none() => {
@@ -195,7 +206,7 @@ impl Rig {
             }
         })
         .await
-        .expect("keyboard badge was drawn")
+        .ok()
     }
 }
 
