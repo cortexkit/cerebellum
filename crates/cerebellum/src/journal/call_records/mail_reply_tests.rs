@@ -314,7 +314,7 @@ fn mail_release_an_ordinary_ability_replays_its_original_bytes() {
     };
     let frame = make_frame(json!({"result": "calendar fixture"}), FrameType::Response);
     settle(&calls, ticket, &frame);
-    let Begin::AbilityReplay(reply, None) = begin(&calls) else {
+    let Begin::AbilityReplay(reply, _, None) = begin(&calls) else {
         panic!("ordinary replay is unchanged")
     };
     assert_eq!(reply.readdressed(1, 1, 1, 7).body, frame.body);

@@ -346,7 +346,7 @@ pub struct MailRestarts {
     last_email: Mutex<Option<Duration>>,
     /// Calls that make, save or send a message now.
     under_way: AtomicUsize,
-    #[cfg(all(test, app_commands_reviewed, mail_reviewed))]
+    #[cfg(all(any(test, permission_fixtures), app_commands_reviewed, mail_reviewed))]
     pause_restart: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     #[cfg(feature = "desk-probe")]
     nobody_there_ms: AtomicU64,
@@ -381,7 +381,7 @@ impl MailRestarts {
             asked_at: Mutex::default(),
             last_email: Mutex::default(),
             under_way: AtomicUsize::new(0),
-            #[cfg(all(test, app_commands_reviewed, mail_reviewed))]
+            #[cfg(all(any(test, permission_fixtures), app_commands_reviewed, mail_reviewed))]
             pause_restart: Mutex::default(),
             #[cfg(feature = "desk-probe")]
             nobody_there_ms: AtomicU64::new(NOBODY_THERE.as_millis() as u64),
@@ -486,16 +486,16 @@ impl MailRestarts {
         state.running.as_mut().map(|running| running.wait(false))
     }
 
-    #[cfg(all(test, app_commands_reviewed, mail_reviewed))]
-    pub(crate) fn waiting_to_vote_for_test(&self) -> usize {
+    #[cfg(all(any(test, permission_fixtures), app_commands_reviewed, mail_reviewed))]
+    pub fn waiting_to_vote_for_test(&self) -> usize {
         self.state()
             .running
             .as_ref()
             .map_or(0, |running| running.wanted_by.len())
     }
 
-    #[cfg(all(test, app_commands_reviewed, mail_reviewed))]
-    pub(crate) fn pause_restart_for_test(&self) -> std::sync::mpsc::Sender<()> {
+    #[cfg(all(any(test, permission_fixtures), app_commands_reviewed, mail_reviewed))]
+    pub fn pause_restart_for_test(&self) -> std::sync::mpsc::Sender<()> {
         let (resume, wait) = std::sync::mpsc::channel();
         *self.pause_restart.lock().unwrap() = Some(wait);
         resume
@@ -762,7 +762,7 @@ impl Running {
     }
 
     fn restart_now(&self, connected: &Connected) {
-        #[cfg(all(test, app_commands_reviewed, mail_reviewed))]
+        #[cfg(all(any(test, permission_fixtures), app_commands_reviewed, mail_reviewed))]
         if let Some(wait) = self.restarts.pause_restart.lock().unwrap().take() {
             wait.recv_timeout(crate::test_support::HANG_GUARD).unwrap();
         }

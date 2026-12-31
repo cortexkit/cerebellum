@@ -13,8 +13,6 @@ pub mod replies;
 mod tests;
 
 pub(in crate::ability_grants) use disk::Disk;
-#[cfg(test)]
-use limits_file::Decision;
 pub use registry::{
     AckCheck, CheckedAccess, ConfirmationWork, SentAck, Update, WatchLease, WatchStamp,
 };
@@ -30,7 +28,7 @@ pub use admission::{hold_cutoff, SettingsMailProof, REPLY_RESERVE};
 pub(super) use admission::{left, ReadProof};
 use delivery::DeliveryDecision;
 pub use delivery::{ReleaseStep, ReplayHold, SafeReply};
-#[cfg(any(mail_command_worker, test))]
+#[cfg(any(mail_command_worker, test, permission_fixtures))]
 pub use drain::CommandReservation;
 pub use drain::Flight;
 use drain::{CommandSettlement, Drain};
@@ -92,8 +90,8 @@ struct CallFacts {
 }
 
 impl RecordedMail {
-    #[cfg(all(test, app_commands_reviewed, mail_reviewed))]
-    pub(crate) fn command_write_for_test(&self) -> Option<bool> {
+    #[cfg(all(any(test, permission_fixtures), app_commands_reviewed, mail_reviewed))]
+    pub fn command_write_for_test(&self) -> Option<bool> {
         self.0.command.lock().unwrap().write_seen_for_test()
     }
 
@@ -117,7 +115,7 @@ impl RecordedMail {
     }
 
     #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
-    pub(crate) fn command_native_returned(&self, reservation: CommandReservation) {
+    pub fn command_native_returned(&self, reservation: CommandReservation) {
         self.0.command.lock().unwrap().native_returned(reservation);
     }
 }
@@ -137,8 +135,8 @@ impl AdmittedCall {
         self.recorded.clone()
     }
 
-    #[cfg(test)]
-    pub(crate) fn in_flight_for_test(&self) -> usize {
+    #[cfg(any(test, permission_fixtures))]
+    pub fn in_flight_for_test(&self) -> usize {
         self.permit().generation.in_flight_for_test()
     }
 
@@ -188,7 +186,7 @@ struct Owner {
     confirmed: Option<(u64, Applied)>,
     signals: Vec<std::sync::Weak<Notify>>,
     offers: Vec<std::sync::Weak<super::turn_on::MailOfferEnd>>,
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(any(test, permission_fixtures))]
     fixture: bool,
 }
 
@@ -330,7 +328,7 @@ impl Limits {
     }
 
     fn fixture(&self, _owner: &str) -> bool {
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(any(test, permission_fixtures))]
         if self.owners.get(_owner).is_some_and(|owner| owner.fixture) {
             return self.disk.unchecked();
         }
@@ -405,7 +403,7 @@ impl Limits {
         Ok(permit.generation.hold())
     }
 
-    #[cfg(any(mail_command_worker, test))]
+    #[cfg(any(mail_command_worker, test, permission_fixtures))]
     fn reserve_command(
         &self,
         owner: &str,
@@ -485,12 +483,8 @@ impl AbilityGrants {
         Err(self.mail_refusal(owner))
     }
 
-    #[cfg(test)]
-    pub(crate) fn observe_mail_limit(
-        &self,
-        owner: &str,
-        revision: NonZeroU64,
-    ) -> Result<(), StoreError> {
+    #[cfg(any(test, permission_fixtures))]
+    pub fn observe_mail_limit(&self, owner: &str, revision: NonZeroU64) -> Result<(), StoreError> {
         self.lock()?.mail.observe_limit(owner, revision);
         Ok(())
     }
@@ -502,24 +496,23 @@ impl AbilityGrants {
 
     /// One synthetic owner in an isolated test store. It uses the same fresh
     /// answer interface as the reader, without requiring a machine identity.
-    #[cfg(any(test, feature = "test-support"))]
-    #[allow(dead_code, reason = "only synthetic Mail fixtures enable this source")]
-    pub(crate) fn enable_unrestricted_mail_fixture(&self, owner: &str) {
+    #[cfg(any(test, permission_fixtures))]
+    pub fn enable_unrestricted_mail_fixture(&self, owner: &str) {
         let mut state = self.lock().unwrap();
         state.mail.owners.entry(owner.into()).or_default().fixture = true;
         self.mail_answers.get_or_init(|| Box::new(FixtureAnswers));
     }
 
-    #[cfg(test)]
-    pub(crate) fn admit_registry_test(&self, permit: Permit) -> Result<AdmittedCall, GuardRefusal> {
+    #[cfg(any(test, permission_fixtures))]
+    pub fn admit_registry_test(&self, permit: Permit) -> Result<AdmittedCall, GuardRefusal> {
         self.lock()
             .unwrap()
             .mail
             .admit(permit, &Arc::new(Notify::new()))
     }
 
-    #[cfg(test)]
-    pub(crate) fn reserve_mail_registry_test(
+    #[cfg(any(test, permission_fixtures))]
+    pub fn reserve_mail_registry_test(
         &self,
         permit: &Permit,
     ) -> Result<CommandReservation, GuardRefusal> {
@@ -529,8 +522,8 @@ impl AbilityGrants {
             .reserve_command(&permit.owner, permit)
     }
 
-    #[cfg(test)]
-    pub(crate) fn mail_limit_drained_for_test(&self, owner: &str, revision: NonZeroU64) -> bool {
+    #[cfg(any(test, permission_fixtures))]
+    pub fn mail_limit_drained_for_test(&self, owner: &str, revision: NonZeroU64) -> bool {
         self.lock().unwrap().mail.drained(
             owner,
             Applied {
@@ -545,7 +538,7 @@ impl Limits {
     /// Legacy synchronous entry points cannot ask the registry. Only a named
     /// fixture can supply an answer there; production stays closed.
     pub(super) fn entry_permit(&self, owner: &str) -> Result<Permit, GuardRefusal> {
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(any(test, permission_fixtures))]
         if let Some(state) = self.owners.get(owner).filter(|state| state.fixture) {
             let permit = Permit {
                 owner: owner.to_owned(),
@@ -564,10 +557,10 @@ impl Limits {
     }
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(test, permission_fixtures))]
 struct FixtureAnswers;
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(test, permission_fixtures))]
 impl FreshAnswers for FixtureAnswers {
     fn answer<'a>(
         &'a self,

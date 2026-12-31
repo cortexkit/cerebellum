@@ -40,8 +40,8 @@ impl SafeReply {
 }
 
 impl RecordedMail {
-    #[cfg(test)]
-    pub(crate) fn flights_for_test(&self) -> usize {
+    #[cfg(any(test, permission_fixtures))]
+    pub fn flights_for_test(&self) -> usize {
         self.0.permit.generation.in_flight_for_test()
     }
 
@@ -108,8 +108,8 @@ impl ReplayHold {
 }
 
 impl AbilityGrants {
-    #[cfg(test)]
-    pub(crate) fn try_mail_release<T, R>(
+    #[cfg(any(test, permission_fixtures))]
+    pub fn try_mail_release<T, R>(
         &self,
         call: &super::AdmittedCall,
         fresh: &Permit,

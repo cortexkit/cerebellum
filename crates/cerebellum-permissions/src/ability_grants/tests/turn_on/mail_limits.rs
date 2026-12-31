@@ -1,10 +1,10 @@
 use super::*;
-use crate::{
-    ability_grants::{
-        mail_limit::{Decision, Evidence, FreshAnswer, FreshAnswers, WatchStamp},
-        GrantCommit, GuardRefusal,
+use crate::ability_grants::{
+    mail_limit::{
+        replies::{Access, Inventory, InventoryPages, Page},
+        FreshAnswer, FreshAnswers, Update, WatchLease, WatchStamp,
     },
-    mail_restrictions::wire::{Access, Inventory, Residence},
+    GrantCommit, GuardRefusal,
 };
 use cortexkit_test_support::ScratchDir;
 use std::{future::Future, num::NonZeroU64, sync::atomic::AtomicUsize};
@@ -14,6 +14,28 @@ use tokio::{
 };
 
 const BOX: &str = "imap://synthetic-account/Inbox";
+
+fn inventory(position: u64, rows: Value) -> Arc<Inventory> {
+    let Page::Complete(inventory) = InventoryPages::new(None).unwrap().push(json!({
+        "sync_state": "current", "log_position": position.to_string(), "restrictions": rows,
+    })) else {
+        panic!("invalid synthetic inventory");
+    };
+    Arc::new(inventory)
+}
+
+fn access(position: u64, revision: u64, restricted: bool) -> Access {
+    Access::from_reply(json!({
+        "sync_state": "current", "log_position": position.to_string(), "residence": "here",
+        "residence_revision": "0", "restriction_revision": revision.to_string(),
+        "broad_access_restricted": restricted, "assignments": [],
+    }))
+    .unwrap()
+}
+
+fn spawn_filing(task: BoxFuture<'static, ()>) {
+    drop(tokio::spawn(task));
+}
 
 struct MailChoices(AtomicUsize);
 
@@ -63,14 +85,13 @@ impl FreshAnswers for Arc<RegistryAnswers> {
                 .publish_mail_access(
                     owner,
                     stamp,
-                    Access {
-                        position: inventory.position,
-                        residence: Residence::Here,
-                        residence_revision: 0,
-                        restriction_revision: inventory
-                            .row(owner)
-                            .map_or(0, |row| row.restriction_revision.get()),
-                        restricted: inventory.row(owner).is_some_and(|row| row.restricted),
+                    {
+                        let row = inventory.row(owner);
+                        access(
+                            inventory.position(),
+                            row.map_or(0, |row| row.restriction_revision.get()),
+                            row.is_some_and(|row| row.restricted),
+                        )
                     },
                     began,
                     began + 1,
@@ -78,16 +99,7 @@ impl FreshAnswers for Arc<RegistryAnswers> {
                 .ok_or_else(refused)?;
             let (proof, _) = store.mail_file_proof(owner).map_err(|_| refused())?;
             store
-                .verify_mail_pair(
-                    owner,
-                    &Evidence {
-                        stamp,
-                        inventory: &inventory,
-                        access: &access,
-                    },
-                    proof,
-                    cutoff,
-                )?
+                .verify_mail_pair(owner, (stamp, &inventory, &access), proof, cutoff)?
                 .ok_or_else(refused)
         })
     }
@@ -102,7 +114,7 @@ struct Test {
     package: Package,
     choices: MailChoices,
     registry: Arc<RegistryAnswers>,
-    watch: watch::Sender<WatchStamp>,
+    watch: WatchLease,
     cards: Arc<Registry>,
     drain: Arc<ConsentDrain>,
 }
@@ -115,20 +127,13 @@ impl Test {
             Some("synthetic-machine".into()),
             Platform::MacOs,
         ));
-        let stamp = WatchStamp {
-            open: true,
-            observation: 1,
-            connection: 1,
-            hard_end: 0,
-            ended: false,
-        };
-        let (watch, observed) = watch::channel(stamp);
+        let watch = WatchLease::default();
+        watch.update(Update::Opened);
+        let observed = watch.subscribe();
+        let stamp = *observed.borrow();
         let registry = Arc::new(RegistryAnswers {
             watch: observed.clone(),
-            inventory: Mutex::new(Arc::new(Inventory {
-                position: 0,
-                rows: vec![],
-            })),
+            inventory: Mutex::new(inventory(0, json!([]))),
             reads: AtomicUsize::new(0),
             fail: AtomicBool::new(false),
             entered: Notify::new(),
@@ -137,7 +142,7 @@ impl Test {
         assert!(store
             .install_mail_reader(
                 registry.clone(),
-                observed,
+                &watch,
                 Some("0123456789abcdef0123456789abcdef"),
                 Arc::new(Notify::new()),
                 Arc::new(Notify::new())
@@ -191,18 +196,14 @@ impl Test {
                 offered,
                 None,
                 None,
-                mail,
+                (mail, spawn_filing),
             )
             .await
     }
 
     fn marker(&self) {
-        let current = *self.watch.borrow();
-        let stamp = WatchStamp {
-            observation: current.observation + 1,
-            ..current
-        };
-        self.watch.send_replace(stamp);
+        self.watch.update(Update::MarkerChanged);
+        let stamp = *self.watch.subscribe().borrow();
         assert!(self
             .store
             .publish_mail_inventory(stamp, Some(self.registry.inventory.lock().unwrap().clone())));
@@ -217,13 +218,13 @@ impl Test {
         let calendar = AbilityVersion::from_package(&package());
         let settle = TurnOnSettlement {
             grants: &self.store,
-            resolve: &|name| {
+            resolve: OfferLookup::Fixture(&|name| {
                 Lookup::Available(if name == calendar.ability {
                     calendar.clone()
                 } else {
                     version.clone()
                 })
-            },
+            }),
             choices: &self.choices,
             publish: &|_| (),
             catalog: None,
@@ -295,7 +296,9 @@ async fn mail_c16_only_the_matching_call_checks_live_offers_and_ended_offers_nee
                 t.service.then(wire::CONSENT_ACK, Reply::Result(json!({})));
                 let settle = TurnOnSettlement {
                     grants: &fresh,
-                    resolve: &|_| panic!("a lost offer cannot resolve a package"),
+                    resolve: OfferLookup::Fixture(&|_| {
+                        panic!("a lost offer cannot resolve a package")
+                    }),
                     choices: &t.choices,
                     publish: &|_| panic!("a lost offer cannot save"),
                     catalog: None,
@@ -448,6 +451,129 @@ async fn mail_c19_a_cancelled_filing_still_withdraws_its_returned_id() {
 }
 
 #[tokio::test]
+async fn a_retired_mail_filing_with_a_lost_withdrawal_is_taken_back_by_the_next_sweep() {
+    let t = Test::new();
+    let offered = offer(&t.package, &[BOX]).await;
+    let answer = mail_allow(&offered);
+    let (called, started) = oneshot::channel();
+    let (give_id, reply) = oneshot::channel();
+    t.service
+        .then(wire::CONSENT_REQUEST, Reply::Controlled { called, reply })
+        .then(wire::CONSENT_WITHDRAW, Reply::Transport);
+    {
+        let file = t.file(offered);
+        tokio::pin!(file);
+        tokio::select! {
+            _ = &mut file => panic!("filing needs an id"),
+            called = bounded(started) => called.unwrap(),
+        }
+    }
+    give_id.send(json!({"elicitation_id":ASK})).unwrap();
+    bounded(async {
+        while !t.service.methods().contains(&wire::CONSENT_WITHDRAW.into()) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(t.desk.raised(ASK).is_some());
+
+    t.service.then(
+        wire::CONSENT_WITHDRAW,
+        Reply::Result(json!({"elicitation_id":ASK,"state":"withdrawn"})),
+    );
+    feed(&t.service, vec![answer]);
+    t.service.then(wire::CONSENT_ACK, Reply::Result(json!({})));
+    assert_eq!(t.drain(&t.live, &t.version().ability).await.acked, Some(1));
+    assert!(t.desk.raised(ASK).is_none());
+    assert!(t.row().is_none());
+    assert_eq!(t.choices.0.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        t.service
+            .methods()
+            .iter()
+            .filter(|method| *method == wire::CONSENT_WITHDRAW)
+            .count(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn a_retired_mail_filing_restarts_as_an_ack_only_even_if_its_answer_has_expired() {
+    use crate::cingulate_client::desk::FileRegistryStore;
+
+    for in_feed in [true, false] {
+        let mut t = Test::new();
+        let path = t.home.path().join("raised.json");
+        let reopen = |service: &Arc<ScriptedCingulate>| {
+            Arc::new(ConsentDesk::with_store(
+                Arc::new(service.clone()),
+                Arc::new(FileRegistryStore::new(path.clone())),
+            ))
+        };
+        t.desk = reopen(&t.service);
+        let offered = offer(&t.package, &[BOX]).await;
+        let answer = mail_allow(&offered);
+        let (called, started) = oneshot::channel();
+        let (give_id, reply) = oneshot::channel();
+        t.service
+            .then(wire::CONSENT_REQUEST, Reply::Controlled { called, reply })
+            .then(wire::CONSENT_WITHDRAW, Reply::Result(answer.clone()));
+        {
+            let file = t.file(offered);
+            tokio::pin!(file);
+            tokio::select! {
+                _ = &mut file => panic!("filing needs an id"),
+                called = bounded(started) => called.unwrap(),
+            }
+        }
+        give_id.send(json!({"elicitation_id":ASK})).unwrap();
+        bounded(async {
+            while !t
+                .desk
+                .raised(ASK)
+                .is_some_and(|card| card.applied && card.lifecycle.ack_owed)
+            {
+                tokio::task::yield_now().await;
+            }
+            let lock = t.desk.settlement_lock(t.live.session());
+            let _settled = lock.lock().await;
+        })
+        .await;
+
+        t.desk = reopen(&t.service);
+        t.store = Arc::new(AbilityGrants::at_data_home_on(
+            t.home.path(),
+            Some("synthetic-machine".into()),
+            Platform::MacOs,
+        ));
+        assert!(t.desk.owes_ack(&t.live));
+        assert!(t.desk.unapplied_for(&t.live).is_empty());
+        feed(&t.service, in_feed.then_some(answer).into_iter().collect());
+        t.service.then(wire::CONSENT_ACK, Reply::Result(json!({})));
+        assert_eq!(t.drain(&t.live, &t.version().ability).await.acked, Some(1));
+        assert!(t.row().is_none());
+        assert_eq!(t.choices.0.load(Ordering::SeqCst), 0);
+        assert!(reopen(&t.service).raised(ASK).is_none());
+        assert_eq!(
+            t.service
+                .methods()
+                .iter()
+                .filter(|method| *method == wire::CONSENT_WITHDRAW)
+                .count(),
+            1
+        );
+        assert_eq!(
+            t.service
+                .methods()
+                .iter()
+                .filter(|method| *method == wire::CONSENT_ACK)
+                .count(),
+            1
+        );
+    }
+}
+
+#[tokio::test]
 async fn mail_c19_the_filing_reservation_alone_drains_until_the_request_returns() {
     for reserved in [false, true] {
         let t = Test::new();
@@ -486,7 +612,7 @@ async fn mail_c19_the_filing_reservation_alone_drains_until_the_request_returns(
             offered,
             None,
             None,
-            mail,
+            (mail, spawn_filing),
         );
         tokio::pin!(file);
         if reserved {
@@ -570,7 +696,7 @@ async fn mail_o2_an_open_card_uses_its_id_after_a_shared_marker() {
         offered,
         None,
         None,
-        mail.clone(),
+        (mail.clone(), spawn_filing),
     ))
     .await
     .unwrap();
@@ -587,7 +713,7 @@ async fn mail_o2_an_open_card_uses_its_id_after_a_shared_marker() {
     let version = t.version();
     let settle = TurnOnSettlement {
         grants: &t.store,
-        resolve: &|_| Lookup::Available(version.clone()),
+        resolve: OfferLookup::Fixture(&|_| Lookup::Available(version.clone())),
         choices: &t.choices,
         publish: &|_| (),
         catalog: None,
@@ -647,44 +773,26 @@ async fn mail_l3_a_false_revision_retires_a_settings_save_and_offer_without_obse
     };
     let grant_stamp = t.store.snapshot(AGENT, &version.ability).unwrap().stamp;
 
-    let stamp = *t.watch.borrow();
-    let inventory = Arc::new(Inventory {
-        position: 2,
-        rows: vec![Decision {
-            agent_id: AGENT.into(),
-            restriction_revision: NonZeroU64::new(2).unwrap(),
-            restricted: false,
-        }],
-    });
+    let stamp = *t.watch.subscribe().borrow();
+    let inventory = inventory(
+        2,
+        json!([{
+            "agent_id": AGENT, "restriction_revision": "2", "broad_access_restricted": false,
+        }]),
+    );
     assert!(t
         .store
         .publish_mail_inventory(stamp, Some(inventory.clone())));
     let current = t
         .store
-        .publish_mail_access(
-            AGENT,
-            stamp,
-            Access {
-                position: 2,
-                residence: Residence::Here,
-                residence_revision: 0,
-                restriction_revision: 2,
-                restricted: false,
-            },
-            10,
-            11,
-        )
+        .publish_mail_access(AGENT, stamp, access(2, 2, false), 10, 11)
         .unwrap();
-    let evidence = Evidence {
-        stamp,
-        inventory: &inventory,
-        access: &current,
-    };
+    let evidence = (stamp, &inventory, &current);
     assert!(t
         .store
-        .prepare_mail_lift(AGENT, &evidence, Instant::now() + HANG_GUARD));
+        .prepare_mail_lift(AGENT, evidence, Instant::now() + HANG_GUARD));
     t.store.write_mail_registry_state().unwrap();
-    assert!(t.store.mail_confirmation_ready(AGENT, &evidence));
+    assert!(t.store.mail_confirmation_ready(AGENT, evidence));
     assert!(matches!(
         t.store
             .commit_settings_grant_checked(row.clone(), grant_stamp, Some(&before), || true)

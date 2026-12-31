@@ -18,7 +18,12 @@ impl Inventory {
         self.position
     }
 
-    pub(super) fn row(&self, owner: &str) -> Option<&Decision> {
+    #[cfg(any(test, permission_fixtures))]
+    pub fn owners_for_test(&self) -> Vec<&str> {
+        self.rows.iter().map(|row| row.agent_id.as_str()).collect()
+    }
+
+    pub(in crate::ability_grants) fn row(&self, owner: &str) -> Option<&Decision> {
         self.rows
             .binary_search_by(|row| row.agent_id.as_str().cmp(owner))
             .ok()

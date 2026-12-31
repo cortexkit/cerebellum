@@ -368,15 +368,9 @@ async fn l2_two_ready_lifts_both_publish_and_acknowledge() {
     let stamp = *rig.reader.lease.borrow();
     for owner in [A, B] {
         let access = rig.reader.live(stamp, owner, cutoff()).await.unwrap();
-        assert!(rig.store.prepare_mail_lift(
-            owner,
-            &Evidence {
-                stamp,
-                inventory: &inventory,
-                access: &access
-            },
-            cutoff()
-        ));
+        assert!(rig
+            .store
+            .prepare_mail_lift(owner, (stamp, &inventory, &access), cutoff()));
     }
     rig.persist();
     assert_eq!(

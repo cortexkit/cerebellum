@@ -555,7 +555,7 @@ impl TurnOnSettlement<'_> {
         }
         let stale = self.stale(&state, offer);
         if !stale {
-            self.check_allow(&state, offer, ability.as_deref(), mail)?;
+            self.check_allow(&state, offer, ability, mail)?;
         }
         if !(stale && offer.filing.mail.is_some()) && !builtin(&offer.filing.pair.ability) {
             if let Some(catalog) = self.catalog {

@@ -1,5 +1,5 @@
-use super::super::native::TYPE;
 use super::*;
+use crate::apple_events::native::TYPE;
 
 const FIRST: &str = "fixture-account-a";
 const SECOND: &str = "fixture-account-b";

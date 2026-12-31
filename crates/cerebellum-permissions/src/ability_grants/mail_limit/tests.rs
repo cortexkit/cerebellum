@@ -73,7 +73,7 @@ fn g1_classifies_reach_not_title_or_picks() {
 
     let address = HOST_BUILTINS
         .iter()
-        .find(|builtin| builtin.name == crate::ability::MAIL_ADDRESS)
+        .find(|builtin| builtin.name == "@cortexkit/ability-mail-address")
         .unwrap();
     let address = parse_builtin(address.manifest).unwrap();
     assert!(broad(&AbilityVersion::from_package(&address).reach));
@@ -440,7 +440,7 @@ async fn g3_changes_signal_only_the_owners_mail_and_do_not_publish_grants() {
     assert!(calendar.reserve_source().is_ok());
     assert!(b.reserve_source().unwrap().is_some());
     assert!(store
-        .snapshot(A, crate::ability::MAIL_ADDRESS)
+        .snapshot(A, "@cortexkit/ability-mail-address")
         .unwrap()
         .row
         .is_some());

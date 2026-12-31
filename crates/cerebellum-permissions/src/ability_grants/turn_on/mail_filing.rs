@@ -1,14 +1,14 @@
 use super::{
     AbilityGrants, AbilityVersion, FiledTurnOn, Filing, FilingError, MailOfferEnd, Offer, Pair,
-    Settlement,
 };
 use crate::{
     ability_catalog::reconcile::CatalogIdentity,
     ability_grants::{card_picks::OfferedPicks, mail_limit::AdmittedCall},
     cingulate_client::{
         card::{self, CardRequest, ABILITY_TURN_ON_EXPIRES_MS},
-        desk::{ConsentDesk, DeskSession, Ending, MailCardAttempt, NoCard},
+        desk::{program, ConsentDesk, DeskSession, Ending, MailCardAttempt, NoCard},
         live_call::LiveCall,
+        route::BoxFuture,
     },
     consent_drain::ConsentDrain,
 };
@@ -29,7 +29,7 @@ impl AbilityGrants {
         offered: OfferedPicks,
         name: Option<&str>,
         identity: Option<&CatalogIdentity>,
-        mail: Arc<AdmittedCall>,
+        (mail, spawn): (Arc<AdmittedCall>, impl FnOnce(BoxFuture<'static, ()>)),
     ) -> Result<FiledTurnOn, FilingError> {
         let owner = live
             .agent_id()
@@ -53,14 +53,14 @@ impl AbilityGrants {
         };
         let (mut deliver, answer) = oneshot::channel();
         let (store, desk, drain, live) = (self.clone(), desk.clone(), drain.clone(), live.clone());
-        tokio::spawn(async move {
+        spawn(Box::pin(async move {
             if let Err(error) = request
                 .run(&store, (&desk, &drain, &live), mail, &mut deliver)
                 .await
             {
                 let _ = deliver.send(Err(error));
             }
-        });
+        }));
         let (filed, accept) = answer.await.map_err(|_| stopped())??;
         accept.send(()).map_err(|_| stopped())?;
         Ok(filed)
@@ -134,20 +134,22 @@ impl Request {
             }
             Err(error) => {
                 if created {
-                    finish_offer(store, &mut session, &id).await;
+                    let _settling = settlement.lock().await;
+                    let retired = retire_offer(store, &id);
                     drop(filing_guard);
                     let sender = std::mem::replace(deliver, oneshot::channel().0);
                     let _ = sender.send(Err(error));
-                    let _ = session.withdraw(&id).await;
+                    session.withdraw_mail_filing(&id, retired).await;
                     return Ok(());
                 }
                 return Err(error);
             }
         }
         if created {
-            finish_offer(store, &mut session, &id).await;
+            let _settling = settlement.lock().await;
+            let retired = retire_offer(store, &id);
             drop(filing_guard);
-            let _ = session.withdraw(&id).await;
+            session.withdraw_mail_filing(&id, retired).await;
         }
         Err(stopped())
     }
@@ -178,7 +180,10 @@ impl Request {
                         expires,
                         reserve: &mut || {
                             let stopped = Ending::NoCard(NoCard::CallEnded);
-                            if deliver.is_closed() || Instant::now() >= mail.cutoff {
+                            if program::person_stopped()
+                                || deliver.is_closed()
+                                || Instant::now() >= mail.cutoff
+                            {
                                 return Err(stopped);
                             }
                             let state = store.grants.try_lock().ok_or_else(|| stopped.clone())?;
@@ -196,7 +201,10 @@ impl Request {
                     continue;
                 }
                 Err(Ending::NoCard(NoCard::CallEnded))
-                    if stamp.is_none() && session.is_held() && !deliver.is_closed() =>
+                    if stamp.is_none()
+                        && session.is_held()
+                        && !deliver.is_closed()
+                        && !program::person_stopped() =>
                 {
                     continue
                 }
@@ -262,7 +270,7 @@ impl Request {
             let Some(mut state) = store.grants.try_lock() else {
                 continue;
             };
-            if deliver.is_closed() || !session.is_held() {
+            if program::person_stopped() || deliver.is_closed() || !session.is_held() {
                 return Err(stopped());
             }
             if Instant::now() >= mail.cutoff {
@@ -328,20 +336,19 @@ fn stopped() -> FilingError {
     FilingError::Desk(Ending::NoCard(NoCard::CallEnded))
 }
 
-async fn finish_offer(store: &AbilityGrants, session: &mut DeskSession<'_>, id: &str) {
+/// Called with the session's settlement lock held.
+fn retire_offer(store: &AbilityGrants, id: &str) -> bool {
+    let Ok(mut state) = store.lock() else {
+        return false;
+    };
+    if state
+        .offers
+        .0
+        .get(id)
+        .is_some_and(|offer| offer.settled.is_some())
     {
-        let settling = session.settlement_lock();
-        let _settling = settling.lock().await;
-        if let Ok(mut state) = store.lock() {
-            if let Some(offer) = state
-                .offers
-                .0
-                .get_mut(id)
-                .filter(|offer| offer.settled.is_none())
-            {
-                offer.provisional = false;
-                offer.finish(Settlement::AbilityChanged);
-            }
-        }
+        return false;
     }
+    state.offers.0.remove(id);
+    true
 }

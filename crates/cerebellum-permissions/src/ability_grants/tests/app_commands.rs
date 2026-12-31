@@ -175,6 +175,7 @@ fn a_photoshop_permission_survives_loading_and_saving_beside_mail_permissions() 
     for (mail, format) in [(&mail[..0], 2), (&mail[..1], 2), (&mail[..], 3)] {
         let home = DataHome::new();
         let store = home.store(Some(MACHINE));
+        store.enable_unrestricted_mail_fixture(AGENT);
         let saved = [mail, std::slice::from_ref(&photoshop)].concat();
         for row in &saved {
             save(&store, row.clone());

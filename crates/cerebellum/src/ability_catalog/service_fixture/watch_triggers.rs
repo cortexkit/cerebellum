@@ -27,6 +27,7 @@ use crate::{
             grant_store, next, publish_fixture, recorded_failure_codes, recorded_failure_count,
             reports_queued, untimed_deadline, view, Route, ACK, INSTALL, ROOT,
         },
+        test_packages::Fixture,
         Consumer, PREFETCH, SERVICE,
     },
     call_context::{CALL_DEADLINE, ROUTE_GUARD},
@@ -1222,13 +1223,13 @@ async fn k4_installed_broad_mail_wakes_the_bus_but_builtin_mail_does_not() {
     assert!(rig.install.installed(ROOT));
     let (row, version) = row(&rig.install, AGENT);
     assert_eq!(version.reach.stores, ["cap/mail.read@1"]);
-    rig.install.grants.enable_unrestricted_mail_fixture(AGENT);
+    grant_store(&rig.install).enable_unrestricted_mail_fixture(AGENT);
     seed(&rig.install, row);
     // Reopen the saved row without the synthetic permissive view used to write it.
     Arc::get_mut(&mut rig.planes.management)
         .unwrap()
         .abilities
-        .ability_grants = Some(rig._home.load().grants.clone());
+        .ability_grants = Some(grant_store(&rig._home.load()).clone());
 
     let (dialed, mut dials) = mpsc::unbounded_channel();
     let bus = SharedBus::for_test(move || {

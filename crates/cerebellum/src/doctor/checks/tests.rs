@@ -557,7 +557,9 @@ fn doctor_finds_a_real_mail_floor_but_does_not_read_linked_mail_entries() {
     let alias = fixture.root.join("linked-data-home");
     symlink(&fixture.doctor.data_home, &alias).unwrap();
     let via_alias = Doctor::new(&fixture.root.join("config"), &alias);
-    let found = format_floor_finding(&via_alias).expect("data home links do not hide a real floor");
+    let found = format_floor_finding(&via_alias)
+        .0
+        .expect("data home links do not hide a real floor");
     assert_eq!(
         evidence(&found, "format"),
         &EvidenceValue::Code("agent-grants".into())

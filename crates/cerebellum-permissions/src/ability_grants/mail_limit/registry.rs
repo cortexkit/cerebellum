@@ -582,8 +582,8 @@ impl AbilityGrants {
         )
     }
 
-    #[cfg(test)]
-    pub(crate) fn mail_confirmation_ready(&self, owner: &str, evidence: Observations<'_>) -> bool {
+    #[cfg(any(test, permission_fixtures))]
+    pub fn mail_confirmation_ready(&self, owner: &str, evidence: Observations<'_>) -> bool {
         let evidence = &Evidence::from_observations(evidence);
         self.grants.try_lock().is_some_and(|state| {
             let mail = &state.mail;
@@ -675,6 +675,10 @@ impl AbilityGrants {
         })
     }
 
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the retry loop needs only confirmed or unconfirmed"
+    )]
     pub fn settle_mail_ack(
         &self,
         owner: &str,
@@ -717,8 +721,8 @@ impl AbilityGrants {
             .then(|| mail.confirmation_work(owner, &mail.owners[owner])))
     }
 
-    #[cfg(test)]
-    pub(crate) fn mail_ack_confirmed_for_test(&self, owner: &str, revision: u64) -> bool {
+    #[cfg(any(test, permission_fixtures))]
+    pub fn mail_ack_confirmed_for_test(&self, owner: &str, revision: u64) -> bool {
         let state = self.lock().unwrap();
         let mail = &state.mail;
         let stamp = *mail.watch.as_ref().unwrap().borrow();
@@ -733,8 +737,8 @@ impl AbilityGrants {
             })
     }
 
-    #[cfg(all(test, mail_address_reviewed))]
-    pub(crate) fn mail_ack_settled_for_startup_test(&self, owner: &str) -> bool {
+    #[cfg(all(any(test, permission_fixtures), mail_address_reviewed))]
+    pub fn mail_ack_settled_for_startup_test(&self, owner: &str) -> bool {
         self.lock()
             .unwrap()
             .mail

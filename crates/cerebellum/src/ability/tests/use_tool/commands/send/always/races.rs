@@ -416,8 +416,8 @@ async fn mail_command_c11_a_stop_on_either_side_of_issue_keeps_the_saved_rule_an
 #[cfg(mail_reviewed)]
 async fn mail_command_c4_the_reservation_orders_a_rule_save_against_a_limit() {
     use super::super::super::disclosure::watched_store;
+    use crate::ability_grants::mail_limit::replies::Access;
     use crate::ability_grants::GuardRefusal;
-    use crate::mail_restrictions::wire::{Access, Residence};
     use std::num::NonZeroU64;
 
     for (after, change) in [
@@ -458,14 +458,13 @@ async fn mail_command_c4_the_reservation_orders_a_rule_save_against_a_limit() {
             f.store()
                 .publish_mail_access(
                     AGENT,
-                    *watch.borrow(),
-                    Access {
-                        position: 0,
-                        residence: Residence::Here,
-                        residence_revision: 0,
-                        restriction_revision: 2,
-                        restricted: false,
-                    },
+                    *watch.subscribe().borrow(),
+                    Access::from_reply(json!({
+                        "sync_state": "current", "log_position": "0", "residence": "here",
+                        "residence_revision": "0", "restriction_revision": "2",
+                        "broad_access_restricted": false, "assignments": [],
+                    }))
+                    .unwrap(),
                     100,
                     101,
                 )

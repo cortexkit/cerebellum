@@ -133,7 +133,7 @@ impl Module {
         let run = tokio::spawn(module_runtime::run(
             config,
             prepare,
-            false,
+            None,
             None,
             Some(registry),
         ));

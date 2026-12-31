@@ -13,7 +13,7 @@ use tokio::time::{sleep, timeout_at};
 
 use crate::{
     ability_catalog::{
-        reader::{CallError, CatalogReadReply, CatalogReadRoute},
+        reader::{CallError, CatalogOpener, CatalogReadReply, CatalogReadRoute},
         route::{decode_response, OpenedAck, OpenedRoute, PreparedAck},
     },
     mail_restrictions::{ACCESS, ACK, RESTRICTIONS},
@@ -316,14 +316,8 @@ impl Rig {
         let inventory = self.snapshot().await.unwrap();
         let live = self.reader.live(stamp, owner, cutoff()).await.unwrap();
         self.store.check_mail_files().unwrap();
-        self.store.mail_confirmation_ready(
-            owner,
-            &Evidence {
-                stamp,
-                inventory: &inventory,
-                access: &live,
-            },
-        )
+        self.store
+            .mail_confirmation_ready(owner, (stamp, &inventory, &live))
     }
 }
 
@@ -423,7 +417,7 @@ async fn u4_r1_recordings_opaque_cursor_and_exact_restriction_revision() {
         peer.access(A, recorded_result("access"));
         let rig = Rig::new(peer.clone(), false, Some(ID), Some(1));
         let rows = rig.snapshot().await.unwrap();
-        assert_eq!(rows.rows.len(), 2);
+        assert_eq!(rows.owners_for_test().len(), 2);
         assert_eq!(rig.result(A).await.err(), Some(LIMITED));
         rig.persist();
         assert!(rig.ready(A).await);
@@ -504,7 +498,7 @@ async fn u3_u4_only_complete_ordered_current_inventories_are_evidence() {
     let completed = wire::read_inventory(&peer, cutoff(), Some(1))
         .await
         .unwrap();
-    assert_eq!(completed.rows[0].agent_id, C);
+    assert_eq!(completed.owners_for_test()[0], C);
     assert_eq!(peer.count(RESTRICTIONS), 3);
     assert_eq!(peer.0.lock().unwrap().dropped_routes, 2);
 }
@@ -889,7 +883,12 @@ async fn r1_ack_decoding_has_no_path_back_to_either_verdict() {
         assert_eq!(rig.result(A).await.err(), Some(LIMITED));
         let decoded = decode_response(ACK, &serde_json::to_vec(&reply).unwrap());
         assert_eq!(
-            decoded.is_ok_and(|value| wire::acknowledged(&value, NonZeroU64::MIN)),
+            decoded.is_ok_and(
+                |value| crate::ability_grants::mail_limit::replies::acknowledged(
+                    &value,
+                    NonZeroU64::MIN
+                )
+            ),
             expected
         );
         assert_eq!(rig.result(A).await.err(), Some(LIMITED));
@@ -898,16 +897,12 @@ async fn r1_ack_decoding_has_no_path_back_to_either_verdict() {
     assert_eq!(peer.count(ACK), 0);
 }
 
-fn row(
-    owner: &str,
-    revision: u64,
-    restricted: bool,
-) -> crate::ability_grants::mail_limit::Decision {
-    crate::ability_grants::mail_limit::Decision {
-        agent_id: owner.to_owned(),
-        restriction_revision: NonZeroU64::new(revision).unwrap(),
+fn row(owner: &str, revision: u64, restricted: bool) -> (String, NonZeroU64, bool) {
+    (
+        owner.to_owned(),
+        NonZeroU64::new(revision).unwrap(),
         restricted,
-    }
+    )
 }
 
 #[tokio::test]

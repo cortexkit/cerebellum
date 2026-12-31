@@ -24,19 +24,19 @@ impl CallRecordStorage for TerminalFailure {
         self.bytes.load()
     }
 
-    fn append(&self, bytes: &[u8], version: u64) -> Result<(), CallRecordError> {
+    fn append(&self, bytes: &[u8]) -> Result<(), CallRecordError> {
         if self.fail.load(Ordering::Acquire) {
             self.rejected.fetch_add(1, Ordering::AcqRel);
             Err(CallRecordError::WriteFailed(
                 "synthetic terminal write failure".into(),
             ))
         } else {
-            self.bytes.append(bytes, version)
+            self.bytes.append(bytes)
         }
     }
 
-    fn replace(&self, bytes: &[u8], version: u64) -> Result<(), CallRecordError> {
-        self.bytes.replace(bytes, version)
+    fn replace(&self, bytes: &[u8]) -> Result<(), CallRecordError> {
+        self.bytes.replace(bytes)
     }
 }
 

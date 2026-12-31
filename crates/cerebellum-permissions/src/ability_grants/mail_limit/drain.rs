@@ -26,7 +26,7 @@ impl Drain {
         self.completed.get_or_init(|| Arc::clone(notify));
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, permission_fixtures))]
     pub(super) fn in_flight_for_test(&self) -> usize {
         self.in_flight.load(Ordering::Acquire)
     }
@@ -49,7 +49,7 @@ impl Drop for Flight {
 pub struct CommandReservation(Option<Flight>);
 
 impl CommandReservation {
-    #[cfg(any(mail_command_worker, test))]
+    #[cfg(any(mail_command_worker, test, permission_fixtures))]
     pub(super) fn new(flight: Flight) -> Self {
         Self(Some(flight))
     }
@@ -75,7 +75,7 @@ pub(super) struct CommandSettlement {
 pub(super) type ReleaseAdmission = Box<dyn FnOnce() + Send>;
 
 impl CommandSettlement {
-    #[cfg(all(test, app_commands_reviewed, mail_reviewed))]
+    #[cfg(all(any(test, permission_fixtures), app_commands_reviewed, mail_reviewed))]
     pub(super) fn write_seen_for_test(&self) -> Option<bool> {
         self.written
     }

@@ -83,7 +83,7 @@ pub(super) struct View {
 }
 
 impl View {
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(any(test, permission_fixtures))]
     pub(super) fn unchecked(&self) -> bool {
         self.condition == Condition::Unchecked
     }
@@ -305,13 +305,13 @@ pub(in crate::ability_grants) struct Disk {
     scan: Mutex<()>,
     writer: Mutex<()>,
     health_fault: Mutex<Option<Fault>>,
-    #[cfg(test)]
+    #[cfg(any(test, permission_fixtures))]
     fault: Mutex<Option<TestFault>>,
-    #[cfg(test)]
+    #[cfg(any(test, permission_fixtures))]
     after_sync: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    #[cfg(all(test, mail_address_reviewed))]
+    #[cfg(all(any(test, permission_fixtures), mail_address_reviewed))]
     before_limits: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    #[cfg(test)]
+    #[cfg(any(test, permission_fixtures))]
     scans: std::sync::atomic::AtomicUsize,
 }
 
@@ -322,13 +322,13 @@ impl Disk {
             scan: Mutex::default(),
             writer: Mutex::default(),
             health_fault: Mutex::default(),
-            #[cfg(test)]
+            #[cfg(any(test, permission_fixtures))]
             fault: Mutex::default(),
-            #[cfg(test)]
+            #[cfg(any(test, permission_fixtures))]
             after_sync: Mutex::default(),
-            #[cfg(all(test, mail_address_reviewed))]
+            #[cfg(all(any(test, permission_fixtures), mail_address_reviewed))]
             before_limits: Mutex::default(),
-            #[cfg(test)]
+            #[cfg(any(test, permission_fixtures))]
             scans: std::sync::atomic::AtomicUsize::new(0),
         }
     }
@@ -354,7 +354,7 @@ impl Disk {
     }
 
     fn observe(&self, mail: &mut Limits, snapshot: Snapshot) -> io::Result<Option<Snapshot>> {
-        #[cfg(test)]
+        #[cfg(any(test, permission_fixtures))]
         self.scans
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let old = mail.observe_disk(snapshot);
@@ -363,7 +363,7 @@ impl Disk {
     }
 
     fn sync(&self, tree: &Tree, kind: Kind) -> io::Result<()> {
-        #[cfg(test)]
+        #[cfg(any(test, permission_fixtures))]
         if *lock(&self.fault)? == Some(TestFault::Sync(kind)) {
             return Err(io::Error::other("injected Mail directory sync failure"));
         }
@@ -380,14 +380,14 @@ impl Disk {
         floor: Option<&Identity>,
         limits: Option<&Identity>,
     ) -> io::Result<Identity> {
-        #[cfg(all(test, mail_address_reviewed))]
+        #[cfg(all(any(test, permission_fixtures), mail_address_reviewed))]
         if kind == Kind::Limits {
             let before_limits = lock(&self.before_limits)?.take();
             if let Some(before_limits) = before_limits {
                 before_limits();
             }
         }
-        #[cfg(test)]
+        #[cfg(any(test, permission_fixtures))]
         if kind == Kind::Limits && *lock(&self.fault)? == Some(TestFault::BeforeLimits) {
             return Err(io::Error::other("injected Mail limits write failure"));
         }
@@ -555,19 +555,19 @@ impl Limits {
 }
 
 impl AbilityGrants {
-    #[cfg(test)]
-    pub(crate) fn fail_first_mail_limits_write(&self, fail: bool) {
+    #[cfg(any(test, permission_fixtures))]
+    pub fn fail_first_mail_limits_write(&self, fail: bool) {
         *self.mail_disk.as_ref().unwrap().fault.lock().unwrap() =
             fail.then_some(TestFault::BeforeLimits);
     }
 
-    #[cfg(test)]
-    pub(crate) fn after_mail_sync_for_test(&self, action: impl FnOnce() + Send + 'static) {
+    #[cfg(any(test, permission_fixtures))]
+    pub fn after_mail_sync_for_test(&self, action: impl FnOnce() + Send + 'static) {
         *self.mail_disk.as_ref().unwrap().after_sync.lock().unwrap() = Some(Box::new(action));
     }
 
-    #[cfg(all(test, mail_address_reviewed))]
-    pub(crate) fn before_mail_limits_write_for_test(&self, action: impl FnOnce() + Send + 'static) {
+    #[cfg(all(any(test, permission_fixtures), mail_address_reviewed))]
+    pub fn before_mail_limits_write_for_test(&self, action: impl FnOnce() + Send + 'static) {
         *self
             .mail_disk
             .as_ref()
@@ -577,13 +577,13 @@ impl AbilityGrants {
             .unwrap() = Some(Box::new(action));
     }
 
-    #[cfg(all(test, mail_address_reviewed))]
-    pub(crate) fn mail_writer_idle_for_test(&self) -> bool {
+    #[cfg(all(any(test, permission_fixtures), mail_address_reviewed))]
+    pub fn mail_writer_idle_for_test(&self) -> bool {
         self.mail_disk.as_ref().unwrap().writer.try_lock().is_ok()
     }
 
-    #[cfg(test)]
-    pub(crate) fn mail_file_scans_for_test(&self) -> usize {
+    #[cfg(any(test, permission_fixtures))]
+    pub fn mail_file_scans_for_test(&self) -> usize {
         self.mail_disk
             .as_ref()
             .unwrap()
@@ -591,9 +591,18 @@ impl AbilityGrants {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    #[cfg(test)]
-    pub(crate) fn test_mail_limits_bytes(rows: Vec<Decision>) -> Vec<u8> {
-        limits_file::encode(rows).unwrap()
+    #[cfg(any(test, permission_fixtures))]
+    pub fn test_mail_limits_bytes(rows: Vec<(String, std::num::NonZeroU64, bool)>) -> Vec<u8> {
+        limits_file::encode(
+            rows.into_iter()
+                .map(|(agent_id, restriction_revision, restricted)| Decision {
+                    agent_id,
+                    restriction_revision,
+                    restricted,
+                })
+                .collect(),
+        )
+        .unwrap()
     }
 
     /// Make a filesystem observation without the grant lock, then publish its
@@ -719,7 +728,7 @@ impl Plan {
             disk.sync(&tree, Kind::Limits)?;
         }
         disk.refresh(store)?;
-        #[cfg(test)]
+        #[cfg(any(test, permission_fixtures))]
         if let Some(after_sync) = lock(&disk.after_sync)?.take() {
             after_sync();
         }
@@ -866,7 +875,7 @@ fn store_unavailable(error: super::StoreError) -> io::Error {
     io::Error::other(error.code())
 }
 
-#[cfg(test)]
+#[cfg(any(test, permission_fixtures))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TestFault {
     BeforeLimits,

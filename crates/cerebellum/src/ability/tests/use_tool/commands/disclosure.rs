@@ -1,9 +1,11 @@
 use super::*;
 use crate::ability_grants::{
-    mail_limit::{Evidence, FreshAnswer, FreshAnswers, WatchStamp},
+    mail_limit::{
+        replies::{Access, Inventory, InventoryPages, Page},
+        FreshAnswer, FreshAnswers, Update, WatchLease, WatchStamp,
+    },
     GuardRefusal,
 };
-use crate::mail_restrictions::wire::{Access, Inventory, Residence};
 use std::{num::NonZeroU64, sync::atomic::AtomicBool, time::Duration};
 use tokio::sync::{oneshot, watch, Notify};
 
@@ -160,7 +162,9 @@ pub(super) struct Registry {
     read: mpsc::UnboundedSender<Instant>,
 }
 
-impl FreshAnswers for Arc<Registry> {
+struct RegistryAnswers(Arc<Registry>);
+
+impl FreshAnswers for RegistryAnswers {
     fn answer<'a>(
         &'a self,
         store: &'a AbilityGrants,
@@ -168,43 +172,33 @@ impl FreshAnswers for Arc<Registry> {
         cutoff: Instant,
     ) -> FreshAnswer<'a> {
         Box::pin(async move {
-            let _ = self.read.send(cutoff);
-            if self.silent.load(Ordering::Acquire) {
+            let registry = &self.0;
+            let _ = registry.read.send(cutoff);
+            if registry.silent.load(Ordering::Acquire) {
                 std::future::pending::<()>().await;
             }
             let unknown = || store.mail_refusal(owner);
-            if self.refuse.load(Ordering::Acquire) {
+            if registry.refuse.load(Ordering::Acquire) {
                 return Err(unknown());
             }
-            let stamp = *self.watch.borrow();
-            let began = self.order.fetch_add(2, Ordering::SeqCst) as u64 + 1;
+            let stamp = *registry.watch.borrow();
+            let began = registry.order.fetch_add(2, Ordering::SeqCst) as u64 + 1;
             let access = store
                 .publish_mail_access(
                     owner,
                     stamp,
-                    Access {
-                        position: self.inventory.position,
-                        residence: Residence::Here,
-                        residence_revision: self.residence_revision.load(Ordering::Acquire) as u64,
-                        restriction_revision: 0,
-                        restricted: false,
-                    },
+                    Access::from_reply(json!({
+                        "sync_state": "current", "log_position": registry.inventory.position().to_string(),
+                        "residence": "here", "residence_revision": registry.residence_revision.load(Ordering::Acquire).to_string(),
+                        "restriction_revision": "0", "broad_access_restricted": false, "assignments": [],
+                    })).unwrap(),
                     began,
                     began + 1,
                 )
                 .ok_or_else(unknown)?;
             let (proof, _) = store.mail_file_proof(owner).map_err(|_| unknown())?;
             store
-                .verify_mail_pair(
-                    owner,
-                    &Evidence {
-                        stamp,
-                        inventory: &self.inventory,
-                        access: &access,
-                    },
-                    proof,
-                    cutoff,
-                )?
+                .verify_mail_pair(owner, (stamp, &registry.inventory, &access), proof, cutoff)?
                 .ok_or_else(unknown)
         })
     }
@@ -213,7 +207,7 @@ impl FreshAnswers for Arc<Registry> {
 type WatchedStore = (
     Arc<AbilityGrants>,
     Arc<Registry>,
-    watch::Sender<WatchStamp>,
+    WatchLease,
     mpsc::UnboundedReceiver<Instant>,
 );
 
@@ -226,21 +220,19 @@ pub(super) fn watched_store(home: &std::path::Path) -> WatchedStore {
     seed_owner(&setup, AGENT);
     drop(setup);
     let store = Arc::new(open());
-    let stamp = WatchStamp {
-        open: true,
-        observation: 1,
-        connection: 1,
-        hard_end: 0,
-        ended: false,
+    let watch = WatchLease::default();
+    watch.update(Update::Opened);
+    let observed = watch.subscribe();
+    let stamp = *observed.borrow();
+    let Page::Complete(inventory) = InventoryPages::new(None).unwrap().push(json!({
+        "sync_state": "current", "log_position": "0", "restrictions": [],
+    })) else {
+        panic!("empty inventory must be complete")
     };
-    let (watch, observed) = watch::channel(stamp);
     let (read, reads) = mpsc::unbounded_channel();
     let registry = Arc::new(Registry {
         watch: observed.clone(),
-        inventory: Arc::new(Inventory {
-            position: 0,
-            rows: vec![],
-        }),
+        inventory: Arc::new(inventory),
         order: AtomicUsize::new(0),
         residence_revision: AtomicUsize::new(0),
         silent: AtomicBool::new(false),
@@ -249,8 +241,8 @@ pub(super) fn watched_store(home: &std::path::Path) -> WatchedStore {
     });
     assert!(store
         .install_mail_reader(
-            registry.clone(),
-            observed,
+            RegistryAnswers(registry.clone()),
+            &watch,
             Some("0123456789abcdef0123456789abcdef"),
             Arc::new(Notify::new()),
             Arc::new(Notify::new())
@@ -300,13 +292,9 @@ async fn mail_c19_a_send_filing_with_an_early_allow_is_withdrawn_if_refresh_fail
         _ = &mut call => panic!("the review must be filed"),
         started = tokio::time::timeout(HANG_GUARD, started) => started.unwrap().unwrap(),
     }
-    let current = *watch.borrow();
-    let next = WatchStamp {
-        observation: current.observation + 1,
-        ..current
-    };
     registry.refuse.store(true, Ordering::Release);
-    watch.send_replace(next);
+    watch.update(Update::MarkerChanged);
+    let next = *watch.subscribe().borrow();
     assert!(store.publish_mail_inventory(next, Some(registry.inventory.clone())));
     let answered = json!({"elicitation_id":"mail-review-synthetic", "state":"answered", "answered_choice_id":"approve"});
     reply.send(answered.clone()).unwrap();
@@ -335,10 +323,7 @@ async fn mail_command_c8_a_lost_watch_after_make_keeps_the_draft_warning() {
     let mut fake = Fake::sole_owner();
     fake.hook = Some(Arc::new(move |step| {
         if step == Step::Make {
-            watch.send_modify(|stamp| {
-                stamp.open = false;
-                stamp.hard_end += 1;
-            });
+            watch.update(Update::Closed);
         }
         None
     }));
@@ -369,8 +354,8 @@ async fn mail_command_c10_the_final_check_freezes_the_renewed_watch_for_reply_an
         let advance = Arc::new({
             let store = store.clone();
             move || {
-                watch.send_modify(|stamp| stamp.observation += 1);
-                let stamp = *watch.borrow();
+                watch.update(Update::MarkerChanged);
+                let stamp = *watch.subscribe().borrow();
                 assert!(store.publish_mail_inventory(stamp, Some(registry.inventory.clone())));
             }
         });
@@ -466,7 +451,6 @@ async fn mail_command_c10_silent_replay_uses_its_own_cutoff_and_marker_does_not_
     for interruption in ["silent", "marker", "lost watch", "changed residence"] {
         let home = cortexkit_test_support::ScratchDir::new("command-replay-authority");
         let (store, registry, watch, mut reads) = watched_store(home.path());
-        let stamp = *watch.borrow();
         let fake = crate::ability_use::host_command::mail::tests::Fake::sole_owner();
         let mut f = send::with_store(&fake, store, AGENT);
         let issued = Arc::new(AtomicUsize::new(0));
@@ -506,16 +490,9 @@ async fn mail_command_c10_silent_replay_uses_its_own_cutoff_and_marker_does_not_
             .unwrap();
         assert_eq!(cutoff, deadline - crate::mail_address::reads::REPLY_RESERVE);
         match interruption {
-            "marker" => watch.send_replace(WatchStamp {
-                observation: 2,
-                ..stamp
-            }),
-            "lost watch" => watch.send_replace(WatchStamp {
-                open: false,
-                hard_end: 1,
-                ..stamp
-            }),
-            _ => stamp,
+            "marker" => watch.update(Update::MarkerChanged),
+            "lost watch" => watch.update(Update::Closed),
+            _ => (),
         };
         let end = if interruption == "silent" {
             deadline

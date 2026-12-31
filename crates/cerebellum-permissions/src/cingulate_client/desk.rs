@@ -2495,6 +2495,30 @@ impl DeskSession<'_> {
         self.send_withdraw(elicitation_id, false).await
     }
 
+    /// With settlement held, retain only the acknowledgement of an answered
+    /// Mail filing whose offer is gone. An unconfirmed withdrawal still
+    /// leaves an open entry for a later consent cleanup pass to take back.
+    pub(crate) async fn withdraw_mail_filing(&mut self, id: &str, retired: bool) {
+        self.desk.note_taken_back(id);
+        if tokio::time::timeout(
+            program::PERSON_STOP_LIMIT,
+            self.send_withdraw(id, program::person_stopped()),
+        )
+        .await
+        .is_ok_and(|result| {
+            result.is_ok_and(|record| {
+                retired && record.elicitation_id == id && record.state == CardState::Answered
+            })
+        }) {
+            if let Some(card) = lock(&self.desk.registry).get_mut(id) {
+                card.applied = true;
+                card.lifecycle.answered = true;
+                card.lifecycle.ack_owed = true;
+            }
+            let _ = self.desk.save();
+        }
+    }
+
     /// Send the first withdrawal for a Stop already marked under the
     /// settlement lock. Only this reply can establish that an answer won.
     pub async fn send_person_stop(&mut self, id: &str) -> Result<Record, Ending> {
@@ -2755,6 +2779,13 @@ impl DeskSession<'_> {
     ) -> Result<DrainReport, Ending> {
         let mut report = DrainReport::default();
         let mut seen = Vec::new();
+        // A taken-back, already settled turn-on has nothing to apply, even
+        // after restart. A complete feed can acknowledge it without its row.
+        let mut retired_turn_ons: Vec<_> = lock(&self.desk.registry)
+            .values()
+            .filter(|card| retired_turn_on_owes_ack(card) && self.reads(card))
+            .map(|card| card.elicitation_id.clone())
+            .collect();
         let mut since = 0;
         let mut can_ack = true;
         let mut website_walk = WebsiteWalk::new();
@@ -2910,6 +2941,9 @@ impl DeskSession<'_> {
                     }
                 }
                 if card.applied {
+                    if retired_turn_on_owes_ack(&card) {
+                        retired_turn_ons.push(card.elicitation_id.clone());
+                    }
                     if let Some(ending) = Ending::of_record(record, &card).filter(|ending| {
                         !turn_on
                             && !(agent_website_kind(card.kind)
@@ -3184,6 +3218,14 @@ impl DeskSession<'_> {
                 .is_ok()
         {
             report.acked = Some(cursor);
+            {
+                let mut registry = lock(&self.desk.registry);
+                for id in retired_turn_ons {
+                    if registry.get(&id).is_some_and(retired_turn_on_owes_ack) {
+                        registry.remove(&id);
+                    }
+                }
+            }
             for id in seen {
                 let mut registry = lock(&self.desk.registry);
                 if let Some(card) = registry.get_mut(&id) {
@@ -3201,6 +3243,14 @@ impl DeskSession<'_> {
         }
         Ok(report)
     }
+}
+
+fn retired_turn_on_owes_ack(card: &RaisedCard) -> bool {
+    card.kind == CardKind::AbilityTurnOn
+        && card.applied
+        && card.lifecycle.taken_back
+        && card.lifecycle.answered
+        && card.lifecycle.ack_owed
 }
 
 /// The reply a call gives when it stops holding an unsettled card. A card is

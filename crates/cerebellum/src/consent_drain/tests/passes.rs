@@ -285,7 +285,7 @@ impl AbilityAnswers for NoAbilityAnswers {
         &'a self,
         _: &'a mut DeskSession<'_>,
         _: &'a RaisedCard,
-    ) -> BoxFuture<'a, Result<bool, ApplyFailed>> {
+    ) -> BoxFuture<'a, Result<Option<bool>, ApplyFailed>> {
         panic!("the feed contains no ability answers")
     }
 

@@ -86,6 +86,9 @@ impl Source for NotesSource {
             let ReadRequest {
                 operation, gate, ..
             } = request;
+            if matches!(operation, ReadOperation::Preflight) {
+                return Err(Refusal::SourceFailed.into());
+            }
             if gate.stopped() {
                 return Ok(None);
             }
@@ -99,6 +102,7 @@ impl Source for NotesSource {
                 ReadOperation::OfferChoices { request, .. }
                 | ReadOperation::OfferReady(request) => request.allows_setup(),
                 ReadOperation::Call { .. } => true,
+                ReadOperation::Preflight => false,
                 #[cfg(test)]
                 ReadOperation::Setup | ReadOperation::Choices { .. } => false,
             };
@@ -142,6 +146,7 @@ impl Source for NotesSource {
                     .folders(end)
                     .map(|folders| Some(ReadReply::OfferChoices(read::choices(folders)))),
                 ReadOperation::OfferReady(_) => Ok(Some(ReadReply::OfferReady)),
+                ReadOperation::Preflight => Err(Refusal::SourceFailed),
                 ReadOperation::Call { op, args, scope } => {
                     read::read(&mut session, &op, &args, &scope, end, || gate.stopped())
                         .map(|value| value.map(ReadReply::Wire))

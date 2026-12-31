@@ -2,6 +2,7 @@
 
 #[cfg(any(test, organizer_changes_reviewed))]
 pub(super) mod change_replay;
+mod filing_scope;
 pub(crate) mod host_command;
 mod mail_address;
 #[cfg(any(test, organizer_changes_reviewed))]
@@ -1099,7 +1100,8 @@ impl Call<'_, '_> {
                 biased;
                 _ = self.gate.watch_reply() => return Err(Failure::Stopped),
                 filing = store.file_mail_turn_on(
-                    (self.planes.consent, self.planes.consent_drain, live), package, picks, name.as_deref(), identity, mail.clone(),
+                    (self.planes.consent, self.planes.consent_drain, live), package, picks, name.as_deref(), identity,
+                    (mail.clone(), filing_scope::spawn),
                 ) => filing,
             }
         } else {
