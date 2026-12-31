@@ -1052,6 +1052,48 @@ async fn source_state_reports_only_the_missing_permission_observed_by_the_check(
 }
 
 #[tokio::test]
+async fn source_state_watch_counts_only_until_its_first_frame() {
+    let registry = first().await;
+    let rig = served(&registry, vec![], 12_000);
+    let health = &rig.planes.health;
+    let (writer, mut reader) = mpsc::channel(1);
+    let filler = frame(DESKTOP, 1, "mail.source_state_watch", json!({}));
+    writer.try_send(filler.clone()).unwrap();
+    rig.dispatch(
+        frame(DESKTOP, 2, "mail.source_state_watch", json!({})),
+        &writer,
+    )
+    .await;
+    timeout(crate::test_support::HANG_GUARD, async {
+        while health.oldest_in_flight_instant().is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(recv(&mut reader).await.header.corr, filler.header.corr);
+    let first = recv(&mut reader).await;
+    assert_eq!(first.header.ty, FrameType::StreamData);
+    assert_eq!(first.header.corr, 2);
+    assert!(health.oldest_in_flight_instant().is_none());
+}
+
+#[tokio::test]
+async fn source_addresses_reports_missing_automation_permission() {
+    let registry = first().await;
+    let rig = served(&registry, vec![], 12_000);
+    rig.trial
+        .change(|mail| mail.permission = Some(State::NotAskedYet));
+    let reply = rig.call(DESKTOP, "mail.source_addresses", json!({})).await;
+    assert_eq!(reply.header.ty, FrameType::Response);
+    assert_eq!(
+        std::str::from_utf8(&reply.body).unwrap(),
+        r#"{"error":{"code":"source_unavailable","message":"Apple Mail can't be read right now. Try again in a few minutes.","detail":{"retryable":true,"reason":"permission_missing","permission":"automation"}}}"#,
+    );
+    assert!(rig.trial.events().is_empty());
+}
+
+#[tokio::test]
 async fn source_state_watch_reports_a_grant_after_the_next_check() {
     let registry = first().await;
     let rig = served(&registry, vec![sample("a", 1, 10)], 12_000);
