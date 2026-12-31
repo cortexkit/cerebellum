@@ -39,6 +39,7 @@ use cerebellum_computer::platform::vocabulary::{
     frozen_row_bound_ms, frozen_row_effect_deadline_ms,
 };
 use cerebellum_computer::platform::ProcessGrant;
+use cerebellum_core::action_result_line::Line;
 use cerebellum_core::activity::Detail;
 use cerebellum_core::dispatch_witness::DispatchWitness;
 use cerebellum_core::journal::JournalIdentity;
@@ -51,7 +52,6 @@ use super::press_reply_windows::{certify_press_reply_windows, quiet_reply_window
 use super::quarantine::CallWork;
 #[cfg(target_os = "linux")]
 use super::APP_UPDATED;
-use crate::action_result_line::Line;
 use crate::computer_capability::apps::Apps;
 use cerebellum_core::config::AppUse;
 use cerebellum_permissions::cancel_handle::CancelHandle;

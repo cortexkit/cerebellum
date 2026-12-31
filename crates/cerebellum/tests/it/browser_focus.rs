@@ -54,7 +54,7 @@ const HANDOFF: &[(&str, &str, &[&str])] = &[
     (SESSION_HANDOFF, "fn present_window(", &["present_window"]),
     (
         SESSION_HANDOFF,
-        "pub(crate) fn present_for_profile_until<C: MonotonicClock>(",
+        "pub fn present_for_profile_until<C: MonotonicClock>(",
         &["present_window"],
     ),
     (WINDOWS_PROCESS, "fn present(", &["present_window"]),
@@ -202,9 +202,10 @@ fn outside_present(relative: &str, source: &str) -> (usize, Vec<(usize, &'static
 #[test]
 fn browser_only_present_fronts() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let browser = Path::new(env!("CARGO_MANIFEST_DIR")).join("../cerebellum-browser/src");
     let rules = Path::new(env!("CARGO_MANIFEST_DIR")).join("../cerebellum-permissions/src");
     let mut files = Vec::new();
-    for root in [&root, &rules] {
+    for root in [&root, &browser, &rules] {
         let found = production_sources(root);
         assert!(
             found.len() > 50,
@@ -219,7 +220,8 @@ fn browser_only_present_fronts() {
     for file in files.iter().filter(|file| !test_files.contains(file)) {
         scanned += 1;
         let relative = file
-            .strip_prefix(&root)
+            .strip_prefix(&browser)
+            .or_else(|_| file.strip_prefix(&root))
             .unwrap_or(file)
             .to_string_lossy()
             .replace('\\', "/");

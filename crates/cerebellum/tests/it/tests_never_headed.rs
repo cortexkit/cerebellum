@@ -9,7 +9,23 @@ use std::path::{Path, PathBuf};
 const BRIDGE_PROCESS_TEST: &str = "cerebellum/src/user_browser_bridge/linux/tests/process.rs";
 const WINDOWS_LAUNCH_TEST: &str = "cerebellum/src/desktop_tests/windows_app_state_tests/launch.rs";
 const WINDOWS_PROCESS_SECURITY_TEST: &str =
-    "cerebellum-browser/src/windows_launch/real_browser_tests/process_security.rs";
+    "cerebellum/src/browser_tests/windows_launch/real_browser_tests/process_security.rs";
+const WINDOWS_INSTALL_GUARD_TEST: &str =
+    "cerebellum/src/browser_tests/windows_launch/real_browser_tests/guard_tests.rs";
+const WINDOWS_FIRST_START_SIGNATURE: &str = r#"
+    fn first_start(image: &Path, profile: &Path) {
+        let mut command = std::process::
+"#;
+const WINDOWS_FIRST_START: &str = r#"
+    Command::new(image);
+    command
+        .args(["--headless=new", "--no-first-run", "--dump-dom"])
+        .arg(format!("--user-data-dir={}", profile.display()))
+        .arg("about:blank")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let mut chrome = cerebellum_windows::spawn::spawn_command(&mut command)
+"#;
 const LINUX_DESKTOP_LAUNCH_TEST: &str = "cerebellum/src/desktop_tests/linux_launch_tests.rs";
 const LINUX_X11_PICTURE_TEST: &str = "cerebellum/src/desktop_tests/linux_picture_tests.rs";
 const MODULE_LOCK_TEST: &str = "cerebellum/src/module_liveness.rs";
@@ -66,7 +82,7 @@ const MODULE_LOCK_SPAWN: &str = r#"
 "#;
 const MACOS_PEER_TEST: &str = "cerebellum-macos/src/peer_attestation.rs";
 const MACOS_BARRED_STAND_IN_TEST: &str =
-    "cerebellum/src/browser_tests/browser_launch_service/automatic/tests/boundaries.rs";
+    "cerebellum-browser/src/browser_launch_service/automatic/fixtures/boundaries.rs";
 const BARRED_STAND_IN_SOURCE: &str = r#"
     fn prepare_macos_install(path: &Path) -> (PathBuf, PathBuf) {
     use sha2::{Digest, Sha256};
@@ -299,7 +315,7 @@ fn fixture_binding(path: &str, before: &[Token], name: &str) -> bool {
         // never an arbitrary binary or browser.
         || (matches!(path,
                 "cerebellum/src/desktop_tests/operator_confirm_tests.rs"
-                | "cerebellum/src/windows_launch/launcher/tests/teardown.rs"
+                | "cerebellum-browser/src/windows_launch/launcher/tests/teardown.rs"
                 | "cerebellum/tests/doctor_windows.rs")
             && expression.starts_with(&[
                 "cortexkit_test_support", "::", "ckdev_binary", "(",
@@ -570,6 +586,42 @@ fn macos_barred_stand_in_spawn(words: &[Token], command: usize) -> bool {
             == 1
 }
 
+fn windows_copied_chrome_first_start(words: &[Token], command: usize) -> bool {
+    // The install guard warms only the two Chrome copies from its test home,
+    // using the fixed headless command and a profile in that same home.
+    token_positions(words, WINDOWS_FIRST_START_SIGNATURE)
+        .map(|start| start + tokens(WINDOWS_FIRST_START_SIGNATURE).len())
+        .eq([command])
+        && token_positions(words, WINDOWS_FIRST_START).eq([command])
+        && token_positions(words, "first_start(").count() == 2
+        && token_positions(
+            words,
+            r#"
+            let images = TestHome::new();
+            let program_files = images.0.join("program-files");
+            let machine = program_files.join(r"Google\Chrome\Application");
+            let per_user = images.0.join(r"per-user\Application");
+            let source = installed_chrome();
+            copy_application(source.parent().unwrap(), &machine);
+            copy_application(source.parent().unwrap(), &per_user);
+        "#,
+        )
+        .count()
+            == 1
+        && token_positions(
+            words,
+            r#"
+            for (image, bypassed) in [
+                (per_user.join("chrome.exe"), true),
+                (machine.join("chrome.exe"), false),
+            ] {
+                first_start(&image, &images.0.join("first-start"));
+        "#,
+        )
+        .count()
+            == 1
+}
+
 fn ability_launcher_spawn(words: &[Token], spawn: usize) -> bool {
     token_positions(words, ABILITY_LAUNCHER_SPAWN).eq([spawn])
         && token_positions(words, ABILITY_LAUNCHER_ARGUMENTS).count() == 1
@@ -750,6 +802,8 @@ fn violations(path: &str, source: &str) -> Vec<String> {
                 .is_some_and(|arg| arg.kind == TokenKind::Identifier && arg.text == "executable")
             && at(5) == Some(")")
             && windows_unrelated_fixture_binding(&tokens[..index]);
+        let windows_first_start =
+            path == WINDOWS_INSTALL_GUARD_TEST && windows_copied_chrome_first_start(&tokens, index);
         // The hosted test compiles one fixture executable, checksums its package
         // records, and mounts/unmounts its private package database.
         let desktop_fixture = path == LINUX_DESKTOP_LAUNCH_TEST
@@ -787,6 +841,7 @@ fn violations(path: &str, source: &str) -> Vec<String> {
             && !module_lock_holder
             && !bridge_fixture
             && !windows_fixture
+            && !windows_first_start
             && !desktop_fixture
             && !x11_decoder
             && !macos_peer_fixture
@@ -839,7 +894,7 @@ fn module_lock_holder_approval_requires_the_private_copy_and_exact_selector() {
 #[test]
 fn macos_barred_stand_in_approval_is_tied_to_its_own_compiled_fixture() {
     let source = include_str!(
-        "../../src/browser_tests/browser_launch_service/automatic/tests/boundaries.rs"
+        "../../../cerebellum-browser/src/browser_launch_service/automatic/fixtures/boundaries.rs"
     );
     assert!(violations(MACOS_BARRED_STAND_IN_TEST, source).is_empty());
     for (own, other) in [
@@ -862,6 +917,28 @@ fn macos_barred_stand_in_approval_is_tied_to_its_own_compiled_fixture() {
         );
     }
     assert!(!violations(MACOS_PEER_TEST, source).is_empty());
+}
+
+#[test]
+fn windows_install_guard_first_start_is_headless_and_uses_its_own_copy() {
+    let source =
+        include_str!("../../src/browser_tests/windows_launch/real_browser_tests/guard_tests.rs");
+    assert!(violations(WINDOWS_INSTALL_GUARD_TEST, source).is_empty());
+    for (own, other) in [
+        ("--headless=new", "--disable-gpu"),
+        (
+            "&image, &images.0.join",
+            "&installed_chrome(), &images.0.join",
+        ),
+        ("profile.display()", "unreviewed_profile.display()"),
+    ] {
+        assert!(source.contains(own), "fixture changed: {own}");
+        assert_eq!(
+            violations(WINDOWS_INSTALL_GUARD_TEST, &source.replace(own, other)).len(),
+            1
+        );
+    }
+    assert_eq!(violations(WINDOWS_PROCESS_SECURITY_TEST, source).len(), 1);
 }
 
 #[test]

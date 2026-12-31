@@ -60,6 +60,7 @@ pub(crate) fn observe_live_process(process: &Arc<DevToolsProcess>) {
     }
 }
 
+#[cfg(any(test, browser_fixtures))]
 pub fn report_failure(step: &str, detail: impl std::fmt::Debug) {
     eprintln!("Windows browser diagnostics: {step}: {detail:?}");
 }

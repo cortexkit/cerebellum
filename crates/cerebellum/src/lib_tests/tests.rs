@@ -128,6 +128,7 @@ fn the_release_script_names_every_attestation_the_compiler_reads() {
         include_str!("../management_dispatch.rs"),
         include_str!("../tool_dispatch.rs"),
         include_str!("../planes.rs"),
+        include_str!("../../../cerebellum-browser/src/browser_config.rs"),
         include_str!("../../../cerebellum-desktop/src/runtime/release.rs"),
         include_str!("../../../cerebellum-permissions/src/ability_catalog/reconcile/mod.rs"),
     );

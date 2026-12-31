@@ -2,7 +2,7 @@ use super::*;
 use cerebellum_browser::for_tests::automatic::{Cleanup, ServiceFixture};
 use std::time::Instant;
 
-const MISMATCH: &str = "executable_identity_mismatch";
+const MISMATCH: &str = "final_image_mismatch_undisclosed";
 async fn update_during_launch(after_first_image: bool, byte_identical: bool) {
     let fixture = ServiceFixture::new(byte_identical);
     let hooks = fixture.with_install_swap(after_first_image);
