@@ -79,13 +79,13 @@ fn set_receipt(peer: &Peer, receipt: Reply) {
     peer.0.lock().unwrap().ack.insert(A.into(), receipt);
 }
 
-async fn until(mut condition: impl FnMut() -> bool) {
-    bounded(async {
+#[track_caller]
+fn until(mut condition: impl FnMut() -> bool) -> impl std::future::Future<Output = ()> {
+    bounded(async move {
         while !condition() {
             sleep(Duration::from_millis(5)).await;
         }
     })
-    .await;
 }
 
 impl Module {
