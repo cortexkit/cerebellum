@@ -202,7 +202,12 @@ impl Service {
             self.task.progress_changed(id, scope.revision).await;
             return draw.finish(reply).await;
         }
-        if (progress.needs_baseline() && !request.is_null()) || progress.expired_pending(now) {
+        let lost_position = if progress.needs_baseline() {
+            !request.is_null()
+        } else {
+            progress.expired_pending(now)
+        };
+        if lost_position {
             // These losses are already proved by the saved progress. A Mail
             // outage cannot turn a lost range into a settlement refusal.
             let transition = progress.next_batch(scope, request, Observation::Unavailable, now);

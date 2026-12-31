@@ -477,6 +477,32 @@ async fn concurrent_calls_and_a_lost_reply_keep_one_frozen_batch() {
 }
 
 #[tokio::test]
+async fn expired_notice_allows_a_null_restart_and_later_notices() {
+    let registry = first().await;
+    let rig = served(&registry, vec![sample("a", 1, 10)], 12_000);
+    let batch = rig.settled_batch(Json::Null).await;
+    assert_eq!(batch["result"]["count"], 1);
+
+    let later = 12_000 + 31 * DAY;
+    rig.now.store(later, Ordering::Release);
+    assert_eq!(
+        rig.settled_batch(batch["result"]["position"].clone()).await["result"]["state"],
+        json!({"code":"position_reset"})
+    );
+    assert_eq!(
+        rig.settled_batch(Json::Null).await["result"]["outcome"],
+        "nothing"
+    );
+
+    rig.trial.change(|mail| {
+        mail.letters
+            .push(sample("a", 2, (later / 1_000 + 1) as i64))
+    });
+    rig.now.store(later + 2_000, Ordering::Release);
+    assert_eq!(rig.settled_batch(Json::Null).await["result"]["count"], 1);
+}
+
+#[tokio::test]
 async fn a_year_of_clock_skew_reconciles_but_ten_minutes_only_pauses() {
     let registry = first().await;
     let ahead = 365 * 24 * 3_600_000_u64;
