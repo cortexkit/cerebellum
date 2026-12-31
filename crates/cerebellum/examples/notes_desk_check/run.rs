@@ -319,6 +319,14 @@ impl Kit {
                 "Field questions, round {round}: selection {selected} {selection_ms} ms, position {position} {position_ms} ms, text {shown} {shown_ms} ms, front app {idle} {} ms",
                 front.elapsed().as_millis()
             );
+            if !position {
+                println!(
+                    "Without a field, Notes has: {}",
+                    ui_answer(&self.ui, &["shape", &notes.pid().to_string()])
+                        .unwrap_or_default()
+                        .replace('\n', " | ")
+                );
+            }
         }
         let searched = Instant::now();
         let field_one = read_field(&mut desk, &first);
