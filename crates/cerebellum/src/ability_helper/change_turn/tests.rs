@@ -19,14 +19,14 @@ use tokio::{
 
 use super::*;
 use crate::{
+    ability::call::for_tests::WaitingCall,
     ability_grants::organizer::fixture::{Store, StoredAbility},
     ability_helper::{
         read_frame, write_frame, Channel, Completion, ErrorCode, HelperFuture, Launcher,
         PermissionStatus, Request, TokenStatus,
     },
-    terminal_arbiter::TerminalCause,
-    TerminalArbiter,
 };
+use cerebellum_core::call::{Call, TerminalCause};
 
 mod withdrawals;
 
@@ -293,20 +293,6 @@ fn status() -> Request {
     }
 }
 
-fn gate() -> TerminalArbiter {
-    TerminalArbiter::new(
-        subc_protocol::Frame::build(
-            subc_protocol::FrameType::Request,
-            crate::control_flags(),
-            19,
-            1,
-            7,
-            b"{}".to_vec(),
-        )
-        .unwrap(),
-    )
-}
-
 fn deadline(after: Duration) -> ChangeDeadline {
     ChangeDeadline::new(Instant::now() + after)
 }
@@ -334,7 +320,7 @@ impl Handoff for Ends {
 struct Host {
     fake: Arc<Fake>,
     turns: Arc<ChangeTurns>,
-    gate: TerminalArbiter,
+    gate: WaitingCall,
     ends: Ends,
 }
 
@@ -350,7 +336,7 @@ impl Host {
         Self {
             fake,
             turns: Arc::new(ChangeTurns::new(Arc::new(manager))),
-            gate: gate(),
+            gate: WaitingCall::new(),
             ends: Ends::default(),
         }
     }
@@ -655,7 +641,7 @@ async fn a_cancelled_call_does_not_end_an_exchange_that_has_begun() {
     assert_eq!(host.fake.processes(), (1, 0));
     assert!(host.ends.all().is_empty());
     // It still holds the turn.
-    let other = gate();
+    let other = WaitingCall::new();
     let queued = host.turns.take(deadline(Duration::from_secs(12)), &other);
     assert_eq!(queued.await.err(), Some(ChangeStop::Expired));
 

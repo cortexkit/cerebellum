@@ -5,6 +5,9 @@ use std::sync::Arc;
 use cerebellum_core::call::{Call, MutationDenied};
 use cerebellum_permissions::ability_grants::mail_limit;
 
+#[cfg(test)]
+pub(crate) mod for_tests;
+
 tokio::task_local! {
     pub(crate) static ABILITY_CALL: Arc<dyn AbilityCall>;
 }
