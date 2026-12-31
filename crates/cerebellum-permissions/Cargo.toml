@@ -1,7 +1,7 @@
 [package]
 name = "cerebellum-permissions"
 # Always the version of cerebellum: a retried removal compares it between builds.
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 license = "MIT"
 publish = false
