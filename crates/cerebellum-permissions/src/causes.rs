@@ -22,7 +22,19 @@ use subc_protocol::ErrorBody;
 /// Which of the person's stores the cause is about. The apps have a word for each.
 const STORE: StaticValueSpec = StaticValueSpec::choice(
     "store",
-    &["calendar", "contacts", "mail", "messages", "reminders"],
+    if cfg!(notes_reviewed) {
+        // The published list gets this word together with Notes' other texts.
+        &[
+            "calendar",
+            "contacts",
+            "mail",
+            "messages",
+            "notes",
+            "reminders",
+        ]
+    } else {
+        &["calendar", "contacts", "mail", "messages", "reminders"]
+    },
 );
 
 /// The folder that the person has to put right. It isn't there if its path is too long to show.
