@@ -736,6 +736,20 @@ pub fn translate_computer(arguments: &Value) -> Result<FlatDispatch, InvalidFlat
         reason: "unsupported_value",
         remedy: None,
     })?;
+    // The refusal for an unknown argument says to leave it out, and then
+    // nothing names the app any more.
+    if source.contains_key("app")
+        && !source.contains_key("target")
+        && computer_action_fields(std::slice::from_ref(&capability))
+            .iter()
+            .any(|(_, fields, _)| fields.contains_key("target"))
+    {
+        return Err(InvalidFlatRequest {
+            field: "app".into(),
+            reason: "unknown_field",
+            remedy: Some(APP_IS_TARGET),
+        });
+    }
     let mut output = source.clone();
     output.remove("action");
     Ok(FlatDispatch::Computer {
@@ -743,6 +757,9 @@ pub fn translate_computer(arguments: &Value) -> Result<FlatDispatch, InvalidFlat
         arguments: Value::Object(output),
     })
 }
+
+const APP_IS_TARGET: &str =
+    "This action takes the app in target, not in app, so nothing was done. Give it as target, then call again.";
 
 /// How `severity` has to look. A caller that leaves it out has usually not seen
 /// that it's an object, and would need one more call to find out.
@@ -1255,6 +1272,30 @@ mod tests {
             .iter()
             .chain(crate::manifest::browser_control_tools().iter())
             .all(|tool| !tool.name.contains("clear_launch_recovery")));
+    }
+
+    #[test]
+    fn an_app_given_as_app_is_sent_to_target() {
+        for action in ["open_app", "read_state"] {
+            let error =
+                translate_computer(&json!({"action": action, "app": "TextEdit"})).unwrap_err();
+            assert_eq!(
+                (error.field.as_str(), error.reason),
+                ("app", "unknown_field")
+            );
+            assert!(
+                error.remedy.unwrap().contains("Give it as target"),
+                "{action}"
+            );
+        }
+        // With a target, app is only one argument too many, and an action
+        // without a target has nowhere to put it.
+        for call in [
+            json!({"action": "open_app", "app": "TextEdit", "target": "TextEdit"}),
+            json!({"action": "list_apps", "app": "TextEdit"}),
+        ] {
+            assert!(translate_computer(&call).is_ok(), "{call}");
+        }
     }
 
     #[test]

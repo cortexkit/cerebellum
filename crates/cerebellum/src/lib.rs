@@ -1911,6 +1911,12 @@ pub async fn run_entry() -> Result<(), ModuleError> {
     let _ = profile::managed::backup::protect_at(
         &cerebellum_core::format_floor::module_directory(&data_home).join("browser"),
     );
+    // The liveness lock keeps other processes of this module out.
+    for tree in cerebellum_core::format_floor::FLOOR_TREES {
+        cerebellum_core::file_replace::remove_abandoned(
+            &cerebellum_core::format_floor::module_directory(&data_home).join(tree),
+        );
+    }
     record_engram_catalog_write();
     take_over_restored_data();
     let records = journal::call_records::startup::prepare(&data_home);

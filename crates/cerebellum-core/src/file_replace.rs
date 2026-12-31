@@ -39,6 +39,36 @@ pub fn replace_atomically(
     sync_parent(directory).map_err(ReplaceError::AfterRename)
 }
 
+/// Remove the temporary files that earlier processes left in `directory` when
+/// they were cut off while writing. Call it only while no other process of
+/// this module can write there. This process's own files stay: a store may
+/// already be writing. Anything that can't be read or removed is left alone.
+pub fn remove_abandoned(directory: &Path) {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let abandoned = entry
+            .file_name()
+            .to_str()
+            .and_then(temporary_owner)
+            .is_some_and(|process| process != std::process::id())
+            && entry.file_type().is_ok_and(|kind| kind.is_file());
+        if abandoned {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// The process in a name that [`rename_into_place`] gives: `<name>.<process>.<number>.tmp`.
+fn temporary_owner(name: &str) -> Option<u32> {
+    let mut parts = name.strip_suffix(".tmp")?.rsplitn(3, '.');
+    parts.next()?.parse::<u64>().ok()?;
+    let process = parts.next()?.parse().ok()?;
+    parts.next().filter(|name| !name.is_empty())?;
+    Some(process)
+}
+
 fn rename_into_place(path: &Path, directory: &Path, bytes: &[u8]) -> Result<(), ReplaceError> {
     crate::private_fs::create_dir_all_durable(directory).map_err(ReplaceError::BeforeRename)?;
     let (temporary, mut file) = loop {
@@ -49,8 +79,9 @@ fn rename_into_place(path: &Path, directory: &Path, bytes: &[u8]) -> Result<(), 
         ));
         match crate::private_fs::create_new_file(&temporary) {
             Ok(file) => break (temporary, file),
-            // A crash can strand a temporary file. Leave it alone, including
-            // when the OS has reused the old process ID.
+            // A crash can strand a temporary file. Leave it alone here, also
+            // when the OS has reused the old process ID; the next start
+            // removes it (`remove_abandoned`).
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(ReplaceError::BeforeRename(error)),
         }
@@ -276,5 +307,66 @@ pub mod directory_faults {
             Some(kind) => Err(io::Error::new(*kind, "injected directory fault")),
             None => Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Scratch(std::path::PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn the_next_start_removes_only_what_a_cut_off_write_left() {
+        let scratch = Scratch(
+            std::env::temp_dir().join(format!("cerebellum-file-replace-{}", std::process::id())),
+        );
+        let directory = scratch.0.as_path();
+        fs::create_dir_all(directory).unwrap();
+        let mine = std::process::id();
+        let other = mine.wrapping_add(1);
+        let kept = [
+            "calls.jsonl".to_owned(),
+            format!("calls.{mine}.0.tmp"),
+            format!("{other}.0.tmp"),
+            "calls.old.0.tmp".to_owned(),
+            format!("calls.{other}.tmp"),
+        ];
+        let left = [
+            format!("calls.{other}.0.tmp"),
+            format!(".format-floor.json.{other}.12.tmp"),
+        ];
+        for name in kept.iter().chain(&left) {
+            fs::write(directory.join(name), b"half").unwrap();
+        }
+        fs::create_dir(directory.join(format!("folder.{other}.0.tmp"))).unwrap();
+
+        remove_abandoned(directory);
+
+        for name in &kept {
+            assert!(directory.join(name).exists(), "{name}");
+        }
+        for name in &left {
+            assert!(!directory.join(name).exists(), "{name}");
+        }
+        assert!(directory.join(format!("folder.{other}.0.tmp")).is_dir());
+        remove_abandoned(&directory.join("missing"));
+    }
+
+    /// The names that a write really gives are the ones that are looked for.
+    #[test]
+    fn a_cut_off_write_leaves_a_name_that_is_recognized() {
+        let path = Path::new("call_records.jsonl");
+        let temporary = path.with_extension(format!("{}.{}.tmp", 598_480, 0));
+        assert_eq!(
+            temporary_owner(temporary.file_name().unwrap().to_str().unwrap()),
+            Some(598_480)
+        );
     }
 }
