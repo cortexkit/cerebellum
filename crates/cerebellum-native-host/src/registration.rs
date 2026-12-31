@@ -21,9 +21,17 @@ mod tests;
 
 static TEMPORARY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum Registration {
+    Registered(PathBuf),
+    #[cfg(target_os = "macos")]
+    ChromeNotOpened,
+}
+
 /// Register the canonical path of this running executable for the current user.
 /// On Linux, returns the Google Chrome manifest path after writing both manifests.
-pub fn register_running_executable() -> Result<PathBuf, String> {
+#[cfg(not(target_os = "macos"))]
+pub fn register_running_executable() -> Result<Registration, String> {
     #[cfg(target_os = "linux")]
     let [chrome, chromium] = linux_manifest_directories()?;
     #[cfg(not(any(target_os = "linux", windows)))]
@@ -33,12 +41,29 @@ pub fn register_running_executable() -> Result<PathBuf, String> {
     {
         let chrome = write_manifest_at(&chrome, &executable)?;
         write_manifest_at(&chromium, &executable)?;
-        Ok(chrome)
+        Ok(Registration::Registered(chrome))
     }
     #[cfg(windows)]
-    return windows::register(&executable);
+    return windows::register(&executable).map(Registration::Registered);
     #[cfg(not(any(target_os = "linux", windows)))]
-    write_manifest(Path::new(&home), &executable)
+    write_manifest(Path::new(&home), &executable).map(Registration::Registered)
+}
+
+/// Defer until Chrome itself has created its protected application-support directory.
+#[cfg(target_os = "macos")]
+pub fn register_running_executable() -> Result<Registration, String> {
+    let home = std::env::var_os("HOME").ok_or_else(|| "HOME is unset".to_owned())?;
+    let directory = home_manifest_directory(Path::new(&home))?;
+    let chrome = directory.parent().expect("Chrome's manifest subdirectory");
+    reject_symlinks(chrome)?;
+    match fs::symlink_metadata(chrome) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Registration::ChromeNotOpened);
+        }
+        Err(error) => return Err(format!("could not inspect {chrome:?}: {error}")),
+        Ok(_) => {}
+    }
+    write_manifest_in(&directory, &running_executable()?, false).map(Registration::Registered)
 }
 
 /// Remove this running executable's registrations, reporting each location that failed.
@@ -137,6 +162,14 @@ fn manifest_path_at(directory: &Path) -> Result<PathBuf, String> {
 
 /// Write a manifest in an explicit directory.
 pub fn write_manifest_at(directory: &Path, executable: &Path) -> Result<PathBuf, String> {
+    write_manifest_in(directory, executable, true)
+}
+
+fn write_manifest_in(
+    directory: &Path,
+    executable: &Path,
+    create_parents: bool,
+) -> Result<PathBuf, String> {
     if !directory.is_absolute() || !executable.is_absolute() {
         return Err("manifest directory and host executable must be absolute".into());
     }
@@ -159,12 +192,20 @@ pub fn write_manifest_at(directory: &Path, executable: &Path) -> Result<PathBuf,
     }
 
     let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
+    // On macOS Chrome's folder must not be re-created if it disappears after the check.
+    builder.recursive(create_parents);
     #[cfg(unix)]
     builder.mode(0o700);
-    builder
-        .create(directory)
-        .map_err(|error| format!("could not create manifest directory {directory:?}: {error}"))?;
+    if let Err(error) = builder.create(directory) {
+        if create_parents
+            || error.kind() != std::io::ErrorKind::AlreadyExists
+            || !directory.is_dir()
+        {
+            return Err(format!(
+                "could not create manifest directory {directory:?}: {error}"
+            ));
+        }
+    }
     // Check again after creating parents: no pre-existing component may redirect
     // the manifest into another browser profile or another location.
     reject_symlinks(directory)?;

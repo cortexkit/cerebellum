@@ -69,7 +69,7 @@ It isn't in the Chrome Web Store yet, so you load it from a folder on your compu
 
 1. Open `chrome://extensions` in Chrome.
 2. Turn on **Developer mode**, click **Load unpacked**, and choose that folder. It's hidden on macOS and Linux: in the file dialog, press Command-Shift-G on macOS or Ctrl+L on Linux to type its path. If the dialog on Linux opens at **Recent**, click **Home** first, otherwise **Select** stays grey. On Windows, paste the path into the dialog's address line. Chrome lists the extension as **Alfonso**.
-3. If you installed Chrome after CortexKit, register the connection between the two once: run this in a terminal.
+3. If you installed Chrome after CortexKit, on a Mac the connection registers by itself after you open Chrome once. You can also register it by hand; on Linux and Windows, run the command below:
    - macOS and Linux: `~/.local/share/cortexkit/bin/ck-cerebellum-native-host --register`
    - Windows, in the Command Prompt: `%LOCALAPPDATA%\cortexkit\bin\ck-cerebellum-native-host.exe --register`
 
@@ -437,7 +437,7 @@ Browser and Computer Use adds no `ck` subcommand. Its programs have a few option
 
 - `ck-cerebellum --version` prints the program's name, its version, and the source revision it was built from.
 - `ck-cerebellum --manifest` prints what the module announces to CortexKit, without starting it.
-- `ck-cerebellum-native-host --register` registers the connection between Chrome and CortexKit, which the Alfonso extension needs. It prints nothing when it succeeds. On macOS and Linux it writes Chrome's native messaging file for `com.cortexkit.cerebellum` (on Linux, for both Google Chrome and Chromium); on Windows it writes that file under `%LOCALAPPDATA%\CortexKit\cerebellum` and registers it for Chrome under your user account.
+- `ck-cerebellum-native-host --register` registers the connection between Chrome and CortexKit, which the Alfonso extension needs. It prints nothing when it registers the connection. If you haven't opened Chrome on your Mac yet, it prints “Google Chrome wasn't opened yet. Open it once; Browser and Computer Use connects to it by itself afterwards.” On macOS and Linux it writes Chrome's native messaging file for `com.cortexkit.cerebellum` (on Linux, for both Google Chrome and Chromium); on Windows it writes that file under `%LOCALAPPDATA%\CortexKit\cerebellum` and registers it for Chrome under your user account.
 - `ck-cerebellum-native-host --version` prints the native host's version.
 
 ## Troubleshooting
@@ -475,7 +475,7 @@ When an ability from the Catalog can't be installed because its package breaks a
 - **Windows isn't signed in.** On Windows, the Fonso's browser can't start unless CortexKit runs in a signed-in Windows session. Sign in to Windows on this computer, then start CortexKit from that session.
 - **The Fonso's browser is off.** Choose **Automatic** under **Fonso browser** and restart Browser and Computer Use. Until the restart, browser status and Fonso actions use the earlier mode.
 - **Chrome not found or not verified.** Only Google Chrome Stable is supported. If only Beta or Unstable is installed, browser status is `not_installed` only when every Stable source was checked and confirmed absent. An unreadable Stable source gives `unverified` even if Beta or Unstable is present. `unsupported` means that this version has no Fonso browser for your system, not that Chrome is missing. Checking browser status does not start Chrome.
-- **The extension isn't connected.** Load the Alfonso extension in Chrome, run `ck-cerebellum-native-host --register`, and make sure Chrome is running.
+- **The extension isn't connected.** Load the Alfonso extension in Chrome and make sure Chrome is running. On a Mac, the connection registers by itself after you open Chrome once. You can also run `ck-cerebellum-native-host --register` by hand; on Linux and Windows, run that command to register the connection.
 - **The extension is out of date, or newer than the module.** Install the extension copy that came with your installed version, then click its reload button in `chrome://extensions`. If the extension is newer, you can update CortexKit instead.
 - **A shortcut was refused for an app in the background.** Apps in the background don't reliably receive shortcut keys. The Fonso can use the equivalent button or menu item, or ask for a mouse-and-keyboard takeover.
 - **An automation was refused.** A flow can't ask anyone for approval. Give the approval it needs beforehand, as a lasting approval for the Fonso that owns the flow.

@@ -476,6 +476,8 @@ struct Inner {
     target: crate::user_browser::UserBrowser,
     gauges: &'static ConnectionGauges,
     listener_state: Mutex<ListenerState>,
+    #[cfg(target_os = "macos")]
+    registration_request: Mutex<std::sync::Weak<tokio::sync::Notify>>,
 }
 
 #[derive(Clone)]
@@ -645,10 +647,16 @@ impl UserBrowserBridge {
             target: crate::user_browser::UserBrowser::new(grants),
             gauges,
             listener_state: Mutex::new(ListenerState::Idle),
+            #[cfg(target_os = "macos")]
+            registration_request: Mutex::default(),
         }))
     }
 
     pub(crate) fn not_connected_remedy(&self) -> &'static str {
+        #[cfg(target_os = "macos")]
+        if let Some(request) = self.0.registration_request.lock().unwrap().upgrade() {
+            request.notify_one();
+        }
         match *self.0.listener_state.lock().unwrap() {
             ListenerState::Starting(_) => LISTENER_STARTING_REMEDY,
             ListenerState::Unsupported if cfg!(target_os = "linux") => LISTENER_UNSUPPORTED_REMEDY,
@@ -1515,6 +1523,8 @@ mod linux;
     all(unix, any(test, chrome_fixtures))
 ))]
 mod listener;
+#[cfg(target_os = "macos")]
+mod native_host_registration;
 #[cfg(any(
     target_os = "macos",
     target_os = "linux",

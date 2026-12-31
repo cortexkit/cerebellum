@@ -58,6 +58,10 @@ mod macos {
         ))
     }
 
+    fn chrome_directory(home: &Path) -> PathBuf {
+        home.join("Library/Application Support/Google/Chrome")
+    }
+
     fn assert_success(output: &Output) {
         assert!(output.status.success(), "registration failed: {output:?}");
         assert!(output.stdout.is_empty(), "registration wrote stdout");
@@ -80,8 +84,23 @@ mod macos {
     }
 
     #[test]
+    fn registration_waits_for_chrome_to_create_its_own_folder() {
+        let scratch = Scratch::new("not-opened");
+        let output = register(scratch.home());
+
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        assert_eq!(
+            output.stdout,
+            b"Google Chrome wasn't opened yet. Open it once; Browser and Computer Use connects to it by itself afterwards.\n"
+        );
+        assert!(output.stderr.is_empty(), "{output:?}");
+        assert_eq!(fs::read_dir(scratch.home()).unwrap().count(), 0);
+    }
+
+    #[test]
     fn fresh_registration_writes_the_pinned_manifest_privately() {
         let scratch = Scratch::new("fresh");
+        fs::create_dir_all(chrome_directory(scratch.home())).unwrap();
         let output = register(scratch.home());
         assert_success(&output);
 
@@ -149,8 +168,22 @@ mod macos {
     }
 
     #[test]
+    fn registration_fails_when_the_chrome_folder_is_unwritable() {
+        let scratch = Scratch::new("unwritable");
+        let chrome = chrome_directory(scratch.home());
+        fs::create_dir_all(&chrome).unwrap();
+        fs::set_permissions(&chrome, fs::Permissions::from_mode(0o500)).unwrap();
+        let output = register(scratch.home());
+        fs::set_permissions(&chrome, fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert_refusal(&output, "could not create manifest directory");
+        assert!(!chrome.join("NativeMessagingHosts").exists());
+    }
+
+    #[test]
     fn identical_registration_is_a_filesystem_no_op() {
         let scratch = Scratch::new("idempotent");
+        fs::create_dir_all(chrome_directory(scratch.home())).unwrap();
         assert_success(&register(scratch.home()));
         let path = manifest_path(scratch.home());
         let original = fs::read(&path).unwrap();
@@ -210,6 +243,7 @@ mod macos {
     #[test]
     fn unregister_then_register_restores_the_original_manifest() {
         let scratch = Scratch::new("unregister");
+        fs::create_dir_all(chrome_directory(scratch.home())).unwrap();
         assert_success(&register(scratch.home()));
         let path = manifest_path(scratch.home());
         let original = fs::read(&path).unwrap();

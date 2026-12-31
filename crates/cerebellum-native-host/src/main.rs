@@ -88,7 +88,12 @@ fn main() -> ExitCode {
                         return ExitCode::FAILURE;
                     }
                     return match registration::register_running_executable() {
-                        Ok(_) => ExitCode::SUCCESS,
+                        Ok(registration::Registration::Registered(_)) => ExitCode::SUCCESS,
+                        #[cfg(target_os = "macos")]
+                        Ok(registration::Registration::ChromeNotOpened) => {
+                            outln!("Google Chrome wasn't opened yet. Open it once; Browser and Computer Use connects to it by itself afterwards.");
+                            ExitCode::SUCCESS
+                        }
                         Err(reason) => {
                             errln!("ck-cerebellum-native-host --register: {reason}");
                             ExitCode::FAILURE

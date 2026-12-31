@@ -18,6 +18,8 @@ check_staged_native_host() (
   # Registration rejects symlink path components; macOS /tmp is a symlink.
   home="$(cd "$probe_home" && pwd -P)" || return 1
   manifest="$home/Library/Application Support/Google/Chrome/NativeMessagingHosts/com.cortexkit.cerebellum.json"
+  # On macOS the host waits until Chrome has made its own folder.
+  mkdir -p "$home/Library/Application Support/Google/Chrome" || return 1
   if ! env -i HOME="$home" PATH=/usr/bin:/bin "$host" --register </dev/null; then
     echo 'REFUSING TO STAGE: native host --register failed in a temporary home.' >&2
     return 1
