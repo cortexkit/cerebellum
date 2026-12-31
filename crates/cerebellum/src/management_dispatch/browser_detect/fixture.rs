@@ -15,6 +15,7 @@ pub fn target() -> RouteTarget {
     }
 }
 
+#[cfg(test)]
 pub(super) fn reserved(module: &str) -> Principal {
     Principal::Reserved {
         module_id: module.into(),

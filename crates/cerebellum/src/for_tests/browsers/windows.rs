@@ -2,7 +2,7 @@ use crate::browser_choice::{
     BrowserChoice, BrowserProduct, BrowserSettings, BrowserTiming, PlaneInputs,
 };
 use crate::browser_launch_service::ProductionLaunchService;
-use crate::windows_launch::discovery::{DiscoveryRoots, CHROME_PUBLISHER};
+use crate::windows_launch::discovery::DiscoveryRoots;
 use crate::*;
 use cerebellum_browser::for_tests::windows::{
     install_trace, open_test_root, publish_recovery, set_session_active, AutomaticHooks,

@@ -1,5 +1,7 @@
 use super::*;
-use cerebellum_browser::for_tests::resolution::LaunchAttempt;
+use cerebellum_browser::for_tests::resolution::{
+    LaunchAttempt, ResolutionBudget, ResolutionFailure,
+};
 use std::{sync::Mutex, time::Instant};
 use tokio::{sync::oneshot, time};
 

@@ -1,4 +1,5 @@
 use super::*;
+use cerebellum_browser::for_tests::resolution::ResolutionFailure;
 use sha2::{Digest, Sha256};
 
 const VECTORS: &[(&str, &[u8])] = &[

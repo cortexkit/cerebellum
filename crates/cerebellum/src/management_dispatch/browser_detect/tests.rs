@@ -3,9 +3,7 @@ use crate::{
     browser_choice::{BrowserProduct, BrowserSettings, PlaneInputs},
     HealthState, JournalPersistence,
 };
-use cerebellum_browser::for_tests::resolution::{
-    ResolutionBudget, ResolutionFailure, ResolutionWorkers, TEST_LOCK,
-};
+use cerebellum_browser::for_tests::resolution::{ResolutionWorkers, TEST_LOCK};
 use std::{
     sync::{
         atomic::{AtomicUsize, Ordering::SeqCst},
