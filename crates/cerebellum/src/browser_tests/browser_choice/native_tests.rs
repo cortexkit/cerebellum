@@ -1,4 +1,4 @@
-use super::{BrowserChoice, BrowserProduct, BrowserSettings, PlaneInputs};
+use crate::browser_choice::{BrowserChoice, BrowserProduct, BrowserSettings, PlaneInputs};
 use crate::{
     browser_launch::ExecutableIdentityCheckpoints,
     browser_session::{BrowserSessionTerminalOutcome, LaunchedBrowser, SessionCleanupOutcome},
@@ -9,7 +9,7 @@ use std::sync::Arc;
 use subc_protocol::{BindIdentity, Principal, RouteTarget};
 
 async fn assert_verified_launch(product: BrowserProduct) {
-    use super::resolution::{ResolutionWorkers, TEST_LOCK};
+    use cerebellum_browser::for_tests::resolution::{ResolutionWorkers, TEST_LOCK};
 
     let _serial = TEST_LOCK.lock().await;
     assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
@@ -57,7 +57,7 @@ async fn assert_verified_launch(product: BrowserProduct) {
     route.acts_as_agent = true;
 
     #[cfg(windows)]
-    let spawns = crate::windows_launch::launcher::spawn_attempts_for_test();
+    let spawns = cerebellum_browser::for_tests::windows::spawn_attempts();
     let LaunchedBrowser {
         mut process,
         mut cleanup,
@@ -87,7 +87,7 @@ async fn assert_verified_launch(product: BrowserProduct) {
     );
     #[cfg(windows)]
     assert_eq!(
-        crate::windows_launch::launcher::spawn_attempts_for_test(),
+        cerebellum_browser::for_tests::windows::spawn_attempts(),
         spawns + 1
     );
     ResolutionWorkers::shared().wait_until_idle().await;

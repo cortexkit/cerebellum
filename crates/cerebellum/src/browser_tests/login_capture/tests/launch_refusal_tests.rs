@@ -3,9 +3,9 @@
 
 use super::navigate_tests::told;
 use super::*;
-use crate::browser_choice::launch::not_configured;
 use crate::browser_crash_reports::CrashReportRefusal;
 use crate::browser_launch::PlatformLaunchError;
+use cerebellum_browser::for_tests::not_configured;
 
 const PRIVATE: &str = "ck-made-up-person";
 
@@ -148,10 +148,12 @@ fn every_reason_of_the_launch_has_its_own_words() {
         json!({"outcome": "internal_failure", "stage": "launch_journal"}),
         not_configured(),
     ]);
-    let general = CaptureLaunchRefusal::from_launch(&json!({"outcome": "unknown"})).reply();
+    let general = launch_refusal_reply(&CaptureLaunchRefusal::from_launch(
+        &json!({"outcome": "unknown"}),
+    ));
     let mut messages = BTreeSet::new();
     for refusal in &refusals {
-        let reply = CaptureLaunchRefusal::from_launch(refusal).reply();
+        let reply = launch_refusal_reply(&CaptureLaunchRefusal::from_launch(refusal));
         assert_ne!(reply["message"], general["message"], "{refusal}");
         messages.insert(reply["message"].to_string());
     }

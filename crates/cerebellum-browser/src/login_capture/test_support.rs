@@ -24,6 +24,44 @@ use super::{
 };
 use crate::launch_recovery::{ProcessReading, ProfileEvidence, SingletonLockReading};
 
+pub struct RegistryCaptureFs(pub Arc<FakeFs>);
+
+impl CaptureFs for RegistryCaptureFs {
+    fn registry_manages_profile(&self) -> bool {
+        true
+    }
+    fn prepare_root(&self, path: &Path) -> io::Result<()> {
+        self.0.prepare_root(path)
+    }
+    fn residue(&self, path: &Path) -> io::Result<Vec<ResidueEntry>> {
+        self.0.residue(path)
+    }
+    fn create_profile_dir(&self, _: &Path) -> io::Result<()> {
+        panic!("only registry custody may create the profile")
+    }
+    fn remove_dir_all(&self, _: &Path) -> io::Result<()> {
+        panic!("the module may not delete a registry-owned profile")
+    }
+    fn remove_file(&self, _: &Path) -> io::Result<()> {
+        panic!("the module may not sweep a registry-owned root")
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub fn capture_env(fixture: &Fixture) -> CaptureEnv {
+    CaptureEnv {
+        platform_supported: true,
+        exclusion: fixture.exclusion.clone(),
+        fs: fixture.fs.clone(),
+        ..CaptureEnv::production_with_root(10_000, Some(fixture.fs.on_disk()))
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub fn lose_capture_use_evidence(fixture: &Fixture) {
+    *fixture.evidence.profile_use.lock().unwrap() = None;
+}
+
 /// Evidence that no browser uses a directory: every process read, none
 /// names it, and Chrome's lock is absent.
 pub(crate) fn unused_profile_evidence() -> ProfileEvidence {
@@ -35,7 +73,7 @@ pub(crate) fn unused_profile_evidence() -> ProfileEvidence {
 
 /// What one scripted verification load reports.
 #[derive(Clone, Debug)]
-pub(crate) enum ScriptedVerification {
+pub enum ScriptedVerification {
     /// The load ended on this URL with this status, and the page did or did
     /// not show a credential field. `None` for the URL means the URL that
     /// was requested, as a working session leaves it.
@@ -52,7 +90,7 @@ pub(crate) enum ScriptedVerification {
 
 impl ScriptedVerification {
     /// A load that stays on the requested URL and answers 200.
-    pub(crate) fn works() -> Self {
+    pub fn works() -> Self {
         Self::Ends {
             final_url: None,
             status: Some(200),
@@ -61,7 +99,7 @@ impl ScriptedVerification {
     }
 
     /// A load sent to the sign-in host, as Ollama sends an expired session.
-    pub(crate) fn redirected_off_origin() -> Self {
+    pub fn redirected_off_origin() -> Self {
         Self::Ends {
             final_url: Some("https://signin.ollama.com/?return=settings".to_string()),
             status: Some(200),
@@ -72,16 +110,16 @@ impl ScriptedVerification {
 
 /// Every verification the fake browsers ran, shared with the test.
 #[derive(Clone, Default)]
-pub(crate) struct Verifications {
+pub struct Verifications {
     /// Start and end of each verification, in order.
-    pub(crate) spans: Arc<Mutex<Vec<(Instant, Instant)>>>,
+    pub spans: Arc<Mutex<Vec<(Instant, Instant)>>>,
     in_flight: Arc<AtomicUsize>,
     /// The most verifications ever running at once.
-    pub(crate) max_in_flight: Arc<AtomicUsize>,
+    pub max_in_flight: Arc<AtomicUsize>,
 }
 
 impl Verifications {
-    pub(crate) fn count(&self) -> usize {
+    pub fn count(&self) -> usize {
         self.spans.lock().unwrap().len()
     }
 }
@@ -91,7 +129,7 @@ impl Verifications {
 /// `crates/credentials-module/tests/fixtures/deposit_cookie_wire_contract.json`.
 /// See the README beside the copy.
 pub(crate) const DEPOSIT_CONTRACT: &str =
-    include_str!("../../tests/fixtures/deposit_cookie_wire_contract.json");
+    include_str!("../../../cerebellum/tests/fixtures/deposit_cookie_wire_contract.json");
 
 /// The exact reply bytes the contract fixture gives for `case`.
 pub(crate) fn contract_reply(case: &str) -> Vec<u8> {
@@ -104,24 +142,24 @@ pub(crate) fn contract_reply(case: &str) -> Vec<u8> {
 }
 
 /// A value planted in the fake browser's cookies so leak tests can look for it.
-pub(crate) const PLANTED_VALUE: &str = "ck-planted-cookie-value-9e3b71";
-pub(crate) const ROOT: &str = "/fake-tmp/ck-cerebellum-capture";
+pub const PLANTED_VALUE: &str = "ck-planted-cookie-value-9e3b71";
+pub const ROOT: &str = "/fake-tmp/ck-cerebellum-capture";
 
 /// One ordered log every fake writes to, so a test can read the sequence of
 /// effects across seams.
 #[derive(Clone, Default)]
-pub(crate) struct Events(Arc<Mutex<Vec<String>>>);
+pub struct Events(Arc<Mutex<Vec<String>>>);
 
 impl Events {
-    pub(crate) fn push(&self, event: impl Into<String>) {
+    pub fn push(&self, event: impl Into<String>) {
         self.0.lock().unwrap().push(event.into());
     }
 
-    pub(crate) fn snapshot(&self) -> Vec<String> {
+    pub fn snapshot(&self) -> Vec<String> {
         self.0.lock().unwrap().clone()
     }
 
-    pub(crate) fn contains_prefix(&self, prefix: &str) -> bool {
+    pub fn contains_prefix(&self, prefix: &str) -> bool {
         self.snapshot()
             .iter()
             .any(|event| event.starts_with(prefix))
@@ -129,32 +167,32 @@ impl Events {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum FakeEntry {
+pub enum FakeEntry {
     Dir,
     File(Vec<u8>),
 }
 
-pub(crate) struct FakeFs {
-    pub(crate) entries: Mutex<BTreeMap<PathBuf, FakeEntry>>,
-    pub(crate) events: Events,
+pub struct FakeFs {
+    pub entries: Mutex<BTreeMap<PathBuf, FakeEntry>>,
+    pub events: Events,
     /// Paths whose removal fails with PermissionDenied.
-    pub(crate) undeletable: Mutex<BTreeSet<PathBuf>>,
+    pub undeletable: Mutex<BTreeSet<PathBuf>>,
     /// Every directory removal fails.
-    pub(crate) directories_undeletable: AtomicBool,
-    pub(crate) profile_delete_attempts: AtomicUsize,
+    pub directories_undeletable: AtomicBool,
+    pub profile_delete_attempts: AtomicUsize,
     /// Held inside each directory removal, so a test can see whether anything
     /// raced past it.
-    pub(crate) removal_delay: Mutex<Duration>,
+    pub removal_delay: Mutex<Duration>,
     /// How preparing the capture root fails.
-    pub(crate) prepare_error: Mutex<Option<io::Error>>,
+    pub prepare_error: Mutex<Option<io::Error>>,
     /// How creating a profile directory fails.
-    pub(crate) create_error: Mutex<Option<io::Error>>,
+    pub create_error: Mutex<Option<io::Error>>,
     /// Exists on the disk, too, for the tests that use the real launcher.
-    pub(crate) real_root: std::sync::OnceLock<cortexkit_test_support::ScratchDir>,
+    pub real_root: std::sync::OnceLock<cortexkit_test_support::ScratchDir>,
 }
 
 impl FakeFs {
-    pub(crate) fn new(events: Events) -> Self {
+    pub fn new(events: Events) -> Self {
         Self {
             entries: Mutex::new(BTreeMap::new()),
             events,
@@ -171,26 +209,26 @@ impl FakeFs {
     /// Give each profile a real directory as well, and return the capture root
     /// for it. The real launcher writes into a profile before it starts a browser.
     #[cfg(unix)]
-    pub(crate) fn on_disk(&self) -> PathBuf {
+    pub fn on_disk(&self) -> PathBuf {
         let root = self
             .real_root
             .get_or_init(|| cortexkit_test_support::ScratchDir::new("capture-root"));
         root.path().to_path_buf()
     }
 
-    pub(crate) fn plant(&self, path: &Path, entry: FakeEntry) {
+    pub fn plant(&self, path: &Path, entry: FakeEntry) {
         self.entries
             .lock()
             .unwrap()
             .insert(path.to_path_buf(), entry);
     }
 
-    pub(crate) fn exists(&self, path: &Path) -> bool {
+    pub fn exists(&self, path: &Path) -> bool {
         self.entries.lock().unwrap().contains_key(path)
     }
 
     /// Every entry other than the capture root itself.
-    pub(crate) fn contents(&self) -> Vec<(PathBuf, FakeEntry)> {
+    pub fn contents(&self) -> Vec<(PathBuf, FakeEntry)> {
         self.entries
             .lock()
             .unwrap()
@@ -200,7 +238,7 @@ impl FakeFs {
             .collect()
     }
 
-    pub(crate) fn files(&self) -> Vec<(PathBuf, Vec<u8>)> {
+    pub fn files(&self) -> Vec<(PathBuf, Vec<u8>)> {
         self.contents()
             .into_iter()
             .filter_map(|(path, entry)| match entry {
@@ -355,16 +393,16 @@ impl CaptureFs for FakeFs {
     }
 }
 
-pub(crate) struct FakeExclusion {
-    pub(crate) answer: Mutex<Result<bool, ToolError>>,
+pub struct FakeExclusion {
+    pub answer: Mutex<Result<bool, ToolError>>,
     /// What `is_excluded` answers once an exclusion has been added, when set;
     /// otherwise it keeps answering `answer`.
-    pub(crate) answer_after_add: Mutex<Option<Result<bool, ToolError>>>,
-    pub(crate) added: std::sync::atomic::AtomicBool,
-    pub(crate) add_fails: Mutex<Option<ToolError>>,
-    pub(crate) events: Events,
+    pub answer_after_add: Mutex<Option<Result<bool, ToolError>>>,
+    pub added: std::sync::atomic::AtomicBool,
+    pub add_fails: Mutex<Option<ToolError>>,
+    pub events: Events,
     /// When set, each `is_excluded` waits here before it answers.
-    pub(crate) probe_gate: Mutex<Option<Arc<BlockingGate>>>,
+    pub probe_gate: Mutex<Option<Arc<BlockingGate>>>,
 }
 
 impl BackupExclusion for FakeExclusion {
@@ -400,7 +438,7 @@ impl BackupExclusion for FakeExclusion {
 
 /// What the fake vault answers to one deposit call.
 #[derive(Clone, Debug)]
-pub(crate) enum FakeReply {
+pub enum FakeReply {
     /// Stored, echoing the request's id.
     Stored { outcome: &'static str, version: u64 },
     /// The vault's refusal body.
@@ -419,7 +457,7 @@ pub(crate) enum FakeReply {
 }
 
 impl FakeReply {
-    pub(crate) fn refused(class: &'static str, code: &'static str) -> Self {
+    pub fn refused(class: &'static str, code: &'static str) -> Self {
         Self::Refused { class, code }
     }
 }
@@ -427,29 +465,29 @@ impl FakeReply {
 /// A vault behind the deposit seam: answers from a script and keeps every
 /// request body it received. Test-only, so it holds the planted cookie; the
 /// leak tests read the reply, the journal and errors, never this.
-pub(crate) struct FakeVault {
+pub struct FakeVault {
     /// When set, opening the route fails this way.
-    pub(crate) open_fails: Mutex<Option<VaultReachError>>,
+    pub open_fails: Mutex<Option<VaultReachError>>,
     /// Answers in order, one per call; once they run out, every further call
     /// is answered as stored with outcome `created`.
-    pub(crate) replies: Mutex<VecDeque<FakeReply>>,
-    pub(crate) requests: Mutex<Vec<Vec<u8>>>,
-    pub(crate) deposit_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
-    pub(crate) opens: AtomicUsize,
-    pub(crate) events: Events,
+    pub replies: Mutex<VecDeque<FakeReply>>,
+    pub requests: Mutex<Vec<Vec<u8>>>,
+    pub deposit_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+    pub opens: AtomicUsize,
+    pub events: Events,
 }
 
 impl FakeVault {
-    pub(crate) fn script(&self, replies: impl IntoIterator<Item = FakeReply>) {
+    pub fn script(&self, replies: impl IntoIterator<Item = FakeReply>) {
         *self.replies.lock().unwrap() = replies.into_iter().collect();
     }
 
-    pub(crate) fn calls(&self) -> usize {
+    pub fn calls(&self) -> usize {
         self.requests.lock().unwrap().len()
     }
 
     /// The `params` of every request received, decoded.
-    pub(crate) fn request_params(&self) -> Vec<Value> {
+    pub fn request_params(&self) -> Vec<Value> {
         self.requests
             .lock()
             .unwrap()
@@ -462,7 +500,7 @@ impl FakeVault {
 
 /// The fixture's handle on its fake vault, which the module holds as a
 /// `dyn CookieVault`.
-pub(crate) struct SharedFakeVault(pub(crate) Arc<FakeVault>);
+pub struct SharedFakeVault(pub Arc<FakeVault>);
 
 impl CookieVault for SharedFakeVault {
     fn open(&self) -> BoxFuture<'_, Result<Box<dyn VaultRoute>, VaultReachError>> {
@@ -516,46 +554,46 @@ impl VaultRoute for FakeRoute {
 }
 /// How the fake browser behaves once handed to the person.
 #[derive(Clone)]
-pub(crate) struct BrowserScript {
+pub struct BrowserScript {
     /// Show a credential field before the scripted login poll.
-    pub(crate) logs_in: bool,
+    pub logs_in: bool,
     /// Login becomes observable at this poll (1-based); 1 leaves only the
     /// opening read to observe the credential field.
-    pub(crate) login_poll: usize,
+    pub login_poll: usize,
     /// Fail only the opening credential read, before any poll has run.
-    pub(crate) opening_credential_unreadable: bool,
+    pub opening_credential_unreadable: bool,
     /// Report the process gone at this poll (1-based).
-    pub(crate) exits_at_poll: Option<usize>,
+    pub exits_at_poll: Option<usize>,
     /// The person closes the window at this poll (1-based). Chrome goes on.
-    pub(crate) closes_window_at_poll: Option<usize>,
+    pub closes_window_at_poll: Option<usize>,
     /// Answer every other liveness check with a failed reading instead of
     /// "running".
-    pub(crate) liveness_unreadable: bool,
+    pub liveness_unreadable: bool,
     /// Cookies CDP returns for the fetch URL, in order.
-    pub(crate) cookies: Vec<(String, String)>,
+    pub cookies: Vec<(String, String)>,
     /// The launch service's refusal, before the capture translates it.
-    pub(crate) launch_refusal: Option<Value>,
+    pub launch_refusal: Option<Value>,
     /// How opening the sign-in page fails, as the browser driver reports it.
-    pub(crate) navigate_error: Option<NavigationDriveError>,
+    pub navigate_error: Option<NavigationDriveError>,
     /// The browser answers nothing once a step has failed.
-    pub(crate) stops_answering: bool,
+    pub stops_answering: bool,
     /// The sign-in page is gone once a step has failed, so the browser
     /// refuses every question about it.
-    pub(crate) window_gone: bool,
+    pub window_gone: bool,
     /// How the first reads of the cookies fail, in order.
-    pub(crate) cookie_read_errors: VecDeque<NavigationDriveError>,
-    pub(crate) present_error: Option<CaptureDriveError>,
+    pub cookie_read_errors: VecDeque<NavigationDriveError>,
+    pub present_error: Option<CaptureDriveError>,
     /// The system keeps the window behind the others.
-    pub(crate) window_behind: bool,
-    pub(crate) close_fails: bool,
+    pub window_behind: bool,
+    pub close_fails: bool,
     /// The close panics, as browser work that fails part way.
-    pub(crate) close_panics: bool,
+    pub close_panics: bool,
     /// Verification results in order; the last repeats once the rest are
     /// used.
-    pub(crate) verifications: Vec<ScriptedVerification>,
+    pub verifications: Vec<ScriptedVerification>,
     /// After the login, add a new cookie name on every poll, as a site that
     /// sets a fresh tracking cookie per request does.
-    pub(crate) cookie_names_churn: bool,
+    pub cookie_names_churn: bool,
 }
 
 impl Default for BrowserScript {
@@ -586,23 +624,23 @@ impl Default for BrowserScript {
     }
 }
 
-pub(crate) struct FakeLauncher {
-    pub(crate) script: Mutex<BrowserScript>,
-    pub(crate) events: Events,
-    pub(crate) launches: AtomicUsize,
-    pub(crate) placements: Mutex<Vec<CapturePlacement>>,
-    pub(crate) verifications: Verifications,
+pub struct FakeLauncher {
+    pub script: Mutex<BrowserScript>,
+    pub events: Events,
+    pub launches: AtomicUsize,
+    pub placements: Mutex<Vec<CapturePlacement>>,
+    pub verifications: Verifications,
     /// When set, each launch waits here before it returns.
-    pub(crate) launch_gate: Mutex<Option<Arc<BlockingGate>>>,
+    pub launch_gate: Mutex<Option<Arc<BlockingGate>>>,
     /// When set, each browser this launches waits here when it is closed.
-    pub(crate) close_gate: Mutex<Option<Arc<BlockingGate>>>,
+    pub close_gate: Mutex<Option<Arc<BlockingGate>>>,
     /// When set, each browser this launches waits here when it is dropped.
-    pub(crate) drop_gate: Mutex<Option<Arc<BlockingGate>>>,
+    pub drop_gate: Mutex<Option<Arc<BlockingGate>>>,
 }
 
 /// Which candidates the fake journal says a retained capture intent names.
 #[derive(Clone, Debug)]
-pub(crate) enum Recorded {
+pub enum Recorded {
     /// Every candidate, as if each had its intent in the journal.
     All,
     /// Only these launch attempt ids.
@@ -701,14 +739,14 @@ impl ScratchEvidence for FakeEvidence {
 /// while that call is in progress. A gate never opened lets the call go after
 /// thirty seconds, so a failing test cannot hang the runtime's shutdown.
 #[derive(Default)]
-pub(crate) struct BlockingGate {
+pub struct BlockingGate {
     /// Whether a call has reached the gate, and whether the gate is open.
     state: Mutex<(bool, bool)>,
     changed: std::sync::Condvar,
 }
 
 impl BlockingGate {
-    pub(crate) fn pass(&self) {
+    pub fn pass(&self) {
         let mut state = self.state.lock().unwrap();
         state.0 = true;
         self.changed.notify_all();
@@ -722,12 +760,12 @@ impl BlockingGate {
         }
     }
 
-    pub(crate) fn open(&self) {
+    pub fn open(&self) {
         self.state.lock().unwrap().1 = true;
         self.changed.notify_all();
     }
 
-    pub(crate) fn entered(&self) -> bool {
+    pub fn entered(&self) -> bool {
         self.state.lock().unwrap().0
     }
 
@@ -737,7 +775,7 @@ impl BlockingGate {
         not(unix),
         expect(dead_code, reason = "the tests that wait on it are Unix-only")
     )]
-    pub(crate) fn wait_entered(&self) -> bool {
+    pub fn wait_entered(&self) -> bool {
         let give_up = Instant::now() + Duration::from_secs(30);
         let mut state = self.state.lock().unwrap();
         while !state.0 {
@@ -750,7 +788,7 @@ impl BlockingGate {
         true
     }
 
-    pub(crate) fn is_open(&self) -> bool {
+    pub fn is_open(&self) -> bool {
         self.state.lock().unwrap().1
     }
 }
@@ -977,23 +1015,23 @@ impl CaptureBrowser for FakeBrowser {
 }
 
 /// Every fake, wired into one module.
-pub(crate) struct Fixture {
-    pub(crate) module: Arc<CaptureModule>,
-    pub(crate) fs: Arc<FakeFs>,
-    pub(crate) exclusion: Arc<FakeExclusion>,
-    pub(crate) launcher: Arc<FakeLauncher>,
+pub struct Fixture {
+    pub module: Arc<CaptureModule>,
+    pub fs: Arc<FakeFs>,
+    pub exclusion: Arc<FakeExclusion>,
+    pub launcher: Arc<FakeLauncher>,
     /// The cleanup's evidence. By default every candidate has its intent in
     /// the journal and no browser uses anything.
     pub(crate) evidence: Arc<FakeEvidence>,
-    pub(crate) vault: Arc<FakeVault>,
-    pub(crate) events: Events,
+    pub vault: Arc<FakeVault>,
+    pub events: Events,
 }
 
-pub(crate) fn fixture() -> Fixture {
+pub fn fixture() -> Fixture {
     fixture_with(|_| {})
 }
 
-pub(crate) fn fixture_with(adjust: impl FnOnce(&mut CaptureEnv)) -> Fixture {
+pub fn fixture_with(adjust: impl FnOnce(&mut CaptureEnv)) -> Fixture {
     let fixture = fixture_without_vault_with(adjust);
     fixture
         .module
@@ -1002,14 +1040,14 @@ pub(crate) fn fixture_with(adjust: impl FnOnce(&mut CaptureEnv)) -> Fixture {
 }
 
 /// A module that was never given a vault; its fake vault is unreachable to it.
-pub(crate) fn fixture_without_vault() -> Fixture {
+pub fn fixture_without_vault() -> Fixture {
     fixture_without_vault_with(|_| {})
 }
 
 /// A module with no configured browser executable. Keep the fake browser,
 /// filesystem and vault handles so tests can assert zero launches, writes and
 /// vault requests.
-pub(crate) fn fixture_without_launcher() -> Fixture {
+pub fn fixture_without_launcher() -> Fixture {
     fixture_configuring_launcher(|_| {}, false)
 }
 
@@ -1086,7 +1124,7 @@ fn fixture_configuring_launcher(
 
 /// Whether `haystack` holds `needle` anywhere. The leak tests first prove this
 /// finds a planted value before trusting it to report an absence.
-pub(crate) fn contains_bytes(haystack: &[u8], needle: &str) -> bool {
+pub fn contains_bytes(haystack: &[u8], needle: &str) -> bool {
     haystack
         .windows(needle.len())
         .any(|window| window == needle.as_bytes())
@@ -1097,9 +1135,9 @@ pub(crate) fn contains_bytes(haystack: &[u8], needle: &str) -> bool {
 /// on drop it removes its tree only if the directory at its path is still
 /// the one it created.
 #[cfg(unix)]
-pub(crate) struct PrivateTree {
-    pub(crate) base: PathBuf,
-    pub(crate) root: PathBuf,
+pub struct PrivateTree {
+    pub base: PathBuf,
+    pub root: PathBuf,
     identity: (u64, u64),
 }
 
@@ -1109,7 +1147,7 @@ pub(crate) const MARKER: &str = "synthetic-marker";
 
 #[cfg(unix)]
 impl PrivateTree {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         use std::os::unix::fs::MetadataExt;
         for _ in 0..16 {
             let mut random = [0_u8; 12];
@@ -1136,19 +1174,19 @@ impl PrivateTree {
     }
 
     /// A private directory at `path` holding one marker file.
-    pub(crate) fn directory(path: &Path) -> PathBuf {
+    pub fn directory(path: &Path) -> PathBuf {
         cerebellum_core::private_fs::create_dir(path).unwrap();
         std::fs::write(path.join(MARKER), b"synthetic").unwrap();
         path.to_path_buf()
     }
 
     /// A private directory named `name` in the capture root.
-    pub(crate) fn profile(&self, name: &str) -> PathBuf {
+    pub fn profile(&self, name: &str) -> PathBuf {
         Self::directory(&self.root.join(name))
     }
 
     /// The capture root's entries, sorted.
-    pub(crate) fn entries(&self) -> Vec<PathBuf> {
+    pub fn entries(&self) -> Vec<PathBuf> {
         let mut entries: Vec<PathBuf> = std::fs::read_dir(&self.root)
             .unwrap()
             .map(|entry| entry.unwrap().path())

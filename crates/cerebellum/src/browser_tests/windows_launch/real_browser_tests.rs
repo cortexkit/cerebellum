@@ -1,11 +1,10 @@
 //! Native dispatch tests through the production Windows launch service.
 
 use std::{
-    cell::RefCell,
     ffi::{OsStr, OsString},
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, Weak},
+    sync::Arc,
 };
 
 use cerebellum_core::{
@@ -24,69 +23,13 @@ use crate::{
     HealthState, Planes,
 };
 
-use super::discovery::DiscoveryRoots;
-use super::recovery::CustodyLocks;
-
-mod ambient_data;
-mod cleanup_diagnostics;
-mod startup_diagnostics;
-pub(crate) use startup_diagnostics::{
-    append_startup_logging, observe_invocation, observe_startup_exit,
+use crate::windows_launch::discovery::DiscoveryRoots;
+use cerebellum_browser::for_tests::windows::{
+    discovery_attempts, install_trace, report_failure, startup_recoveries, LaunchTrace,
 };
 
-#[derive(Default)]
-pub(crate) struct LaunchTrace {
-    pub(crate) events: Arc<Mutex<Vec<&'static str>>>,
-    root_token: Mutex<Option<(u32, bool)>>,
-    root_primary_tid: Mutex<Option<u32>>,
-    live_process: Mutex<Weak<DevToolsProcess>>,
-    startup: startup_diagnostics::StartupDiagnostics,
-}
-
-thread_local! {
-    static TRACE: RefCell<Option<Arc<LaunchTrace>>> = const { RefCell::new(None) };
-}
-
-pub(crate) struct TraceGuard(Option<Arc<LaunchTrace>>);
-
-impl Drop for TraceGuard {
-    fn drop(&mut self) {
-        TRACE.replace(self.0.take());
-    }
-}
-
-pub(crate) fn setup_trace(trace: Option<Arc<LaunchTrace>>) -> TraceGuard {
-    TraceGuard(TRACE.replace(trace))
-}
-
-pub(crate) fn current_trace() -> Option<Arc<LaunchTrace>> {
-    TRACE.with(|trace| trace.borrow().clone())
-}
-
-pub(crate) fn mark(event: &'static str) {
-    if let Some(trace) = current_trace() {
-        trace.events.lock().unwrap().push(event);
-    }
-}
-
-pub(crate) fn observe_root(process: &DevToolsProcess, primary_tid: Option<u32>) {
-    if let Some(trace) = current_trace() {
-        *trace.root_token.lock().unwrap() = process.token_integrity_and_administrators().ok();
-        *trace.root_primary_tid.lock().unwrap() = primary_tid;
-    }
-    startup_diagnostics::observe_root(process);
-}
-
-pub(crate) fn observe_live_process(process: &Arc<DevToolsProcess>) {
-    if let Some(trace) = current_trace() {
-        *trace.live_process.lock().unwrap() = Arc::downgrade(process);
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn report_failure(step: &str, detail: impl std::fmt::Debug) {
-    eprintln!("Windows browser diagnostics: {step}: {detail:?}");
-}
+#[path = "real_browser_tests/ambient_data.rs"]
+mod ambient_data;
 
 struct TestHome(PathBuf);
 
@@ -112,7 +55,7 @@ impl Drop for TestHome {
             panic!(
                 "could not remove Windows browser fixture {}: {error}\n{}",
                 self.0.display(),
-                cleanup_diagnostics::report(&self.0),
+                cerebellum_browser::for_tests::windows::cleanup_report(&self.0),
             );
         }
     }
@@ -145,10 +88,13 @@ fn open_journal(home: &Path) -> DurableLaunchJournal<FilesystemJournalStorage> {
         .unwrap()
 }
 
+#[path = "real_browser_tests/capture_tests.rs"]
 mod capture_tests;
-#[path = "fill.rs"]
+#[path = "real_browser_tests/fill.rs"]
 mod fill;
+#[path = "real_browser_tests/present_tests.rs"]
 mod present_tests;
+#[path = "real_browser_tests/process_security.rs"]
 mod process_security;
 
 struct BrowserFixture {
@@ -184,10 +130,9 @@ impl BrowserFixture {
         session_kind: &str,
         environment: Vec<(OsString, OsString)>,
     ) -> Self {
-        use crate::browser_launch_service::{DISCOVERY_ATTEMPTS, STARTUP_RECOVERIES};
         let ambient_data = ambient_data::AmbientDataHome::capture();
-        let discovery_before = DISCOVERY_ATTEMPTS.get();
-        let recovery_before = STARTUP_RECOVERIES.get();
+        let discovery_before = discovery_attempts();
+        let recovery_before = startup_recoveries();
         let (planes, service) = Planes::with_windows_browser_test_root(
             Arc::new(HealthState::new()),
             config,
@@ -196,13 +141,10 @@ impl BrowserFixture {
             environment,
         )
         .unwrap();
-        assert_eq!(DISCOVERY_ATTEMPTS.get(), discovery_before);
-        assert_eq!(STARTUP_RECOVERIES.get(), recovery_before + 1);
-        let trace = Arc::new(LaunchTrace {
-            startup: startup_diagnostics::StartupDiagnostics::in_test_home(&home.0),
-            ..LaunchTrace::default()
-        });
-        *service._test_trace.lock().unwrap() = Some(Arc::clone(&trace));
+        assert_eq!(discovery_attempts(), discovery_before);
+        assert_eq!(startup_recoveries(), recovery_before + 1);
+        let trace = Arc::new(LaunchTrace::in_test_home(&home.0));
+        install_trace(&service, Arc::clone(&trace));
         let identity = BindIdentity::new("windows-fixture", "windows-fixture-session");
         let scope = subc_protocol::scope::ScopeStamp::new(
             subc_protocol::Principal::Reserved {
@@ -266,16 +208,15 @@ impl BrowserFixture {
             .filter(|value| value.is_object())
             .cloned()
             .unwrap_or(body);
-        if result["outcome"] == "no_session" && self.trace.events.lock().unwrap().contains(&"ready")
-        {
+        if result["outcome"] == "no_session" && self.trace.events().contains(&"ready") {
             report_failure(action, format_args!("{}", self.failure_report(&result)));
         }
         result
     }
 
     fn failure_report(&self, reply: &Value) -> String {
-        let log = self.trace.startup.report(reply);
-        let events = self.trace.events.lock().unwrap();
+        let log = self.trace.report(reply);
+        let events = self.trace.events();
         format!("{log}\nlaunch and teardown events: {events:?}")
     }
 
@@ -310,7 +251,7 @@ impl BrowserFixture {
             reply["outcome"],
             "launched",
             "{}",
-            self.trace.startup.report(&reply)
+            self.trace.report(&reply)
         );
         assert_eq!(reply["profile_disposition"], disposition, "{reply}");
         reply["browser_session_id"].as_str().unwrap().to_owned()
@@ -328,7 +269,7 @@ impl BrowserFixture {
         );
         let record = open_journal(&self.home.0).read_attempt(sequence).unwrap();
         assert_eq!(record.terminal_kind, Some(TerminalKind::FinalizedCommitted));
-        let events = self.trace.events.lock().unwrap();
+        let events = self.trace.events();
         assert!(
             events.ends_with(&[
                 "job zero active",
@@ -380,7 +321,7 @@ async fn windows_browser_real_refuses_missing_local_app_data_before_launch_effec
         "The browser can't start: Windows didn't give CortexKit a usable local app data folder. Sign out of Windows and sign in again, then start CortexKit."
     );
     // The first trace event is discovery; custody and process creation come later.
-    assert!(fixture.trace.events.lock().unwrap().is_empty());
+    assert!(fixture.trace.events().is_empty());
     assert_eq!(custody_entries(), before);
     assert!(matches!(
         open_journal(&fixture.home.0).read_attempt(1),
@@ -400,7 +341,7 @@ async fn windows_browser_real_public_launch_commits_before_resume_and_publishes_
     );
     let session = fixture.launch("durable").await;
     assert_eq!(
-        *fixture.trace.events.lock().unwrap(),
+        fixture.trace.events(),
         [
             "discovered",
             "custody acquired",
@@ -416,7 +357,7 @@ async fn windows_browser_real_public_launch_commits_before_resume_and_publishes_
     let image = &verified_image(&intent).canonical_image_path;
     let forms = cerebellum_windows::identity::checked_path_forms(image.as_os_str()).unwrap();
     assert_eq!(
-        fixture.trace.startup.working_directory().as_deref(),
+        fixture.trace.working_directory().as_deref(),
         Path::new(forms.spawn()).parent(),
         "CreateProcess must receive the Application folder, not the profile"
     );
@@ -606,9 +547,6 @@ fn profile_path(intent: &AuthorizedLaunchIntent) -> PathBuf {
 #[tokio::test]
 #[ignore = "ci: requires native installed Chrome and an elevated Windows CI runner"]
 async fn windows_browser_real_dispatch_drives_a_disposable_profile_and_removes_it() {
-    use crate::profile_custody::{
-        ProfileCustodyAcquisition, ProfileCustodyKey, ProfileCustodyRelease,
-    };
     assert!(!crate::test_browser::windows_headful_ci());
     let elevated = cerebellum_windows::current_process_token_facts().unwrap();
     assert!(
@@ -626,24 +564,15 @@ async fn windows_browser_real_dispatch_drives_a_disposable_profile_and_removes_i
     );
     fixture.allow_page(&origin).await;
     let session = fixture.launch("disposable").await;
-    assert_eq!(
-        *fixture.trace.root_token.lock().unwrap(),
-        Some((0x2000, false))
-    );
+    assert_eq!(fixture.trace.root_token(), Some((0x2000, false)));
     let intent = fixture.intent(1, LifecycleState::Dispatched);
     let profile = profile_path(&intent);
     assert!(profile.is_dir());
     let managed_root = fixture.home.0.join("cortexkit/cerebellum/browser");
     assert!(profile.starts_with(&managed_root));
-    let key = ProfileCustodyKey::disposable_route(
-        &intent.route.agent_project_id,
-        &intent.route.conversation_key,
-        &intent.launch_attempt_id,
-    );
-    let mut custody = CustodyLocks::open_filesystem(managed_root).unwrap();
-    let holder = custody.mint_holder().unwrap();
-    assert!(
-        matches!(custody.acquire(key.clone(), holder.clone()).unwrap(), ProfileCustodyAcquisition::ProfileBusy { holder_id } if holder_id.as_str() == intent.holder_id)
+    let custody = cerebellum_browser::for_tests::windows::DisposableCustody::while_running(
+        managed_root,
+        &intent,
     );
 
     let severity = json!({"tier": 4, "credential": false, "financial": false});
@@ -742,13 +671,7 @@ async fn windows_browser_real_dispatch_drives_a_disposable_profile_and_removes_i
 
     fixture.close(&session, 1).await;
     assert!(!profile.exists(), "the disposable profile survived close");
-    let ProfileCustodyAcquisition::Acquired(next) = custody.acquire(key, holder).unwrap() else {
-        panic!("the exact disposable reservation remains held after close");
-    };
-    assert_eq!(
-        custody.release_exact(&next).unwrap(),
-        ProfileCustodyRelease::Released
-    );
+    custody.assert_released();
 }
 
 /// Chrome writes an IPv6 address in brackets when it reports where a page came from. If it
@@ -786,15 +709,13 @@ async fn windows_browser_real_recognizes_the_ipv6_address_of_a_page() {
     let route = fixture.planes.routes.get(10, 1).unwrap();
     let key = route.identity.conversation_key.clone();
     let clock = fixture.planes.lease_clock.as_ref();
-    let crate::browser_session::DispatchAdmission::Accepted(mut operation) =
+    let crate::browser_session::DispatchAdmission::Accepted(operation) =
         fixture.planes.sessions.accept_dispatch(&key, clock)
     else {
         panic!("the launched browser accepts an operation");
     };
     let document = tokio::task::spawn_blocking(move || {
-        let document = operation.committed_document(&key, 10_000);
-        operation.finish();
-        document
+        cerebellum_browser::for_tests::windows::document_after_dispatch(operation, &key, 10_000)
     })
     .await
     .unwrap()
@@ -887,7 +808,7 @@ fn verified_image(
 #[tokio::test]
 #[ignore = "ci: copies and launches the CI runner's native Chrome under synthetic discovery roots"]
 async fn windows_browser_real_pathless_settings_discovers_the_per_user_image() {
-    use super::discovery::SkipReason;
+    use crate::windows_launch::discovery::SkipReason;
     assert!(!crate::test_browser::windows_headful_ci());
     let home = TestHome::new();
     let program_files = home.0.join("program-files");
@@ -979,6 +900,7 @@ fn install_health_counts() -> InstallHealthCounts {
     }
 }
 
+#[path = "real_browser_tests/guard_tests.rs"]
 mod guard_tests;
 
 #[tokio::test]
@@ -1018,7 +940,7 @@ async fn windows_browser_real_install_acl_records_false_true_and_unknown() {
             reply["outcome"],
             "launched",
             "{}",
-            fixture.trace.startup.report(&reply)
+            fixture.trace.report(&reply)
         );
         assert!(
             reply.get("warning").is_none() && reply.get("warnings").is_none(),
@@ -1092,205 +1014,4 @@ async fn windows_browser_headful_public_launch_passes_the_unmodified_vector() {
     expected.push(pipe.clone());
     assert_eq!(actual, expected);
     fixture.close(&session, 1).await;
-}
-
-#[derive(Clone, Copy, Debug)]
-enum RecoveryCut {
-    BeforeIntent,
-    IntentOnly,
-    PartialAttachment,
-    UnreadableJournal,
-    CurrentHolder,
-}
-
-fn plant_registry_attachment(home: &Path, facts: &AcceptedBindFacts, cut: RecoveryCut) -> PathBuf {
-    use crate::browser_launch::{
-        AttestedLaunchRequest, BrowserProcessGeneration, LaunchGenerationRecord, LaunchJournalPort,
-        LaunchProfile, LaunchProfileIdentity, LaunchRouteIdentity, PreSpawnIdentityVerification,
-        ProfileBoundLaunch, VerifiedExecutableIdentity, WindowsLaunchJournalInput,
-    };
-    use crate::profile::{DispatchCommitmentToken, InvocationToken, JournalReservationHandle};
-    use crate::profile_custody::{
-        current_supervisor_generation, FilesystemProfileCustodyJournal, KernelSupervisorLiveness,
-        ProfileCustodyKey, ProfileCustodyLocks, SupervisorGeneration,
-    };
-
-    let current = current_supervisor_generation().unwrap();
-    let owner = if matches!(cut, RecoveryCut::CurrentHolder) {
-        current
-    } else {
-        // Same PID but a different FILETIME is positive evidence that the
-        // recorded generation is gone. No fixture process needs to be signaled.
-        SupervisorGeneration::from_windows_filetime(current.pid, current.start_time + 1)
-    };
-    let mut lifecycle = super::data_root::open_at_data_home(home).unwrap().unwrap();
-    let root = lifecycle.registry().root().canonical_path().to_owned();
-    let custody =
-        FilesystemProfileCustodyJournal::open(root.join(".ck-browser-profile-custody")).unwrap();
-    let mut locks =
-        ProfileCustodyLocks::open(&root, owner, custody, KernelSupervisorLiveness).unwrap();
-    let invocation = InvocationToken::from_trusted_invocation("fixture-invocation");
-    let reservation =
-        JournalReservationHandle::from_recorded_reservation(&invocation, "fixture-reservation");
-    let commitment = DispatchCommitmentToken::from_durable_commitment(
-        &invocation,
-        &reservation,
-        "fixture-commitment",
-    );
-    let context = crate::browser_launch_shared::stamped_context(facts).unwrap();
-    let mut binding = ProfileBoundLaunch::new(&mut lifecycle, &mut locks);
-    let prepared = binding
-        .acquire_and_prepare(
-            ProfileCustodyKey::durable(context.agent_project_id()),
-            &invocation,
-            &reservation,
-            &context,
-        )
-        .unwrap();
-    let opened = binding
-        .launch_windows_prepared(prepared, &commitment, "prior-attempt")
-        .unwrap();
-    let directory = opened.profile_directory().to_owned();
-    if matches!(
-        cut,
-        RecoveryCut::IntentOnly | RecoveryCut::PartialAttachment | RecoveryCut::UnreadableJournal
-    ) {
-        let path = home
-            .join("cortexkit/cerebellum/journal")
-            .join(LAUNCH_JOURNAL_FILE_NAME);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let mut journal = DurableLaunchJournal::open(
-            launch_journal_config(),
-            FilesystemJournalStorage::prepare(&path).unwrap(),
-        )
-        .unwrap();
-        let request = AttestedLaunchRequest {
-            launch_attempt_id: "prior-attempt".into(),
-            holder_id: opened.holder_id().as_str().to_owned(),
-            route: LaunchRouteIdentity {
-                principal: "fixture".into(),
-                conversation_key: context.conversation_key().into(),
-                agent_project_id: context.agent_project_id().into(),
-                session_kind: facts.identity.session_kind,
-            },
-            profile: LaunchProfileIdentity {
-                canonical_profile_path: Vec::new(),
-                disposition: LaunchProfile::Registry(facts.identity.profile_disposition),
-                profile_uuid: lifecycle
-                    .current_open(context.conversation_key())
-                    .profile_uuid
-                    .unwrap(),
-            },
-            executable: home.join("never-started.exe"),
-            arguments: Vec::new(),
-            environment: Vec::new(),
-            verified_executable_identity: VerifiedExecutableIdentity::ImageDigest {
-                sha256: "0".repeat(64),
-            },
-            pre_spawn_identity_verification: PreSpawnIdentityVerification::Established,
-            windows_journal: Some(WindowsLaunchJournalInput {
-                supervisor: owner,
-                canonical_profile_path: directory.clone(),
-                command_line: "never-started.exe".encode_utf16().collect(),
-            }),
-        };
-        let intent = request.durable_intent();
-        let mut handle = journal.record_intent(&intent).unwrap();
-        if matches!(cut, RecoveryCut::PartialAttachment) {
-            journal
-                .record_generation(
-                    &mut handle,
-                    &LaunchGenerationRecord {
-                        intent,
-                        process_generation: BrowserProcessGeneration::from_windows_filetime(
-                            current.pid,
-                            current.start_time + 2,
-                        ),
-                    },
-                )
-                .unwrap();
-        }
-        if matches!(cut, RecoveryCut::UnreadableJournal) {
-            drop(journal);
-            fs::write(path, b"unreadable launch journal").unwrap();
-        }
-    }
-    directory
-}
-
-fn recovery_facts() -> AcceptedBindFacts {
-    let identity = BindIdentity::new("windows-fixture", "old-owner-route");
-    AcceptedBindFacts::from_bind(
-        &identity,
-        crate::session_caller_principal_for_test(),
-        Some(
-            &json!({ "agentProjectId":"fixture-project", "sessionKind":"primary", "effectiveCapabilityScope":["*"] }),
-        ),
-        None,
-        &RouteTarget::ToolProvider {
-            module_id: "cerebellum".into(),
-        },
-    )
-}
-
-#[test]
-fn windows_attachment_recovery_uses_only_a_complete_pre_intent_or_settled_launch() {
-    use crate::browser_launch_service::ProductionLaunchService;
-    let facts = recovery_facts();
-    for cut in [
-        RecoveryCut::BeforeIntent,
-        RecoveryCut::IntentOnly,
-        RecoveryCut::PartialAttachment,
-        RecoveryCut::UnreadableJournal,
-        RecoveryCut::CurrentHolder,
-    ] {
-        let home = TestHome::new();
-        let directory = plant_registry_attachment(&home.0, &facts, cut);
-        let registry = home
-            .0
-            .join("cortexkit/cerebellum/browser/.ck-browser-profile-registry-v1.json");
-        let before = fs::read(&registry).unwrap();
-        let service = ProductionLaunchService::open_test_root(
-            Planes::short_test_browser_config(),
-            &home.0,
-            DiscoveryRoots::new(None, None, None),
-            Vec::new(),
-        );
-        match cut {
-            RecoveryCut::BeforeIntent | RecoveryCut::IntentOnly => {
-                let service = service.unwrap();
-                assert!(service.pending_recovery().is_empty());
-                assert_eq!(
-                    service
-                        .take_and_return_profile_custody(&facts, "second-owner")
-                        .unwrap(),
-                    directory,
-                    "{cut:?}"
-                );
-                assert_ne!(fs::read(&registry).unwrap(), before, "{cut:?}");
-                if matches!(cut, RecoveryCut::IntentOnly) {
-                    let audit = open_journal(&home.0).read_attempt(1).unwrap();
-                    assert!(audit.terminal_kind.is_some());
-                    assert!(audit.attachment_slots.iter().any(|slot| {
-                        serde_json::from_slice::<Value>(&slot.opaque_bytes)
-                            .is_ok_and(|record| record["basis"] == "never_resumed_holder_gone")
-                    }));
-                }
-            }
-            RecoveryCut::PartialAttachment | RecoveryCut::CurrentHolder => {
-                let service = service.unwrap();
-                assert!(
-                    service
-                        .take_and_return_profile_custody(&facts, "second-owner")
-                        .is_err(),
-                    "{cut:?}"
-                );
-                assert_eq!(fs::read(&registry).unwrap(), before, "{cut:?}");
-            }
-            RecoveryCut::UnreadableJournal => {
-                assert!(service.is_err());
-                assert_eq!(fs::read(&registry).unwrap(), before, "{cut:?}");
-            }
-        }
-    }
 }

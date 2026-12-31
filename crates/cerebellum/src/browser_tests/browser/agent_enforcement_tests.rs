@@ -1,5 +1,8 @@
-use super::*;
 use crate::agent_grants::{AgentGrants, BrowserTarget, GrantDemand, GrantHolder};
+use crate::authorization::Severity;
+use crate::RouteIdentity;
+use cerebellum_browser::for_tests::{admit_current_browser_activity, perform_browser_activity};
+use std::sync::Arc;
 
 #[tokio::test]
 async fn browser_effect_refuses_a_row_revoked_after_authorization() {
@@ -35,8 +38,8 @@ async fn browser_effect_refuses_a_row_revoked_after_authorization() {
         crate::grant_enforcement::track(&used);
         assert!(store.revoke(&row.id, store.now_ms()).unwrap());
         let sent = std::cell::Cell::new(false);
-        let result = activity::admit_current(&identity).map(|admission| {
-            activity::perform(admission, || sent.set(true));
+        let result = admit_current_browser_activity(&identity).map(|admission| {
+            perform_browser_activity(admission, || sent.set(true));
         });
         assert!(matches!(
             result,

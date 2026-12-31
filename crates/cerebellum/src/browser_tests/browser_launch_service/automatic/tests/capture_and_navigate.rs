@@ -1,22 +1,16 @@
 use super::*;
 use crate::login_capture::{
-    run_approved_for_launch_test, test_support, CaptureBrowser, CaptureEnv, CaptureLaunchRefusal,
-    CaptureLauncher, CapturePlacement, CaptureScratch,
+    CaptureBrowser, CaptureEnv, CaptureLaunchRefusal, CaptureLauncher, CapturePlacement,
+    CaptureScratch,
 };
 use crate::management_dispatch::browser_detect::tests as detection;
 use crate::{browser_session::BROWSER_STATUS, settings::StartupSettings};
+use cerebellum_browser::for_tests::capture_fixture::{
+    self as test_support, capture_env, lose_capture_use_evidence, run_approved_for_launch_test,
+};
 use subc_protocol::{Frame, FrameType};
 
 const SITE: &str = "https://example.com/fixture";
-
-fn capture_env(fixture: &test_support::Fixture) -> CaptureEnv {
-    CaptureEnv {
-        platform_supported: true,
-        exclusion: fixture.exclusion.clone(),
-        fs: fixture.fs.clone(),
-        ..CaptureEnv::production_with_root(10_000, Some(fixture.fs.on_disk()))
-    }
-}
 
 pub(super) fn capture_plane(hooks: Hooks, fixture: &test_support::Fixture) -> Planes {
     capture_plane_with_timing(hooks, fixture, BrowserTiming::default())
@@ -145,15 +139,8 @@ async fn one_service_rediscovers_through_each_entry_without_disturbing_an_attach
         };
         let mut executable = FixtureExecutable::new(launched.clone());
         executable.fixture_with_navigation = true;
-        match &mut executable.identity {
-            VerifiedExecutableIdentity::ImageDigest { sha256 } => *sha256 = version.repeat(32),
-            VerifiedExecutableIdentity::CodeSignedFile {
-                slice_code_hashes, ..
-            } => {
-                *slice_code_hashes = [version.repeat(20)].into();
-            }
-        }
-        Ok(Box::new(executable))
+        use_fixture_version(&mut executable, &version);
+        Ok(executable)
     });
     let fixture = test_support::fixture();
     let mut plane = capture_plane(hooks, &fixture);
@@ -330,7 +317,7 @@ async fn one_service_rediscovers_through_each_entry_without_disturbing_an_attach
         }
     }
     close(&plane, &a, id_a).await;
-    crate::browser_choice::resolution::ResolutionWorkers::shared()
+    cerebellum_browser::for_tests::resolution::ResolutionWorkers::shared()
         .wait_until_idle()
         .await;
 }
@@ -401,19 +388,21 @@ async fn off_detect_launch_navigation_and_approved_capture_do_not_resolve() {
         panic!("Off must never start launch resolution")
     });
     let fixture = test_support::fixture();
+    let mut input = PlaneInputs::new(settings.browser, true);
+    set_hooks(
+        &mut input,
+        ConstructionHooks {
+            automatic: Some(hooks),
+            capture_env: Some(capture_env(&fixture)),
+            ..Default::default()
+        },
+    );
     let mut plane = Planes::with_browser_state_impl(
         Arc::new(HealthState::new()),
         JournalPersistence::Isolated,
         None,
         None,
-        PlaneInputs {
-            hooks: Some(ConstructionHooks {
-                automatic: Some(hooks),
-                capture_env: Some(capture_env(&fixture)),
-                ..Default::default()
-            }),
-            ..PlaneInputs::new(settings.browser, true)
-        },
+        input,
     );
     detection::inject(&mut plane, true, |_, _| {
         panic!("Off must never start detection")
@@ -432,7 +421,7 @@ async fn off_detect_launch_navigation_and_approved_capture_do_not_resolve() {
     );
     assert_eq!(
         handle_browser_control(BROWSER_LAUNCH, &json!({}), &facts, &plane).await,
-        crate::browser_choice::launch::not_configured()
+        cerebellum_browser::for_tests::not_configured()
     );
     let navigation = navigate(&plane, 4, 4).await;
     assert_eq!(navigation["outcome"], "executable_missing", "{navigation}");
@@ -475,7 +464,7 @@ async fn off_detect_launch_navigation_and_approved_capture_do_not_resolve() {
     assert!(plane.launch_service.is_none());
     assert_eq!(effects.resolves.load(SeqCst), 0);
     effects.assert_no_custody_or_child();
-    crate::browser_choice::resolution::ResolutionWorkers::shared()
+    cerebellum_browser::for_tests::resolution::ResolutionWorkers::shared()
         .wait_until_idle()
         .await;
 }
@@ -490,7 +479,7 @@ async fn capture_passes_the_current_invocation_into_the_blocking_launch() {
         cancel_at_resolver.cancel();
         Err(ResolutionFailure::Unverified)
     });
-    let storage = hooks.journal.clone().unwrap();
+    let storage = journal(&hooks);
     let fixture = test_support::fixture();
     let plane = capture_plane(hooks, &fixture);
     let facts = accepted();
@@ -517,7 +506,7 @@ async fn capture_passes_the_current_invocation_into_the_blocking_launch() {
         .active_launch_record(1)
         .unwrap()
         .is_none());
-    crate::browser_choice::resolution::ResolutionWorkers::shared()
+    cerebellum_browser::for_tests::resolution::ResolutionWorkers::shared()
         .wait_until_idle()
         .await;
 }
@@ -539,27 +528,23 @@ async fn check_capture_backup_expiry(before_query: bool) {
     let _serial = TESTS.lock().await;
     let effects = Arc::new(Effects::default());
     let next = effects.clone();
-    let mut hooks = fake_hooks(&effects, move || {
-        Ok(Box::new(FixtureExecutable::new(next.clone())))
-    });
+    let mut hooks = fake_hooks(&effects, move || Ok(FixtureExecutable::new(next.clone())));
     let query = Arc::new(ScriptedQuery::included());
-    hooks.backup_query = Some(query.clone());
+    use_backup_query(&mut hooks, query.clone());
     if before_query {
-        let time = clock(&mut hooks);
-        hooks.before_backup_query =
-            Some(Arc::new(move || time.store(SHORT_LAUNCH_BUDGET_MS, SeqCst)));
+        expire_before_backup_query(&mut hooks);
     } else {
         let start = Instant::now();
         let observed = query.clone();
-        hooks.now = Some(Arc::new(move || {
+        read_clock(&mut hooks, move || {
             if observed.asked.lock().unwrap().is_some() {
                 start + Duration::from_millis(SHORT_LAUNCH_BUDGET_MS)
             } else {
                 start
             }
-        }));
+        });
     }
-    let storage = hooks.journal.clone().unwrap();
+    let storage = journal(&hooks);
     let fixture = test_support::fixture();
     let plane = capture_plane_with_timing(hooks, &fixture, short_launch_timing());
     let capture = run_approved_for_launch_test(&plane.capture, &accepted(), || false).await;
@@ -589,7 +574,7 @@ async fn check_capture_backup_expiry(before_query: bool) {
         .active_launch_record(1)
         .unwrap()
         .is_none());
-    crate::browser_choice::resolution::ResolutionWorkers::shared()
+    cerebellum_browser::for_tests::resolution::ResolutionWorkers::shared()
         .wait_until_idle()
         .await;
 }
@@ -691,7 +676,7 @@ async fn capture_disposal_depends_on_proof_not_stage_or_cancellation() {
             assert_eq!(reply.reply, expected);
             // Whether the browser is gone cannot be read, so the next
             // capture's cleanup keeps the directory and refuses.
-            *fixture.evidence.profile_use.lock().unwrap() = None;
+            lose_capture_use_evidence(&fixture);
             let retry = run_approved_for_launch_test(&fixture.module, &facts, || false).await;
             assert_eq!(retry.reply["outcome"], "capture_residue_present");
             assert_eq!(

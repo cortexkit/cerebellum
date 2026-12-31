@@ -19,12 +19,14 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "process_security/member_command_line.rs"]
 mod member_command_line;
+#[path = "process_security/production_session.rs"]
 mod production_session;
 
 use member_command_line::{read_member_command_line, CommandLine};
 
-const HELPER: &str = "windows_launch::real_browser_tests::process_security::process_access_helper";
+const HELPER: &str = "browser_tests::windows_real::process_security::process_access_helper";
 const REQUEST: &str = "process-access-request.json";
 const RESPONSE: &str = "process-access-response.json";
 const WAIT_MS: u32 = 30_000;
@@ -134,13 +136,7 @@ async fn windows_browser_real_restricts_same_user_process_access_and_sandboxes_r
     let snapshot = read_marker(&mut fixture, "fixture-toggle-off").await;
     marker_line(observed_page_text(&snapshot).1, "fixture-toggle-off");
 
-    let process = fixture
-        .trace
-        .live_process
-        .lock()
-        .unwrap()
-        .upgrade()
-        .unwrap();
+    let process = fixture.trace.live_process().unwrap();
     // Keep references to the job members through the access probe, so an
     // exited member's PID cannot be reused for a different process.
     let children = check_job_children(&process);
@@ -150,7 +146,7 @@ async fn windows_browser_real_restricts_same_user_process_access_and_sandboxes_r
     );
     let probe = run_medium_helper(Request::Chrome {
         root: process.pid(),
-        primary_tid: fixture.trace.root_primary_tid.lock().unwrap().unwrap(),
+        primary_tid: fixture.trace.root_primary_tid().unwrap(),
         children: targets,
     });
     if let Ok(access) = &probe {

@@ -331,7 +331,9 @@ async fn a_profile_directory_that_cannot_be_made_says_why() {
             });
             let error = io::Error::new(kind_of_error, format!("cannot make {HOME}/profile"));
             let fixture = if registry {
-                let fs = Arc::new(super::super::test_support::FakeFs::new(Default::default()));
+                let fs = Arc::new(cerebellum_browser::for_tests::capture_fixture::FakeFs::new(
+                    Default::default(),
+                ));
                 *fs.prepare_error.lock().unwrap() = Some(error);
                 fixture_with(|env| env.fs = Arc::new(RegistryCaptureFs(fs)))
             } else {

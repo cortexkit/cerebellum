@@ -1,15 +1,14 @@
-use super::*;
-use crate::snapshot_store::{RefCandidate, RefRecord, RefResolution, SnapshotRef};
+use crate::snapshot_store::{
+    self, AxRecord, RefCandidate, RefRecord, RefResolution, SnapshotKind, SnapshotRef,
+};
+use cerebellum_browser::for_tests::{has_context, insert_context, resolve_context_ref};
 
 #[tokio::test]
 async fn run_resolves_head_browser_snapshot_and_ref_not_run_bind_context() {
     let planes = crate::call_mode_tests::bound_run().await;
     let head = planes.routes.get(8, 3).unwrap();
     let run = planes.routes.get(9, 3).unwrap();
-    planes.browser.state.lock().await.contexts.insert(
-        "head-conversation".into(),
-        ContextState::new(head.identity.clone()),
-    );
+    insert_context(&planes.browser, "head-conversation", head.identity.clone()).await;
     planes
         .browser
         .same_document_url(
@@ -49,28 +48,24 @@ async fn run_resolves_head_browser_snapshot_and_ref_not_run_bind_context() {
         .await
         .unwrap();
     let id = minted["snapshot_id"].as_str().unwrap();
-    let state = planes.browser.state.lock().await;
-    let context = state
-        .contexts
-        .get(&run.identity.conversation_key)
-        .expect("run uses the head's actual handle table");
     assert_eq!(
-        context
-            .snapshots
-            .resolve_ref(
-                id,
-                "e1",
-                context.epoch.value(),
-                &[RefCandidate {
-                    identity: None,
-                    frame_path: vec![],
-                    role: "button".into(),
-                    name: "Save".into(),
-                    traversal_index: 0
-                }]
-            )
-            .unwrap(),
+        resolve_context_ref(
+            &planes.browser,
+            &run.identity,
+            id,
+            "e1",
+            &[RefCandidate {
+                identity: None,
+                frame_path: vec![],
+                role: "button".into(),
+                name: "Save".into(),
+                traversal_index: 0
+            }]
+        )
+        .await
+        .expect("run uses the head's actual handle table")
+        .unwrap(),
         RefResolution::Resolved(Box::new(record))
     );
-    assert!(!state.contexts.contains_key("misleading-session"));
+    assert!(!has_context(&planes.browser, "misleading-session").await);
 }

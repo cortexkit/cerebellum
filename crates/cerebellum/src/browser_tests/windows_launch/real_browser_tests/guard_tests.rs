@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use super::*;
 
+#[path = "guard_tests/preferences.rs"]
 mod preferences;
 
 /// Start a new copy of Chrome once. Windows examines a program at its first start,
@@ -78,10 +79,7 @@ async fn windows_browser_real_agent_profile_keeps_password_saving_off() {
         profile_path(&fixture.intent(1, LifecycleState::Dispatched)).join(r"Default\Preferences");
     let chrome = fixture
         .trace
-        .live_process
-        .lock()
-        .unwrap()
-        .upgrade()
+        .live_process()
         .expect("the launched session owns the Chrome root process");
 
     // CDP readiness does not mean Chrome has committed its batched pref write.

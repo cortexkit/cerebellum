@@ -75,9 +75,7 @@ async fn windows_browser_headful_present_and_resume_use_verified_foreground() {
     let presented = fixture.call("present", json!({"origin":origin})).await;
     let flashed = fixture
         .trace
-        .events
-        .lock()
-        .unwrap()
+        .events()
         .contains(&"browser taskbar flash requested");
     if arch == "X64" || presented["outcome"] == "presented" {
         assert_eq!(presented["outcome"], "presented", "{presented}");

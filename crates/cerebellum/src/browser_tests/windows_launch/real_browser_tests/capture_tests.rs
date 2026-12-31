@@ -7,9 +7,10 @@ use crate::{
     browser_launch::LaunchProfile,
     browser_launch_service::ProductionLaunchService,
     cingulate_client::{self, Reply},
-    login_capture::test_support::{fixture as vault_fixture, SharedFakeVault},
     tests::{bind_identity_for_test, capture_initial_reply, capture_late, ScriptedConsent},
 };
+use cerebellum_browser::for_tests::capture_fixture::{fixture as vault_fixture, SharedFakeVault};
+use cerebellum_browser::for_tests::windows::capture_root;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "ci: requires the hosted Windows headful phase, native Chrome and the isolated HTTPS fixture"]
@@ -41,11 +42,7 @@ async fn windows_browser_headful_capture_login_settles_a_synthetic_session() {
         "{reply}"
     );
     assert_eq!(
-        trace
-            .events
-            .lock()
-            .unwrap()
-            .contains(&"browser taskbar flash requested"),
+        trace.events().contains(&"browser taskbar flash requested"),
         behind
     );
     assert_eq!(
@@ -58,7 +55,7 @@ async fn windows_browser_headful_capture_login_settles_a_synthetic_session() {
     let intent: AuthorizedLaunchIntent = serde_json::from_slice(&record.descriptor_bytes).unwrap();
     assert_eq!(intent.profile.disposition, LaunchProfile::Capture);
     let profile = profile_path(&intent);
-    assert!(profile.starts_with(service.capture_root().unwrap().join("profiles")));
+    assert!(profile.starts_with(capture_root(&service).unwrap().join("profiles")));
     assert!(profile.is_dir());
     assert_eq!(vault.calls(), 0);
     // Let the first poll observe the fixture's credential field before the
@@ -89,7 +86,7 @@ async fn windows_browser_headful_capture_login_settles_a_synthetic_session() {
         open_journal(&home.0).read_attempt(1).unwrap().lifecycle,
         LifecycleState::Dispatched
     );
-    let events = trace.events.lock().unwrap();
+    let events = trace.events();
     let at = |name| events.iter().position(|event| *event == name).unwrap();
     assert!(at("job zero active") < at("connection dropped"));
     assert!(at("connection dropped") < at("custody and journal settled"));
@@ -101,7 +98,7 @@ async fn windows_browser_headful_capture_login_settles_a_synthetic_session() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "ci: requires native installed Chrome; runs headless under the Windows CI real-browser phase"]
 async fn windows_browser_real_capture_tells_a_silent_page_from_a_hung_browser() {
-    use crate::login_capture::real_browser_tests as capture;
+    use crate::browser_tests::capture::real_browser_tests as capture;
 
     assert!(!crate::test_browser::windows_headful_ci());
     let home = TestHome::new();
@@ -140,7 +137,7 @@ fn capture_fixture(
     Planes,
     Arc<ProductionLaunchService>,
     Arc<LaunchTrace>,
-    Arc<crate::login_capture::test_support::FakeVault>,
+    Arc<cerebellum_browser::for_tests::capture_fixture::FakeVault>,
 ) {
     let (planes, service) = Planes::with_windows_browser_test_root(
         Arc::new(HealthState::new()),
@@ -151,7 +148,7 @@ fn capture_fixture(
     )
     .unwrap();
     let trace = Arc::new(LaunchTrace::default());
-    *service._test_trace.lock().unwrap() = Some(Arc::clone(&trace));
+    install_trace(&service, Arc::clone(&trace));
     planes.routes.insert_for_test(
         4,
         1,
@@ -198,8 +195,8 @@ async fn refuses_before_capture_effects(active: bool, expected_remedy: &str) {
         .collect();
     let cingulate = approving_consent();
     let (planes, service, trace, vault) = capture_fixture(&home, config, environment, &cingulate);
-    *service._test_session_active.lock().unwrap() = Some(active);
-    let root = service.capture_root().unwrap();
+    cerebellum_browser::for_tests::windows::set_session_active(&service, Some(active));
+    let root = capture_root(&service).unwrap();
     assert!(!root.exists());
 
     let reply = capture_reply(&planes).await;
@@ -210,7 +207,7 @@ async fn refuses_before_capture_effects(active: bool, expected_remedy: &str) {
         !root.exists(),
         "the preflight must precede profile placement"
     );
-    assert!(trace.events.lock().unwrap().is_empty());
+    assert!(trace.events().is_empty());
     assert_eq!(vault.calls(), 0);
 }
 
@@ -238,13 +235,13 @@ async fn windows_capture_rechecks_session_after_consent_wait() {
     );
     let (planes, service, trace, vault) =
         capture_fixture(&home, config, std::env::vars_os().collect(), &cingulate);
-    *service._test_session_active.lock().unwrap() = Some(true);
+    cerebellum_browser::for_tests::windows::set_session_active(&service, Some(true));
     let disconnect_and_answer = async {
         tokio::time::timeout(crate::test_support::HANG_GUARD, awaiting)
             .await
             .expect("capture should reach the consent wait")
             .unwrap();
-        *service._test_session_active.lock().unwrap() = Some(false);
+        cerebellum_browser::for_tests::windows::set_session_active(&service, Some(false));
         answer
             .send(json!({"elicitation_id": ELICITATION, "state": "answered", "answered_choice_id": "allow"}))
             .unwrap();
@@ -253,6 +250,6 @@ async fn windows_capture_rechecks_session_after_consent_wait() {
     assert_eq!(reply["outcome"], "capture_launch_failed", "{reply}");
     assert_eq!(reply["reason"], "windows_session_unavailable", "{reply}");
     assert_eq!(reply["remedy"], INACTIVE_REMEDY, "{reply}");
-    assert!(trace.events.lock().unwrap().is_empty());
+    assert!(trace.events().is_empty());
     assert_eq!(vault.calls(), 0);
 }

@@ -195,7 +195,8 @@ pub(crate) async fn a_page_that_never_answers_is_slow_and_not_a_hung_browser(
     accepted: &AcceptedBindFacts,
 ) {
     let page = SilentPage::open();
-    let real = module.launcher().expect("the module starts real browsers");
+    let real = cerebellum_browser::for_tests::capture_fixture::launcher(module)
+        .expect("the module starts real browsers");
     module.set_launcher(Arc::new(LocalPageLauncher {
         real,
         page_url: page.url(),
@@ -241,12 +242,12 @@ pub(crate) async fn a_page_that_never_answers_is_slow_and_not_a_hung_browser(
 #[tokio::test]
 #[ignore = "ci: requires the hosted Ubuntu Chrome Stable package and private Xvfb display"]
 async fn linux_browser_real_capture_tells_a_silent_page_from_a_hung_browser() {
-    use super::super::test_support::{PrivateTree, SharedFakeVault};
     use crate::browser_choice::{
         resolution::{ResolutionWorkers, TEST_LOCK},
         BrowserChoice, BrowserProduct, BrowserSettings, ConstructionHooks, PlaneInputs,
     };
     use crate::{HealthState, JournalPersistence, Planes};
+    use cerebellum_browser::for_tests::capture_fixture::{PrivateTree, SharedFakeVault};
 
     let _serial = TEST_LOCK.lock().await;
     assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));

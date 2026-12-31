@@ -20,7 +20,7 @@ fn hooks_running(effects: &Arc<Effects>, script: &'static str) -> Hooks {
     fake_hooks(effects, move || {
         let mut fixture = FixtureExecutable::new(next.clone());
         fixture.script = (next.resolves.load(SeqCst) == 1).then_some(script);
-        Ok(Box::new(fixture))
+        Ok(fixture)
     })
 }
 
@@ -33,7 +33,7 @@ async fn a_browser_that_ends_by_itself_is_told_at_once_and_its_profile_is_usable
     for script in ["exit 1", "exit 0", "kill -KILL $$"] {
         let effects = Arc::new(Effects::default());
         let hooks = hooks_running(&effects, script);
-        let storage = hooks.journal.clone().unwrap();
+        let storage = journal(&hooks);
         let plane = plane(hooks);
         let facts = durable();
 
@@ -98,11 +98,14 @@ async fn a_browser_that_stays_silent_gets_the_whole_limit() {
 async fn a_sign_in_browser_that_ends_by_itself_says_so() {
     let _serial = TESTS.lock().await;
     let effects = Arc::new(Effects::default());
-    let fixture = crate::login_capture::test_support::fixture();
+    let fixture = cerebellum_browser::for_tests::capture_fixture::fixture();
     let plane = capture_and_navigate::capture_plane(hooks_running(&effects, "exit 1"), &fixture);
-    let capture =
-        crate::login_capture::run_approved_for_launch_test(&plane.capture, &accepted(), || false)
-            .await;
+    let capture = cerebellum_browser::for_tests::capture_fixture::run_approved_for_launch_test(
+        &plane.capture,
+        &accepted(),
+        || false,
+    )
+    .await;
     assert_eq!(
         capture.reply,
         json!({
@@ -128,16 +131,17 @@ async fn a_browser_is_started_only_on_a_screen_and_is_told_which() {
         let effects = Arc::new(Effects::default());
         let mut hooks = hooks_running(&effects, "exit 1");
         if !shown {
-            hooks.screen = Some(None);
+            no_screen(&mut hooks);
         }
-        let fixture = crate::login_capture::test_support::fixture();
+        let fixture = cerebellum_browser::for_tests::capture_fixture::fixture();
         let plane = capture_and_navigate::capture_plane(hooks, &fixture);
         let reply = launch(&plane).await;
-        let capture =
-            crate::login_capture::run_approved_for_launch_test(&plane.capture, &accepted(), || {
-                effects.releases.load(SeqCst) > 1
-            })
-            .await;
+        let capture = cerebellum_browser::for_tests::capture_fixture::run_approved_for_launch_test(
+            &plane.capture,
+            &accepted(),
+            || effects.releases.load(SeqCst) > 1,
+        )
+        .await;
         let requests = effects.requests.lock().unwrap().clone();
         if shown {
             assert_eq!(requests.len(), 2);

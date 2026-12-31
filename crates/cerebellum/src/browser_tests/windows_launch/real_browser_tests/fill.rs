@@ -335,7 +335,7 @@ async fn windows_browser_headful_fill_login_uses_only_the_approved_owner_frame()
         launched["outcome"],
         "launched",
         "{}",
-        fixture.trace.startup.report(&launched)
+        fixture.trace.report(&launched)
     );
     fixture.allow_page(ORIGIN).await;
     let navigated = call(
@@ -478,7 +478,7 @@ async fn windows_browser_headful_fill_login_fills_fields_outside_any_form() {
         launched["outcome"],
         "launched",
         "{}",
-        fixture.trace.startup.report(&launched)
+        fixture.trace.report(&launched)
     );
     fixture.allow_page(ORIGIN).await;
     let navigated = call(
@@ -571,7 +571,7 @@ async fn windows_browser_headful_fill_login_sends_the_filled_form_once() {
         launched["outcome"],
         "launched",
         "{}",
-        fixture.trace.startup.report(&launched)
+        fixture.trace.report(&launched)
     );
     fixture.allow_page(ORIGIN).await;
     let navigated = call(
@@ -678,7 +678,7 @@ async fn windows_browser_headful_fill_login_page_that_comes_back_is_not_read() {
         launched["outcome"],
         "launched",
         "{}",
-        fixture.trace.startup.report(&launched)
+        fixture.trace.report(&launched)
     );
     fixture.allow_page(ORIGIN).await;
     let open = |path: &str| {
@@ -805,7 +805,7 @@ async fn windows_browser_headful_fill_login_fields_after_going_back_to_a_reloade
         launched["outcome"],
         "launched",
         "{}",
-        fixture.trace.startup.report(&launched)
+        fixture.trace.report(&launched)
     );
     fixture.allow_page(ORIGIN).await;
     let open = |path: &str| {
