@@ -350,7 +350,7 @@ async fn launch_verified(
 }
 
 fn prompt_deadline() -> Instant {
-    Instant::now() + Duration::from_millis(crate::budgets::CONSENT_PARK_LIMIT_MS)
+    Instant::now() + cerebellum_permissions::computer_grants::CONSENT_PARK_LIMIT
 }
 
 async fn terminate(session: &mut Session, kill: bool) {
@@ -369,7 +369,7 @@ async fn stop_process(mut process: Box<dyn Process>, kill: bool) -> Option<Box<d
     }
     process.close_channel();
     match tokio::time::timeout(
-        Duration::from_millis(crate::budgets::EXIT_OBSERVATION_MS),
+        Duration::from_millis(cerebellum_browser::browser::budgets::EXIT_OBSERVATION_MS),
         process.reap(),
     )
     .await

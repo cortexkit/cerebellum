@@ -71,7 +71,7 @@ async fn late_inner_app_approval_grants_access_without_executing_or_publishing()
         let observation = CallObservation::new();
         let mut facts = planes.routes.get(channel, epoch).unwrap();
         facts.identity.witness = observation.dispatch.clone();
-        let caller = PlaneCall::direct(&planes, &facts, APP_REQUEST, &observation)
+        let caller = PlaneCall::direct(&planes, &facts, APP_REQUEST, &observation.request)
             .computer_consent()
             .caller;
         let need = GrantNeed::App {

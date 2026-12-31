@@ -17,13 +17,17 @@ use serde_json::{json, Map, Value};
 use subc_protocol::{call_mode::CallMode, Frame, Principal, RouteTarget};
 use tokio::sync::mpsc;
 
+pub(super) use crate::ability::operations::refusal;
+use crate::ability::operations::{catalog_refusal, pick_refusal, resolution_reply};
+pub(crate) use crate::ability::operations::{
+    AUTOMATIONS, CHOICES, GET, GRANT, GUIDES, LIST, REVOKE,
+};
 use crate::ability_catalog::{
-    lookup::{ability_name_parts, ResolutionError, ResolvedPackage},
+    lookup::{ability_name_parts, ResolvedPackage},
     reconcile,
-    wording::refusal_text,
 };
 use crate::ability_grants::{
-    card_picks::{OfferedPicks, PickError, PickRequest, Target},
+    card_picks::{OfferedPicks, PickRequest, Target},
     turn_on::AbilityVersion,
     AbilityGrants, AccessState, GrantRow, NamedResolution, Snapshot, StoreError,
 };
@@ -31,16 +35,6 @@ use crate::mail_handoffs::Settlement;
 use crate::{AcceptedBindFacts, ModuleError, Planes, RouteSurface, TerminalArbiter};
 
 pub(crate) use listing::{listed_abilities, ListView};
-
-pub(crate) const CHOICES: &str = "ability_access.choices";
-pub(crate) const GRANT: &str = "ability_access.grant";
-pub(crate) const REVOKE: &str = "ability_access.revoke";
-pub(crate) const GET: &str = "ability_access.get";
-pub(crate) const LIST: &str = "ability_access.list";
-/// Guides for the abilities turned on for one agent, for prefrontal's knowhow.
-pub(crate) const GUIDES: &str = "ability_access.guides";
-/// The automations whose abilities are on, for every agent on this computer.
-pub(crate) const AUTOMATIONS: &str = "ability_access.automations";
 
 pub(crate) fn is_operation(method: &str) -> bool {
     matches!(
@@ -353,22 +347,6 @@ fn valid_ability(ability: &str) -> bool {
     ability_name_parts(ability).is_some()
 }
 
-pub(crate) fn resolution_reply(error: ResolutionError) -> Value {
-    match error {
-        ResolutionError::Applied(crate::ability_catalog::reconcile::SelectionError::Checking) => {
-            json!({
-                "outcome": "unavailable",
-                "remedy": "The list of installed abilities is being checked. Try again in a minute.",
-            })
-        }
-        ResolutionError::Applied(error) => catalog_refusal(error.code()),
-        #[cfg(feature = "test-support")]
-        ResolutionError::Local(error) => json!({"outcome": error.code(), "detail": {
-            "field": error.field, "reason": error.reason.as_str(),
-        }}),
-    }
-}
-
 fn state(row: Option<&GrantRow>) -> AccessState {
     if row.is_some() {
         AccessState::Granted
@@ -441,21 +419,6 @@ fn surviving_ids(offer: &OfferedPicks, row: &GrantRow, version: &AbilityVersion)
         (!ids.is_empty()).then(|| (section.key.to_string(), json!(ids)))
     });
     Value::Object(sections.collect())
-}
-
-pub(super) fn refusal(outcome: &str) -> Value {
-    json!({"outcome": outcome})
-}
-
-pub(crate) fn pick_refusal(error: PickError) -> Option<Value> {
-    let mut reply = refusal(error.code()?);
-    if let Some(remedy) = error.remedy() {
-        reply["remedy"] = json!(remedy);
-    }
-    if let PickError::StoreUnavailable { token, reason } = error {
-        reply["detail"] = json!({"token": token, "reason": reason});
-    }
-    Some(reply)
 }
 
 pub(super) async fn handle(
@@ -816,13 +779,6 @@ fn resolve_named(
             NamedResolution::Missing(missing) => Err(why::missing(missing)),
             NamedResolution::Invalid(error) => Err(why::unresolved(error)),
         },
-    )
-}
-
-fn catalog_refusal(code: &str) -> Value {
-    refusal_text(code).map_or_else(
-        || refusal(code),
-        |text| json!({"outcome": code, "message": text.message, "remedy": text.remedy}),
     )
 }
 

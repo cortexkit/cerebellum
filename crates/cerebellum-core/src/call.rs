@@ -13,6 +13,21 @@ use crate::dispatch_witness::DispatchWitness;
 /// A request's channel, epoch, and correlation.
 pub type RequestId = (u16, u32, u64);
 
+/// Dispatch facts carried by a request, separate from the module's terminal
+/// state and any collectors used to record the reply.
+#[derive(Clone, Default)]
+pub struct CallObservation {
+    pub call_key: Option<String>,
+    pub commit_point: Arc<AtomicBool>,
+}
+
+impl CallObservation {
+    /// The handler being entered will mark its witness if it dispatches.
+    pub fn commit_point_follows(&self) {
+        self.commit_point.store(true, Ordering::SeqCst);
+    }
+}
+
 /// Whether `key` meets the shared wire rule for a `call_key` (1 to 256
 /// printable ASCII characters, 0x21 to 0x7E, no space).
 pub fn valid_call_key(key: &str) -> bool {

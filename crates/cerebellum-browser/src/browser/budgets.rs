@@ -1,7 +1,15 @@
 //! Work phases and action budgets for the Fonso's own browser.
 
+use std::time::Duration;
+
 use cerebellum_core::budgets::{budget, ActionBudget, GRANT_LOOKUP_MS, PREFLIGHT_MS};
 use cerebellum_permissions::fleet_permissions::budgets::STORE_MS;
+
+pub const DEFAULT_CONSENT_PARK_LIMIT: Duration = Duration::from_secs(120);
+
+tokio::task_local! {
+    pub static BROWSER_CONSENT_PARK_LIMIT: Duration;
+}
 
 // A command has its own cap as well as the enclosing phase and call caps.
 // Variable traversals share one phase deadline; no iteration renews it.

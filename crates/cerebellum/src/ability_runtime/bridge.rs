@@ -322,9 +322,12 @@ impl Invocation<'_> {
         let worker_holder = crate::permission_scope::WORKER_HOLDER
             .try_with(Clone::clone)
             .unwrap_or_default();
-        let browser_park_limit = crate::tool_dispatch::BROWSER_CONSENT_PARK_LIMIT
+        use cerebellum_browser::browser::budgets::{
+            BROWSER_CONSENT_PARK_LIMIT, DEFAULT_CONSENT_PARK_LIMIT,
+        };
+        let browser_park_limit = BROWSER_CONSENT_PARK_LIMIT
             .try_with(|limit| *limit)
-            .unwrap_or(Duration::from_secs(120));
+            .unwrap_or(DEFAULT_CONSENT_PARK_LIMIT);
         #[cfg(test)]
         let computer_park_limit = crate::COMPUTER_CONSENT_PARK_LIMIT_FOR_TEST
             .try_with(|limit| *limit)
@@ -349,7 +352,7 @@ impl Invocation<'_> {
                             } else {
                                 Kind::OwnBrowser
                             };
-                            let observation = crate::tool_dispatch::CallObservation::new();
+                            let observation = cerebellum_core::call::CallObservation::default();
                             let call = InnerRequest {
                                 conversation_key: &conversation_key,
                                 facts: &facts,
@@ -360,7 +363,7 @@ impl Invocation<'_> {
                                 crate::call_context::CALL_MODE
                                     .scope(
                                         facts.call_mode.clone(),
-                                        crate::tool_dispatch::BROWSER_CONSENT_PARK_LIMIT.scope(
+                                        BROWSER_CONSENT_PARK_LIMIT.scope(
                                             browser_park_limit,
                                             crate::permission_scope::WORKER_HOLDER.scope(
                                                 worker_holder,

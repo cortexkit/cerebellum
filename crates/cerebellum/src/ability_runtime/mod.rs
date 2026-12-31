@@ -2,8 +2,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-#[cfg(any(test, ability_package_host_reviewed))]
-use crate::tool_dispatch::plane;
+mod dispatch_reply;
 mod reply;
 
 #[cfg(ability_package_host_reviewed)]
@@ -18,10 +17,11 @@ pub(crate) mod test_guest;
 #[cfg(any(test, ability_package_host_reviewed))]
 pub(crate) mod inner;
 
+#[cfg(ability_package_host_reviewed)]
+use crate::tool_dispatch::plane;
 #[cfg(test)]
-use plane::PlaneCall;
-#[cfg(any(test, ability_package_host_reviewed))]
-use plane::SeamOutcome;
+use crate::tool_dispatch::plane::PlaneCall;
+pub(crate) use dispatch_reply::{SeamOutcome, SeamResult};
 pub(crate) use reply::guest_text;
 pub(super) use reply::{grant_required, refusal, Failure, Progress};
 

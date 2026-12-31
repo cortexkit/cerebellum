@@ -183,7 +183,7 @@ impl Blocks {
         let observation = CallObservation::new();
         let call = PlaneCall {
             conversation_key: OUTER,
-            ..PlaneCall::direct(&self.planes, &derived, REQUEST, &observation)
+            ..PlaneCall::direct(&self.planes, &derived, REQUEST, &observation.request)
         };
         crate::call_context::ROUTE_GUARD
             .scope(

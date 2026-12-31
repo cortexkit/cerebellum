@@ -36,8 +36,8 @@ pub use crate::computer_capability::budgets::{
     WAIT_MS,
 };
 pub use crate::fleet_permissions::budgets::{
-    EXCLUSION_COMMAND_MS, RECORD_COMPACT_MS, RECORD_SYNC_MS, RECORD_WRITE_MS, SHARED_CALL_MS,
-    SHARED_COMPUTERS_MS, SHARED_STORE_MS, SHARED_TAP_SETTING_MS, STORE_MS,
+    CALL_RECORD_BEGIN_MS, EXCLUSION_COMMAND_MS, RECORD_COMPACT_MS, RECORD_SYNC_MS, RECORD_WRITE_MS,
+    SHARED_CALL_MS, SHARED_COMPUTERS_MS, SHARED_STORE_MS, SHARED_TAP_SETTING_MS, STORE_MS,
 };
 pub use crate::user_browser::budgets::{
     user_browser, user_browser_call, user_consent_count, BRIDGE_TURN_MS, BROWSER_CLAIM_TAB,
@@ -60,8 +60,6 @@ pub use cerebellum_core::budgets::{
     PREFLIGHT_MS, TARGET_CHECK_MS,
 };
 
-// Admission includes waiting for a record worker and its begin write under one deadline.
-pub const CALL_RECORD_BEGIN_MS: u64 = RECORD_WRITE_MS + RECORD_COMPACT_MS + RECORD_SYNC_MS;
 pub const CALL_RECORD_SETTLE_MS: u64 = RECORD_WRITE_MS + RECORD_COMPACT_MS + RECORD_SYNC_MS;
 pub const RELEASE_BUDGET_MS: u64 = max(SYNTHETIC_RELEASE_MS, CDP_RELEASE_MS);
 pub const IN_FLIGHT_MARGIN_MS: u64 = 5_000;

@@ -139,7 +139,9 @@ mod tests {
         let body = serde_json::from_slice(&reply.body).unwrap();
         assert_eq!(queued, admitted, "browser queue admission: {body}");
         assert_eq!(
-            call.commit_point.load(std::sync::atomic::Ordering::SeqCst),
+            call.request
+                .commit_point
+                .load(std::sync::atomic::Ordering::SeqCst),
             admitted,
             "browser dispatch path: {body}"
         );

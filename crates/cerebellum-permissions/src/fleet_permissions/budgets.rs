@@ -7,6 +7,8 @@ pub const RECORD_WRITE_MS: u64 = 2_000;
 pub const RECORD_COMPACT_MS: u64 = 2_000;
 pub const RECORD_SYNC_MS: u64 = 2_000;
 pub const STORE_MS: u64 = RECORD_WRITE_MS + RECORD_COMPACT_MS + RECORD_SYNC_MS;
+/// Admission includes waiting for a record worker and its begin write under one deadline.
+pub const CALL_RECORD_BEGIN_MS: u64 = RECORD_WRITE_MS + RECORD_COMPACT_MS + RECORD_SYNC_MS;
 /// One call to Connected Devices about the permissions that computers share.
 pub const SHARED_CALL_MS: u64 = 5_000;
 /// The question to Approvals whether a tap may give such a permission. A delivery waits

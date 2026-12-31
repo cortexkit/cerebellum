@@ -1,8 +1,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use super::plane::SeamResult;
-use super::SeamOutcome;
+use super::{SeamOutcome, SeamResult};
 use crate::ability_grants::InvocationGuard;
 use crate::computer_grants::ExpectedApp;
 use crate::flat_tools;
@@ -33,7 +32,7 @@ pub(crate) struct Request<'a> {
     pub(crate) facts: &'a AcceptedBindFacts,
     pub(crate) address: (u16, u32, u64),
     pub(crate) conversation_key: &'a str,
-    pub(crate) observation: &'a crate::tool_dispatch::CallObservation,
+    pub(crate) observation: &'a cerebellum_core::call::CallObservation,
 }
 
 #[derive(Clone)]

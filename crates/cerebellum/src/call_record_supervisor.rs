@@ -781,7 +781,7 @@ mod call_record_deadline_tests {
             panic!("first admission must execute")
         };
         let observation = CallObservation::new();
-        observation.commit_point_follows();
+        observation.request.commit_point_follows();
         observation.gate_dispatched.store(true, Ordering::SeqCst);
         PendingSettlement {
             ticket: Some(ticket),

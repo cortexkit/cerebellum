@@ -38,6 +38,7 @@ pub(crate) fn helper_failure_code(error: crate::ability_helper::Failure) -> &'st
 }
 pub(crate) mod activity;
 pub(crate) mod choices;
+pub(crate) mod operations;
 mod outlook;
 pub(crate) mod serving;
 use serving::{ReadOperation, ReadReply, ReadRequest, ReadResult, ReadStage, ScopeChoice};

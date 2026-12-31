@@ -1,11 +1,15 @@
 //! Shared dispatch of direct and nested computer and browser calls.
 
+use cerebellum_browser::browser::budgets::DEFAULT_CONSENT_PARK_LIMIT;
+use cerebellum_core::call::CallObservation;
+
 use crate::ability::call::ABILITY_CALL;
+pub(crate) use crate::ability_runtime::{SeamOutcome, SeamResult};
 use crate::*;
 
 use crate::ability_grants::{
     invocation::{commit::BLOCK_COMMIT, CommitRefused},
-    GuardRefusal, InvocationGuard,
+    InvocationGuard,
 };
 use crate::computer_grants::{ConsentContext, ExpectedApp};
 use crate::flat_tools::FlatDispatch;
@@ -89,61 +93,25 @@ pub(crate) enum PlaneDispatch<'a> {
     Legacy { name: &'a str, arguments: &'a Value },
 }
 
-#[derive(Debug)]
-pub(crate) enum SeamOutcome {
-    Reply {
-        value: Value,
-        plane: Option<ReplyPlane>,
-    },
-    RouteError(ErrorBody),
-    Suppressed,
-    OutOfReach,
-    #[allow(
-        dead_code,
-        reason = "the packaged bridge will forward the refusal reason"
-    )]
-    GuardRefused(GuardRefusal),
-}
-
-impl SeamOutcome {
-    fn reply(value: Value, plane: Option<ReplyPlane>) -> Self {
-        Self::Reply { value, plane }
-    }
-
-    pub(crate) fn error(code: &str, message: impl Into<String>) -> Self {
-        Self::RouteError(ErrorBody {
-            code: code.to_owned(),
-            message: message.into(),
-            detail: None,
-        })
-    }
-
-    fn from_plane(
-        result: Result<
-            Value,
-            cerebellum_computer::platform::vocabulary::CapabilityResultValidationError,
-        >,
-        plane: Option<ReplyPlane>,
-        error_code: &str,
-    ) -> Self {
-        match result {
-            Ok(value) => Self::reply(value, plane),
-            Err(error) => Self::error(
-                error_code,
-                format!(
-                    "the capability reply violated its frozen result schema ({error}); the \
+fn plane_result(
+    result: Result<
+        Value,
+        cerebellum_computer::platform::vocabulary::CapabilityResultValidationError,
+    >,
+    plane: Option<ReplyPlane>,
+    error_code: &str,
+) -> SeamOutcome {
+    match result {
+        Ok(value) => SeamOutcome::reply(value, plane),
+        Err(error) => SeamOutcome::error(
+            error_code,
+            format!(
+                "the capability reply violated its frozen result schema ({error}); the \
                  operation may already have completed, so do not retry it based on this \
                  response"
-                ),
             ),
-        }
+        ),
     }
-}
-
-pub(crate) struct SeamResult {
-    #[allow(dead_code, reason = "the packaged bridge will count acting blocks")]
-    pub(crate) dispatched: bool,
-    pub(crate) outcome: SeamOutcome,
 }
 
 pub(crate) struct InnerChecks<'a> {
@@ -294,7 +262,7 @@ impl<'a> PlaneCall<'a> {
         } else {
             result
         };
-        SeamOutcome::from_plane(
+        plane_result(
             self.planes.browser.finish_reply(name, result),
             None,
             browser::RESULT_SCHEMA_VIOLATION_CODE,
@@ -531,7 +499,7 @@ impl<'a> PlaneCall<'a> {
                     );
                 }
             }
-            return SeamOutcome::from_plane(
+            return plane_result(
                 result,
                 Some(ReplyPlane::DesktopApp),
                 "computer_result_schema_violation",
@@ -549,13 +517,13 @@ impl<'a> PlaneCall<'a> {
                 arguments,
                 BROWSER_CONSENT_PARK_LIMIT
                     .try_with(|limit| *limit)
-                    .unwrap_or(Duration::from_secs(120)),
+                    .unwrap_or(DEFAULT_CONSENT_PARK_LIMIT),
             ))
             .await;
             if self.suppressed(true) {
                 return SeamOutcome::Suppressed;
             }
-            return SeamOutcome::from_plane(
+            return plane_result(
                 result,
                 Some(ReplyPlane::OwnBrowser),
                 browser::RESULT_SCHEMA_VIOLATION_CODE,
@@ -590,7 +558,7 @@ impl<'a> PlaneCall<'a> {
                 arguments,
                 BROWSER_CONSENT_PARK_LIMIT
                     .try_with(|limit| *limit)
-                    .unwrap_or(Duration::from_secs(120)),
+                    .unwrap_or(DEFAULT_CONSENT_PARK_LIMIT),
             ))
         };
         let mut result = match dispatch {
@@ -624,7 +592,7 @@ impl<'a> PlaneCall<'a> {
         if self.suppressed(true) {
             return SeamOutcome::Suppressed;
         }
-        SeamOutcome::from_plane(
+        plane_result(
             result,
             Some(ReplyPlane::OwnBrowser),
             browser::RESULT_SCHEMA_VIOLATION_CODE,

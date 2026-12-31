@@ -4,9 +4,8 @@ use serde_json::json;
 
 use super::{
     inner::{AdmittedBlock, FlatDispatch, Request},
-    plane::SeamResult,
     reply::packaged::{Answer, Ending},
-    Failure, InvocationServices, SeamOutcome,
+    Failure, InvocationServices, SeamOutcome, SeamResult,
 };
 use crate::ability::call::AbilityCall;
 use crate::{

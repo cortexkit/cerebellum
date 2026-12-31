@@ -1,8 +1,9 @@
 //! Work phases for ability access management requests.
 
-use crate::budgets::{budget, ActionBudget, CALL_RECORD_BEGIN_MS, STORE_MS};
+use cerebellum_core::budgets::{budget, ActionBudget};
+use cerebellum_permissions::fleet_permissions::budgets::{CALL_RECORD_BEGIN_MS, STORE_MS};
 
-use crate::management_dispatch::ability_access;
+use super::operations as ability_access;
 
 budget!(
     MANAGEMENT_ABILITY_ACCESS_CHOICES,

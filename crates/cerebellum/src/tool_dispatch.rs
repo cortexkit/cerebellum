@@ -1016,7 +1016,7 @@ async fn dispatch_keyed_tool_request(
                     writer,
                     planes,
                     &observation,
-                    ingress.admitted(&observation),
+                    ingress.admitted(&observation.request),
                 )),
             )
             .await;
@@ -1048,7 +1048,7 @@ async fn dispatch_keyed_tool_request(
                     &proxy,
                     planes,
                     &observation,
-                    ingress.admitted(&observation),
+                    ingress.admitted(&observation.request),
                 )),
             ),
         );
@@ -1224,13 +1224,10 @@ pub(super) struct CallObservation {
     /// chosen. Unlike `dispatch`, this covers the interval before the mutation's
     /// audit commitment marks the request's witness.
     pub(super) gate_dispatched: Arc<std::sync::atomic::AtomicBool>,
-    /// Set just before the request is handed to a plane every one of whose
-    /// dispatches passes a commitment that marks `dispatch`.
-    pub(super) commit_point: Arc<std::sync::atomic::AtomicBool>,
+    pub(super) request: cerebellum_core::call::CallObservation,
     /// The request's `origin`, already validated, for the audit rows the call
     /// writes. Attribution only: admission reads the route's own facts.
     pub(super) origin: cerebellum_core::journal::CallOriginRecord,
-    pub(super) call_key: Option<String>,
     reply_release: Option<Arc<grant_enforcement::reply_release::Collector>>,
     input_posted: Option<cerebellum_core::reply_notes::InputPosted>,
     #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
@@ -1249,9 +1246,8 @@ impl CallObservation {
                 .as_ref()
                 .map(|t| Arc::clone(&t.gate_dispatched))
                 .unwrap_or_else(|| Arc::new(std::sync::atomic::AtomicBool::new(false))),
-            commit_point: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            request: Default::default(),
             origin: cerebellum_core::journal::CallOriginRecord::Absent,
-            call_key: None,
             reply_release: None,
             input_posted: None,
             #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
@@ -1265,13 +1261,8 @@ impl CallObservation {
         self
     }
 
-    pub(super) fn commit_point_follows(&self) {
-        self.commit_point
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-    }
-
     fn with_key(mut self, key: String) -> Self {
-        self.call_key = Some(key);
+        self.request.call_key = Some(key);
         self.input_posted = cerebellum_core::reply_notes::INPUT_POSTED
             .try_with(Arc::clone)
             .ok();
@@ -1422,6 +1413,7 @@ pub(super) async fn record_reply(out: &Frame, pending: &mut PendingSettlement, p
                     .unwrap_or_else(|| pending.observation.dispatch.committed()),
                 commit_point: pending
                     .observation
+                    .request
                     .commit_point
                     .load(std::sync::atomic::Ordering::SeqCst),
                 unattributed_commit: cerebellum_core::dispatch_witness::unattributed_commit_count()
@@ -2423,7 +2415,7 @@ pub(super) async fn handle_tool_request_inner(
             writer,
             &accepted_facts,
             planes,
-            call.call_key.as_deref(),
+            call.request.call_key.as_deref(),
         )
         .await;
     }
@@ -2443,7 +2435,7 @@ pub(super) async fn handle_tool_request_inner(
                 )
                 .await;
         }
-        call.commit_point_follows();
+        call.request.commit_point_follows();
         // Claims, snapshots, refs and the extension's own route bookkeeping
         // are keyed by the route resolved here: the head's for a run, so a
         // run acts on its head's tabs and its claims outlive the run's route.
@@ -2510,7 +2502,13 @@ pub(super) async fn handle_tool_request_inner(
     };
     use plane::{PlaneCall, SeamOutcome};
     let reply = Box::pin(
-        PlaneCall::direct(planes, &accepted_facts, (channel, epoch, corr), call).dispatch(dispatch),
+        PlaneCall::direct(
+            planes,
+            &accepted_facts,
+            (channel, epoch, corr),
+            &call.request,
+        )
+        .dispatch(dispatch),
     )
     .await;
     match reply.outcome {
@@ -2556,9 +2554,7 @@ pub(super) async fn handle_tool_request_inner(
     }
 }
 
-tokio::task_local! {
-    pub(super) static BROWSER_CONSENT_PARK_LIMIT: Duration;
-}
+pub(super) use cerebellum_browser::browser::budgets::BROWSER_CONSENT_PARK_LIMIT;
 
 /// Exercise the production dispatch with a shorter inline wait, without changing
 /// the lifetime of the question that must still accept a late answer.

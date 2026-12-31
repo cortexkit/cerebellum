@@ -22,7 +22,10 @@ use tokio::{sync::mpsc, time::Instant};
 
 use crate::ability::call::{AbilityCall, ABILITY_CALL};
 use crate::{
-    ability::activity,
+    ability::{
+        activity,
+        operations::{pick_refusal, resolution_reply},
+    },
     ability_catalog::{
         lookup,
         reconcile::{self, CatalogIdentity},
@@ -35,7 +38,6 @@ use crate::{
     },
     ability_runtime::{grant_required, refusal, Failure, Progress},
     cingulate_client::desk::{self, Ending, InCall, LetGo, NoCard},
-    management_dispatch::ability_access::pick_refusal,
     AcceptedBindFacts, CancelHandle, Frame, ModuleError,
 };
 
@@ -567,7 +569,7 @@ impl<'a> Ingress<'a> {
         }
     }
 
-    pub(super) fn admitted(self, call: &'a crate::CallObservation) -> Self {
+    pub(super) fn admitted(self, call: &'a cerebellum_core::call::CallObservation) -> Self {
         Self {
             key: call.call_key.as_deref(),
             commit_point: Some(&call.commit_point),
@@ -665,9 +667,7 @@ impl Call<'_, '_> {
                 }
                 NamedResolution::Missing(missing) => return Err(refusal(missing.code())),
                 NamedResolution::Invalid(error) => {
-                    return Err(Failure::Reply(
-                        crate::management_dispatch::ability_access::resolution_reply(error),
-                    ));
+                    return Err(Failure::Reply(resolution_reply(error)));
                 }
             }
         };

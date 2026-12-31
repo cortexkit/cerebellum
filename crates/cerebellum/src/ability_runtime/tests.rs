@@ -6,13 +6,13 @@ use subc_protocol::scope::{ScopeAttributes, ScopeKind, ScopeParent, ScopeStamp};
 use subc_protocol::{BindIdentity, Principal, RouteTarget};
 
 use super::inner::{AdmissionRefusal, AdmittedBlock, InvocationMarks, Kind};
-use super::plane::{InnerChecks, SeamResult};
-use super::{PlaneCall, SeamOutcome};
+use super::{PlaneCall, SeamOutcome, SeamResult};
 use crate::ability_grants::{
     turn_on::AbilityVersion, AbilityGrants, GrantRow, GuardRefusal, InvocationGuard, Picks, Reach,
 };
 use crate::computer_grants::ExpectedApp;
 use crate::private_content::{PrivateContent, ReplyPlane};
+use crate::tool_dispatch::plane::InnerChecks;
 use crate::{AcceptedBindFacts, CallObservation, HealthState, Planes};
 
 #[cfg(all(ability_package_host_reviewed, target_os = "macos"))]
@@ -180,7 +180,7 @@ async fn only_the_direct_computer_carrier_takes_late_reply_custody() {
     });
     crate::call_context::CALL_KEY
         .scope("outer-key".into(), async {
-            let direct = PlaneCall::direct(&planes, &facts, REQUEST, &observation);
+            let direct = PlaneCall::direct(&planes, &facts, REQUEST, &observation.request);
             let direct_consent = direct.computer_consent();
             assert_eq!(
                 direct_consent.carrier.unwrap().requester_ref().as_deref(),
@@ -224,7 +224,7 @@ async fn inner_dispatch_uses_outer_route_liveness_and_distinguishes_guard_refusa
     derived.identity.conversation_key = DERIVED.into();
     let call = || PlaneCall {
         conversation_key: OUTER,
-        ..PlaneCall::direct(&planes, &derived, REQUEST, &observation)
+        ..PlaneCall::direct(&planes, &derived, REQUEST, &observation.request)
     };
     let guard = guard();
     let unbound = block.dispatch_for_test(call(), &guard, None).await;
@@ -526,7 +526,7 @@ async fn browser_read_then_refusal_reports_dispatch_per_block() {
     crate::grant_enforcement::scope(cancel, async {
         let call = |facts| PlaneCall {
             conversation_key: OUTER,
-            ..PlaneCall::direct(&planes, facts, REQUEST, &observation)
+            ..PlaneCall::direct(&planes, facts, REQUEST, &observation.request)
         };
         let mut read_facts = derived.clone();
         read_facts.identity.witness = derived.identity.witness.linked();
@@ -582,7 +582,7 @@ async fn nested_plane_puts_the_first_refusal_and_mutation_in_the_existing_block(
             guard: &guard,
             expected_app: None,
         }),
-        ..PlaneCall::direct(&planes, &facts, REQUEST, &observation)
+        ..PlaneCall::direct(&planes, &facts, REQUEST, &observation.request)
     };
     let block = Arc::new(CommitFacts::default());
     BLOCK_COMMIT
@@ -630,7 +630,7 @@ async fn commit_then_fail_in_browser_worker(origin: &'static str) -> (SeamResult
             guard: &guard,
             expected_app: None,
         }),
-        ..PlaneCall::direct(&planes, &facts, REQUEST, &observation)
+        ..PlaneCall::direct(&planes, &facts, REQUEST, &observation.request)
     };
     let result = call
         .dispatch_with(async {
