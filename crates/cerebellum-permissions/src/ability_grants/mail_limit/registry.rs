@@ -14,6 +14,11 @@ use super::{
     AbilityGrants, Applied, FreshAnswers, GuardRefusal, Limits, Permit, StoreError,
 };
 
+#[cfg(any(test, permission_fixtures, mail_source_reviewed))]
+mod assigned;
+#[cfg(any(test, permission_fixtures, mail_source_reviewed))]
+pub use assigned::{AssignedAnswer, AssignedMail, AssignedRefusal};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WatchStamp {
     pub(super) open: bool,
@@ -115,6 +120,8 @@ pub struct CheckedAccess {
     barrier: u64,
     conflict: bool,
     restriction_mark: u64,
+    #[cfg(any(test, permission_fixtures, mail_source_reviewed))]
+    assignment_scope: (String, Option<Arc<str>>),
 }
 
 impl CheckedAccess {
@@ -232,6 +239,10 @@ impl Limits {
             self.observe_false(owner, answer.restriction_revision);
         }
         let state = self.owners.entry(owner.into()).or_default();
+        #[cfg(any(test, permission_fixtures, mail_source_reviewed))]
+        {
+            state.access_position = state.access_position.max(answer.position);
+        }
         let stable = matches!(answer.residence, Residence::Here | Residence::Elsewhere)
             .then_some(answer.residence);
         let revision_conflict = answer.residence_revision < state.residence_revision
@@ -265,12 +276,25 @@ impl Limits {
             barrier: state.residence_barrier,
             conflict,
             restriction_mark: state.restriction_mark,
+            #[cfg(any(test, permission_fixtures, mail_source_reviewed))]
+            assignment_scope: (owner.to_owned(), self.service_machine.clone()),
         }
     }
 
     fn paired(&self, owner: &str, evidence: &Evidence<'_>) -> Option<Option<Applied>> {
         let watch = self.watch.as_ref()?.borrow();
         self.pair_at(owner, evidence, *watch)
+    }
+
+    fn pair_current(&self, evidence: &Evidence<'_>, stamp: WatchStamp) -> bool {
+        stamp.open
+            && stamp == self.seen_watch
+            && evidence.stamp == stamp
+            && self
+                .inventory
+                .as_ref()
+                .is_some_and(|inventory| Arc::ptr_eq(inventory, evidence.inventory))
+            && evidence.inventory.position == evidence.access.answer.position
     }
 
     fn pair_at(
@@ -282,14 +306,7 @@ impl Limits {
         let checked = evidence.access;
         let access = &checked.answer;
         let state = self.owners.get(owner)?;
-        if !stamp.open
-            || stamp != self.seen_watch
-            || evidence.stamp != stamp
-            || self
-                .inventory
-                .as_ref()
-                .is_none_or(|inventory| !Arc::ptr_eq(inventory, evidence.inventory))
-            || evidence.inventory.position != access.position
+        if !self.pair_current(evidence, stamp)
             || access.restriction_revision != state.highest
             || (!access.restricted
                 && (checked.conflict
@@ -364,6 +381,12 @@ impl AbilityGrants {
         state.mail.registry_write = Some(write);
         state.mail.service_identified =
             machine_id.is_some_and(|id| subc_protocol::MachineId::parse(id).is_ok());
+        #[cfg(any(test, permission_fixtures, mail_source_reviewed))]
+        {
+            state.mail.service_machine = machine_id
+                .filter(|_| state.mail.service_identified)
+                .map(Arc::from);
+        }
         Ok(true)
     }
 

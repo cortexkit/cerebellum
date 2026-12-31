@@ -70,6 +70,7 @@ fn main() {
 fn bind_mail_reviews(revisions: &MacReviewRevisions) {
     for cfg in [
         "mail_address_reviewed",
+        "mail_source_reviewed",
         "mail_reviewed",
         "app_commands_reviewed",
         "app_commands_test_support",
