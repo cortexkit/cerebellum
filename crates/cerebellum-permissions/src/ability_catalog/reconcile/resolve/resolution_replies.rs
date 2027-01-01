@@ -13,10 +13,9 @@ fn installed_lookup_refusal_bytes_are_stable() {
             r#"{"message":"This ability is off for this Fonso.","outcome":"ability_off","remedy":"Turn on this ability in this Fonso's settings."}"#,
         ),
     ] {
-        assert_eq!(
-            resolution_reply(ResolutionError::Applied(error)).to_string(),
-            expected
-        );
+        let error = ResolutionError::Applied(error);
+        assert!(error.selection_error().is_some());
+        assert_eq!(resolution_reply(error).to_string(), expected);
     }
 }
 
@@ -29,8 +28,10 @@ fn local_package_refusal_bytes_are_stable() {
         field: "/manifest".into(),
         reason: PackageReason::EntryMissing,
     };
+    let error = ResolutionError::Local(error);
+    assert!(error.selection_error().is_none());
     assert_eq!(
-        resolution_reply(ResolutionError::Local(error)).to_string(),
+        resolution_reply(error).to_string(),
         r#"{"detail":{"field":"/manifest","reason":"entry_missing"},"outcome":"package_invalid"}"#,
     );
 }

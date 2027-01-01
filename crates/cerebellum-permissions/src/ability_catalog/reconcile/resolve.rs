@@ -118,6 +118,17 @@ pub enum ResolutionError {
     Local(PackageError),
 }
 
+impl ResolutionError {
+    /// Only a published selection error has an installed-copy cause.
+    pub fn selection_error(&self) -> Option<&SelectionError> {
+        match self {
+            Self::Applied(error) => Some(error),
+            #[cfg(feature = "module-test-support")]
+            Self::Local(_) => None,
+        }
+    }
+}
+
 pub fn resolution_reply(error: ResolutionError) -> serde_json::Value {
     use crate::ability_catalog::wording::catalog_refusal;
     use serde_json::json;
