@@ -602,7 +602,11 @@ mod desk {
     impl Probe {
         async fn new() -> Result<Self, String> {
             let mut probe = Self {
-                planes: Planes::with_browser_config(Arc::new(HealthState::new()), None),
+                planes: Planes::with_browser_config_journaling(
+                    Arc::new(HealthState::new()),
+                    None,
+                    cerebellum::JournalPersistence::Durable,
+                ),
                 channel: 1,
                 corr: 100,
                 project: format!("desk-arms-{}", std::process::id()),

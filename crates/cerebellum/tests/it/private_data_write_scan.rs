@@ -198,7 +198,7 @@ fn live_examples_do_not_open_operator_stores() {
         }
         let compact: String = code.chars().filter(|c| !c.is_whitespace()).collect();
         for constructor in [
-            "Planes::with_browser_config(",
+            "JournalPersistence::Durable",
             "Planes::new(",
             "production_audit(",
         ] {

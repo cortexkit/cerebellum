@@ -409,15 +409,6 @@ impl Planes {
         crate::browser_config::short_test_browser_config()
     }
 
-    /// Build explicitly configured fixture planes with a durable journal.
-    #[cfg(any(test, module_fixtures))]
-    pub fn with_browser_config(
-        health: Arc<HealthState>,
-        browser_config: Option<BrowserConfig>,
-    ) -> Self {
-        Self::with_browser_config_journaling(health, browser_config, JournalPersistence::Durable)
-    }
-
     /// Build with the journal written wherever the caller says.
     ///
     /// Tests take [`JournalPersistence::Isolated`]. A test that takes `Durable`

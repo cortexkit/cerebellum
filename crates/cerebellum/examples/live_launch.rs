@@ -163,7 +163,11 @@ async fn run_wire_probe(config: BrowserConfig, label: &str) -> bool {
             return false;
         }
     };
-    let planes = Planes::with_browser_config(Arc::new(HealthState::new()), Some(config));
+    let planes = Planes::with_browser_config_journaling(
+        Arc::new(HealthState::new()),
+        Some(config),
+        cerebellum::JournalPersistence::Durable,
+    );
     bind_route(
         &planes,
         TOOL_CHANNEL,
