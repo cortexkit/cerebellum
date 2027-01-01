@@ -698,7 +698,7 @@ fn an_unidentified_profile_root_is_present_and_absent() {
     assert!(!found.fix().needs_stop());
     assert!(found.fix().plan().is_none());
     assert!(found.summary().contains(
-        "choose \"Use them here\" on the approval card about the moved browser profiles."
+        "choose \"Use them here\" on the approval card."
     ));
 }
 

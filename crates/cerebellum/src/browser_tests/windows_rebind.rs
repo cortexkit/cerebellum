@@ -41,10 +41,10 @@ async fn save_question_for_restart(fixture: &Fixture) -> u64 {
     let (reply, question) = open_rebind(&plane, "conversation").await;
     assert_eq!(reply["outcome"], "consent_pending");
     let question = question.unwrap();
-    assert!(question.card.body["params"]["prompt"]
-        .as_str()
-        .unwrap()
-        .ends_with("\nKeeps 2 browser profiles."));
+    assert_eq!(
+        question.card.body["params"]["prompt"],
+        "Keeps 2 browser profiles."
+    );
     for basename in fixture.target_basenames() {
         assert!(!question.card.body.to_string().contains(basename));
     }

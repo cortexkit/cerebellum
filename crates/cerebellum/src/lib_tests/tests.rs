@@ -626,12 +626,12 @@ async fn an_elicited_browser_grant_admits_wire_navigation() {
     assert_eq!(question["params"]["scope"]["tier"], 4);
     assert_eq!(question["params"]["urgency"], "normal");
     // The person must be told, in words they can act on, what the grant
-    // unlocks: each disclosed hazard names the kind of form it allows.
-    let message = json!([question["params"]["prompt"], question["params"]["options"]]).to_string();
+    // unlocks: signing in, paying and sending forms.
+    let message = json!([question["params"]["title"], question["params"]["prompt"]]).to_string();
     for disclosed in [
         "requested.example",
-        "Full site access",
-        "sign-in forms, payment forms and forms the browser can't fully check.",
+        "do everything on",
+        "including signing in, paying, sending and posting",
     ] {
         assert!(
             message.contains(disclosed),

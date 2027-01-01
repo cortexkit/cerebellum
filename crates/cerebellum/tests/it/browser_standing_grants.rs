@@ -1917,7 +1917,7 @@ async fn domain_always_mints_and_authorizes_a_sibling_without_a_card() {
             |question| {
                 assert!(question
                     .to_string()
-                    .contains("Always allow on ovhcloud.com and its subdomains"));
+                    .contains("Also on ovhcloud.com and its subdomains."));
             },
         )
         .await;

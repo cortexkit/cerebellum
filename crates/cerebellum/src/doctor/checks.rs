@@ -96,7 +96,7 @@ const WORDING: &[Wording] = &[
     Wording {
         id: PROFILE_UNIDENTIFIED,
         cause: Code::FonsoBrowserMoved,
-        summary: "The Fonso browser's profile folder was moved or restored, so the Fonso browser won't open it. Ask a Fonso to use its browser, then choose \"Use them here\" on the approval card about the moved browser profiles.",
+        summary: "The Fonso browser's profile folder was moved or restored, so the Fonso browser won't open it. Ask a Fonso to use its browser, then choose \"Use them here\" on the approval card.",
         step: None,
     },
     Wording {
