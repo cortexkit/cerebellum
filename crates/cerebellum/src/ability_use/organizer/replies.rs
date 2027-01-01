@@ -70,9 +70,9 @@ fn refusal_text(code: &str, approval_lost: bool) -> Option<String> {
             "screen_locked" => crate::computer_capability::screen_locked_reply()["remedy"]
                 .as_str()
                 .map(str::to_owned),
-            "accessibility_permission_unavailable" => Some(
-                crate::computer_capability::permissions::running_accessibility_regrant_remedy(),
-            ),
+            "accessibility_permission_unavailable" => {
+                Some(crate::computer_capability::permissions::missing_control_remedy())
+            }
             "permission_missing" => Some(
                 cerebellum_permissions::ability_grants::card_text::NOTES_PERMISSION_REMEDY.into(),
             ),
@@ -177,7 +177,7 @@ fn message(code: &str) -> Option<&'static str> {
             "Nothing was changed. Notes didn't answer. Wait a few seconds, then read the note or list the folders before trying again."
         }
         "ticks_not_read" => {
-            "Nothing was changed. You read this note without its lists and ticks, so it isn't sure what the change would touch. Read it again with `notes.get` until `ticks` is `read`, then use that `revision`."
+            "Nothing was changed. You read this note without its lists and ticks, so it isn't sure what the change would touch. Read it again with `notes.get`. If `ticks` is `read` then, use that `revision`. If it isn't after two tries, ask the person to open this note in Notes: a window of Notes may be waiting there for an answer."
         }
         _ => return None,
     })
