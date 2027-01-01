@@ -1,12 +1,28 @@
 use super::*;
+#[cfg(all(feature = "test-support", ability_package_host_reviewed))]
+use cerebellum::for_tests::abilities::use_tool::ABILITY_USE;
 #[cfg(feature = "test-support")]
-use crate::HealthState;
+use cerebellum::{HealthState, Planes};
+#[cfg(all(feature = "test-support", ability_package_host_reviewed))]
+use cerebellum_ability::items::Event;
+#[cfg(all(feature = "test-support", ability_package_host_reviewed))]
+use cerebellum_ability_service::{
+    ability::Refusal,
+    for_tests::ability::status::{Block, Release},
+};
+#[cfg(feature = "test-support")]
+use cerebellum_permissions::ability_grants::{GrantRow, Picks};
 use cortexkit_test_support::ScratchDir;
+#[cfg(feature = "test-support")]
+use serde_json::Value;
 use std::{fs, path::Path};
+#[cfg(all(feature = "test-support", ability_package_host_reviewed))]
+use subc_protocol::Frame;
+#[cfg(all(feature = "test-support", ability_package_host_reviewed))]
+use tokio::sync::mpsc;
 
 const NAME: &str = "@acme/ability-window";
-pub(super) const MANIFEST: &str =
-    include_str!("../../../../tests/fixtures/test-ability-package.json");
+pub(super) const MANIFEST: &str = include_str!("../../../fixtures/test-ability-package.json");
 pub(super) const VALID_WASM: &[u8] = include_bytes!(
     "../../../../../cerebellum-ability/tests/vectors/package-v1/valid-reach/@acme/ability-sample/module.wasm"
 );
@@ -45,10 +61,7 @@ fn fixture_with_source(folder: &Path, source: FakeStore) -> Fixture {
     let mut planes =
         Planes::with_test_ability_packages(Arc::new(HealthState::new()), folder.into());
     let source = Arc::new(source);
-    Arc::get_mut(&mut planes.management)
-        .unwrap()
-        .abilities
-        .abilities = stores::plane(Platform::Linux, source.clone()).into();
+    abilities_mut(&mut planes).abilities = stores::plane(Platform::Linux, source.clone()).into();
     let fixture = Fixture::with_planes(planes, source);
     fixture.head();
     fixture
@@ -56,13 +69,7 @@ fn fixture_with_source(folder: &Path, source: FakeStore) -> Fixture {
 
 #[cfg(feature = "test-support")]
 fn seed(fixture: &Fixture) {
-    let found = crate::ability_catalog::lookup::find(
-        fixture.planes.catalog.as_deref(),
-        &fixture.planes.management.abilities,
-        NAME,
-    )
-    .unwrap();
-    let version = AbilityVersion::from_package(found.package());
+    let version = cerebellum::for_tests::abilities::package_version(&fixture.planes, NAME);
     let snapshot = fixture.store().snapshot(AGENT, NAME).unwrap();
     let row = GrantRow {
         agent_id: AGENT.into(),
@@ -105,9 +112,7 @@ async fn a_fixture_miss_still_checks_the_package_folder_before_removing_access()
     let misses = Arc::new(AtomicUsize::new(0));
     let calls = misses.clone();
     cerebellum_ability_service::for_tests::ability::set_resolve(
-        &mut Arc::get_mut(&mut fixture.planes.management)
-            .unwrap()
-            .abilities,
+        abilities_mut(&mut fixture.planes),
         Some(Box::new(move |name| {
             assert_eq!(name, NAME);
             calls.fetch_add(1, Ordering::Relaxed);
@@ -218,7 +223,7 @@ async fn folder_fixture_obeys_the_package_host_key() {
     write_package(folder.path(), NAME, MANIFEST.as_bytes(), VALID_WASM);
     let fixture = fixture(folder.path());
     seed(&fixture);
-    let expected = if crate::ABILITY_PACKAGE_HOST_REVIEW_REVISION.is_some() {
+    let expected = if cerebellum::ABILITY_PACKAGE_HOST_REVIEW_REVISION.is_some() {
         // The guest runs and returns {}, which fails the fixture's output schema.
         "ability_output_invalid"
     } else {
@@ -524,19 +529,22 @@ async fn an_installed_answer_is_withheld_whenever_its_permission_ends_before_it_
             let arguments = json!({"ability":NAME,"action":"echo","input":input});
             let frame = Frame::build(
                 FrameType::Request,
-                crate::control_flags(),
+                cerebellum::control_flags(),
                 CHANNEL,
                 1,
                 7,
                 serde_json::to_vec(&json!({"name":ABILITY_USE,"arguments":arguments})).unwrap(),
             )
             .unwrap();
-            let facts = fixture.planes.routes.get(CHANNEL, 1).unwrap();
+            let facts = cerebellum::for_tests::abilities::routes(&fixture.planes)
+                .get(CHANNEL, 1)
+                .unwrap();
             // The queue has one place, and another reply is in it.
             let (writer, mut outgoing) = mpsc::channel(1);
             writer.try_send(frame.clone()).unwrap();
 
-            let management = Arc::clone(&fixture.planes.management);
+            let store =
+                Arc::clone(cerebellum::for_tests::abilities::grant_store(&fixture.planes).unwrap());
             let at_audit_row = Box::new(move |written| {
                 let moment = if written {
                     Withdrawn::AuditRowWritten
@@ -544,16 +552,15 @@ async fn an_installed_answer_is_withheld_whenever_its_permission_ends_before_it_
                     Withdrawn::ProgramEnded
                 };
                 if withdrawn == Some(moment) {
-                    let store = management.abilities.ability_grants.as_ref().unwrap();
                     assert!(store.revoke(AGENT, NAME).unwrap().unwrap().row_removed);
                 }
             });
-            let deadline = tokio::time::Instant::now() + crate::test_support::HANG_GUARD;
+            let deadline = tokio::time::Instant::now() + cerebellum::test_support::HANG_GUARD;
             let call = AROUND_AUDIT_ROW.scope(
                 at_audit_row,
-                crate::call_context::CALL_DEADLINE.scope(
+                cerebellum_core::call_context::CALL_DEADLINE.scope(
                     deadline,
-                    crate::tool_dispatch::ability_calls::handle(
+                    cerebellum::for_tests::abilities::handle_ability(
                         &frame,
                         &writer,
                         &facts,
@@ -628,7 +635,7 @@ async fn packaged_cancel_after_a_host_call_emits_only_the_arbiter_reply() {
     let (writer, mut outgoing) = mpsc::channel(8);
     let frame = Frame::build(
         FrameType::Request,
-        crate::control_flags(),
+        cerebellum::control_flags(),
         CHANNEL,
         1,
         7,
@@ -638,7 +645,7 @@ async fn packaged_cancel_after_a_host_call_emits_only_the_arbiter_reply() {
         .unwrap(),
     )
     .unwrap();
-    crate::handle_frame_for_test(frame, &writer, &fixture.planes)
+    cerebellum::handle_frame_for_test(frame, &writer, &fixture.planes)
         .await
         .unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(5), block.started.notified())
@@ -646,14 +653,14 @@ async fn packaged_cancel_after_a_host_call_emits_only_the_arbiter_reply() {
         .unwrap();
     let cancel = Frame::build(
         FrameType::Cancel,
-        crate::control_flags(),
+        cerebellum::control_flags(),
         CHANNEL,
         1,
         7,
         vec![],
     )
     .unwrap();
-    crate::handle_frame_for_test(cancel, &writer, &fixture.planes)
+    cerebellum::handle_frame_for_test(cancel, &writer, &fixture.planes)
         .await
         .unwrap();
     block.release();

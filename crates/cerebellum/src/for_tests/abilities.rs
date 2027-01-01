@@ -10,6 +10,8 @@ use tokio::sync::mpsc;
 
 pub mod catalog;
 pub mod mail;
+pub mod readers;
+pub mod use_tool;
 
 pub use crate::test_support::organizer_vectors::check as check_organizer_vectors;
 
@@ -25,12 +27,55 @@ pub fn isolated_test_planes(health: &Arc<HealthState>) -> Planes {
     guard_desktop(super::browsers::isolated_test_planes(health))
 }
 
+pub fn reader_planes(
+    source: Arc<dyn cerebellum_ability_service::for_tests::ability::StatusSource>,
+    platform: cerebellum_ability::tokens::Platform,
+) -> Planes {
+    let mut planes = isolated_test_planes(&Arc::new(HealthState::new()));
+    let mut management = crate::management::ManagementPlane::new(Arc::new(
+        crate::computer_capability::apps::PlatformResolver::new(),
+    ));
+    management.abilities.abilities =
+        Arc::new(cerebellum_ability_service::for_tests::ability::stores::plane(platform, source));
+    planes.management = Arc::new(management);
+    planes
+}
+
 pub fn routes(planes: &Planes) -> BrowserTestRoutes<'_> {
     BrowserTestRoutes::for_ability_fixture(&planes.routes)
 }
 
 pub fn abilities_mut(planes: &mut Planes) -> &mut Abilities {
     &mut Arc::get_mut(&mut planes.management).unwrap().abilities
+}
+
+pub fn abilities(planes: &Planes) -> &Abilities {
+    &planes.management.abilities
+}
+
+pub fn grant_store(
+    planes: &Planes,
+) -> Option<&Arc<cerebellum_permissions::ability_grants::AbilityGrants>> {
+    abilities(planes).ability_grants.as_ref()
+}
+
+pub async fn settled_reply(planes: &Planes, principal: &str, key: &str) -> Option<Vec<u8>> {
+    crate::call_record_supervisor::settled_in_order(planes).await;
+    planes.calls.kept_body_for_test(principal, key)
+}
+
+#[cfg(feature = "test-support")]
+pub fn package_version(
+    planes: &Planes,
+    name: &str,
+) -> cerebellum_permissions::ability_grants::turn_on::AbilityVersion {
+    let found = cerebellum_ability_service::ability_catalog::lookup::find(
+        planes.catalog.as_deref(),
+        abilities(planes),
+        name,
+    )
+    .unwrap();
+    cerebellum_permissions::ability_grants::turn_on::AbilityVersion::from_package(found.package())
 }
 
 pub fn set_consent(planes: &mut Planes, consent: Arc<ConsentDesk>) {

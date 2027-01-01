@@ -1,7 +1,11 @@
-use super::*;
+use cerebellum::for_tests::abilities::use_tool::{principal, Fixture, AGENT, CALENDAR, CHANNEL};
+use serde_json::json;
 use subc_protocol::call_mode::CallMode;
 use subc_protocol::scope::{ParentState, ScopeParent};
+use subc_protocol::scope::{ScopeAttributes, ScopeKind, ScopeStamp};
 use subc_protocol::session::{ModuleControlRequest, ModuleControlResponse};
+use subc_protocol::{BindIdentity, Frame, FrameType, RouteTarget};
+use tokio::sync::mpsc;
 
 const HEAD: &str = "runner-ability-head";
 
@@ -28,7 +32,7 @@ pub(super) async fn bind_tool(
     };
     let request = Frame::build(
         FrameType::Request,
-        crate::control_flags(),
+        cerebellum::control_flags(),
         0,
         0,
         9,
@@ -36,7 +40,7 @@ pub(super) async fn bind_tool(
     )
     .unwrap();
     let (writer, mut outgoing) = mpsc::channel(8);
-    crate::handle_frame_for_test(request, &writer, &fixture.planes)
+    cerebellum::handle_frame_for_test(request, &writer, &fixture.planes)
         .await
         .unwrap();
     let ack = outgoing.recv().await.unwrap();
@@ -173,9 +177,16 @@ async fn runner_identity_without_delegation_cannot_use_an_ability_grant() {
 #[cfg(photoshop_export_reviewed)]
 mod photoshop {
     use super::*;
-    use crate::ability::host_builtin;
-    use crate::ability_use::host_command::Outcome;
+    use cerebellum::for_tests::abilities::{abilities_mut, use_tool::ABILITY_USE_CAPABILITY};
+    use cerebellum_ability::package::parse_builtin;
+    use cerebellum_ability::tokens::Platform;
     use cerebellum_ability::{app_command::CommandArgs, package::PHOTOSHOP_EXPORT};
+    use cerebellum_ability_service::ability::host_builtin;
+    use cerebellum_ability_service::ability_use::host_command::Outcome;
+    use cerebellum_ability_service::for_tests::ability::stores::FakeStore;
+    use cerebellum_permissions::ability_grants::{turn_on::AbilityVersion, GrantRow, Picks};
+    use serde_json::Value;
+    use std::sync::{Arc, Mutex};
 
     /// A Mac with a pretend Photoshop, and the commands that reached it.
     fn rig(turned_on: bool) -> (Fixture, Arc<Mutex<Vec<&'static str>>>) {
@@ -183,9 +194,7 @@ mod photoshop {
         let reached = Arc::new(Mutex::new(Vec::new()));
         let commands = Arc::clone(&reached);
         cerebellum_ability_service::for_tests::ability::set_invoke_app_command(
-            &mut Arc::get_mut(&mut fixture.planes.management)
-                .unwrap()
-                .abilities,
+            abilities_mut(&mut fixture.planes),
             Some(Arc::new(move |_, args| {
                 commands.lock().unwrap().push(match args {
                     CommandArgs::PhotoshopDocuments => "documents",
