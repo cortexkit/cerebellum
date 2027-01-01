@@ -156,6 +156,9 @@ struct Params<'a> {
     grant: Option<GrantParams<'a>>,
     /// A grant of several abilities under one operator confirmation.
     items: Option<Vec<GrantItem<'a>>>,
+    /// Whether reading the choices may raise the system's permission question.
+    /// A page that only shows what an ability reads says `"ask": false`.
+    ask: bool,
 }
 
 struct GrantParams<'a> {
@@ -189,6 +192,7 @@ impl<'a> Params<'a> {
             LIST | GUIDES => &["agent_id"],
             GRANT if batch => &["agent_id", "items"],
             GRANT => &["agent_id", "ability", "reach_digest", "picks"],
+            CHOICES => &["agent_id", "ability", "ask"],
             _ => &["agent_id", "ability"],
         };
         if let Some(key) = params
@@ -211,6 +215,7 @@ impl<'a> Params<'a> {
                 ability: "",
                 grant: None,
                 items: Some(GrantItem::parse_all(params)?),
+                ask: true,
             });
         }
         let ability = if matches!(method, LIST | GUIDES) {
@@ -222,6 +227,10 @@ impl<'a> Params<'a> {
             }
             ability
         };
+        let ask = match params.get("ask") {
+            Some(ask) => ask.as_bool().ok_or_else(|| invalid("/ask", "wrong_type"))?,
+            None => true,
+        };
         let grant = (method == GRANT)
             .then(|| GrantParams::parse(params, ""))
             .transpose()?;
@@ -230,6 +239,7 @@ impl<'a> Params<'a> {
             ability,
             grant,
             items: None,
+            ask,
         })
     }
 }
@@ -689,8 +699,8 @@ async fn dispatch(
         return Ok(Some(json!({"result": result})));
     }
     let request = match caller {
-        Caller::Desktop => PickRequest::DesktopChoices,
-        Caller::Device => PickRequest::ChoicesWithoutSetup,
+        Caller::Desktop if params.ask => PickRequest::DesktopChoices,
+        Caller::Desktop | Caller::Device => PickRequest::ChoicesWithoutSetup,
         Caller::Prefrontal | Caller::AgentRun => {
             unreachable!("prefrontal and agent runs are not admitted to choices")
         }

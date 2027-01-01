@@ -160,7 +160,7 @@ async fn paired_phone_and_app_grant_after_same_route_confirmation_and_revoke() {
 }
 
 #[tokio::test]
-async fn paired_choices_never_start_os_setup_while_local_desktop_still_asks() {
+async fn only_local_choices_that_may_ask_start_os_setup() {
     let mut replies = Vec::new();
     for (harness, stamps) in [
         (PHONE_HARNESS, production()),
@@ -178,9 +178,31 @@ async fn paired_choices_never_start_os_setup_while_local_desktop_still_asks() {
         f.planes.routes.insert(19, 1, desktop());
         let local = call(&f.planes, CHOICES, params(CHOICES)).await;
         assert_eq!(local["outcome"], "ability_setup_declined", "{local}");
+        for (ask, outcome) in [
+            (json!(true), "ability_setup_declined"),
+            (json!(false), "ability_store_unavailable"),
+            (json!("no"), "invalid_request"),
+        ] {
+            let mut quiet = params(CHOICES);
+            quiet["ask"] = ask;
+            let reply = call(&f.planes, CHOICES, quiet).await;
+            assert_eq!(reply["outcome"], outcome, "{reply}");
+            if outcome == "ability_store_unavailable" {
+                replies.push(reply);
+            }
+        }
     }
     assert_eq!(replies[0]["outcome"], "ability_store_unavailable");
-    assert_eq!(replies[0], replies[1]);
+    assert!(replies.iter().all(|reply| *reply == replies[0]));
+    // Only reading the choices can raise the question.
+    let f = unbound();
+    f.planes.routes.insert(19, 1, desktop());
+    for method in [LIST, GRANT, REVOKE] {
+        let mut with_ask = params(method);
+        with_ask["ask"] = json!(false);
+        let reply = call(&f.planes, method, with_ask).await;
+        assert_eq!(reply["detail"]["field"], "/ask", "{method}: {reply}");
+    }
 }
 
 #[tokio::test]

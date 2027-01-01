@@ -35,7 +35,8 @@ pub trait ChoiceReads: Sync {
 pub enum PickRequest {
     AttendedCall,
     DesktopChoices,
-    /// A paired device cannot present a system permission prompt on this computer.
+    /// The system must not ask: a paired device cannot show its question on
+    /// this computer, and a page that only shows the choices did not want one.
     ChoicesWithoutSetup,
     Grant,
 }
