@@ -1216,6 +1216,9 @@ phrases! {
     CardAppAccess = "card_app_access", SENTENCE,
         "Text below an app approval card's title, describing what access to the app includes.":
         "It can read this app and act in it.",
+    CardAppAccessNamed { fonso: Option<Fonso> } = "card_app_access_named", SENTENCE,
+        "Text below the title of the approval card for an app whose signature has changed, after the sentence about the signature. It names the Fonso, because 'it' would mean the app there. With no fonso use 'This Fonso'.":
+        format!("{} can read this app and act in it.", fonso.as_ref().map_or("This Fonso", |fonso| &fonso.name)),
     CardAppFilesCanChange = "card_app_files_can_change", SENTENCE,
         "Text below an app approval card's title when other programs can change the app's files and approval is limited to this running process.":
         "Other programs can change this app's files, so this ends when it closes.",
@@ -1306,6 +1309,9 @@ phrases! {
     CardSiteEditCanSave = "card_site_edit_can_save", SENTENCE,
         "Text below an Edit website approval card's title, warning that the website can save something on clicks and typing.":
         "Clicks and typing can already save something on some sites.",
+    CardSiteEditIfAllowed = "card_site_edit_if_allowed", SENTENCE,
+        "Text below an Edit website approval card's title, right after the sentence that the Fonso can only browse there so far. It describes what Edit would include and when it asks again.":
+        "If you allow it, it can read, click and fill in fields. It asks again before it sends a form, as far as the browser can tell.",
     CardSiteFull = "card_site_full", SENTENCE,
         "Text below a Full website approval card's title, describing what complete access includes.":
         "Everything you can do there, including signing in, paying, sending and posting.",

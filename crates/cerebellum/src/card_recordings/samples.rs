@@ -115,6 +115,13 @@ fn computer_cards() -> Vec<Sample> {
         card("app-once", editor(), &["allow_once", "deny"], false, None),
         card("app-changed", editor(), &["allow_30m", "deny"], true, None),
         card(
+            "app-changed-for-a-named-fonso",
+            editor(),
+            &["allow_30m", "deny"],
+            true,
+            cedar,
+        ),
+        card(
             "app-of-an-unknown-publisher",
             published(
                 "",

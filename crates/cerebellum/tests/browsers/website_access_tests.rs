@@ -497,20 +497,20 @@ fn assert_site_card(card: &Value, target: BrowserTarget, level: u8, added: bool)
         _ => unreachable!(),
     };
     let context = browser_context(target);
-    let already = if added && level == 3 {
-        "So far it can only browse there. "
+    let text = if added && level == 3 {
+        text.replacen(
+            "It can read",
+            "So far it can only browse there. If you allow it, it can read",
+            1,
+        )
     } else {
-        ""
+        text.to_owned()
     };
     assert_eq!(
         card["title"],
         format!("Let this Fonso {action} app.example.com:8443?")
     );
-    assert_eq!(
-        card["prompt"],
-        format!("{context} {already}{text}"),
-        "{card}"
-    );
+    assert_eq!(card["prompt"], format!("{context} {text}"), "{card}");
     assert_eq!(card["facts"], json!([]));
     let timed = option(card, SITE);
     assert_eq!(timed["label"], "Allow for 30 minutes");

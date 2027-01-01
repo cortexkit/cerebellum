@@ -442,9 +442,10 @@ pub fn website_access_copy(
         }
         WebsiteAccessOffer::Edit => {
             if escalation {
-                prompt.push(Phrase::CardSiteBrowseAlready);
+                prompt.extend([Phrase::CardSiteBrowseAlready, Phrase::CardSiteEditIfAllowed]);
+            } else {
+                prompt.push(Phrase::CardSiteEdit);
             }
-            prompt.push(Phrase::CardSiteEdit);
         }
         WebsiteAccessOffer::Full => prompt.push(Phrase::CardSiteFull),
     }

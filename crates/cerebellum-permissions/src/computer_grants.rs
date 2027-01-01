@@ -3322,7 +3322,14 @@ fn question_body_for_scope(
             code,
         } => {
             facts.extend(code.provenance().facts(bundle_identity));
-            prompt.push(Phrase::CardAppAccess);
+            prompt.push(if signature_changed {
+                // After the sentence about the signature, "it" would mean the app.
+                Phrase::CardAppAccessNamed {
+                    fonso: fonso.cloned(),
+                }
+            } else {
+                Phrase::CardAppAccess
+            });
             if need.is_terminal() {
                 prompt.push(Phrase::CardTerminalAccess);
             }

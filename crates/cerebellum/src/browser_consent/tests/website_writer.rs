@@ -656,7 +656,7 @@ async fn escalation_headlines_name_edit_and_full_without_offering_public_for_ful
             );
             assert_eq!(
                 card["prompt"],
-                "In its own browser. So far it can only browse there. It can read, click and fill in fields. It asks again before it sends a form, as far as the browser can tell. Clicks and typing can already save something on some sites."
+                "In its own browser. So far it can only browse there. If you allow it, it can read, click and fill in fields. It asks again before it sends a form, as far as the browser can tell. Clicks and typing can already save something on some sites."
             );
         }
         fixture.settle_choice("escalate", SITE).await;
