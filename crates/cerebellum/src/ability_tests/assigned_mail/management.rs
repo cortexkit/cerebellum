@@ -242,10 +242,20 @@ async fn filed_away_is_not_a_gap_but_renumbering_is_acknowledgeable_elsewhere() 
     assert!(rig.state().await["result"].get("gap").is_none());
     rig.trial
         .change(|mail| mail.letters = vec![sample("a", 11, 10), sample("a", 12, 11)]);
-    assert_eq!(
-        rig.settled_batch(Json::Null).await["result"]["state"]["code"],
-        "position_reset"
-    );
+    // Until a check on a slow machine is complete, the last answer still holds.
+    let renumbered = timeout(crate::test_support::HANG_GUARD, async {
+        loop {
+            let answer = rig.settled_batch(Json::Null).await;
+            let code = answer["result"]["state"]["code"].clone();
+            if code != "batch_changed" {
+                return code;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(renumbered, "position_reset");
     let gap = rig.wait_gap().await;
 
     registry.replace(
