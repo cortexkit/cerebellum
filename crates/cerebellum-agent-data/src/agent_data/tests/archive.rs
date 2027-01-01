@@ -27,20 +27,15 @@ pub(super) fn restore_step() -> Value {
     step
 }
 
-async fn refused(planes: &Planes, method: &str, params: Value) -> Value {
-    let (ty, e) = wire(
-        planes,
-        facts("entorhinal"),
-        json!({"method":method,"params":params}),
-    )
-    .await;
+async fn refused(planes: &Stores, method: &str, params: Value) -> Value {
+    let (ty, e) = invoke(planes, json!({"method":method,"params":params})).await;
     assert_eq!(ty, FrameType::Error, "{method}: {e}");
     e
 }
 
 /// Flag the agent, then archive it: prepare, export and release to the
 /// archive file. The door publishes the archived items under the restore cut.
-async fn archive(writer: &Planes, door: &FakeDoor, flags: &[Source]) -> Value {
+async fn archive(writer: &Stores, door: &FakeDoor, flags: &[Source]) -> Value {
     writer
         .private_content
         .import_agent(AGENT, &flags.iter().copied().collect())

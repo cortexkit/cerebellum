@@ -52,7 +52,9 @@ fn refuse(document: &Document, reserve: usize) {
 
 #[test]
 fn import_and_abort_candidates_fit_exactly_then_refuse_one_more_byte() {
-    let fixture = include_bytes!("../../tests/fixtures/reader/unanswered-import.json");
+    let fixture = include_bytes!(
+        "../../../../../cerebellum/src/agent_data/tests/fixtures/reader/unanswered-import.json"
+    );
     for finish_subject in [false, true] {
         let mut document = schema::decode(fixture).unwrap();
         // Keep this second import parked even when the subject completes.
@@ -94,7 +96,7 @@ fn import_and_abort_candidates_fit_exactly_then_refuse_one_more_byte() {
 #[test]
 fn v2_admission_reserves_the_exact_v3_envelope_but_writes_no_stage() {
     let mut document = schema::decode(include_bytes!(
-        "../../tests/fixtures/reader/old-v2-pending-import.json"
+        "../../../../../cerebellum/src/agent_data/tests/fixtures/reader/old-v2-pending-import.json"
     ))
     .unwrap();
     schema::convert_legacy_stages(&mut document).unwrap();
@@ -238,7 +240,7 @@ fn prepare_and_export_reserve_only_the_unknown_serialized_growth() {
     );
 
     let document = schema::decode(include_bytes!(
-        "../../tests/fixtures/reader/unanswered-import.json"
+        "../../../../../cerebellum/src/agent_data/tests/fixtures/reader/unanswered-import.json"
     ))
     .unwrap();
     // Addition of known reserve and the unknown reply bound must refuse on

@@ -19,7 +19,24 @@
 //! When re-recording, update [`RECORDED_AT`] and the README text below to
 //! match the code being recorded, then publish the directory as a whole.
 
-use super::archive::{archive_release, cut, restore_step, ARCHIVE_CUT, RESTORE_CUT};
+const ARCHIVE_CUT: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const RESTORE_CUT: &str = "cccccccccccccccccccccccccccccccc";
+
+fn cut(id: &str) -> Value {
+    json!({"refs":[{"ref_kind":"agent","ref":AGENT}],"cutId":id})
+}
+
+fn archive_release() -> Value {
+    let mut release = cut(ARCHIVE_CUT);
+    release["archive"] = json!("0123456789abcdef0123456789abcdef");
+    release
+}
+
+fn restore_step() -> Value {
+    let mut step = cut(RESTORE_CUT);
+    step["sourceCutId"] = json!(ARCHIVE_CUT);
+    step
+}
 use super::*;
 use subc_protocol::FrameType::{Error, Response};
 

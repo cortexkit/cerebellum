@@ -265,7 +265,7 @@ fn empty_cut(door: &FakeDoor, cut: &str) {
     door.sealed.lock().unwrap().insert(cut.into(), json!([]));
 }
 
-async fn refused_for_space(receiver: &Planes, op: Op, args: Value, before: &[u8]) {
+async fn refused_for_space(receiver: &Stores, op: Op, args: Value, before: &[u8]) {
     let refusal = refused(receiver, op, args).await;
     assert_eq!(refusal.code, RefusalCode::Unavailable);
     assert!(

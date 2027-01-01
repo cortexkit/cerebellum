@@ -379,6 +379,7 @@ test-observer = []
 
 [dependencies]
 cerebellum-ability-service = { path = "crates/cerebellum-ability-service" }
+cerebellum-agent-data = { path = "crates/cerebellum-agent-data" }
 cerebellum-computer = { path = "crates/cerebellum-computer" }
 cerebellum-core = { path = "crates/cerebellum-core" }
 cerebellum-desktop = { path = "crates/cerebellum-desktop" }
@@ -398,6 +399,7 @@ cerebellum-windows = { path = "crates/cerebellum-windows" }
 [dev-dependencies]
 cerebellum = { path = ".", features = ["module-fixtures"] }
 cerebellum-ability-service = { path = "crates/cerebellum-ability-service", features = ["test-support"] }
+cerebellum-agent-data = { path = "crates/cerebellum-agent-data", features = ["test-support"] }
 cerebellum-computer = { path = "crates/cerebellum-computer", features = ["test-support"] }
 cerebellum-core = { path = "crates/cerebellum-core", features = ["test-support"] }
 cerebellum-desktop = { path = "crates/cerebellum-desktop", features = ["test-support"] }
@@ -414,6 +416,7 @@ write_crate() {
 }
 write_module_manifest
 write_crate cerebellum-ability-service $'[features]\ntest-support = []\nmodule-test-support = []'
+write_crate cerebellum-agent-data $'[features]\ntest-support = []'
 write_crate cerebellum-core $'[features]\ntest-support = []\ntest-support-notes = []'
 write_crate cerebellum-computer $'[features]\ntest-support = []\n\n[dependencies]\ncerebellum-core = { path = "../cerebellum-core" }'
 write_crate cerebellum-desktop $'[features]\ntest-support = []\nmodule-test-support = []\ndesk-probe = []\n\n[dependencies]\ncerebellum-core = { path = "../cerebellum-core" }'
@@ -752,7 +755,7 @@ expect_release() {
 }
 release_arguments=(--output-dir "$scratch/review-output")
 expect_release 'an ordinary program' 0 'release binaries' '-vV tree build run'
-for state in marked:PERMISSIONS marked:DESKTOP missing empty folder unreadable; do
+for state in marked:PERMISSIONS marked:DESKTOP marked:AGENT_DATA missing empty folder unreadable; do
   # Root reads a file without any permission, so there this case proves nothing.
   if [[ $state == unreadable && $(id -u) == 0 ]]; then
     echo 'NOT VERIFIED: an unreadable program (these tests run as root)'
@@ -785,7 +788,8 @@ for planted in 'cerebellum-permissions test-support' 'cerebellum-permissions mod
   'cerebellum-permissions desk-probe' 'cerebellum-core test-support' 'cerebellum-computer test-support' \
   'cerebellum-desktop test-support' 'cerebellum-desktop module-test-support' 'cerebellum-desktop desk-probe' \
   'cerebellum-browser test-support' 'cerebellum-chrome test-support' \
-  'cerebellum-ability-service test-support' 'cerebellum-ability-service module-test-support'; do
+  'cerebellum-ability-service test-support' 'cerebellum-ability-service module-test-support' \
+  'cerebellum-agent-data test-support'; do
   read -r package feature <<< "$planted"
   plant "${normal_dependency}s|\"crates/$package\"|&, features = [\"$feature\"]|"
   expected="$package has the feature $feature, which must not ship"

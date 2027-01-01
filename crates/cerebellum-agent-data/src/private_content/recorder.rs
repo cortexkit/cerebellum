@@ -90,7 +90,7 @@ impl Document {
     }
 }
 
-pub(crate) fn closed_answer() -> Value {
+pub fn closed_answer() -> Value {
     json!({"private_content":true,"sources":SOURCES})
 }
 
@@ -274,8 +274,8 @@ impl PrivateContent {
         )
     }
 
-    #[cfg(test)]
-    pub(crate) fn answer_exact_at(&self, stamp: &ScopeStamp, now: u64) -> Value {
+    #[cfg(any(test, agent_data_fixtures))]
+    pub fn answer_exact_at(&self, stamp: &ScopeStamp, now: u64) -> Value {
         self.read_exact(
             &SessionKey::from_stamp(stamp).unwrap(),
             None,
@@ -285,8 +285,8 @@ impl PrivateContent {
         .0
     }
 
-    #[cfg(test)]
-    pub(crate) async fn mark_exact_at(
+    #[cfg(any(test, agent_data_fixtures))]
+    pub async fn mark_exact_at(
         self: &Arc<Self>,
         stamp: &ScopeStamp,
         retention: Retention,

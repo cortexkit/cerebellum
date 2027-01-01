@@ -349,6 +349,7 @@ dependencies = [
  "cerebellum-ability-host",
  "cerebellum-ability-pim",
  "cerebellum-ability-service",
+ "cerebellum-agent-data",
  "cerebellum-bridge-protocol",
  "cerebellum-browser",
  "cerebellum-chrome",
@@ -488,6 +489,22 @@ dependencies = [
  "subc-transport",
  "tokio",
  "unicode-segmentation",
+]
+
+[[package]]
+name = "cerebellum-agent-data"
+version = "0.4.0"
+dependencies = [
+ "cerebellum-ability",
+ "cerebellum-core",
+ "cerebellum-permissions",
+ "cortexkit-role-agent-data",
+ "cortexkit-test-support",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subc-protocol",
+ "tokio",
 ]
 
 [[package]]

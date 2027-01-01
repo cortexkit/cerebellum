@@ -14,13 +14,13 @@ pub(in crate::agent_data) fn replace(path: &Path, bytes: &[u8]) -> Result<(), Re
 /// on Unix the caller must still sync the parent before trusting the entry.
 pub(super) fn rename(path: &Path, bytes: &[u8]) -> Result<(), ReplaceError> {
     directory(path).map_err(ReplaceError::BeforeRename)?;
-    #[cfg(test)]
+    #[cfg(any(test, agent_data_fixtures))]
     faults::run(path, faults::Point::BeforeReplace).map_err(ReplaceError::BeforeRename)?;
     replace_atomically(path, bytes, |_| Ok(()))
 }
 
 pub(super) fn confirm(path: &Path) -> io::Result<()> {
-    #[cfg(test)]
+    #[cfg(any(test, agent_data_fixtures))]
     faults::run(path, faults::Point::AfterRename)?;
     confirm_replacement(path)
 }
@@ -32,7 +32,7 @@ fn directory(path: &Path) -> io::Result<&Path> {
 
 /// A successful Windows write-through move needs no second flush.
 fn confirm_replacement(path: &Path) -> io::Result<()> {
-    #[cfg(test)]
+    #[cfg(any(test, agent_data_fixtures))]
     faults::run(path, faults::Point::Sync)?;
     #[cfg(unix)]
     crate::private_content::sync_directory(directory(path)?)?;
@@ -70,7 +70,7 @@ pub(in crate::agent_data) fn sync_replacement(path: &Path, candidate: &[u8]) -> 
 
 #[cfg(windows)]
 fn sync_survivor(path: &Path) -> io::Result<Option<Vec<u8>>> {
-    #[cfg(test)]
+    #[cfg(any(test, agent_data_fixtures))]
     faults::run(path, faults::Point::Sync)?;
     rewrite_survivor(path).map_err(|error| io::Error::other(error.message))
 }
@@ -92,8 +92,8 @@ pub(in crate::agent_data) fn rewrite_survivor(
     Ok(bytes)
 }
 
-#[cfg(test)]
-pub(in crate::agent_data) mod faults {
+#[cfg(any(test, agent_data_fixtures))]
+pub mod faults {
     use super::*;
     use std::{
         collections::BTreeMap,
@@ -102,7 +102,7 @@ pub(in crate::agent_data) mod faults {
     };
 
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-    pub(crate) enum Point {
+    pub enum Point {
         BeforeReplace,
         AfterRename,
         Sync,
@@ -116,7 +116,7 @@ pub(in crate::agent_data) mod faults {
     type Hook = dyn Fn(Point) -> io::Result<()> + Send + Sync;
     static HOOKS: Mutex<BTreeMap<PathBuf, Arc<Hook>>> = Mutex::new(BTreeMap::new());
 
-    pub(crate) struct Installed(PathBuf);
+    pub struct Installed(PathBuf);
 
     impl Drop for Installed {
         fn drop(&mut self) {
@@ -124,7 +124,7 @@ pub(in crate::agent_data) mod faults {
         }
     }
 
-    pub(crate) fn install(
+    pub fn install(
         path: &Path,
         hook: impl Fn(Point) -> io::Result<()> + Send + Sync + 'static,
     ) -> Installed {

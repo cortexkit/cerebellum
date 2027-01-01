@@ -18,19 +18,20 @@ use tokio::time::{timeout_at, Instant};
 /// The refusal Entorhinal sends while its waiting table can't be read.
 const STORE_UNAVAILABLE: &str = "store_unavailable";
 
-pub(crate) enum CallError {
+#[derive(Clone, Debug)]
+pub enum CallError {
     Transport,
     Refused(String),
 }
 
-pub(crate) type Reply<'a, T> = Pin<Box<dyn Future<Output = Result<T, CallError>> + Send + 'a>>;
+pub type Reply<'a, T> = Pin<Box<dyn Future<Output = Result<T, CallError>> + Send + 'a>>;
 
 /// Open the host's route without giving the participant an authenticated connection.
-pub(crate) trait WaitingOpener: Send + Sync {
+pub trait WaitingOpener: Send + Sync {
     fn open(&self) -> Reply<'_, Box<dyn WaitingRoute>>;
 }
 
-pub(crate) trait WaitingRoute: Send {
+pub trait WaitingRoute: Send {
     fn call(&mut self, method: &'static str, params: Value) -> Reply<'_, Value>;
 }
 
@@ -84,7 +85,7 @@ pub(crate) enum Unread {
 
 impl Participant {
     /// Use `opener` to ask Entorhinal which agents are waiting for a move.
-    pub(crate) fn set_waiting_route(&self, opener: Arc<dyn WaitingOpener>) {
+    pub fn set_waiting_route(&self, opener: Arc<dyn WaitingOpener>) {
         *self.waiting.lock().unwrap() = Source::Wired(opener);
     }
 
@@ -94,8 +95,9 @@ impl Participant {
 
     /// An in-memory participant that behaves like a durable one whose
     /// waiting route was never configured.
-    #[cfg(test)]
-    pub(crate) fn unwired_for_test() -> Self {
+    #[cfg(any(test, agent_data_fixtures))]
+    #[doc(hidden)]
+    pub fn unwired_for_test() -> Self {
         let participant = Self::in_memory();
         *participant.waiting.lock().unwrap() = Source::Unwired;
         participant

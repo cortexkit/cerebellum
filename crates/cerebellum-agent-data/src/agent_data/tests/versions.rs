@@ -2,7 +2,7 @@
 
 use super::*;
 
-fn durable(door: &Arc<FakeDoor>, path: &Path) -> Planes {
+fn durable(door: &Arc<FakeDoor>, path: &Path) -> Stores {
     let mut planes = planes(door);
     planes.agent_data = Arc::new(Participant {
         path: Some(path.to_owned()),
@@ -230,9 +230,8 @@ async fn checkpoint_versions_this_build_cannot_read_are_unavailable() {
         std::fs::write(&path, bytes).unwrap();
         let door = Arc::new(FakeDoor::default());
         let planes = durable(&door, &path);
-        let (ty, e) = wire(
+        let (ty, e) = invoke(
             &planes,
-            facts("entorhinal"),
             json!({"method":"agent_data.status","params":params()}),
         )
         .await;

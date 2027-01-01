@@ -5,7 +5,7 @@ use crate::agent_data::{waiting, Participant};
 use subc_protocol::scope::ScopeStamp;
 use tokio::time::Instant;
 
-pub(crate) trait VerifiedSession: Sync {
+pub trait VerifiedSession: Sync {
     fn agent_id(&self) -> Option<&str>;
     fn stamps(&self) -> [Option<&ScopeStamp>; 2];
 
@@ -33,7 +33,7 @@ fn routes_disagree<'a>(
 
 /// Even an empty local store cannot clear a session until we know whose
 /// flags to look for and whether a transfer of those flags is still pending.
-pub(crate) async fn checked_query(
+pub async fn checked_query(
     participant: &Arc<Participant>,
     store: &Arc<PrivateContent>,
     verified: &dyn VerifiedSession,
@@ -88,11 +88,11 @@ pub(crate) async fn checked_query(
 }
 
 impl PrivateContent {
-    pub(crate) fn export_agent(&self, agent: &str) -> BTreeSet<Source> {
+    pub fn export_agent(&self, agent: &str) -> BTreeSet<Source> {
         self.export_agent_at(agent, crate::wall_clock_ms())
     }
 
-    pub(crate) fn export_agent_at(&self, agent: &str, now: u64) -> BTreeSet<Source> {
+    pub fn export_agent_at(&self, agent: &str, now: u64) -> BTreeSet<Source> {
         let mut state = self.state.lock().unwrap();
         prune(&mut state.document, now);
         let mut sources = state.permanent_labels(agent);
@@ -162,12 +162,8 @@ impl PrivateContent {
     }
 
     /// Seed permanent legacy labels for tests of earlier checkpoints and local persistence.
-    #[cfg(test)]
-    pub(crate) async fn import_agent(
-        self: &Arc<Self>,
-        agent: &str,
-        sources: &BTreeSet<Source>,
-    ) -> bool {
+    #[cfg(any(test, agent_data_fixtures))]
+    pub async fn import_agent(self: &Arc<Self>, agent: &str, sources: &BTreeSet<Source>) -> bool {
         let failures = {
             let mut state = self.state.lock().unwrap();
             state.document.version = state.document.version.max(3);

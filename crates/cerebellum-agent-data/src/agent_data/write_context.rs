@@ -7,10 +7,10 @@ use tokio::time::Instant;
 
 /// Leave time for terminal selection rather than starting another disk sync
 /// just as the call expires. This bounds the start, not the syscall itself.
-pub(super) const SYNC_RETRY_CUTOFF: Duration = Duration::from_millis(25);
+pub const SYNC_RETRY_CUTOFF: Duration = Duration::from_millis(25);
 
 #[derive(Debug)]
-pub(crate) enum Failure {
+pub enum Failure {
     Refusal(ErrorBody),
     Silent,
 }
@@ -21,16 +21,16 @@ impl From<ErrorBody> for Failure {
     }
 }
 
-pub(crate) type Outcome<T> = Result<T, Failure>;
+pub type Outcome<T> = Result<T, Failure>;
 
-pub(crate) enum AgentDataWrite {
+pub enum AgentDataWrite {
     Intermediate,
     OutcomeBearing,
 }
 
 /// Share the route's terminal decision with a checkpoint worker without
 /// giving that worker access to the route or to reply delivery.
-pub(crate) trait WriteTurn: Send + Sync {
+pub trait WriteTurn: Send + Sync {
     fn watch_reply(&self) -> tokio::sync::oneshot::Receiver<bool>;
     fn publish_read(&self, publish: Box<dyn FnOnce() + '_>) -> bool;
     fn authorize_write(&self, kind: AgentDataWrite) -> bool;
@@ -39,14 +39,14 @@ pub(crate) trait WriteTurn: Send + Sync {
 }
 
 #[derive(Clone)]
-pub(crate) struct WriteContext {
+pub struct WriteContext {
     terminal: Option<Arc<dyn WriteTurn>>,
     deadline: Option<Instant>,
 }
 
 impl WriteContext {
     /// Task locals aren't inherited by blocking workers.
-    pub(crate) fn capture(terminal: Option<Arc<dyn WriteTurn>>) -> Self {
+    pub fn capture(terminal: Option<Arc<dyn WriteTurn>>) -> Self {
         Self {
             terminal,
             deadline: CALL_DEADLINE.try_with(|deadline| *deadline).ok(),

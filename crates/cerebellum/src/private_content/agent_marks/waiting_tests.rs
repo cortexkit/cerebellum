@@ -12,7 +12,6 @@ use crate::{
         reader::{CallError, CatalogReadReply, CatalogReadRoute},
         route::{CatalogOpener, OpenedRoute},
     },
-    agent_data::waiting::{decode, Unread, Waiting},
     private_content_marks_tests::{
         bind_tool_scope, exact_scope, head_stamp, program_stamp, query_scopes, query_wire,
         Supervisor,
@@ -22,9 +21,13 @@ use crate::{
 use std::{
     future::Future,
     pin::Pin,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Mutex,
+    },
 };
 use subc_protocol::{scope::ScopeStamp, Principal};
+use tokio::time::Instant;
 
 const AGENT: &str = "agent_0000000000000042";
 const OTHER: &str = "agent_0000000000000099";
@@ -432,9 +435,9 @@ async fn flags_imported_while_the_query_waits_are_in_its_answer() {
 
 #[tokio::test]
 async fn query_rechecks_live_bindings_and_epochs_after_the_move_wait() {
-    use crate::private_content::format_tests::Scratch;
     use crate::private_content_marks_tests::FRESH_AND_V4;
     use crate::scope_watch::ScopeKey;
+    use cerebellum_agent_data::for_tests::{read_marks, MarkScratch as Scratch};
 
     let actions = [
         "different parent agent",
@@ -548,9 +551,9 @@ async fn query_rechecks_live_bindings_and_epochs_after_the_move_wait() {
             )
             .await;
         planes.private_content.wait_for_writer().await;
-        let disk = load(&scratch.marks()).unwrap().unwrap();
-        assert_eq!(disk.version, 4, "{action}");
-        assert!(disk.heads.is_empty() && disk.runs.is_empty(), "{action}");
+        let disk = read_marks(&scratch.marks()).unwrap().unwrap();
+        assert_eq!(disk.version(), 4, "{action}");
+        assert!(disk.legacy_empty(), "{action}");
         assert_eq!(entorhinal.asked_about(), [AGENT], "{action}");
         if matches!(action, "flag" | "closed") {
             assert_eq!(
@@ -558,14 +561,12 @@ async fn query_rechecks_live_bindings_and_epochs_after_the_move_wait() {
                 r#"{"private_content":true,"sources":["desktop_app"]}"#
             );
             assert_eq!(
-                disk.sessions.heads[&SessionKey::from_stamp(&parent).unwrap()].marks
-                    [&Source::DesktopApp]
-                    .agent(),
+                disk.exact_head_agent(&parent, Source::DesktopApp),
                 Some(AGENT)
             );
         } else {
             assert_eq!(text(&reply), ALL_SOURCES, "{action}");
-            assert!(disk.sessions.heads.is_empty(), "{action}");
+            assert!(disk.exact_heads_empty(), "{action}");
             assert_eq!(
                 fs::read(scratch.marks()).unwrap(),
                 before.unwrap(),
@@ -634,32 +635,4 @@ async fn a_durable_participant_without_its_route_answers_private() {
     planes.agent_data = Arc::new(crate::agent_data::Participant::unwired_for_test());
     let here = bind_head(&planes, 2, "here", AGENT);
     assert_eq!(text(&query_scopes(&planes, &here, None).await), ALL_SOURCES);
-}
-
-#[test]
-fn entorhinal_samples_decode_to_their_typed_answers() {
-    assert_eq!(
-        decode(AGENT, &pending(AGENT)),
-        Ok(Waiting::Pending {
-            cut_id: "11223344556677889900aabbccddeeff".into(),
-            since_ms: Some(690),
-        })
-    );
-    assert_eq!(decode(AGENT, &settled(AGENT)), Ok(Waiting::NotWaiting));
-    assert_eq!(decode(OTHER, &settled(OTHER)), Ok(Waiting::NotWaiting));
-    assert_eq!(decode(AGENT, &settled(OTHER)), Err(Unread::OtherAgent));
-    assert_eq!(
-        decode(AGENT, &json!({"agent_id":AGENT,"waiting":true})),
-        Err(Unread::Malformed)
-    );
-    assert_eq!(
-        decode(
-            AGENT,
-            &json!({"agent_id":AGENT,"waiting":true,"cut_id":"11223344556677889900aabbccddeeff"})
-        ),
-        Ok(Waiting::Pending {
-            cut_id: "11223344556677889900aabbccddeeff".into(),
-            since_ms: None,
-        })
-    );
 }

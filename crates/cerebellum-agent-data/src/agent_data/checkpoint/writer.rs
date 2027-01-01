@@ -107,7 +107,7 @@ impl Participant {
             let path = path.clone();
             #[cfg(not(windows))]
             let synced = Arc::clone(&self.directory_synced);
-            #[cfg(test)]
+            #[cfg(any(test, agent_data_fixtures))]
             let after_read = self.after_checkpoint_read.lock().unwrap().take();
             let loaded = tokio::task::spawn_blocking(move || -> Result<Document, ErrorBody> {
                 #[cfg(not(windows))]
@@ -120,7 +120,7 @@ impl Participant {
                 #[cfg(windows)]
                 let mut document = read(&path)?;
                 schema::convert_legacy_stages(&mut document)?;
-                #[cfg(test)]
+                #[cfg(any(test, agent_data_fixtures))]
                 if let Some(hook) = after_read {
                     hook();
                 }
@@ -138,7 +138,7 @@ impl Participant {
                 }
                 continue;
             }
-            #[cfg(test)]
+            #[cfg(any(test, agent_data_fixtures))]
             {
                 let hook = self
                     .before_checkpoint_read_publication
@@ -280,7 +280,7 @@ impl Participant {
             prepare_file(&path, home.as_deref(), &guard, &document, writes)?;
             match save {
                 Save::PrepareSnapshot => {
-                    #[cfg(test)]
+                    #[cfg(any(test, agent_data_fixtures))]
                     replacement::faults::run(
                         &path,
                         replacement::faults::Point::BeforeSnapshotAuthorization,
@@ -290,7 +290,7 @@ impl Participant {
                     replace_intermediate(&path, &bytes)?;
                 }
                 Save::Final { key, previous_view } => {
-                    #[cfg(test)]
+                    #[cfg(any(test, agent_data_fixtures))]
                     replacement::faults::run(
                         &path,
                         replacement::faults::Point::BeforeFinalAuthorization,
@@ -422,7 +422,7 @@ impl Participant {
         // Only the request holding the lock can publish. If it stopped during
         // confirmation, the worker finishes without touching state and a later
         // call has to sync and read the survivor for itself.
-        #[cfg(test)]
+        #[cfg(any(test, agent_data_fixtures))]
         let (mut guard, document) = {
             let path = path.clone();
             let marks = Arc::clone(marks);
@@ -435,7 +435,7 @@ impl Participant {
             .await
             .map_err(|error| writes.worker_failed(error))?
         };
-        #[cfg(not(test))]
+        #[cfg(not(any(test, agent_data_fixtures)))]
         publish_final(path, &document, marks, &self.image_imports, closed);
         self.released.project(&document);
         guard.pending = None;
@@ -482,7 +482,7 @@ fn prepare_file(
 }
 
 fn raise(_path: &Path, floor: PathBuf, format: DurableFormat) -> Result<(), ErrorBody> {
-    #[cfg(test)]
+    #[cfg(any(test, agent_data_fixtures))]
     replacement::faults::run(_path, replacement::faults::Point::FloorRaise).map_err(unavailable)?;
     FormatFloor::at(floor).raise(format).map_err(unavailable)
 }
@@ -513,14 +513,14 @@ fn publish_final(
     image_imports: &ImageImports,
     closed: bool,
 ) {
-    #[cfg(test)]
+    #[cfg(any(test, agent_data_fixtures))]
     replacement::faults::run(_path, replacement::faults::Point::BeforePublication)
         .expect("publication observation cannot fail");
     if closed {
         marks.publish_activated(Some(document.activated_view()));
     }
     image_imports.publish(Some(document));
-    #[cfg(test)]
+    #[cfg(any(test, agent_data_fixtures))]
     replacement::faults::run(_path, replacement::faults::Point::AfterPublication)
         .expect("publication observation cannot fail");
 }

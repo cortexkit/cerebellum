@@ -46,7 +46,13 @@ async fn pending_compaction(planes: &Planes, door: &FakeDoor, record: &Path) -> 
 }
 
 fn assert_no_release_receipt(planes: &Planes) {
-    let document = stored(planes.agent_data.path.as_ref().unwrap());
+    let document = stored(
+        planes
+            .agent_data
+            .checkpoint_path_for_test()
+            .as_ref()
+            .unwrap(),
+    );
     let outgoing = &document["cuts"][CUT];
     assert_eq!(outgoing["step"], "exported");
     assert!(outgoing["replies"].get("agent_data.release").is_none());

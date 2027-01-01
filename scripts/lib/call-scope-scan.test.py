@@ -74,6 +74,15 @@ pub(crate) fn scope_call_sync<T>(terminal: Arc<TerminalArbiter>, work: impl FnOn
 
 
 class CallScopeScanTests(unittest.TestCase):
+    def test_agent_data_fixtures_need_a_test_only_condition(self):
+        self.complete_tree()
+        path = "crates/cerebellum-agent-data/src/lib.rs"
+        self.write(path, "#[cfg(any(test, agent_data_fixtures))]\npub mod for_tests;\n")
+        result = self.scan()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.write(path, "#[cfg(any(test, unix))]\npub mod for_tests;\n")
+        self.assert_rejected(f"{path}:2: for_tests requires cfg(test) or cfg(agent_data_fixtures)")
+
     def setUp(self):
         scratch = Path(os.environ.get("CARGO_TARGET_DIR", "target")) / "scratch"
         scratch.mkdir(parents=True, exist_ok=True)

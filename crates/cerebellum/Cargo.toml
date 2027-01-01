@@ -24,7 +24,7 @@ bridge-test-identities = ["cerebellum-bridge-protocol/bridge-test-identities", "
 # Lets tests load ability fixtures from a folder. Execution still needs the host review key.
 test-support = ["cerebellum-ability-service/test-support", "cerebellum-ability-service/module-test-support", "cerebellum-desktop/module-test-support", "cerebellum-permissions/module-test-support"]
 # Requests the whole-module fixtures; build.rs decides whether to include them.
-module-fixtures = ["cerebellum-ability-service/test-support", "cerebellum-desktop/test-support"]
+module-fixtures = ["cerebellum-ability-service/test-support", "cerebellum-agent-data/test-support", "cerebellum-desktop/test-support"]
 
 [[bin]]
 name = "ck-cerebellum"
@@ -60,6 +60,7 @@ cortexkit-role-agent-data = { workspace = true }
 cerebellum-ability = { path = "../cerebellum-ability" }
 cerebellum-ability-host = { path = "../cerebellum-ability-host" }
 cerebellum-ability-service = { path = "../cerebellum-ability-service" }
+cerebellum-agent-data = { path = "../cerebellum-agent-data" }
 base64 = "0.22"
 png = "=0.17.16"
 jpeg-encoder = "=0.6.1"
@@ -131,6 +132,7 @@ cortexkit-windows-program-info = "=0.1.2"
 
 [dev-dependencies]
 cerebellum-ability-service = { path = "../cerebellum-ability-service", features = ["test-support"] }
+cerebellum-agent-data = { path = "../cerebellum-agent-data", features = ["test-support"] }
 cerebellum = { path = ".", features = ["module-fixtures"] }
 cerebellum-native-host = { path = "../cerebellum-native-host" }
 cerebellum-core = { path = "../cerebellum-core", features = ["test-support"] }

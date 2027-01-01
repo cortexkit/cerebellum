@@ -38,7 +38,11 @@ fn marked_import_reply() -> Value {
 }
 
 fn checkpoint_path(planes: &Planes) -> &Path {
-    planes.agent_data.path.as_deref().unwrap()
+    planes
+        .agent_data
+        .checkpoint_path_for_test()
+        .as_deref()
+        .unwrap()
 }
 
 fn checkpoint_bytes(planes: &Planes) -> Vec<u8> {

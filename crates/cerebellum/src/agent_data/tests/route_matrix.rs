@@ -1,6 +1,6 @@
 use super::*;
 use crate::{egress, terminal_arbiter::TerminalArbiter, test_support::HANG_GUARD};
-use checkpoint::replacement::faults::{self, Point};
+use cerebellum_agent_data::for_tests::checkpoint_faults::{self as faults, Point};
 use std::{fs, io, sync::mpsc as blocking};
 use tokio::{
     io::DuplexStream,
@@ -264,7 +264,12 @@ async fn assert_silent(route: &Route, running: &Running) {
 }
 
 fn path(route: &Route) -> PathBuf {
-    route.planes.agent_data.path.clone().unwrap()
+    route
+        .planes
+        .agent_data
+        .checkpoint_path_for_test()
+        .clone()
+        .unwrap()
 }
 
 fn image(path: &Path) -> Value {
@@ -439,7 +444,7 @@ async fn a_stop_during_the_final_write_or_before_reply_selection_is_silent() {
         if matches!(stop, Stop::RouteClose) {
             assert!(route.planes.routes.get(CHANNEL, EPOCH).is_none());
             // Wait for the detached write without reopening the closed route.
-            drop(route.planes.agent_data.state.lock().await);
+            drop(route.planes.agent_data.lock_checkpoint_for_test().await);
         } else {
             route.status(4, "activated").await;
         }

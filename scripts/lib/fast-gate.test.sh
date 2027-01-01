@@ -159,6 +159,14 @@ standalone_source_plans() {
     ability_plan="$(cd "$repo_root" && plan_for_files "$path" "$metadata")" || return 1
     grep -Fxq 'L|cerebellum-ability-service' <<< "$ability_plan" || return 1
   done
+  local agent_data_plan
+  for path in crates/cerebellum-agent-data/src/agent_data.rs \
+    crates/cerebellum/src/agent_data_wire.rs crates/cerebellum-core/src/scope_key.rs \
+    crates/cerebellum/src/agent_data/tests/fixtures/reader/unanswered-import.json; do
+    agent_data_plan="$(cd "$repo_root" && plan_for_files "$path" "$metadata")" || return 1
+    grep -Fxq 'L|cerebellum-agent-data' <<< "$agent_data_plan" || return 1
+    grep -Fxq 'L|cerebellum' <<< "$agent_data_plan" || return 1
+  done
   expect_source_suites crates/cerebellum/src/doctor.rs conformance doctor doctor_windows it || return 1
   expect_source_suites crates/cerebellum/src/doctor/linux/edit.rs conformance doctor it || return 1
   expect_source_suites crates/cerebellum/src/doctor/windows/manifest.rs conformance doctor_windows it || return 1
@@ -600,12 +608,12 @@ PY
 mac_mode() {
   uname() { echo Darwin; }
   require_part_host mac && ! require_part_host linux || return 1
-  packages=(cerebellum cerebellum-ability cerebellum-ability-service cerebellum-core cerebellum-computer cerebellum-desktop cerebellum-macos cerebellum-native-host cerebellum-permissions)
-  lib_packages=(cerebellum cerebellum-ability cerebellum-ability-service cerebellum-core cerebellum-computer cerebellum-desktop cerebellum-macos cerebellum-permissions)
+  packages=(cerebellum cerebellum-ability cerebellum-ability-service cerebellum-agent-data cerebellum-core cerebellum-computer cerebellum-desktop cerebellum-macos cerebellum-native-host cerebellum-permissions)
+  lib_packages=(cerebellum cerebellum-ability cerebellum-ability-service cerebellum-agent-data cerebellum-core cerebellum-computer cerebellum-desktop cerebellum-macos cerebellum-permissions)
   suites=(cerebellum-core:it cerebellum:it cerebellum-ability:model cerebellum-macos:preview_hide)
   select_mac_plan
-  [ "${packages[*]}" = 'cerebellum cerebellum-ability cerebellum-ability-service cerebellum-computer cerebellum-desktop cerebellum-macos cerebellum-native-host cerebellum-permissions' ] || return 1
-  [ "${lib_packages[*]}" = 'cerebellum cerebellum-ability cerebellum-ability-service cerebellum-computer cerebellum-desktop cerebellum-macos cerebellum-permissions' ] || return 1
+  [ "${packages[*]}" = 'cerebellum cerebellum-ability cerebellum-ability-service cerebellum-agent-data cerebellum-computer cerebellum-desktop cerebellum-macos cerebellum-native-host cerebellum-permissions' ] || return 1
+  [ "${lib_packages[*]}" = 'cerebellum cerebellum-ability cerebellum-ability-service cerebellum-agent-data cerebellum-computer cerebellum-desktop cerebellum-macos cerebellum-permissions' ] || return 1
   [ "${suites[*]}" = 'cerebellum:it cerebellum-ability:model cerebellum-macos:preview_hide' ] || return 1
   packages=(cerebellum-linux)
   lib_packages=(cerebellum-core)
