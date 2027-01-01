@@ -1,9 +1,11 @@
 //! One approved Notes change at a time; the final inspection and write use
 //! the same worker job. Nothing remains on the worker while a card is open.
 
+#[cfg(test)]
+pub(crate) mod for_tests;
 mod job;
 #[cfg(test)]
-pub(crate) mod tests;
+mod tests;
 
 use std::{
     future::Future,
