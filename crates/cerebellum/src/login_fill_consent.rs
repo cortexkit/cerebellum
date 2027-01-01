@@ -22,8 +22,8 @@ use serde_json::{json, Value};
 
 use crate::browser::fill::{
     Approval, FillPlan, FillRefusal, LoginMaterial, LoginMaterialSource, PendingLimitReason,
-    SecretUseAnswer, SecretUseCoverage, SecretUseRefusalReason, SecretUseRequest,
-    SourceUnavailable, VaultCard, WAITING,
+    SecretUseAnswer, SecretUseRefusalReason, SecretUseRequest, SourceUnavailable, VaultCard,
+    WAITING,
 };
 use crate::browser::BrowserError;
 use crate::cingulate_client::card::{CardKind, CardRequest};
@@ -180,19 +180,13 @@ async fn serve_inner(
     if let Err(error) = browser.check_planned_login(identity, &plan).await {
         return browser.finish_fill_reply(browser.fill_reply(identity, Err(error)).await);
     }
-    // Keep the coverage and wording from one catalog read, including while
-    // asking again after the person answers.
+    // Keep the wording from one catalog read, including while asking again after
+    // the person answers.
     let features = source.features().await;
-    let coverage = if features.workers_choice && crate::browser::login_press::in_own_chat(facts) {
-        SecretUseCoverage::AgentAndWorkers
-    } else {
-        SecretUseCoverage::Scope
-    };
     let question = VaultQuestion {
         source: source.as_ref(),
         request: SecretUseRequest {
             name: plan.secret.clone(),
-            coverage,
             stamp,
             origin: plan.origin.clone(),
         },

@@ -82,27 +82,15 @@ pub const FILL_WINDOW: Duration = Duration::from_secs(10 * 60);
 /// for a codemode run); the vault derives the asking agent from it alone.
 /// `origin` is the origin of the frames holding the fields to fill, read from
 /// the page, never from the agent's arguments.
+/// Every question covers only who asks. The vault can also cover a Fonso's workers,
+/// but they have no browser, so a card must not offer it.
+pub(crate) const COVERAGE: &str = "scope";
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SecretUseRequest {
     pub name: String,
-    pub coverage: SecretUseCoverage,
     pub stamp: Value,
     pub origin: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SecretUseCoverage {
-    Scope,
-    AgentAndWorkers,
-}
-
-impl SecretUseCoverage {
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::Scope => "scope",
-            Self::AgentAndWorkers => "agent_and_workers",
-        }
-    }
 }
 
 impl SecretUseRequest {
@@ -110,7 +98,7 @@ impl SecretUseRequest {
     pub fn params(&self) -> Value {
         json!({
             "name": self.name,
-            "coverage": self.coverage.as_str(),
+            "coverage": COVERAGE,
             "stamp": self.stamp,
             "target": {"origin": self.origin},
         })
@@ -126,7 +114,6 @@ pub type SourceFuture<'a> =
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LoginVaultFeatures {
-    pub workers_choice: bool,
     pub edit: bool,
 }
 
@@ -1853,7 +1840,6 @@ mod tests {
     fn the_request_is_exactly_the_vaults_closed_shape() {
         let request = SecretUseRequest {
             name: "work".into(),
-            coverage: SecretUseCoverage::Scope,
             stamp: json!({"scope_ref": "sc_head"}),
             origin: "https://login.example".into(),
         };
@@ -1877,7 +1863,6 @@ mod tests {
         for origin in [field_origin(None, &main), field_origin(Some(&child), &top)] {
             let request = SecretUseRequest {
                 name: "work".into(),
-                coverage: SecretUseCoverage::Scope,
                 stamp: json!({"scope_ref": "sc_head"}),
                 origin: origin.unwrap(),
             };

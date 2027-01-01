@@ -164,11 +164,11 @@ async fn catalog_at(path: &std::path::Path) -> (TcpListener, ConnectionInfo) {
 
 #[tokio::test]
 async fn fill_login_uses_only_the_vaults_declared_features() {
-    for (provides, coverage, remedy) in [
-        (&[][..], "scope", OLD_REMEDY),
-        (&[WORKERS][..], "agent_and_workers", OLD_REMEDY),
-        (&[EDIT][..], "scope", EDIT_REMEDY),
-        (&[WORKERS, EDIT][..], "agent_and_workers", EDIT_REMEDY),
+    for (provides, remedy) in [
+        (&[][..], OLD_REMEDY),
+        (&[WORKERS][..], OLD_REMEDY),
+        (&[EDIT][..], EDIT_REMEDY),
+        (&[WORKERS, EDIT][..], EDIT_REMEDY),
     ] {
         let scratch = cortexkit_test_support::ScratchDir::new("login-vault-features");
         let path = scratch.path().join("connection.json");
@@ -187,7 +187,7 @@ async fn fill_login_uses_only_the_vaults_declared_features() {
         assert_eq!(reply["detail"]["reason_code"], "login_unavailable");
         assert_eq!(reply["detail"]["reason"], "other_destination");
         assert_eq!(reply["remedy"], remedy, "{provides:?}");
-        assert_coverage(&vault, &[coverage]);
+        assert_covers_only_who_asks(&vault, 1);
     }
 }
 
@@ -204,17 +204,14 @@ async fn fill_login_still_asks_with_scope_when_the_catalog_times_out() {
     .await
     .expect("a silent catalog must not block a login");
     assert_eq!(reply["outcome"], "ok", "{reply}");
-    assert_coverage(&vault, &["scope"]);
+    assert_covers_only_who_asks(&vault, 1);
 }
 
 struct NewVault;
 
 impl LoginMaterialSource for NewVault {
     fn features(&self) -> LoginVaultFeaturesFuture<'_> {
-        Box::pin(std::future::ready(LoginVaultFeatures {
-            workers_choice: true,
-            edit: true,
-        }))
+        Box::pin(std::future::ready(LoginVaultFeatures { edit: true }))
     }
 
     fn secret_use(&self, _: &SecretUseRequest) -> SourceFuture<'_> {
@@ -222,13 +219,14 @@ impl LoginMaterialSource for NewVault {
     }
 }
 
-fn assert_coverage(vault: &ObservingVault, coverage: &[&str]) {
+/// Also where the vault offers to cover the Fonso's workers: they have no browser.
+fn assert_covers_only_who_asks(vault: &ObservingVault, questions: usize) {
     let calls = vault.calls.lock().unwrap();
     let received: Vec<_> = calls
         .iter()
         .map(|call| call["coverage"].as_str().unwrap())
         .collect();
-    assert_eq!(received, coverage);
+    assert_eq!(received, vec!["scope"; questions]);
     assert_eq!(vault.reads.load(Ordering::Relaxed), 1);
 }
 
@@ -240,7 +238,7 @@ enum Caller {
 }
 
 #[tokio::test]
-async fn fill_login_keeps_workers_automations_and_worker_programs_on_scope() {
+async fn fill_login_asks_with_the_stamp_of_a_worker_an_automation_or_a_workers_program() {
     for caller in [Caller::Worker, Caller::Automation, Caller::WorkerProgram] {
         let (fixture, vault) = setup(Arc::new(NewVault), [released()]).await;
         let arguments = fixture.fill_arguments(false).await;
@@ -291,7 +289,7 @@ async fn fill_login_keeps_workers_automations_and_worker_programs_on_scope() {
             reply
         };
         assert_eq!(reply["outcome"], "ok", "{caller:?}: {reply}");
-        assert_coverage(&vault, &["scope"]);
+        assert_covers_only_who_asks(&vault, 1);
         assert_eq!(vault.calls.lock().unwrap()[0]["stamp"], stamp, "{caller:?}");
     }
 }
@@ -309,7 +307,7 @@ async fn fill_login_reuses_one_catalog_read_after_approval() {
         .queue(vault_approval_answer("req_vault_1", "allow"));
     let reply = fixture.fill(false).await;
     assert_eq!(reply["remedy"], EDIT_REMEDY, "{reply}");
-    assert_coverage(&vault, &["agent_and_workers", "agent_and_workers"]);
+    assert_covers_only_who_asks(&vault, 2);
 }
 
 /// A vault that asks the person itself, with the production reading of whether
