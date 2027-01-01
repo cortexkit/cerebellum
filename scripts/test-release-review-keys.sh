@@ -879,6 +879,9 @@ for test_input in "${test_inputs[@]}"; do
   if [[ $name == "$source_key" ]]; then
     expect_release "the test value $test_input" 1 \
       "error: $source_key must have the form mail-source-review/v1@<7–40 lowercase hex digits>." ''
+  elif [[ $test_input == "$commands_key=app-commands-ci" ]]; then
+    expect_release "the test value $test_input" 1 \
+      'error: the app commands test review key cannot be used for release.' '-vV'
   else
     expect_release "the test value $test_input" 1 "$refusal" '-vV'
   fi
