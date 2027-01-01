@@ -497,3 +497,58 @@ fn windows_profile_handle_has_exact_access() {
         0
     );
 }
+
+/// A virus scanner opens a file that was just written and lets go of it a moment later.
+#[test]
+fn a_rename_waits_for_a_program_that_holds_the_file_for_a_moment() {
+    let scratch = Scratch::new();
+    let (new, saved) = (scratch.0.join("new"), scratch.0.join("saved"));
+    let hold = |path: &Path| {
+        fs::OpenOptions::new()
+            .read(true)
+            .share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ)
+            .open(path)
+            .unwrap()
+    };
+    for held in [&new, &saved] {
+        fs::write(&new, b"new").unwrap();
+        fs::write(&saved, b"old").unwrap();
+        let scanner = hold(held);
+        // Held for good: refused, and nothing replaced.
+        assert!(rename_write_through(&new, &saved, true).is_err());
+        assert_eq!(fs::read(&saved).unwrap(), b"old");
+
+        // The first try is refused as above; the scanner lets go while the rename waits.
+        let mut scanner = Some(scanner);
+        let mut tries = 0;
+        retry_while_held(|| {
+            tries += 1;
+            let result = move_once(&new, &saved);
+            drop(scanner.take());
+            result
+        })
+        .unwrap();
+        assert_eq!(tries, 2);
+        assert_eq!(fs::read(&saved).unwrap(), b"new");
+    }
+
+    // Any other refusal comes back at once.
+    let mut tries = 0;
+    let missing = retry_while_held(|| {
+        tries += 1;
+        move_once(&new, &saved)
+    });
+    assert_eq!(
+        (missing.unwrap_err().kind(), tries),
+        (io::ErrorKind::NotFound, 1)
+    );
+}
+
+fn move_once(source: &Path, target: &Path) -> io::Result<()> {
+    let [source, target] = [source, target].map(|path| wide_z(path.as_os_str()).unwrap());
+    move_file(
+        &source,
+        &target,
+        MOVEFILE_WRITE_THROUGH | MOVEFILE_REPLACE_EXISTING,
+    )
+}

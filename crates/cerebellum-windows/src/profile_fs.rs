@@ -22,8 +22,9 @@ use windows_sys::Wdk::{
 };
 use windows_sys::Win32::{
     Foundation::{
-        LocalFree, RtlNtStatusToDosError, ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES,
-        INVALID_HANDLE_VALUE, OBJ_CASE_INSENSITIVE, UNICODE_STRING,
+        LocalFree, RtlNtStatusToDosError, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND,
+        ERROR_NO_MORE_FILES, ERROR_SHARING_VIOLATION, INVALID_HANDLE_VALUE, OBJ_CASE_INSENSITIVE,
+        UNICODE_STRING,
     },
     Globalization::{CompareStringOrdinal, CSTR_EQUAL, CSTR_GREATER_THAN, CSTR_LESS_THAN},
     Security::{
@@ -1245,11 +1246,37 @@ fn move_write_through(source: &[u16], target: &[u16], replace: bool) -> io::Resu
         } else {
             0
         };
+    retry_while_held(|| move_file(source, target, flags))
+}
+
+fn move_file(source: &[u16], target: &[u16], flags: u32) -> io::Result<()> {
     // Both names come from wide_z. No copy fallback is permitted.
     if unsafe { MoveFileExW(source.as_ptr(), target.as_ptr(), flags) } == 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+/// Waits between tries of a rename that another program is in the way of, 310 ms in all.
+const HELD_WAITS_MS: [u64; 5] = [10, 20, 40, 80, 160];
+
+/// Repeat a rename that Windows refuses because another program has one of the two files open.
+/// A virus scanner does that for a moment to every file that was just written. Windows then
+/// says "sharing violation" or "access denied". A lasting refusal comes back after the last try.
+fn retry_while_held(mut rename: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    for wait in HELD_WAITS_MS {
+        match rename() {
+            Err(error)
+                if error.raw_os_error().is_some_and(|code| {
+                    [ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION].contains(&(code as u32))
+                }) =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(wait));
+            }
+            done => return done,
+        }
+    }
+    rename()
 }
 
 #[cfg(test)]
