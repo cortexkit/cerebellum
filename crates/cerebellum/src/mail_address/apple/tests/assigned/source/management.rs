@@ -446,7 +446,10 @@ async fn recorded_mail_picker_requests_reach_the_service() {
             // The request starts a stream directly. A terminal response would
             // close it before the caller could see a later change.
             assert_eq!(response.header.ty, FrameType::StreamData);
-            assert!(serde_json::from_slice::<Json>(&response.body).unwrap()["digest"].is_string());
+            assert!(
+                serde_json::from_slice::<Json>(&response.body).unwrap()["result"]["digest"]
+                    .is_string()
+            );
             continue;
         }
         assert_eq!(response.header.ty, FrameType::Response, "{case}");
@@ -714,7 +717,7 @@ async fn a_slow_watch_gets_the_latest_counter_and_route_close_ends_it() {
     let (_fast, mut prompt) = rig.start(frame(DESKTOP, 2, method, json!({}))).await;
     let counter = |frame: Frame| -> u64 {
         assert_eq!(frame.header.ty, FrameType::StreamData);
-        serde_json::from_slice::<Json>(&frame.body).unwrap()["digest"]
+        serde_json::from_slice::<Json>(&frame.body).unwrap()["result"]["digest"]
             .as_str()
             .unwrap()
             .parse()

@@ -216,7 +216,7 @@ async fn run(
         .enter(2, json!({"method":"mail.source_state_watch", "params":{}}))
         .await?;
     if signal.header.ty != FrameType::StreamData
-        || !serde_json::from_slice::<Value>(&signal.body).ok()?["digest"].is_string()
+        || !serde_json::from_slice::<Value>(&signal.body).ok()?["result"]["digest"].is_string()
     {
         return None;
     }
