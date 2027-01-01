@@ -172,7 +172,6 @@ pub fn site_question(
         fonso,
         false,
     );
-    let sites_in_title = facts.is_empty();
     ConsentCard {
         title,
         prompt,
@@ -183,16 +182,7 @@ pub fn site_question(
         facts,
         grants: choices
             .iter()
-            .map(|&choice| {
-                website_option(
-                    choice,
-                    &origins,
-                    site,
-                    public,
-                    Counts::Unsaid,
-                    sites_in_title,
-                )
-            })
+            .map(|&choice| website_option(choice, &origins, site, public, Counts::Unsaid))
             .collect(),
         decline: ConsentOption::decline(SITE_DENY, Phrase::DontAllow),
         expires_in: CONSENT_DEADLINE,

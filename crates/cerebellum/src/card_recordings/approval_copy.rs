@@ -103,7 +103,7 @@ fn the_approved_examples_show_the_whole_question_and_short_answers() {
 
     const EDIT: &str = "In its own browser. It can read, click and fill in fields. It asks again before it sends a form, as far as the browser can tell. Clicks and typing can already save something on some sites.";
     check("website-edit-more-site", "Let Cedar type on example.com?",
-        "In its own browser. So far it can only browse there. It can read, click and fill in fields. It asks again before it sends a form, as far as the browser can tell. Clicks and typing can already save something on some sites.",
+        "In its own browser. It can read, click and fill in fields. It asks again before it sends a form, as far as the browser can tell. Clicks and typing can already save something on some sites. So far it can only browse there.",
         json!([]), &[timed, site_always, deny]);
     check("website-with-a-local-page", "Let Cedar type on example.com?",
         "In its own browser. It can read, click and fill in fields. It asks again before it sends a form, as far as the browser can tell. The page also shows content from your own network. Cedar would see that, too. Clicks and typing can already save something on some sites.",

@@ -435,9 +435,6 @@ pub fn website_access_copy(
             prompt.extend([Phrase::CardSiteBrowse, Phrase::CardSiteBrowseCanSave])
         }
         WebsiteAccessOffer::Edit => {
-            if escalation {
-                prompt.push(Phrase::CardSiteBrowseAlready);
-            }
             prompt.push(Phrase::CardSiteEdit);
         }
         WebsiteAccessOffer::Full => prompt.push(Phrase::CardSiteFull),
@@ -447,6 +444,9 @@ pub fn website_access_copy(
     }
     if site == WebsiteAccessOffer::Edit {
         prompt.push(Phrase::CardSiteEditCanSave);
+        if escalation {
+            prompt.push(Phrase::CardSiteBrowseAlready);
+        }
     }
     (
         title,
@@ -472,7 +472,6 @@ pub fn website_option(
     site: WebsiteAccessOffer,
     public: Option<WebsiteAccessOffer>,
     counts: Counts,
-    sites_in_title: bool,
 ) -> ConsentOption {
     let time = Duration::from_millis(THIRTY_MINUTES_MS);
     let label = |place| match choice {
@@ -505,16 +504,14 @@ pub fn website_option(
         let exact = Scopes::exact(origins).sites;
         match Subdomains::of_scopes(&scopes) {
             Subdomains::None => None,
-            Subdomains::All if sites_in_title && scopes.domains == exact => {
-                Some(Phrase::CardSiteSubdomains {
-                    count: scopes.domains.len() as u64,
-                })
-            }
+            Subdomains::All if scopes.domains == exact => Some(Phrase::CardSiteSubdomains {
+                count: scopes.domains.len() as u64,
+            }),
             Subdomains::Some if scopes.domains.iter().all(|domain| exact.contains(domain)) => {
                 Names::any(scopes.domains).map(|sites| Phrase::CardSiteSubdomainsSome { sites })
             }
             // A requested host can be narrower than the domain that Always
-            // grants, or the title can show no site names. Name the domains.
+            // grants. Name the domains.
             Subdomains::All | Subdomains::Some => Names::any(scopes.domains)
                 .map(|domains| Phrase::CardSiteSubdomainsOfDomains { domains }),
         }
@@ -635,7 +632,6 @@ fn render_question(asked: Asked<'_>, mut offers: Offers) -> Value {
         asked.fonso,
         asked.embedded_local_page,
     );
-    let sites_in_title = facts.is_empty();
     let named = Scopes::exact(origins).sites;
     ConsentCard {
         title,
@@ -656,7 +652,7 @@ fn render_question(asked: Asked<'_>, mut offers: Offers) -> Value {
             .map(|&choice| {
                 let offer = offers.iter().position(|(offered, _)| *offered == choice);
                 let counts = offer.map_or(Counts::Unsaid, |at| offers.swap_remove(at).1);
-                website_option(choice, origins, site, public, counts, sites_in_title)
+                website_option(choice, origins, site, public, counts)
             })
             .collect(),
         decline: ConsentOption::decline(super::BROWSER_GRANT_DECLINE, Phrase::DontAllow),
@@ -704,8 +700,7 @@ mod tests {
                     &[],
                     site,
                     Some(public),
-                    Counts::Unsaid,
-                    true
+                    Counts::Unsaid
                 ));
                 assert_eq!(option["label"], label);
                 assert_eq!(option["detail"].as_str(), detail);

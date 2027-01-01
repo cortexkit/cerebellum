@@ -1796,7 +1796,7 @@ async fn by_level_browse_covers_ordinary_clicks_and_edit_covers_typing() {
         let (clicked, cards) = fixture.call(1, reversible_click, decision).await;
         assert_eq!(clicked["outcome"], "ok", "{clicked}");
         assert_eq!(cards.len(), 1);
-        assert_eq!(cards[0]["prompt"], "In your Chrome, signed in as you. So far it can only browse there. It can read, click and fill in fields. It asks again before it sends a form, as far as the browser can tell. Clicks and typing can already save something on some sites.");
+        assert_eq!(cards[0]["prompt"], "In your Chrome, signed in as you. It can read, click and fill in fields. It asks again before it sends a form, as far as the browser can tell. Clicks and typing can already save something on some sites. So far it can only browse there.");
         assert_eq!(cards[0]["scope"]["severity_tier"], 3);
         assert_eq!(rows(&fixture).len(), 1);
         assert_eq!(rows(&fixture)[0].max_level, 3);
