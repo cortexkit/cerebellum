@@ -3727,7 +3727,7 @@
         "label": "Allow for 30 minutes"
       },
       {
-        "detail": "Also on a-rather-long-name-of-a-shop-0.org, a-rather-long-name-of-a-shop-1.org, a-rather-long-name-of-a-shop-2.org, a-rather-long-name-of-a-shop-3.org, a-rather-long-name-of-a-shop-4.org, a-rather-long-name-of-a-shop-5.org, a-rather-long-name-of-a-shop-6.org, a-rather-long-name-of-a-shop-7.org and a-rather-long-name-of-a-shop-8.org and their subdomains.",
+        "detail": "Also on their subdomains.",
         "effect": "grant",
         "id": "allow_origin_always",
         "label": "Always allow"
@@ -3886,7 +3886,7 @@
         "label": "Allow for 30 minutes"
       },
       {
-        "detail": "Also on some-shop-0.org, some-shop-1.org, some-shop-2.org, some-shop-3.org, some-shop-4.org, some-shop-5.org, some-shop-6.org, some-shop-7.org, some-shop-8.org, some-shop-9.org, some-shop-10.org, some-shop-11.org, some-shop-12.org, some-shop-13.org, some-shop-14.org, some-shop-15.org, some-shop-16.org, some-shop-17.org, some-shop-18.org, some-shop-19.org and some-shop-20.org and their subdomains.",
+        "detail": "Also on their subdomains.",
         "effect": "grant",
         "id": "allow_origin_always",
         "label": "Always allow"
