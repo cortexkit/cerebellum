@@ -9,18 +9,30 @@
 //! exactly the agent it asked about; anything else keeps the content private.
 
 use super::Participant;
-use crate::ability_catalog::{
-    reader::{CallError, CatalogReadRoute},
-    route::CatalogOpener,
-};
 use cortexkit_role_agent_data::waiting_for::{WaitingForReply, METHOD};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::sync::Arc;
+use std::{future::Future, pin::Pin, sync::Arc};
 use tokio::time::{timeout_at, Instant};
 
 /// The refusal Entorhinal sends while its waiting table can't be read.
 const STORE_UNAVAILABLE: &str = "store_unavailable";
+
+pub(crate) enum CallError {
+    Transport,
+    Refused(String),
+}
+
+pub(crate) type Reply<'a, T> = Pin<Box<dyn Future<Output = Result<T, CallError>> + Send + 'a>>;
+
+/// Open the host's route without giving the participant an authenticated connection.
+pub(crate) trait WaitingOpener: Send + Sync {
+    fn open(&self) -> Reply<'_, Box<dyn WaitingRoute>>;
+}
+
+pub(crate) trait WaitingRoute: Send {
+    fn call(&mut self, method: &'static str, params: Value) -> Reply<'_, Value>;
+}
 
 /// Where a participant learns whether a move is still arriving.
 #[derive(Clone)]
@@ -32,7 +44,7 @@ pub(crate) enum Source {
     /// counts as possibly waiting, so queries answer private.
     Unwired,
     /// A durable participant that asks Entorhinal over this route.
-    Wired(Arc<dyn CatalogOpener>),
+    Wired(Arc<dyn WaitingOpener>),
 }
 
 /// What Entorhinal answered for one agent.
@@ -72,7 +84,7 @@ pub(crate) enum Unread {
 
 impl Participant {
     /// Use `opener` to ask Entorhinal which agents are waiting for a move.
-    pub(crate) fn set_waiting_route(&self, opener: Arc<dyn CatalogOpener>) {
+    pub(crate) fn set_waiting_route(&self, opener: Arc<dyn WaitingOpener>) {
         *self.waiting.lock().unwrap() = Source::Wired(opener);
     }
 
@@ -93,14 +105,14 @@ impl Participant {
 /// Reads `agent.waiting_for` for several agents over one route, opened on the
 /// first read, with every step bounded by one absolute deadline.
 pub(crate) struct WaitingReader {
-    opener: Arc<dyn CatalogOpener>,
-    route: Option<Box<dyn CatalogReadRoute>>,
+    opener: Arc<dyn WaitingOpener>,
+    route: Option<Box<dyn WaitingRoute>>,
     opened: bool,
     deadline: Instant,
 }
 
 impl WaitingReader {
-    pub(crate) fn new(opener: Arc<dyn CatalogOpener>, deadline: Instant) -> Self {
+    pub(crate) fn new(opener: Arc<dyn WaitingOpener>, deadline: Instant) -> Self {
         Self {
             opener,
             route: None,
@@ -154,7 +166,7 @@ impl WaitingReader {
                 self.route = None;
                 return Err(Unread::Route);
             }
-            Ok(Err(CallError::Refused(code, _))) if code == STORE_UNAVAILABLE => {
+            Ok(Err(CallError::Refused(code))) if code == STORE_UNAVAILABLE => {
                 return Err(Unread::StoreUnavailable)
             }
             Ok(Err(CallError::Refused(..))) => return Err(Unread::Refused),
@@ -192,20 +204,19 @@ pub(crate) fn decode(agent_id: &str, reply: &Value) -> Result<Waiting, Unread> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ability_catalog::{reader::CatalogReadReply, route::OpenedRoute};
-    use crate::agent_data::{Op, PrivateContent, RefusalCode, Request};
+    use crate::agent_data::{Op, PrivateContent, RefusalCode, Request, WriteContext};
 
     #[derive(Clone)]
-    struct Reply(Value);
+    struct Peer(Value);
 
-    impl CatalogOpener for Reply {
-        fn open(&self) -> OpenedRoute<'_> {
-            Box::pin(async { Ok(Box::new(self.clone()) as Box<dyn CatalogReadRoute>) })
+    impl WaitingOpener for Peer {
+        fn open(&self) -> Reply<'_, Box<dyn WaitingRoute>> {
+            Box::pin(async { Ok(Box::new(self.clone()) as Box<dyn WaitingRoute>) })
         }
     }
 
-    impl CatalogReadRoute for Reply {
-        fn call(&mut self, method: &'static str, params: Value) -> CatalogReadReply<'_> {
+    impl WaitingRoute for Peer {
+        fn call(&mut self, method: &'static str, params: Value) -> Reply<'_, Value> {
             assert_eq!(method, METHOD);
             assert_eq!(params, json!({"agent_id":"agent-x"}));
             Box::pin(async { Ok(self.0.clone()) })
@@ -220,13 +231,18 @@ mod tests {
             "refs":[{"ref_kind":"agent","ref":"agent-x"}],
             "cutId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         });
-        let run =
-            |op: Op| participant.execute(&marks, Request::decode(op.method(), &params).unwrap());
+        let run = |op: Op| {
+            participant.execute(
+                &marks,
+                Request::decode(op.method(), &params).unwrap(),
+                WriteContext::capture(None),
+            )
+        };
         for (op, before, after, since_ms) in [
             (Op::Prepare, "none", "prepared", json!(690)),
             (Op::Export, "prepared", "exported", Value::Null),
         ] {
-            participant.set_waiting_route(Arc::new(Reply(
+            participant.set_waiting_route(Arc::new(Peer(
                 json!({"agent_id":"agent-x","waiting":false,"since_ms":"690"}),
             )));
             assert!(
@@ -234,7 +250,7 @@ mod tests {
             );
             assert_eq!(run(Op::Status).await.unwrap()["step"], before);
 
-            participant.set_waiting_route(Arc::new(Reply(
+            participant.set_waiting_route(Arc::new(Peer(
                 json!({"agent_id":"agent-x","waiting":false,"since_ms":since_ms}),
             )));
             assert_eq!(run(op).await.unwrap()["items"], json!([]));

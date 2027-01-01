@@ -15,7 +15,8 @@ use serde_json::{json, Value};
 
 use crate::{causes::Code, journal::call_records::CallRecords};
 
-const NOTE: &str = "restored.json";
+pub(crate) use cerebellum_core::restore_note::waits;
+use cerebellum_core::restore_note::NOTE;
 /// Far more than the note of one module can hold.
 const MAX_NOTE_BYTES: u64 = 1024 * 1024;
 /// The backup's entry with everything that a person allowed or refused.
@@ -93,12 +94,6 @@ pub(crate) fn take_over(data: &Path, now: u64) -> io::Result<()> {
         crate::fleet_permissions::note_restore(data)?;
     }
     fs::remove_file(path)
-}
-
-/// Whether the service's note is still there, because an earlier step failed. If that
-/// can't be said, it counts as there.
-pub(crate) fn waits(data: &Path) -> bool {
-    data.join(NOTE).try_exists().unwrap_or(true)
 }
 
 #[cfg(test)]

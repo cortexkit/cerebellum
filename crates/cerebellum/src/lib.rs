@@ -58,6 +58,7 @@ pub use cerebellum_desktop::action_result_line;
 #[cfg(all(feature = "desk-probe", target_os = "macos"))]
 pub use mail_address::desk as mail_address_desk;
 mod agent_data;
+mod agent_data_wire;
 pub(crate) use cerebellum_browser::browser_choice;
 pub use cerebellum_browser::{
     browser, browser_config, browser_crash_reports, browser_executable_identity,
@@ -192,6 +193,7 @@ mod private_content;
 #[cfg(test)]
 #[path = "../tests/support/private_content_marks.rs"]
 mod private_content_marks_tests;
+mod private_content_wire;
 pub use cerebellum_browser::{profile, profile_custody};
 mod registration;
 mod request_cancellations;
@@ -2224,16 +2226,17 @@ fn prepare_module(
         )));
     planes
         .agent_data
-        .set_door(Arc::new(agent_data::door::DaemonDoor::new(
+        .set_door(Arc::new(agent_data_wire::door::DaemonDoor::new(
             config.connection_file_path.clone(),
             config.module_id.clone(),
         )));
     // Private-content queries ask Entorhinal whether a move is still bringing
     // an agent here. Like the move door above, this route goes to the daemon
     // this module runs under, so test daemons get it too.
-    planes.agent_data.set_waiting_route(Arc::new(
-        module_runtime::ability_catalog_route::from_config(config),
-    ));
+    agent_data_wire::waiting::install(
+        &planes.agent_data,
+        Arc::new(module_runtime::ability_catalog_route::from_config(config)),
+    );
     if real_module {
         let events = planes.calls.events.clone();
         planes.catalog = Some(Arc::new(ability_catalog::Consumer::production(

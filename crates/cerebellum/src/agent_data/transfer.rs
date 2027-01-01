@@ -121,7 +121,7 @@ impl Participant {
             let end = offset + chunk.len() as u64;
             let params =
                 json!({"sessionRef":item.session_ref,"fromOffset":offset,"bytes":door::hex(chunk)});
-            writes.authorize(crate::terminal_arbiter::AgentDataWrite::Intermediate)?;
+            writes.authorize(super::write_context::AgentDataWrite::Intermediate)?;
             match door.call("session.admit", params).await {
                 Ok(reply) if reply["durableOffset"].as_u64() == Some(end) => {}
                 Err(e)

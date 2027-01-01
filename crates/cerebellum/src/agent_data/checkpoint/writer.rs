@@ -1,7 +1,7 @@
 //! Serialize checkpoint changes and validate reads before using them.
 
 use super::*;
-use crate::{private_content::ReplaceError, terminal_arbiter::AgentDataWrite};
+use crate::{agent_data::write_context::AgentDataWrite, private_content::ReplaceError};
 
 /// A prepare snapshot permits an upload retry but is not a request outcome.
 /// A final save remembers its request in case the rename cannot be confirmed.

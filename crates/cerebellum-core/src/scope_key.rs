@@ -22,7 +22,6 @@ impl std::hash::Hash for ScopeKey {
 
 impl ScopeKey {
     /// An older epoch of the same scope names an ended session.
-    #[cfg(any(windows, test, permission_fixtures, takeover_timed_approval_reviewed))]
     pub fn precedes(&self, current: &Self) -> bool {
         self.scope_epoch < current.scope_epoch
             && self.scope_ref == current.scope_ref
@@ -30,9 +29,9 @@ impl ScopeKey {
     }
 
     pub fn projection(&self) -> (String, &str, u64) {
-        let owner = cerebellum_core::principal::read_legacy_scope_owner(&self.owner);
+        let owner = crate::principal::read_legacy_scope_owner(&self.owner);
         (
-            cerebellum_core::principal::principal_label(&Some(owner)),
+            crate::principal::principal_label(&Some(owner)),
             &self.scope_ref,
             self.scope_epoch,
         )

@@ -18,15 +18,26 @@ use cerebellum_core::format_floor::{read_floors, DurableFormat, FormatFloor};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::{AcceptedBindFacts, Frame, ModuleError, Planes};
+#[cfg(test)]
+use crate::Planes;
+use cerebellum_browser::browser_signed_in::SignedInDomains;
+use cerebellum_core::identity::AcceptedBindFacts;
 
 mod activated;
 pub(crate) use activated::Activated;
 mod agent_marks;
+pub(crate) use agent_marks::{checked_query, VerifiedSession};
 mod delivery;
+pub(crate) use delivery::{LiveSessions, VisitRoutes};
 mod format;
 mod recorder;
 mod restored;
+#[cfg(any(test, module_fixtures, mail_source_reviewed))]
+pub(crate) use crate::private_content_wire::mark_assigned_mail;
+pub(crate) use crate::private_content_wire::{
+    bind_admitted, classify_delivered, handle, is_broca, mark_delivered, send_reply,
+    write_delivery_marks,
+};
 use format::SessionKey;
 pub(crate) use restored::take_over as take_over_restored;
 #[cfg(test)]
@@ -45,6 +56,16 @@ const MARKER_NAME: &str = "private-content-running.json";
 const MAX_BYTES: u64 = 8 * 1024 * 1024;
 
 pub(crate) use cerebellum_core::private_content::{ReplyPlane, Source};
+
+// Persisting a private-content mark may delay reply delivery by at most this
+// phase. If it expires, queries fail closed until a later write succeeds.
+// Includes waiting for the writer permit and syncing the file and directory.
+pub const PRIVATE_CONTENT_WRITE: cerebellum_core::budgets::Phase =
+    cerebellum_core::budgets::Phase {
+        name: "private_content_write",
+        cap_ms: 500,
+        count: 1,
+    };
 
 const SOURCES: [Source; 3] = [
     Source::PersonBrowser,
@@ -401,7 +422,7 @@ impl PrivateContent {
             workers: crate::blocking_permits::PermitPool::new(1),
             path: None,
             floor: FormatFloor::isolated(),
-            write_deadline_ms: AtomicU64::new(crate::budgets::PRIVATE_CONTENT_WRITE.cap_ms),
+            write_deadline_ms: AtomicU64::new(PRIVATE_CONTENT_WRITE.cap_ms),
             #[cfg(test)]
             write_hook: Mutex::new(None),
             #[cfg(test)]
@@ -468,7 +489,7 @@ impl PrivateContent {
         let marker = path.with_file_name(MARKER_NAME);
         let mut inherited = read_marker(&marker, now);
         let data = path.parent().and_then(Path::parent);
-        if data.is_some_and(crate::restored::waits) {
+        if data.is_some_and(cerebellum_core::restore_note::waits) {
             inherited = inherited.max(now + RETENTION_MS);
         }
         // Carry an inherited window in this process's own marker, so a crash
@@ -1066,34 +1087,8 @@ pub(crate) fn replay_plane(reply: &Value) -> ReplyPlane {
     }
 }
 
-pub(crate) async fn send_reply(
-    planes: &Planes,
-    facts: &AcceptedBindFacts,
-    plane: ReplyPlane,
-    writer: &tokio::sync::mpsc::Sender<Frame>,
-    address: (u8, u16, u32, u64),
-    reply: Value,
-) -> Result<(), ModuleError> {
-    let (ver, channel, epoch, corr) = address;
-    let response = crate::tool_response_frame(ver, channel, epoch, corr, reply)?;
-    let delivered: Value = serde_json::from_slice(&response.body).map_err(ModuleError::Json)?;
-    mark_delivered(planes, facts, plane, &delivered).await;
-    crate::send(writer, response).await
-}
-
-pub(crate) async fn mark_delivered(
-    planes: &Planes,
-    facts: &AcceptedBindFacts,
-    plane: ReplyPlane,
-    delivered: &Value,
-) {
-    if let Some(source) = classify_delivered(planes, &facts.identity, plane, delivered) {
-        write_delivery_marks(planes, facts, &[source]).await;
-    }
-}
-
-pub(crate) fn classify_delivered(
-    planes: &Planes,
+pub(crate) fn classify_reply(
+    signed_in: &SignedInDomains,
     identity: &cerebellum_core::identity::RouteIdentity,
     plane: ReplyPlane,
     delivered: &Value,
@@ -1120,33 +1115,35 @@ pub(crate) fn classify_delivered(
             (content || !desktop_reply_is_content_free(reply)).then_some(Source::DesktopApp)
         }
         ReplyPlane::OwnBrowser => {
-            let profile = crate::browser_signed_in::SignedInDomains::profile_name(identity);
-            (content
-                && planes
-                    .signed_in
-                    .has_login_evidence(&identity.agent_project_id, &profile))
-            .then_some(Source::SignedInSite)
+            let profile = SignedInDomains::profile_name(identity);
+            (content && signed_in.has_login_evidence(&identity.agent_project_id, &profile))
+                .then_some(Source::SignedInSite)
         }
         ReplyPlane::OwnBrowserReplay => content.then_some(Source::SignedInSite),
     }
 }
 
-pub(crate) async fn write_delivery_marks(
-    planes: &Planes,
+pub(crate) async fn record_delivery(
+    store: &Arc<PrivateContent>,
+    sessions: &dyn LiveSessions,
     facts: &AcceptedBindFacts,
     sources: &[Source],
 ) {
     if sources.is_empty() {
         return;
     }
-    let now = planes.private_content.delivery_now();
-    if let Some(failures) = delivery::record(planes, facts, sources, now) {
-        planes.private_content.write(failures, now).await;
+    let now = store.delivery_now();
+    if let Some(failures) = delivery::record(store, sessions, facts, sources, now) {
+        store.write(failures, now).await;
     }
 }
 
 #[cfg(any(test, module_fixtures, mail_source_reviewed))]
-pub(crate) async fn mark_assigned_mail(planes: &Planes, facts: &AcceptedBindFacts) -> bool {
+pub(crate) async fn record_assigned_mail(
+    store: &Arc<PrivateContent>,
+    sessions: &dyn LiveSessions,
+    facts: &AcceptedBindFacts,
+) -> bool {
     if facts
         .scope
         .as_ref()
@@ -1155,66 +1152,17 @@ pub(crate) async fn mark_assigned_mail(planes: &Planes, facts: &AcceptedBindFact
     {
         return false;
     }
-    let store = &planes.private_content;
     if store.path.is_none() && store.state.lock().unwrap().marker_missing {
         return false;
     }
     let now = store.delivery_now();
-    match delivery::record(planes, facts, &[Source::DesktopApp], now) {
+    match delivery::record(store, sessions, facts, &[Source::DesktopApp], now) {
         Some(failures) => store.write(failures, now).await,
         None => true,
     }
 }
 
-pub(crate) fn is_broca(principal: &Option<subc_protocol::Principal>) -> bool {
-    matches!(principal, Some(subc_protocol::Principal::Reserved { module_id }) if module_id == "broca")
-}
-
-pub(crate) fn bind_admitted(
-    principal: &Option<subc_protocol::Principal>,
-    target: &subc_protocol::RouteTarget,
-) -> bool {
-    is_broca(principal)
-        && matches!(target, subc_protocol::RouteTarget::ManagementSurface { module_id } if module_id == "cerebellum")
-}
-
-pub(crate) async fn handle(
-    frame: &Frame,
-    writer: &tokio::sync::mpsc::Sender<Frame>,
-    facts: &AcceptedBindFacts,
-    planes: &Planes,
-    request: &serde_json::Map<String, Value>,
-) -> Result<(), ModuleError> {
-    let (ver, channel, epoch, corr) = (
-        frame.header.ver,
-        frame.header.channel,
-        frame.header.epoch,
-        frame.header.corr,
-    );
-    if !is_broca(&facts.principal) {
-        return crate::send_route_error(
-            writer,
-            ver,
-            channel,
-            epoch,
-            corr,
-            "principal_denied",
-            "private-content queries need reserved:broca",
-        )
-        .await;
-    }
-    let scopes = match crate::broker_scopes::Requested::query(request) {
-        Ok(parsed) => parsed,
-        Err((field, reason)) => {
-            return crate::send_invalid_request_response(
-                writer, ver, channel, epoch, corr, &field, reason,
-            )
-            .await
-        }
-    };
-    let reply = agent_marks::query(planes, &scopes).await;
-    crate::send_tool_response(writer, ver, channel, epoch, corr, reply).await
-}
+pub(crate) use recorder::closed_answer;
 
 #[cfg(test)]
 mod marker_tests {

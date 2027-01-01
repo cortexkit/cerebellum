@@ -76,17 +76,7 @@ pub const EGRESS_SEND_MS: u64 = (2 * EGRESS_BUFFER as u64 * MAX_WIRE_FRAME_BYTES
     .div_ceil(EGRESS_MIN_BYTES_PER_S)
     + 2 * EGRESS_FLUSH_MS;
 
-// A private-content mark is recorded in memory before a content reply is sent;
-// writing it to disk may delay that reply by at most this phase, which fits
-// inside the existing boundary slack. A write that misses the deadline does not
-// hold the reply: the store instead answers every privacy query as marked until
-// a later write succeeds. Covers both the wait for the single writer permit
-// and the atomic write, including a file sync and, on Unix, a directory sync.
-pub const PRIVATE_CONTENT_WRITE: Phase = Phase {
-    name: "private_content_write",
-    cap_ms: 500,
-    count: 1,
-};
+pub use crate::private_content::PRIVATE_CONTENT_WRITE;
 
 pub const BROWSER_ACTIONS: [ActionBudget; 13] = [
     BROWSER_LAUNCH,

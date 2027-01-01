@@ -540,7 +540,11 @@ async fn an_unconfirmed_save_refuses_tools_until_status_can_sync_and_read_the_ch
     assert!(matches!(
         planes
             .agent_data
-            .execute(&planes.private_content, request)
+            .execute(
+                &planes.private_content,
+                request,
+                WriteContext::capture(None)
+            )
             .await,
         Err(Failure::Silent)
     ));

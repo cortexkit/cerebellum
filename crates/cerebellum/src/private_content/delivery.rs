@@ -1,8 +1,17 @@
 //! Delivery records the captured child identity before considering its parent.
 
 use super::*;
-use crate::scope_watch::ScopeKey;
+use cerebellum_core::scope_key::ScopeKey;
 use subc_protocol::scope::{ParentState, ScopeKind, ScopeStamp};
+
+pub(crate) type VisitRoutes<'a> =
+    dyn for<'route> FnMut(&mut dyn Iterator<Item = &'route AcceptedBindFacts>) + 'a;
+
+pub(crate) trait LiveSessions: Sync {
+    /// Visit the routes while both the named epoch and the route set stay current.
+    /// If that epoch has already ended, don't call the visitor.
+    fn while_current(&self, key: &ScopeKey, visit: &mut VisitRoutes<'_>);
+}
 
 pub(super) fn retention(stamp: &ScopeStamp) -> Retention {
     if stamp.attributes.run_id.is_some()
@@ -59,7 +68,7 @@ fn evidence<'a>(
         return Some(Evidence::NonHead);
     }
     Some(
-        match crate::codemode::admitted_head_scope(facts)
+        match cerebellum_core::call_context::admitted_head_scope(facts)
             .and_then(|s| s.attributes.agent_id.as_deref().filter(|id| !id.is_empty()))
         {
             Some(agent) => Evidence::Valid(agent),
@@ -109,12 +118,12 @@ fn decide<'a>(
 }
 
 pub(super) fn record(
-    planes: &Planes,
+    store: &PrivateContent,
+    sessions: &dyn LiveSessions,
     facts: &AcceptedBindFacts,
     sources: &[Source],
     now: u64,
 ) -> Option<u64> {
-    let store = &planes.private_content;
     let stamp = facts.scope.as_ref();
     let agent = stamp
         .and_then(|s| s.attributes.agent_id.as_deref())
@@ -142,25 +151,20 @@ pub(super) fn record(
 
     // Keep the live routes stable through the mutation. The retained head is
     // from the original bind, so a route closing cannot erase that evidence.
-    let parent_pending = planes
-        .scopes
-        .with_current_capture_epochs([&fence_key], || {
-            let routes = planes.routes.inner.read().unwrap();
-            let decision_now = store.delivery_now();
-            let live = routes
-                .values()
-                .filter_map(|f| evidence(f, &parent, decision_now));
-            let retained = facts
-                .codemode_head
-                .as_deref()
-                .and_then(|f| evidence(f, &parent, decision_now));
-            let marks = match decide(live, retained, agent) {
-                Decision::Skip => return None,
-                Decision::Copy => sources,
-                Decision::Veto => &[Source::Unattributed],
-            };
-            store.record_exact(&parent, Retention::Head, marks, now, agent)
-        })
-        .flatten();
+    let mut parent_pending = None;
+    sessions.while_current(&fence_key, &mut |routes| {
+        let decision_now = store.delivery_now();
+        let live = routes.filter_map(|f| evidence(f, &parent, decision_now));
+        let retained = facts
+            .codemode_head
+            .as_deref()
+            .and_then(|f| evidence(f, &parent, decision_now));
+        let marks = match decide(live, retained, agent) {
+            Decision::Skip => return,
+            Decision::Copy => sources,
+            Decision::Veto => &[Source::Unattributed],
+        };
+        parent_pending = store.record_exact(&parent, Retention::Head, marks, now, agent);
+    });
     parent_pending.or(pending)
 }

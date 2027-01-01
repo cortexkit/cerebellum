@@ -11,11 +11,12 @@ pub(crate) mod released;
 mod staging;
 mod transfer;
 pub(crate) mod waiting;
-mod write_context;
+pub(crate) mod write_context;
 
+pub(crate) use crate::agent_data_wire::{bind_admitted, handle};
 use crate::{
     private_content::{PrivateContent, Source},
-    AcceptedBindFacts, Frame, ModuleError, Planes,
+    AcceptedBindFacts,
 };
 use cerebellum_core::format_floor::DurableFormat;
 use cortexkit_role_agent_data::{
@@ -33,7 +34,9 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
-use write_context::{Failure, Outcome, WriteContext};
+#[cfg(test)]
+use write_context::Failure;
+use write_context::{Outcome, WriteContext};
 
 /// The newest checkpoint version this build reads, as staging's floor check
 /// sees it. Version 3 adds activated labels and staged imports.
@@ -85,7 +88,7 @@ pub(crate) fn error(code: RefusalCode, message: impl Into<String>) -> ErrorBody 
     ErrorBody::new(code, message)
 }
 
-fn unavailable(why: impl std::fmt::Debug) -> ErrorBody {
+pub(crate) fn unavailable(why: impl std::fmt::Debug) -> ErrorBody {
     error(
         RefusalCode::Unavailable,
         format!("agent-data storage or door unavailable: {why:?}"),
@@ -96,18 +99,6 @@ fn detailed(code: RefusalCode, message: &str, detail: Value) -> ErrorBody {
     let mut e = error(code, message);
     e.detail = Some(detail);
     e
-}
-
-pub(crate) fn bind_admitted(
-    principal: &Option<subc_protocol::Principal>,
-    target: &subc_protocol::RouteTarget,
-) -> bool {
-    is_driver(principal)
-        && matches!(target, subc_protocol::RouteTarget::InternalService {module_id,service_id} if module_id == "cerebellum" && service_id == cortexkit_role_agent_data::SERVICE_ID)
-}
-
-fn is_driver(principal: &Option<subc_protocol::Principal>) -> bool {
-    matches!(principal, Some(subc_protocol::Principal::Reserved {module_id}) if cortexkit_role_agent_data::caller_admitted(&format!("reserved:{module_id}")))
 }
 
 fn ref_ids(refs: &Refs) -> Vec<String> {
@@ -252,8 +243,12 @@ impl Participant {
             .ok_or_else(|| unavailable("no session door configured"))
     }
 
-    async fn execute(&self, marks: &Arc<PrivateContent>, request: Request) -> Outcome<Value> {
-        let writes = WriteContext::capture();
+    pub(crate) async fn execute(
+        &self,
+        marks: &Arc<PrivateContent>,
+        request: Request,
+        writes: WriteContext,
+    ) -> Outcome<Value> {
         let op = request.op();
         let (mut guard, mut document, protected_replay) = writes
             .until_stopped(self.load(marks, &writes, &request))
@@ -551,74 +546,6 @@ impl Participant {
         }
         Ok(reply)
     }
-}
-
-pub(crate) async fn handle(
-    frame: &Frame,
-    writer: &tokio::sync::mpsc::Sender<Frame>,
-    facts: &AcceptedBindFacts,
-    planes: &Planes,
-) -> Result<(), ModuleError> {
-    let outcome = if !is_driver(&facts.principal) {
-        Err(error(
-            RefusalCode::CallerForbidden,
-            "agent-data admits only reserved:entorhinal",
-        ))
-    } else {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Envelope {
-            method: String,
-            params: Value,
-        }
-        match serde_json::from_slice::<Envelope>(&frame.body) {
-            Err(_) => Err(error(
-                RefusalCode::InvalidRequest,
-                "invalid agent-data envelope",
-            )),
-            Ok(body) => match Request::decode(&body.method, &body.params) {
-                Err(e) => Err(e),
-                Ok(request) => {
-                    let op = request.op();
-                    match planes
-                        .agent_data
-                        .execute(&planes.private_content, request)
-                        .await
-                    {
-                        Ok(reply) => Ok(reply),
-                        Err(Failure::Silent) => return Ok(()),
-                        Err(Failure::Refusal(e)) => Err({
-                            if cortexkit_role_agent_data::errors::allowed_refusals(op)
-                                .contains(&e.code)
-                            {
-                                e
-                            } else {
-                                unavailable(e)
-                            }
-                        }),
-                    }
-                }
-            },
-        }
-    };
-    let (ty, body) = match outcome {
-        Ok(reply) => (subc_protocol::FrameType::Response, json!({"result":reply})),
-        Err(e) => (
-            subc_protocol::FrameType::Error,
-            serde_json::to_value(e).map_err(ModuleError::Json)?,
-        ),
-    };
-    let response = Frame::build_with_version(
-        frame.header.ver,
-        ty,
-        subc_protocol::Flags::new(false, subc_protocol::Priority::Background, false),
-        frame.header.channel,
-        frame.header.epoch,
-        frame.header.corr,
-        serde_json::to_vec(&body).map_err(ModuleError::Json)?,
-    )
-    .map_err(|e| ModuleError::Message(e.to_string()))?;
-    crate::send(writer, response).await
 }
 
 #[cfg(any(test, module_fixtures))]

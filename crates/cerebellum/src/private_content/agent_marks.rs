@@ -1,13 +1,22 @@
 //! Agent provenance survives scope replacement when an agent moves computers.
 
 use super::*;
-use crate::agent_data::waiting;
-use crate::broker_scopes::{Requested, Verified};
-use crate::scope_watch::BrokerScopeFailure;
+use crate::agent_data::{waiting, Participant};
+use subc_protocol::scope::ScopeStamp;
 use tokio::time::Instant;
 
-// Model Runner waits one second. Leave room for the conservative reply.
-const QUERY_READ_LIMIT: Duration = Duration::from_millis(900);
+pub(crate) trait VerifiedSession: Sync {
+    fn agent_id(&self) -> Option<&str>;
+    fn stamps(&self) -> [Option<&ScopeStamp>; 2];
+
+    /// Catch a contradiction before starting any wait. A route snapshot cannot
+    /// prove liveness and must not be used to read the store.
+    fn inspect_routes(&self, visit: &mut VisitRoutes<'_>);
+
+    /// Read only while the supervisor's scopes remain current and the route
+    /// set is locked. The visitor is not called after the verification expires.
+    fn read_current(&self, visit: &mut VisitRoutes<'_>);
+}
 
 fn routes_disagree<'a>(
     routes: impl Iterator<Item = &'a AcceptedBindFacts>,
@@ -24,55 +33,32 @@ fn routes_disagree<'a>(
 
 /// Even an empty local store cannot clear a session until we know whose
 /// flags to look for and whether a transfer of those flags is still pending.
-pub(super) async fn query(planes: &Planes, requested: &Requested) -> Value {
-    let end = Instant::now() + QUERY_READ_LIMIT;
-    let deadline = crate::call_context::CALL_DEADLINE
-        .try_with(|inbound| end.min(*inbound))
-        .unwrap_or(end);
-    let verified = match requested.verify(&planes.scopes, Some(deadline)).await {
-        Ok(verified) => verified,
-        Err(BrokerScopeFailure::ResyncDeadline) => {
-            return serde_json::json!({
-                "outcome": "session_unverified",
-                "context": null,
-                "session": null,
-                "detail": {"retry": true},
-            });
-        }
-        Err(BrokerScopeFailure::NotVerified) => return recorder::closed_answer(),
-    };
-    checked_query(planes, &verified, deadline)
-        .await
-        .unwrap_or_else(recorder::closed_answer)
-}
-
-async fn checked_query(
-    planes: &Planes,
-    verified: &Verified<'_>,
+pub(crate) async fn checked_query(
+    participant: &Arc<Participant>,
+    store: &Arc<PrivateContent>,
+    verified: &dyn VerifiedSession,
     deadline: Instant,
 ) -> Option<Value> {
     let agent = verified.agent_id().filter(|id| !id.is_empty())?;
     let keys = verified
         .stamps()
+        .into_iter()
+        .flatten()
         .map(SessionKey::from_stamp)
         .collect::<Option<Vec<_>>>()?;
-    {
-        let routes = planes.routes.inner.read().unwrap();
-        // A bound route can contradict the supervisor's agent attribution,
-        // but only the supervisor can verify the session.
-        if routes_disagree(routes.values(), &keys, agent) {
-            return None;
-        }
+    // A bound route can contradict the supervisor's agent attribution,
+    // but only the supervisor can verify the session.
+    let mut agrees = false;
+    verified.inspect_routes(&mut |routes| agrees = !routes_disagree(routes, &keys, agent));
+    if !agrees {
+        return None;
     }
-    if planes.private_content.activated_view_unavailable() {
-        tokio::time::timeout_at(
-            deadline,
-            planes.agent_data.retry_view(&planes.private_content),
-        )
-        .await
-        .ok()?;
+    if store.activated_view_unavailable() {
+        tokio::time::timeout_at(deadline, participant.retry_view(store))
+            .await
+            .ok()?;
     }
-    match planes.agent_data.waiting_source() {
+    match participant.waiting_source() {
         waiting::Source::Isolated => {}
         waiting::Source::Unwired => return None,
         waiting::Source::Wired(opener) => {
@@ -83,20 +69,19 @@ async fn checked_query(
         }
     }
     // Read last: flags arriving while we waited must affect this answer.
-    let (answer, pending, now) = verified.read(|| {
-        let routes = planes.routes.inner.read().unwrap();
-        if routes_disagree(routes.values(), &keys, agent) {
-            return None;
+    let mut result = None;
+    verified.read_current(&mut |routes| {
+        if routes_disagree(routes, &keys, agent) {
+            return;
         }
+        let Some(first) = keys.first() else { return };
         let now = crate::wall_clock_ms();
-        let (answer, pending) =
-            planes
-                .private_content
-                .read_exact(keys.first()?, keys.get(1), agent, now);
-        Some((answer, pending, now))
-    })??;
+        let (answer, pending) = store.read_exact(first, keys.get(1), agent, now);
+        result = Some((answer, pending, now));
+    });
+    let (answer, pending, now) = result?;
     if let Some(failures) = pending {
-        let store = Arc::clone(&planes.private_content);
+        let store = Arc::clone(store);
         tokio::spawn(async move { store.write(failures, now).await });
     }
     Some(answer)

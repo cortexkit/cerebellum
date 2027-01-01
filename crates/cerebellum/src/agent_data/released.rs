@@ -21,8 +21,8 @@ use super::{
     checkpoint, unavailable, ErrorBody, Op, Outcome, Participant, Request, Step, WriteContext,
 };
 use crate::{
+    agent_data::write_context::AgentDataWrite,
     private_content::{self, ReplaceError},
-    terminal_arbiter::AgentDataWrite,
     AcceptedBindFacts,
 };
 use serde::{Deserialize, Serialize};

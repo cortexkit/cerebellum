@@ -132,7 +132,7 @@ fn durable(door: &Arc<FakeDoor>, waiting: &Arc<Settled>, path: &Path) -> Planes 
     #[cfg(windows)]
     let _ = checkpoint::sync_at_start(path, &planes.agent_data.directory_synced);
     planes.agent_data.set_door(door.clone());
-    planes.agent_data.set_waiting_route(waiting.clone());
+    crate::agent_data_wire::waiting::install(&planes.agent_data, waiting.clone());
     planes
         .agent_data
         .publish_view_at_start(&planes.private_content);

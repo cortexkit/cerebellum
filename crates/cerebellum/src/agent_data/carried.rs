@@ -30,7 +30,7 @@ const WAITING_READ_LIMIT: Duration = Duration::from_secs(5);
 
 fn deadline(limit: Duration) -> Instant {
     let end = Instant::now() + limit;
-    crate::call_context::CALL_DEADLINE
+    cerebellum_core::call_context::CALL_DEADLINE
         .try_with(|inbound| end.min(*inbound))
         .unwrap_or(end)
 }

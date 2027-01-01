@@ -6,8 +6,7 @@ use subc_protocol::{session::ModuleControlResponseToModule, Principal};
 
 use crate::agent_grants::GrantHolder;
 
-mod key;
-pub use key::ScopeKey;
+pub use cerebellum_core::scope_key::ScopeKey;
 
 #[derive(Clone)]
 pub struct ResolvedWorker {

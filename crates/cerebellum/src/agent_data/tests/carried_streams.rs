@@ -105,7 +105,7 @@ fn cut_path(scratch: &Scratch) -> PathBuf {
 /// A participant wired to `door` and `entorhinal`, durable when a scratch home is provided.
 fn wired(door: &Arc<FakeDoor>, entorhinal: &Arc<Entorhinal>, scratch: Option<&Scratch>) -> Planes {
     let planes = scratch.map_or_else(|| planes(door), |home| durable_planes(home, door));
-    planes.agent_data.set_waiting_route(entorhinal.clone());
+    crate::agent_data_wire::waiting::install(&planes.agent_data, entorhinal.clone());
     planes
 }
 

@@ -138,7 +138,7 @@ fn bind_head(planes: &Planes, channel: u16, scope: &str, agent: &str) -> ScopeSt
 
 fn wired(entorhinal: &Arc<Entorhinal>) -> Planes {
     let planes = Planes::new(Arc::new(HealthState::new()));
-    planes.agent_data.set_waiting_route(entorhinal.clone());
+    crate::agent_data_wire::waiting::install(&planes.agent_data, entorhinal.clone());
     planes
 }
 
@@ -421,7 +421,7 @@ async fn flags_imported_while_the_query_waits_are_in_its_answer() {
             Ok(settled(&agent))
         })
     }));
-    planes.agent_data.set_waiting_route(entorhinal.clone());
+    crate::agent_data_wire::waiting::install(&planes.agent_data, entorhinal.clone());
     let moved = bind_head(&planes, 2, "moved", AGENT);
     assert_eq!(
         text(&query_scopes(&planes, &moved, None).await),
@@ -535,7 +535,7 @@ async fn query_rechecks_live_bindings_and_epochs_after_the_move_wait() {
                 })
             }
         }));
-        planes.agent_data.set_waiting_route(entorhinal.clone());
+        crate::agent_data_wire::waiting::install(&planes.agent_data, entorhinal.clone());
         let tuple = exact_scope(&child);
         let head_tuple = exact_scope(&parent);
         let reply = Supervisor::connect(&planes)

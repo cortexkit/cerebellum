@@ -245,10 +245,7 @@ enum TerminalChoice {
     Silent(SilentDecision),
 }
 
-pub(crate) enum AgentDataWrite {
-    Intermediate,
-    OutcomeBearing,
-}
+use crate::agent_data::write_context::AgentDataWrite;
 
 type TerminalHook = Box<dyn FnOnce() + Send>;
 #[cfg(ability_package_host_reviewed)]

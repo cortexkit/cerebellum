@@ -90,7 +90,7 @@ impl Document {
     }
 }
 
-pub(super) fn closed_answer() -> Value {
+pub(crate) fn closed_answer() -> Value {
     json!({"private_content":true,"sources":SOURCES})
 }
 

@@ -1,6 +1,7 @@
 use super::*;
 use crate::for_tests::browser_marks::bind_tool_scope;
 use crate::permission_scope_dispatch::test_support::live_head;
+use crate::{Frame, Planes};
 use sha2::{Digest, Sha256};
 use std::time::Duration;
 use subc_protocol::{FrameType, Principal, RouteTarget};
