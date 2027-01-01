@@ -500,7 +500,7 @@ impl Planes {
         })
     }
 
-    #[cfg(all(test, app_commands_reviewed, mail_reviewed))]
+    #[cfg(all(any(test, module_fixtures), app_commands_reviewed, mail_reviewed))]
     pub(crate) fn with_mail_records_at_for_test(
         store: Arc<crate::ability_grants::AbilityGrants>,
         records: std::path::PathBuf,

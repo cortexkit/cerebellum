@@ -21,14 +21,8 @@ use tokio::{
     time::timeout,
 };
 
-use crate::{
-    ability_grants::{AbilityGrants, GuardRefusal},
-    cingulate_client::{desk::ConsentDesk, ScriptedCingulate},
-    mail_restrictions::{ACCESS, ACK, RESTRICTIONS},
-    module_runtime::{self, RegistryInputs},
-    test_support::HANG_GUARD,
-    ModuleConfig, ModuleEnding,
-};
+use cerebellum::for_tests::abilities::mail::{self, ModuleEnding};
+use cerebellum::test_support::HANG_GUARD;
 use cerebellum_ability_service::for_tests::{
     ability::stores::counting_mail_plane,
     mail_restrictions::{
@@ -36,6 +30,8 @@ use cerebellum_ability_service::for_tests::{
     },
     mail_watch::{self as fake_bus, Dial, Driver},
 };
+use cerebellum_ability_service::mail_restrictions::{ACCESS, ACK, RESTRICTIONS};
+use cerebellum_permissions::ability_grants::{AbilityGrants, GuardRefusal};
 use cortexkit_test_support::ScratchDir;
 use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
@@ -115,40 +111,16 @@ impl Module {
             daemon_ver: "test".into(),
         };
         connection_file::write_atomic(&path, &conn).unwrap();
-        let config = ModuleConfig {
-            connection_file_path: path,
-            module_id: "cerebellum".into(),
-            health: Default::default(),
-            agent_cursor: false,
-            browser: Default::default(),
-        };
         let (bus, dial) = fake_bus::shared();
-        let registry = RegistryInputs::for_test(bus, Arc::new(peer.clone()));
         let store = Arc::new(AbilityGrants::at_data_home(home, Some(HARDWARE.into())));
         let (plane, read_mail) = counting_mail_plane();
         let read_mail = Arc::new(read_mail);
-        let prepare = {
-            let store = store.clone();
-            move |planes: &mut crate::Planes| {
-                store
-                    .mail_call_records_opened(planes.calls.opened_without_error())
-                    .unwrap();
-                let mut management = crate::management::ManagementPlane::new(Arc::new(
-                    crate::computer_capability::apps::PlatformResolver::new(),
-                ));
-                management.abilities.ability_grants = Some(store);
-                management.abilities.abilities = Arc::new(plane);
-                planes.management = Arc::new(management);
-                let desk = ScriptedCingulate::new().accept_execution_reports();
-                planes.consent = Arc::new(ConsentDesk::new(Arc::new(desk)));
-            }
-        };
-        let run = tokio::spawn(module_runtime::run(
-            config,
-            prepare,
-            None,
-            None,
-            Some(registry),
+        let run = tokio::spawn(mail::startup(
+            path,
+            bus,
+            Arc::new(peer.clone()),
+            store.clone(),
+            plane,
         ));
         let (mut daemon, _) = bounded(listener.accept()).await.unwrap();
         drop(listener);
@@ -295,7 +267,7 @@ impl Module {
 async fn send(stream: &mut TcpStream, ty: FrameType, channel: u16, corr: u64, body: Value) {
     let frame = Frame::build(
         ty,
-        crate::control_flags(),
+        cerebellum::control_flags(),
         channel,
         u32::from(channel != 0),
         corr,
@@ -396,7 +368,7 @@ async fn i1_wrong_hello_field_type_still_ends_the_handshake() {
         let ending = bounded(module.run).await.unwrap();
         assert!(matches!(
             ending,
-            ModuleEnding::Disconnected(Err(crate::ModuleError::Json(_)))
+            ModuleEnding::Disconnected(Err(cerebellum::ModuleError::Json(_)))
         ));
         assert!(module.dial.try_recv().is_err());
         assert_eq!(peer.count(RESTRICTIONS), 0);
@@ -544,7 +516,9 @@ async fn u1_registry_without_current_read_methods_never_authorizes_at_startup() 
 #[cfg(all(app_commands_reviewed, mail_reviewed))]
 #[tokio::test]
 async fn k5_bus_reconnect_keeps_the_native_drain_and_failed_settlement() {
-    use crate::{ability_tests::ability::CommandHarness, journal::call_records::CallRecords};
+    use cerebellum::{
+        for_tests::abilities::mail::commands::CommandHarness, journal::call_records::CallRecords,
+    };
     use cerebellum_ability_service::for_tests::mail_commands::{Fake, Step};
     use cortexkit_bus_client::ConnectionState;
     use std::{
@@ -582,13 +556,13 @@ async fn k5_bus_reconnect_keeps_the_native_drain_and_failed_settlement() {
     let records = super::commands::TerminalFailure::default();
     command.use_records(CallRecords::open(
         Box::new(records.clone()),
-        crate::wall_clock_ms(),
+        cerebellum_core::runtime::clock::wall_clock_ms(),
     ));
     let (writer, mut outgoing) = command
         .start("create_draft", Some("startup-reconnect-draft"))
         .await;
     bounded(entered.notified()).await;
-    assert!(command.admitted().flights_for_test() > 0);
+    assert!(command.in_flight() > 0);
 
     let mut rows = [(A, 1, true), (OWNER, 1, true)];
     rows.sort_unstable_by_key(|row| row.0);
@@ -612,7 +586,7 @@ async fn k5_bus_reconnect_keeps_the_native_drain_and_failed_settlement() {
         2,
         "only the other owner confirmed across reconnect"
     );
-    assert!(command.admitted().flights_for_test() > 0);
+    assert!(command.in_flight() > 0);
     // A's confirmation can come before this owner's access is read again. Until
     // then the owner is refused as unknown.
     until(|| module.store.mail_refusal(OWNER) == LIMITED).await;
@@ -623,8 +597,8 @@ async fn k5_bus_reconnect_keeps_the_native_drain_and_failed_settlement() {
     assert_eq!(body["result"]["status"], "uncertain");
     assert!(records.rejected.load(Ordering::Acquire) > 0);
     resume.send(()).unwrap();
-    until(|| command.admitted().flights_for_test() == 0).await;
-    assert_eq!(command.admitted().command_write_for_test(), Some(false));
+    until(|| command.in_flight() == 0).await;
+    assert_eq!(command.command_write(), Some(false));
     assert!(!module
         .store
         .mail_limit_drained_for_test(OWNER, NonZeroU64::MIN));

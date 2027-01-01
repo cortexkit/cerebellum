@@ -4,7 +4,6 @@ pub(crate) mod ability;
 pub(crate) mod catalog;
 mod eds;
 mod guest_reply;
-mod mail_restrictions;
 mod organizer_reply;
 mod outlook_guard;
 mod outlook_source;

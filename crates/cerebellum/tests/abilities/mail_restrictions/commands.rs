@@ -1,10 +1,10 @@
-use crate::{
-    ability_grants::AbilityGrants,
-    ability_tests::ability::CommandHarness,
+use cerebellum::for_tests::abilities::mail::{
+    commands::CommandHarness, planes_with_records, records_opened,
+};
+use cerebellum::{
     journal::call_records::{
         CallRecordError, CallRecordStorage, CallRecords, InMemoryCallRecordStorage,
     },
-    mail_restrictions::{watch::Update, ACCESS, ACK, RESTRICTIONS},
     test_support::HANG_GUARD,
 };
 use cerebellum_ability_service::for_tests::{
@@ -14,6 +14,8 @@ use cerebellum_ability_service::for_tests::{
         reached, Peer, Reply, Rig, B, C, ID, LIMITED, MEMBER, UNKNOWN,
     },
 };
+use cerebellum_ability_service::mail_restrictions::{watch::Update, ACCESS, ACK, RESTRICTIONS};
+use cerebellum_permissions::{ability_grants::AbilityGrants, fleet_permissions::tests::Desk};
 use cortexkit_test_support::ScratchDir;
 use serde_json::json;
 use std::{
@@ -90,7 +92,7 @@ async fn mail_command_k6_native_return_and_the_exact_terminal_write_both_matter(
         let records = TerminalFailure::default();
         call.use_records(CallRecords::open(
             Box::new(records.clone()),
-            crate::wall_clock_ms(),
+            cerebellum_core::runtime::clock::wall_clock_ms(),
         ));
         let (writer, mut outgoing) = call.start("create_draft", key).await;
         timeout_at(Instant::now() + HANG_GUARD, reached.notified())
@@ -116,7 +118,7 @@ async fn mail_command_k6_native_return_and_the_exact_terminal_write_both_matter(
             .await
             .unwrap();
             assert_eq!(body["result"]["status"], "uncertain", "{body}");
-            assert_eq!(call.admitted().command_write_for_test(), Some(!fail_write));
+            assert_eq!(call.command_write(), Some(!fail_write));
             Some(body)
         } else {
             None
@@ -137,7 +139,7 @@ async fn mail_command_k6_native_return_and_the_exact_terminal_write_both_matter(
             );
         }
         timeout_at(cutoff(), async {
-            while call.admitted().flights_for_test() != 0 {
+            while call.in_flight() != 0 {
                 tokio::task::yield_now().await;
             }
         })
@@ -145,8 +147,8 @@ async fn mail_command_k6_native_return_and_the_exact_terminal_write_both_matter(
         .unwrap_or_else(|_| {
             panic!(
                 "{key:?}: {} holds; write {:?}; {} rejected appends",
-                call.admitted().flights_for_test(),
-                call.admitted().command_write_for_test(),
+                call.in_flight(),
+                call.command_write(),
                 records.rejected.load(Ordering::Acquire)
             )
         });
@@ -187,12 +189,12 @@ async fn mail_command_k6_planes_report_a_failed_record_open_until_the_next_proce
             home.path(),
             Some(HARDWARE.into()),
         ));
-        let planes = crate::Planes::with_mail_records_at_for_test(store.clone(), path.clone());
+        let planes = planes_with_records(store.clone(), path.clone());
         let rig = Rig::attach(home.clone(), store, peer.clone(), Some(ID), None);
         (planes, rig)
     };
     let (planes, rig) = start();
-    assert!(!planes.calls.opened_without_error());
+    assert!(!records_opened(&planes));
     assert_eq!(rig.result(OWNER).await.err(), Some(LIMITED));
     rig.persist();
     rig.confirm(OWNER).await;
@@ -205,7 +207,7 @@ async fn mail_command_k6_planes_report_a_failed_record_open_until_the_next_proce
     assert_eq!(rig.saved()["decisions"][0]["restricted"], true);
     drop((rig, planes));
     let (planes, rig) = start();
-    assert!(planes.calls.opened_without_error());
+    assert!(records_opened(&planes));
     peer.0.lock().unwrap().ack.insert(
         OWNER.into(),
         Reply::Body(json!({"acked":true,"restriction_revision":"2"})),
@@ -233,7 +235,7 @@ async fn mail_command_k6_a_make_without_a_final_save_still_needs_its_terminal_wr
     let mut call = call(&rig, &fake);
     call.use_records(CallRecords::open(
         Box::new(records.clone()),
-        crate::wall_clock_ms(),
+        cerebellum_core::runtime::clock::wall_clock_ms(),
     ));
     let body = call.call("create_draft", Some("only-made")).await;
     assert_eq!(body["outcome"], LIMITED.code(), "{body}");
@@ -250,7 +252,7 @@ async fn mail_command_k6_a_make_without_a_final_save_still_needs_its_terminal_wr
     rig.refresh_marker().await.unwrap();
     rig.persist();
     timeout_at(cutoff(), async {
-        while call.admitted().flights_for_test() != 0 {
+        while call.in_flight() != 0 {
             tokio::task::yield_now().await;
         }
     })
@@ -258,12 +260,12 @@ async fn mail_command_k6_a_make_without_a_final_save_still_needs_its_terminal_wr
     .unwrap_or_else(|_| {
         panic!(
             "{} holds; write {:?}; {} rejected appends",
-            call.admitted().flights_for_test(),
-            call.admitted().command_write_for_test(),
+            call.in_flight(),
+            call.command_write(),
             records.rejected.load(Ordering::Acquire)
         )
     });
-    assert_eq!(call.admitted().command_write_for_test(), Some(false));
+    assert_eq!(call.command_write(), Some(false));
     assert_eq!(records.rejected.load(Ordering::Acquire), 1);
     records.fail.store(false, Ordering::Release);
     rig.confirm(OWNER).await;
@@ -295,7 +297,7 @@ fn when(fake: &mut Fake, stage: Step, change: impl Fn() + std::marker::Send + Sy
     }));
 }
 
-async fn marked_command(desk: &crate::fleet_permissions::tests::Desk, peer: &Peer) -> Rig {
+async fn marked_command(desk: &Desk, peer: &Peer) -> Rig {
     membership(desk, Some(MEMBER)).await;
     let home = Arc::new(ScratchDir::new("ordinary-mail-command"));
     let setup = AbilityGrants::at_data_home(home.path(), Some("hardware".into()));
@@ -312,7 +314,7 @@ async fn marked_command(desk: &crate::fleet_permissions::tests::Desk, peer: &Pee
 async fn w1_marked_draft_and_send_do_not_wait_for_the_live_answer_on_either_watch() {
     for closed in [false, true] {
         for (action, event, status) in [("create_draft", Save, "created"), ("send", Send, "sent")] {
-            let desk = crate::fleet_permissions::tests::Desk::new();
+            let desk = Desk::new();
             let peer = Peer::default();
             let rig = marked_command(&desk, &peer).await;
             let fake = Fake::sole_owner();
@@ -341,7 +343,7 @@ async fn w1_marked_draft_and_send_do_not_wait_for_the_live_answer_on_either_watc
 async fn w16_reopened_watch_after_offline_draft_keeps_the_c10_receipt() {
     let mut baseline = None;
     for without_hub in [false, true] {
-        let desk = crate::fleet_permissions::tests::Desk::new();
+        let desk = Desk::new();
         let peer = Peer::default();
         let rig = marked_command(&desk, &peer).await;
         let mut fake = Fake::sole_owner();

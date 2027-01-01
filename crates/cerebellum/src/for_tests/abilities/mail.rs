@@ -14,6 +14,8 @@ use cerebellum_permissions::{
 use std::{path::PathBuf, sync::Arc};
 
 pub mod assigned;
+#[cfg(all(any_app_commands_reviewed, any(test, mail_reviewed)))]
+pub mod commands;
 
 pub fn supervised_open_body() -> Vec<u8> {
     crate::module_runtime::ability_catalog_route::supervised_open_body()
@@ -27,6 +29,16 @@ pub enum ModuleEnding {
     Disconnected(Result<(), ModuleError>),
     #[cfg(unix)]
     Terminated,
+}
+
+#[cfg(mail_reviewed)]
+pub fn planes_with_records(store: Arc<AbilityGrants>, path: PathBuf) -> Planes {
+    Planes::with_mail_records_at_for_test(store, path)
+}
+
+#[cfg(mail_reviewed)]
+pub fn records_opened(planes: &Planes) -> bool {
+    planes.calls.opened_without_error()
 }
 
 pub async fn startup<B: Bus + Send + Sync + 'static>(
