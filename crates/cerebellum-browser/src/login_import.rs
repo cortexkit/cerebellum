@@ -10,6 +10,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(any(test, browser_fixtures))]
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -109,6 +110,7 @@ impl ImportSettings {
     }
 
     #[doc(hidden)]
+    #[cfg(any(test, browser_fixtures))]
     pub fn for_test(
         sqlite_program: PathBuf,
         application_support: PathBuf,
@@ -229,10 +231,12 @@ pub enum PreparedImport {
     Refused(ImportResult),
 }
 
+#[cfg(any(test, browser_fixtures))]
 pub trait ProfileWriteObserver: Send + Sync {
     fn before_profile_write(&self, pruned_store: &Path) -> io::Result<()>;
 }
 
+#[cfg(any(test, browser_fixtures))]
 impl<F> ProfileWriteObserver for F
 where
     F: Fn(&Path) -> io::Result<()> + Send + Sync,
@@ -242,9 +246,11 @@ where
     }
 }
 
+#[cfg(any(test, browser_fixtures))]
 #[derive(Default)]
 struct NoopProfileWriteObserver;
 
+#[cfg(any(test, browser_fixtures))]
 impl ProfileWriteObserver for NoopProfileWriteObserver {
     fn before_profile_write(&self, _pruned_store: &Path) -> io::Result<()> {
         Ok(())
@@ -261,6 +267,7 @@ pub struct LoginImportPlan {
     location: DurableProfileLocation,
     settings: ImportSettings,
     presence: Vec<BrowserPresence>,
+    #[cfg(any(test, browser_fixtures))]
     observer: Arc<dyn ProfileWriteObserver>,
     effect: Option<crate::browser::activity::EffectContext>,
 }
@@ -401,6 +408,7 @@ impl LoginImportPlan {
     }
 
     #[doc(hidden)]
+    #[cfg(any(test, browser_fixtures))]
     pub fn with_profile_write_observer_for_test(
         mut self,
         observer: Arc<dyn ProfileWriteObserver>,
@@ -474,6 +482,7 @@ impl LoginImportPlan {
             &source_store,
             &target_store,
             &self.domains,
+            #[cfg(any(test, browser_fixtures))]
             self.observer.as_ref(),
             deadline,
             self.effect.as_ref(),
@@ -636,6 +645,7 @@ pub fn prepare_import(
         location,
         settings,
         presence,
+        #[cfg(any(test, browser_fixtures))]
         observer: Arc::new(NoopProfileWriteObserver),
     })
 }
@@ -772,7 +782,7 @@ fn transfer_store(
     source_store: &Path,
     target_store: &Path,
     domains: &[String],
-    observer: &dyn ProfileWriteObserver,
+    #[cfg(any(test, browser_fixtures))] observer: &dyn ProfileWriteObserver,
     deadline: Instant,
     effect: Option<&crate::browser::activity::EffectContext>,
 ) -> io::Result<u64> {
@@ -797,6 +807,7 @@ fn transfer_store(
         )?
         .trim(),
     )?;
+    #[cfg(any(test, browser_fixtures))]
     observer.before_profile_write(&pruned)?;
 
     let Some(parent) = target_store.parent() else {

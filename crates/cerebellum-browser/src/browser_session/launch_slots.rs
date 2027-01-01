@@ -2,11 +2,12 @@ use super::*;
 use cerebellum_core::identity::RouteIdentity;
 
 impl BrowserSessions {
-    /// Install a launched browser in the route's launching session.
+    /// Install a test browser without matching the current launch attempt.
     ///
     /// Returns the session id, its lease, and whether a close won the race
     /// while the browser was starting. The closing operation owns teardown then.
     /// Use [`Self::try_establish_ready`] to get a refused browser back.
+    #[cfg(any(test, browser_fixtures))]
     pub fn establish_ready<C: MonotonicClock>(
         &self,
         route_key: &str,
@@ -21,6 +22,7 @@ impl BrowserSessions {
     }
 
     /// [`Self::establish_ready`], handing a refused browser back.
+    #[cfg(any(test, browser_fixtures))]
     pub fn try_establish_ready<C: MonotonicClock>(
         &self,
         route_key: &str,

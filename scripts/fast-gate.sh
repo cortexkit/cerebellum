@@ -322,6 +322,8 @@ start_static_phase "no test requests macOS permissions" \
   bash -c 'scripts/lib/mac-permission-request-scan.test.sh >/dev/null && python3 scripts/lib/mac-permission-request-scan.py .'
 start_static_phase "test and script ck-* executions use ckdev names" \
   bash -c 'scripts/lib/ckdev-naming-scan.test.sh >/dev/null && python3 scripts/lib/ckdev-naming-scan.py .'
+start_static_phase "test-named functions require test switches" \
+  bash -c 'python3 scripts/lib/test-helper-cfg-scan.test.py && python3 scripts/lib/test-helper-cfg-scan.py .'
 start_static_phase "only call-scope owners install call slots" \
   bash -c 'python3 scripts/lib/call-scope-scan.test.py && python3 scripts/lib/call-scope-scan.py .'
 start_static_phase "only allowlisted .cortexkit paths are tracked" \

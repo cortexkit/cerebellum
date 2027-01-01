@@ -51,6 +51,7 @@ mod service;
 mod service_tests;
 #[doc(hidden)]
 pub use point_view::page_moved_since_picture;
+#[cfg(any(test, browser_fixtures))]
 pub use service::ConnectionMetadata;
 mod typing;
 #[cfg(test)]
@@ -351,6 +352,7 @@ pub struct CdpNavigationDriver<IO> {
     prefer_bulk_ax: bool,
     last_snapshot_timings: Option<SnapshotTimings>,
     continuously_serviced: bool,
+    #[cfg(any(test, browser_fixtures))]
     metadata_high_water: ConnectionMetadata,
     connection_reset_required: bool,
     frame_generation: u64,
@@ -384,10 +386,6 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
 
     pub fn enable_connection_service(&mut self) {
         self.continuously_serviced = true;
-    }
-
-    pub fn connection_metadata(&self) -> ConnectionMetadata {
-        self.metadata_high_water
     }
 
     pub fn connection_quiet_epoch(&self) -> u64 {
@@ -428,6 +426,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             prefer_bulk_ax: true,
             last_snapshot_timings: None,
             continuously_serviced: false,
+            #[cfg(any(test, browser_fixtures))]
             metadata_high_water: ConnectionMetadata::default(),
             connection_reset_required: false,
             frame_generation: 0,

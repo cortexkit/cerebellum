@@ -608,9 +608,10 @@ impl AgentGrants {
             .collect())
     }
 
-    /// Called only after a granting answer has been validated by the dispatcher.
+    /// Seed a grant for a test without going through the dispatcher.
     /// Replacement keeps the id even if the previous lifetime already expired.
     /// Temporary authority is issued only by the paths that apply an answer.
+    #[cfg(any(test, permission_fixtures))]
     pub fn upsert(&self, row: AgentGrant, now_ms: u64) -> Result<String, AgentGrantStoreError> {
         let mut ids = self.upsert_all(vec![row], now_ms)?;
         Ok(ids.remove(0))
@@ -713,8 +714,8 @@ impl AgentGrants {
         Ok(true)
     }
 
-    /// Publish all new authority together. A mixed write can durably withdraw
-    /// old authority first, even if the new authority cannot be saved.
+    /// Seed multiple grants in one write for tests that exercise durable replacement.
+    #[cfg(any(test, permission_fixtures))]
     pub fn upsert_all(
         &self,
         rows: Vec<AgentGrant>,

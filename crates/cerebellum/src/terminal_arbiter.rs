@@ -533,6 +533,7 @@ impl TerminalArbiter {
     /// route arbitration. Pending activation cleanup keeps that owner after
     /// the fixture's reply, just as it does after a route reply.
     #[doc(hidden)]
+    #[cfg(any(test, module_fixtures))]
     pub async fn scope_for_test<T>(
         request: Frame,
         future: impl std::future::Future<Output = T>,

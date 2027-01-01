@@ -106,6 +106,7 @@ pub enum JournalError {
     ReservationFailed,
     CodecFailed,
     AttachmentFailed,
+    #[cfg(any(test, feature = "test-support"))]
     FinalizationPending,
     StorageUnavailable,
     ObligationUnknown,
@@ -120,6 +121,7 @@ impl JournalError {
             Self::ReservationFailed => JournalReason::ReservationFailed,
             Self::CodecFailed => JournalReason::InternalFailure,
             Self::AttachmentFailed => JournalReason::InternalFailure,
+            #[cfg(any(test, feature = "test-support"))]
             Self::FinalizationPending => JournalReason::InterruptedAfterDispatch,
             Self::StorageUnavailable => JournalReason::InternalFailure,
             Self::ObligationUnknown => JournalReason::InternalFailure,
@@ -416,6 +418,7 @@ pub struct JournalBinding<C, S = InMemoryJournalStorage> {
     storage: S,
     state: DurableState,
     sums: Accounting,
+    #[cfg(any(test, feature = "test-support"))]
     fail_next_finalization: bool,
 }
 
@@ -451,6 +454,7 @@ where
             storage,
             state,
             sums,
+            #[cfg(any(test, feature = "test-support"))]
             fail_next_finalization: false,
         })
     }
@@ -638,6 +642,7 @@ where
             return Err(JournalError::InvalidHandle);
         }
         let encoded = self.encode(&result)?;
+        #[cfg(any(test, feature = "test-support"))]
         if std::mem::take(&mut self.fail_next_finalization) {
             return Err(JournalError::FinalizationPending);
         }
@@ -800,12 +805,14 @@ where
     }
 
     /// Inject a finalization failure for the browser launch retry test.
+    #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn fail_next_finalization_for_test(&mut self) {
         self.fail_next_finalization = true;
     }
 
     /// Read the exact result bytes for browser launch round-trip tests.
+    #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn terminal_bytes_for_test(&self, sequence: u64) -> Option<&[u8]> {
         self.state

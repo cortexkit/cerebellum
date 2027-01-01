@@ -88,6 +88,7 @@ impl RouteBindings {
 
     /// Return the facts recorded when this route was bound, unchanged.
     #[doc(hidden)]
+    #[cfg(any(test, module_fixtures))]
     pub fn accepted_bind_for_test(&self, channel: u16, epoch: u32) -> Option<AcceptedBindFacts> {
         self.get(channel, epoch)
     }
@@ -96,6 +97,7 @@ impl RouteBindings {
     /// head or run route under an exact scope the control path would have to
     /// mint first.
     #[doc(hidden)]
+    #[cfg(any(test, module_fixtures))]
     pub fn insert_for_test(&self, channel: u16, epoch: u32, facts: AcceptedBindFacts) {
         self.insert(channel, epoch, facts);
     }
@@ -103,6 +105,7 @@ impl RouteBindings {
     /// Every route's scope stamp, for fixtures that must see what a union
     /// walks.
     #[doc(hidden)]
+    #[cfg(any(test, module_fixtures))]
     pub fn scope_stamps_for_test(&self) -> Vec<subc_protocol::scope::ScopeStamp> {
         self.inner
             .read()

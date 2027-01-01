@@ -24,6 +24,7 @@ struct Readiness {
 
 type Job = Box<dyn FnOnce(&mut dyn OwnedBrowserProcess) + Send>;
 
+#[cfg(any(test, browser_fixtures))]
 #[derive(Default)]
 pub struct WorkerMetrics {
     pub ready_wakes: AtomicU64,
@@ -39,6 +40,7 @@ struct Shared {
     reaped: AtomicBool,
     failed: AtomicBool,
     join: Mutex<Option<JoinHandle<()>>>,
+    #[cfg(any(test, browser_fixtures))]
     metrics: Arc<WorkerMetrics>,
     killer: Option<Arc<dyn BrowserKiller>>,
     exit: Option<Arc<dyn BrowserExitProbe>>,
@@ -140,6 +142,7 @@ impl ConnectionWorker {
             reaped: AtomicBool::new(false),
             failed: AtomicBool::new(false),
             join: Mutex::new(None),
+            #[cfg(any(test, browser_fixtures))]
             metrics: Arc::new(WorkerMetrics::default()),
             killer: process.shutdown_killer(),
             exit: process.exit_probe(),
@@ -154,6 +157,7 @@ impl ConnectionWorker {
         let pending = Arc::new(Mutex::new(Some(process)));
         let take = Arc::clone(&pending);
         let weak = Arc::downgrade(&shared);
+        #[cfg(any(test, browser_fixtures))]
         let metrics = Arc::clone(&shared.metrics);
         let thread = std::thread::Builder::new()
             .name("browser-connection".into())
@@ -171,6 +175,7 @@ impl ConnectionWorker {
                         &mut rx,
                         &mut controls,
                         weak.clone(),
+                        #[cfg(any(test, browser_fixtures))]
                         metrics,
                     ));
                 }));
@@ -208,12 +213,14 @@ impl ConnectionWorker {
         }
     }
 
+    #[cfg(any(test, browser_fixtures))]
     pub fn metrics(&self) -> Arc<WorkerMetrics> {
         Arc::clone(&self.0.metrics)
     }
 
     /// Internal probe hook; executes on the owner rather than sampling the
     /// waiting caller's CPU clock. It adds no browser capability or tool.
+    #[cfg(any(test, browser_fixtures))]
     pub fn measure<T: Send + 'static>(
         &self,
         sample: impl FnOnce(&mut dyn OwnedBrowserProcess) -> T + Send + 'static,
@@ -303,7 +310,7 @@ async fn run(
     jobs: &mut mpsc::Receiver<Job>,
     controls: &mut mpsc::Receiver<Job>,
     shared: std::sync::Weak<Shared>,
-    metrics: Arc<WorkerMetrics>,
+    #[cfg(any(test, browser_fixtures))] metrics: Arc<WorkerMetrics>,
 ) {
     let mut unhealthy = false;
     let mut readable_since = None;
@@ -328,14 +335,13 @@ async fn run(
         if !unhealthy {
             let started = Instant::now();
             let mut progress = true;
-            let mut read_any = false;
             // One existing read per turn, at most sixteen reads (1 MiB) or
             // two milliseconds before the independent control path is revisited.
             for _ in 0..16 {
+                #[cfg(any(test, browser_fixtures))]
                 metrics.idle_turns.fetch_add(1, Ordering::Relaxed);
                 match process.service_connection() {
                     Ok(true) => {
-                        read_any = true;
                         readable_since.get_or_insert(started);
                     }
                     Ok(false) => {
@@ -360,17 +366,17 @@ async fn run(
                     break;
                 }
             }
+            #[cfg(any(test, browser_fixtures))]
             metrics.longest_quantum_ns.fetch_max(
                 started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
                 Ordering::Relaxed,
             );
-            if read_any || readable_since.is_some() {
-                if let Some(since) = readable_since {
-                    metrics.longest_readable_streak_ns.fetch_max(
-                        since.elapsed().as_nanos().min(u64::MAX as u128) as u64,
-                        Ordering::Relaxed,
-                    );
-                }
+            #[cfg(any(test, browser_fixtures))]
+            if let Some(since) = readable_since {
+                metrics.longest_readable_streak_ns.fetch_max(
+                    since.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+                    Ordering::Relaxed,
+                );
             }
             if progress {
                 let since = readable_since.get_or_insert(started);
@@ -407,6 +413,7 @@ async fn run(
             }
             match readiness.pipe.wait(&readiness.mailbox) {
                 Ok(true) => {
+                    #[cfg(any(test, browser_fixtures))]
                     metrics.ready_wakes.fetch_add(1, Ordering::Relaxed);
                 }
                 Ok(false) => {}
@@ -431,7 +438,11 @@ async fn run(
             job = jobs.recv() => match job { Some(job) => run_job(process, job, &mut readable_since), None => break },
             ready = readiness.readable(), if !unhealthy => {
                 match ready {
-                    Ok(mut guard) => { guard.clear_ready(); metrics.ready_wakes.fetch_add(1, Ordering::Relaxed); }
+                    Ok(mut guard) => {
+                        guard.clear_ready();
+                        #[cfg(any(test, browser_fixtures))]
+                        metrics.ready_wakes.fetch_add(1, Ordering::Relaxed);
+                    }
                     Err(_) => { unhealthy = true; if let Some(state) = shared.upgrade() { state.fail(); } }
                 }
             }
@@ -613,6 +624,7 @@ impl OwnedBrowserProcess for ConnectionWorker {
             .unwrap_or_else(PoisonError::into_inner)
             .is_some()
     }
+    #[cfg(any(test, browser_fixtures))]
     fn connection_metadata(&mut self) -> crate::browser::navigation::ConnectionMetadata {
         self.invoke(true, |p| {
             Ok::<_, NavigationDriveError>(p.connection_metadata())

@@ -22,8 +22,11 @@ use cerebellum_permissions::{browser_signed_in, classification};
 use serde_json::{json, Value};
 
 mod drive_context;
+#[cfg(any(test, browser_fixtures))]
+mod fixtures;
 mod handoff;
 #[doc(hidden)]
+#[cfg(any(test, browser_fixtures))]
 pub use drive_context::pass_effect_gate_for_test;
 pub(crate) use drive_context::{drive_context, DriveContext, DriveScope};
 #[doc(hidden)]
@@ -578,6 +581,7 @@ pub trait OwnedBrowserProcess: Send {
     }
     fn enable_connection_service(&mut self) {}
 
+    #[cfg(any(test, browser_fixtures))]
     fn connection_metadata(&mut self) -> crate::browser::navigation::ConnectionMetadata {
         crate::browser::navigation::ConnectionMetadata::default()
     }
@@ -1948,7 +1952,7 @@ pub struct BrowserSessions {
     /// detached worker until it really ends. Unset where no health is kept.
     health: Option<Arc<cerebellum_core::health::HealthState>>,
     /// Read only at session creation; an established pipe never changes owner.
-    #[cfg(any(unix, windows))]
+    #[cfg(all(any(unix, windows), any(test, browser_fixtures)))]
     legacy_ownership: Arc<AtomicBool>,
 }
 
@@ -1996,6 +2000,7 @@ impl std::fmt::Debug for UnestablishedBrowser {
 }
 
 /// Which per-session lock a test poisons.
+#[cfg(any(test, browser_fixtures))]
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionLockForTest {
@@ -2350,32 +2355,6 @@ impl Drop for OperationGuard {
 }
 
 impl BrowserSessions {
-    /// Count-only observation for isolated live probes. The supplied clock runs
-    /// on the owner thread; this performs no browser command or lease renewal.
-    #[doc(hidden)]
-    #[cfg(any(unix, windows))]
-    pub fn connection_observation_for_test(
-        &self,
-        route: &str,
-        clock: fn() -> u64,
-    ) -> Option<serde_json::Value> {
-        let cell = self.active_cell(route).ok()??;
-        let worker = cell.worker.get()?;
-        let (cpu, metadata) = worker
-            .measure(move |process| (clock(), process.connection_metadata()))
-            .ok()?;
-        let metrics = worker.metrics();
-        Some(json!({"thread_cpu_ns":cpu,"metadata":metadata,
-            "ready_wakes":metrics.ready_wakes.load(Ordering::Relaxed),
-            "longest_quantum_ns":metrics.longest_quantum_ns.load(Ordering::Relaxed),
-            "longest_readable_streak_ns":metrics.longest_readable_streak_ns.load(Ordering::Relaxed)}))
-    }
-    #[doc(hidden)]
-    #[cfg(any(unix, windows))]
-    pub fn with_continuous_servicing(self, enabled: bool) -> Self {
-        self.legacy_ownership.store(!enabled, Ordering::Release);
-        self
-    }
     pub fn with_signed_in_domains(
         mut self,
         signed_in: Arc<browser_signed_in::SignedInDomains>,
@@ -2618,10 +2597,14 @@ impl BrowserSessions {
             return Err(UnestablishedBrowser { process, cleanup });
         }
         #[cfg(any(unix, windows))]
-        let process = if !self.legacy_ownership.load(Ordering::Acquire) {
+        let process = 'establish: {
+            #[cfg(any(test, browser_fixtures))]
+            if self.legacy_ownership.load(Ordering::Acquire) {
+                break 'establish process;
+            }
             let admission = Arc::downgrade(&cell);
             let failure = Arc::downgrade(&cell);
-            match connection_worker::ConnectionWorker::start(
+            break 'establish match connection_worker::ConnectionWorker::start(
                 process,
                 Arc::new(move || {
                     admission
@@ -2653,9 +2636,7 @@ impl BrowserSessions {
                     drop(driver);
                     return Err(UnestablishedBrowser { process, cleanup });
                 }
-            }
-        } else {
-            process
+            };
         };
         *driver = Some(process);
         if let Some(killer) = killer {
@@ -2690,64 +2671,6 @@ impl BrowserSessions {
         drop(meta);
         drop(driver);
         Ok(result)
-    }
-
-    #[doc(hidden)]
-    pub fn wait_until_terminal_for_test(&self, route_key: &str) {
-        let Some(cell) = self.active_cell_recovering(route_key) else {
-            return;
-        };
-        let mut meta = recovered(cell.meta());
-        while meta.terminal.is_none() && !meta.lifecycle.is_settled() {
-            meta = recovered(meta.wait(&cell.wake));
-        }
-    }
-
-    /// Poison the session registry's lock by panicking on a thread that holds
-    /// it, so tests can drive every entry point over a poisoned lock.
-    #[doc(hidden)]
-    pub fn poison_for_test(&self) {
-        let sessions = self.clone();
-        let _ = std::thread::spawn(move || {
-            let _guard = sessions.registry();
-            panic!("poisoning the browser session registry lock for a test");
-        })
-        .join();
-    }
-
-    /// Poison one of the route's active session's own locks.
-    #[doc(hidden)]
-    pub fn poison_session_lock_for_test(&self, route_key: &str, lock: SessionLockForTest) {
-        let Some(cell) = self.active_cell_recovering(route_key) else {
-            return;
-        };
-        let _ = std::thread::spawn(move || match lock {
-            SessionLockForTest::Meta => {
-                let _guard = cell.meta();
-                panic!("poisoning a browser session meta lock for a test");
-            }
-            SessionLockForTest::Driver => {
-                let _guard = cell.driver();
-                panic!("poisoning a browser session driver lock for a test");
-            }
-        })
-        .join();
-    }
-
-    #[doc(hidden)]
-    pub fn lease_deadline_for_test(&self, route_key: &str) -> Option<MonoInstant> {
-        let retained = {
-            let registry = self.registry().ok()?;
-            let route = registry.routes.get(route_key)?;
-            match route.active.clone() {
-                Some(cell) => Err(cell),
-                None => Ok(route.retained.last().map(|record| record.lease.deadline())),
-            }
-        };
-        match retained {
-            Ok(deadline) => deadline,
-            Err(cell) => Some(cell.meta().ok()?.lease.deadline()),
-        }
     }
 
     /// Bring the browser's page to the front for a person to log in.
@@ -2900,21 +2823,6 @@ impl BrowserSessions {
     #[doc(hidden)]
     pub fn try_job_permit(&self) -> Option<Arc<tokio::sync::OwnedSemaphorePermit>> {
         self.permits.0.try_resolution()
-    }
-
-    /// Size the blocking-worker pool, so tests can exhaust it.
-    #[doc(hidden)]
-    pub fn with_blocking_workers_for_test(mut self, size: usize) -> Self {
-        self.permits = BrowserPermits(Arc::new(blocking_permits::PermitPool::new(size)));
-        self
-    }
-
-    /// Shorten the write backstop's slack, so tests need not wait out the
-    /// production one.
-    #[doc(hidden)]
-    pub fn with_backstop_slack_for_test(mut self, slack: Duration) -> Self {
-        self.backstop_slack = BackstopSlack(slack);
-        self
     }
 
     pub fn expire_idle<C: MonotonicClock>(

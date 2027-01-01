@@ -139,11 +139,11 @@ pub trait AbilityCall: Call {
     fn rule_save(&self) -> Option<&crate::mail_rule_save::RuleSave> {
         None
     }
-    #[cfg(mail_reviewed)]
+    #[cfg(all(mail_reviewed, any(test, ability_fixtures)))]
     fn mail_evidence_for_test(&self) -> (bool, bool) {
         (false, false)
     }
-    #[cfg(mail_reviewed)]
+    #[cfg(all(mail_reviewed, any(test, ability_fixtures)))]
     fn track_consent_for_test(
         &self,
         _desk: Arc<crate::cingulate_client::desk::ConsentDesk>,

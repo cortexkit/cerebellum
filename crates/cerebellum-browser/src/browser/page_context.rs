@@ -10,6 +10,7 @@ impl BrowserPlane {
     /// public dispatch surface alone.  Exposing the guard lets a test hold two
     /// lanes concurrently and observe that the same context never grants both.
     #[doc(hidden)]
+    #[cfg(any(test, browser_fixtures))]
     pub async fn lane_for_test(&self, key: &str) -> OwnedMutexGuard<()> {
         self.lane(key).await
     }

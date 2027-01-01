@@ -5,6 +5,7 @@ use super::*;
 const MAX_NAVIGATION_REQUEST_RECORDS: usize = 2_048;
 
 /// High-water marks contain only sizes, never page content or identities.
+#[cfg(any(test, browser_fixtures))]
 #[derive(Debug, Default, Clone, Copy, serde::Serialize)]
 pub struct ConnectionMetadata {
     pub live_records: usize,
@@ -16,6 +17,11 @@ pub struct ConnectionMetadata {
 }
 
 impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
+    #[cfg(any(test, browser_fixtures))]
+    pub fn connection_metadata(&self) -> ConnectionMetadata {
+        self.metadata_high_water
+    }
+
     pub(super) fn enforce_metadata_bounds(
         &mut self,
         tracker: Option<&Tracker>,
@@ -148,15 +154,18 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             + self.attachment.as_ref().map_or(0, |a| {
                 256 + a.context_key.capacity() + a.target_id.capacity() + a.session_id.capacity()
             });
-        let peak = &mut self.metadata_high_water;
-        peak.live_records = peak.live_records.max(frames + sessions + peer_records);
-        peak.active_requests = peak.active_requests.max(requests);
-        peak.preserved_replies = peak.preserved_replies.max(replies + pending);
-        peak.unresolved_dialogs = peak
-            .unresolved_dialogs
-            .max(self.pending_javascript_dialogs.len());
-        peak.abandoned_commands = peak.abandoned_commands.max(abandoned);
-        peak.retained_bytes = peak.retained_bytes.max(bytes);
+        #[cfg(any(test, browser_fixtures))]
+        {
+            let peak = &mut self.metadata_high_water;
+            peak.live_records = peak.live_records.max(frames + sessions + peer_records);
+            peak.active_requests = peak.active_requests.max(requests);
+            peak.preserved_replies = peak.preserved_replies.max(replies + pending);
+            peak.unresolved_dialogs = peak
+                .unresolved_dialogs
+                .max(self.pending_javascript_dialogs.len());
+            peak.abandoned_commands = peak.abandoned_commands.max(abandoned);
+            peak.retained_bytes = peak.retained_bytes.max(bytes);
+        }
         // Capacity accounting includes conservative container overhead. Decoder
         // storage and the active snapshot payload have their separate message cap.
         if frames + sessions + peer_records > 256

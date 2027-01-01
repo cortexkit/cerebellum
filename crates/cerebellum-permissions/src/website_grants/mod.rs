@@ -834,6 +834,7 @@ impl Websites {
         Ok(BrowserGrantSettlement::Granted(choice))
     }
 
+    #[cfg(any(test, permission_fixtures))]
     pub async fn browser_grant_question_for_test(
         &self,
         facts: &AcceptedBindFacts,
@@ -901,6 +902,7 @@ impl Websites {
 
     /// Whether `conversation_key` holds a current browser grant. For tests.
     #[doc(hidden)]
+    #[cfg(any(test, permission_fixtures))]
     pub async fn holds_conversation_browser_grant_for_test(&self, conversation_key: &str) -> bool {
         self.browser_grants
             .lock()

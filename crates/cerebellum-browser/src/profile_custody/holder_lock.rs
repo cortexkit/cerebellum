@@ -681,6 +681,7 @@ impl ProfileCustodyClaim {
         self.profile_directory.as_deref()
     }
 
+    #[cfg(any(test, browser_fixtures))]
     pub fn with_holder_for_test(&self, holder_id: HolderId) -> Self {
         Self {
             holder_id,

@@ -1042,21 +1042,6 @@ impl BrowserPlane {
         }
     }
 
-    /// Install grants on a plane that already has a session gate.
-    ///
-    /// Separate from [`Self::with_grants`] because a driving capability needs
-    /// both, and the two constructors each reach `Self::default()` for the
-    /// half they do not set -- so calling one after the other would discard
-    /// whichever was applied first.
-    pub fn with_grants_installed(mut self, mut grants: GrantStore) -> Self {
-        // Other grants change nothing about what the person has said no to.
-        if let Ok(previous) = self.grants.try_lock() {
-            grants = grants.with_declined_sites(Arc::clone(previous.declined_sites()));
-        }
-        self.grants = Arc::new(Mutex::new(grants));
-        self
-    }
-
     #[doc(hidden)]
     pub fn with_shared_grants(mut self, grants: Arc<Mutex<GrantStore>>) -> Self {
         self.grants = grants;
@@ -1068,25 +1053,11 @@ impl BrowserPlane {
         self
     }
 
-    #[doc(hidden)]
-    pub fn activity_lines_for_test(&self) -> String {
-        assert!(self.activity.flush(Duration::from_secs(2)));
-        self.activity.lines()
-    }
-
     #[cfg(any(test, browser_fixtures))]
     pub(crate) async fn grant_count_for_test(&self) -> usize {
         self.grants.lock().await.current_grants().count()
     }
 
-    pub async fn queue_event(&self, identity: &RouteIdentity, event: LateEvent) {
-        let mut state = self.state.lock().await;
-        state
-            .late_events
-            .entry(identity.conversation_key.clone())
-            .or_default()
-            .push_back(event);
-    }
     pub async fn operation_log(&self) -> Vec<(String, Operation)> {
         self.state.lock().await.operations.iter().cloned().collect()
     }
@@ -1969,29 +1940,6 @@ impl BrowserPlane {
         if let Some(context) = state.contexts.get_mut(&identity.conversation_key) {
             context.snapshots.unpin(snapshot_id);
         }
-    }
-
-    pub async fn snapshot_pin_count_for_test(
-        &self,
-        identity: &RouteIdentity,
-        snapshot_id: &str,
-    ) -> usize {
-        self.state
-            .lock()
-            .await
-            .contexts
-            .get(&identity.conversation_key)
-            .map(|context| context.snapshots.pin_count(snapshot_id))
-            .unwrap_or_default()
-    }
-
-    pub async fn text_snapshot_pin_count_for_test(
-        &self,
-        identity: &RouteIdentity,
-        snapshot_id: &str,
-    ) -> usize {
-        self.snapshot_pin_count_for_test(identity, snapshot_id)
-            .await
     }
 
     async fn click_point(

@@ -274,6 +274,7 @@ impl BrowserSessions {
     }
 
     #[doc(hidden)]
+    #[cfg(any(test, browser_fixtures))]
     pub fn expire_handoff_for_test<C: MonotonicClock>(&self, route_key: &str, clock: &C) {
         let cell = self.active_cell(route_key).unwrap().unwrap();
         let Ok(mut meta) = cell.meta() else {

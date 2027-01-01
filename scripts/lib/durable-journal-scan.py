@@ -353,7 +353,7 @@ def scan_structure(
                 # will be one more than now.
                 inline.append((name, depth + 1))
         if pending_test_start is not None:
-            end = _item_end(tokens, i)
+            end = _item_end(tokens, i, stop_at_enclosing_delimiter=strict_test)
             scan.regions.append((pending_test_start, end + 1))
             pending_test_start = None
             # Keep walking inside the item: a nested out-of-line module
@@ -370,7 +370,9 @@ def scan_in_regions(scan: FileScan, index: int) -> bool:
     return any(start <= index < end for start, end in scan.regions)
 
 
-def _item_end(tokens: List[Token], start: int) -> int:
+def _item_end(
+    tokens: List[Token], start: int, *, stop_at_enclosing_delimiter: bool = False
+) -> int:
     """The last token of the item beginning at `start`: its closing brace, or
     the `;` ending a bodiless item such as `mod tests;`."""
     depth = 0
@@ -378,6 +380,10 @@ def _item_end(tokens: List[Token], start: int) -> int:
         kind, text, _ = tokens[index]
         if kind != "punct":
             continue
+        # A cfg can decorate an expression or a field rather than an item.
+        # Do not let its range run past the call or block that contains it.
+        if stop_at_enclosing_delimiter and depth == 0 and text in (")", "]", "}"):
+            return index - 1
         if text in "([":
             depth += 1
         elif text in ")]":
