@@ -76,6 +76,13 @@ impl PickError {
     pub fn remedy(&self) -> Option<&'static str> {
         match self {
             Self::CardTooLarge => Some("Choose what this ability may read in Alfonso's settings."),
+            #[cfg(notes_reviewed)]
+            Self::StoreUnavailable {
+                reason: "setup_needed",
+                token,
+            } if Token::parse(token) == Some(Token::Notes) => {
+                Some(card_text::NOTES_PERMISSION_REMEDY)
+            }
             Self::StoreUnavailable {
                 reason: "setup_needed",
                 ..
@@ -84,13 +91,6 @@ impl PickError {
                 reason: "source_missing",
                 token,
             } => Token::parse(token).map(card_text::missing_source_remedy),
-            #[cfg(notes_reviewed)]
-            Self::StoreUnavailable {
-                reason: "permission_missing",
-                token,
-            } if Token::parse(token) == Some(Token::Notes) => {
-                Some(card_text::NOTES_PERMISSION_REMEDY)
-            }
             _ => None,
         }
     }
