@@ -36,7 +36,9 @@ mod notes;
 ))]
 use unicode_segmentation as _;
 #[cfg(test)]
-pub(crate) mod tests;
+pub(crate) mod for_tests;
+#[cfg(test)]
+mod tests;
 
 /// The most the Approvals service shows in full.
 const MAX_BYTES: usize = 81_920;

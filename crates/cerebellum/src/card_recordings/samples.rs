@@ -406,7 +406,10 @@ pub(super) fn all() -> Vec<Sample> {
 }
 
 fn organizer_card() -> Sample {
-    use crate::{ability_use::organizer::approval::params, organizer_wording::preview::tests};
+    use crate::{
+        ability_use::organizer::approval::params,
+        organizer_wording::preview::for_tests::reminder_sample,
+    };
     use cerebellum_ability::changes::Operation;
 
     let filing = params(
@@ -414,7 +417,7 @@ fn organizer_card() -> Sample {
         "reminders.complete",
         true,
         "review",
-        tests::reminder_sample(),
+        reminder_sample(),
     )
     .unwrap();
     let mut params = filing.params;
