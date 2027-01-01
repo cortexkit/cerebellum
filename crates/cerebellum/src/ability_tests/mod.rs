@@ -2,5 +2,6 @@
 
 pub(crate) mod catalog;
 mod eds;
+mod mail_restrictions;
 mod outlook_guard;
 mod outlook_source;

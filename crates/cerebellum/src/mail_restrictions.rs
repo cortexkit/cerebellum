@@ -6,6 +6,8 @@ pub(crate) const ACK: &str = "mail.restriction_ack";
 
 mod reader;
 pub(crate) mod watch;
+#[cfg(test)]
+pub(crate) use reader::for_tests;
 pub(crate) mod wire;
 
 pub(crate) use reader::start;

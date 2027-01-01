@@ -1,13 +1,30 @@
-use super::*;
 use crate::{
     ability::CommandHarness,
+    ability_grants::AbilityGrants,
     ability_use::host_command::mail::tests::{Fake, Step, Step::*},
     journal::call_records::{
         CallRecordError, CallRecordStorage, CallRecords, InMemoryCallRecordStorage,
     },
+    mail_restrictions::{
+        for_tests::{access, cutoff, inventory, Peer, Reply, Rig, B, C, ID, LIMITED, UNKNOWN},
+        ACCESS, ACK, RESTRICTIONS,
+    },
     test_support::HANG_GUARD,
 };
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use cortexkit_test_support::ScratchDir;
+use serde_json::json;
+use std::{
+    num::NonZeroU64,
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
+    time::Duration,
+};
+use tokio::{
+    sync::Notify,
+    time::{timeout_at, Instant},
+};
 
 const OWNER: &str = CommandHarness::OWNER;
 const HARDWARE: &str = "synthetic-hardware";
@@ -38,11 +55,6 @@ impl CallRecordStorage for TerminalFailure {
     fn replace(&self, bytes: &[u8]) -> Result<(), CallRecordError> {
         self.bytes.replace(bytes)
     }
-}
-
-async fn confirm(rig: &Rig, owner: &str) {
-    let stamp = *rig.reader.lease.borrow();
-    rig.reader.confirm_owner(stamp, owner, cutoff()).await;
 }
 
 #[tokio::test]
@@ -90,7 +102,7 @@ async fn mail_command_k6_native_return_and_the_exact_terminal_write_both_matter(
                 Reply::Body(json!({"acked":true,"restriction_revision":"1"})),
             );
         }
-        rig.refresh(Update::MarkerChanged).await.unwrap();
+        rig.refresh_marker().await.unwrap();
         rig.persist();
         let body = if key.is_some() {
             call.cancel(&writer).await;
@@ -106,8 +118,8 @@ async fn mail_command_k6_native_return_and_the_exact_terminal_write_both_matter(
         } else {
             None
         };
-        confirm(&rig, C).await;
-        confirm(&rig, OWNER).await;
+        rig.confirm(C).await;
+        rig.confirm(OWNER).await;
         assert_eq!(peer.count(ACK), 1, "only the other owner is drained");
         resume.send(()).unwrap();
         if let Some(body) = body {
@@ -140,12 +152,12 @@ async fn mail_command_k6_native_return_and_the_exact_terminal_write_both_matter(
             // that the terminal write of this call succeeded.
             assert!(records.bytes.contents().is_some());
             records.fail.store(false, Ordering::Release);
-            confirm(&rig, OWNER).await;
+            rig.confirm(OWNER).await;
             assert_eq!(peer.count(ACK), 1);
         } else {
             timeout_at(cutoff(), async {
                 while peer.count(ACK) != 2 {
-                    confirm(&rig, OWNER).await;
+                    rig.confirm(OWNER).await;
                     tokio::task::yield_now().await;
                 }
             })
@@ -180,12 +192,12 @@ async fn mail_command_k6_planes_report_a_failed_record_open_until_the_next_proce
     assert!(!planes.calls.opened_without_error());
     assert_eq!(rig.result(OWNER).await.err(), Some(LIMITED));
     rig.persist();
-    confirm(&rig, OWNER).await;
+    rig.confirm(OWNER).await;
     assert_eq!(peer.count(ACK), 0);
     std::fs::remove_file(&path).unwrap();
     peer.inventory(inventory(2, &[(OWNER, 2, false)]));
     peer.access(OWNER, access(2, 2, false, "here", 0));
-    rig.refresh(Update::MarkerChanged).await.unwrap();
+    rig.refresh_marker().await.unwrap();
     assert_eq!(rig.result(OWNER).await.err(), Some(LIMITED));
     assert_eq!(rig.saved()["decisions"][0]["restricted"], true);
     drop((rig, planes));
@@ -195,12 +207,9 @@ async fn mail_command_k6_planes_report_a_failed_record_open_until_the_next_proce
         OWNER.into(),
         Reply::Body(json!({"acked":true,"restriction_revision":"2"})),
     );
-    let writer = tokio::spawn({
-        let reader = rig.reader.clone();
-        async move { reader.drive_writer().await }
-    });
+    let writer = rig.start_writer();
     assert!(rig.result(OWNER).await.is_ok());
-    confirm(&rig, OWNER).await;
+    rig.confirm(OWNER).await;
     assert_eq!(peer.count(ACK), 1);
     writer.abort();
     let _ = writer.await;
@@ -235,7 +244,7 @@ async fn mail_command_k6_a_make_without_a_final_save_still_needs_its_terminal_wr
         OWNER.into(),
         Reply::Body(json!({"acked":true,"restriction_revision":"1"})),
     );
-    rig.refresh(Update::MarkerChanged).await.unwrap();
+    rig.refresh_marker().await.unwrap();
     rig.persist();
     timeout_at(cutoff(), async {
         while call.admitted().flights_for_test() != 0 {
@@ -254,7 +263,7 @@ async fn mail_command_k6_a_make_without_a_final_save_still_needs_its_terminal_wr
     assert_eq!(call.admitted().command_write_for_test(), Some(false));
     assert_eq!(records.rejected.load(Ordering::Acquire), 1);
     records.fail.store(false, Ordering::Release);
-    confirm(&rig, OWNER).await;
+    rig.confirm(OWNER).await;
     assert_eq!(peer.count(ACK), 0);
 }
 
@@ -294,10 +303,7 @@ async fn mail_command_c6_marker_refresh_stops_at_the_temporary_signature() {
         let peer = Peer::default();
         let rig = rig(&peer);
         let mut fake = Fake::default();
-        let lease = Lease(rig.lease.0.clone());
-        when(&mut fake, stage, move || {
-            lease.update(Update::MarkerChanged)
-        });
+        when(&mut fake, stage, rig.marker_update());
         let body = call(&rig, &fake).call("create_draft", None).await;
         let steps = fake.steps();
         if continues {
@@ -328,7 +334,7 @@ async fn mail_command_o5_a_stalled_owner_yields_the_text_lock_and_does_not_delay
             C.into(),
             Reply::Body(json!({"acked":true,"restriction_revision":"1"})),
         );
-        rig.refresh(Update::MarkerChanged).await.unwrap();
+        rig.refresh_marker().await.unwrap();
         rig.persist();
 
         let mut fake_a = Fake::default();
@@ -337,14 +343,14 @@ async fn mail_command_o5_a_stalled_owner_yields_the_text_lock_and_does_not_delay
         let resume = Arc::new(Notify::new());
         let held = Arc::clone(&resume);
         let script = peer.clone();
-        let lease = Lease(rig.lease.0.clone());
+        let update_marker = rig.marker_update();
         when(&mut fake_a, stage, move || {
             script.0.lock().unwrap().access.insert(
                 OWNER.into(),
                 Reply::Held(held.clone(), access(1, 0, false, "here", 0)),
             );
             if holds_text_lock {
-                lease.update(Update::MarkerChanged);
+                update_marker();
             }
             called.notify_one();
         });
@@ -357,8 +363,7 @@ async fn mail_command_o5_a_stalled_owner_yields_the_text_lock_and_does_not_delay
             .unwrap();
         let began = Instant::now();
         let b = CommandHarness::new(rig.store.clone(), &fake_b, B);
-        let stamp = *rig.reader.lease.borrow();
-        rig.reader.confirm_owner(stamp, C, cutoff()).await;
+        rig.confirm(C).await;
         assert_eq!(peer.count(ACK), 1);
         let b = timeout_at(began + Duration::from_secs(3), b.call("create_draft", None))
             .await

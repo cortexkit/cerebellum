@@ -30,9 +30,11 @@ mod assigned;
 pub(crate) use assigned::AssignmentUpdates;
 mod confirmation;
 #[cfg(test)]
+pub(crate) mod for_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
-pub(crate) use tests::source_support::SourceRegistry;
+pub(crate) use for_tests::SourceRegistry;
 
 #[derive(Clone)]
 struct Published {

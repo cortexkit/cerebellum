@@ -9,7 +9,9 @@ use tokio::{sync::watch, time::sleep};
 use crate::ability_catalog::marker_watch::{Triggers, WatchDials, RETRY_DELAY};
 
 #[cfg(test)]
-pub(super) mod tests;
+pub(crate) mod for_tests;
+#[cfg(test)]
+mod tests;
 
 pub(crate) use crate::ability_grants::mail_limit::Update;
 
