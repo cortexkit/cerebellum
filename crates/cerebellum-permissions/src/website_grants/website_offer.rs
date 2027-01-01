@@ -307,7 +307,7 @@ impl Websites {
 }
 
 fn is_escalation(store: &AgentGrants, holder: &GrantHolder, pending: &PendingBrowserGrant) -> bool {
-    // Read rows only to choose the headline. A permission check for dispatch
+    // Read rows only for the disclosure about existing access. A permission check for dispatch
     // could make the call wait for revocation notices; wording must not do that.
     // The snapshot already checks the machine and lease. A temporary website
     // grant's wall expiry is only a label.

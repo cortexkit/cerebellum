@@ -125,7 +125,7 @@ impl Context<'_> {
             severity: Severity::new(OBSERVE, false, false),
             hazards: Default::default(),
         };
-        // Read rows only for the headline; don't take a grant reservation.
+        // Read rows only for the disclosure about existing access; don't take a grant reservation.
         // The snapshot checks the machine and elapsed lease, not the wall
         // expiry label of a temporary website grant.
         store

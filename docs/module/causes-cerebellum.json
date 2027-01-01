@@ -1414,6 +1414,445 @@
       "about": "What an ability can do in the apps and websites that it may use: read them and also operate them."
     },
     {
+      "code": "card_allow_always",
+      "as": "button",
+      "about": "Answer on a website or app approval card. The optional wording for this_computer says it is only for the current computer.",
+      "values": [
+        {
+          "name": "where",
+          "type": "choice",
+          "options": [
+            "unsaid",
+            "this_computer"
+          ]
+        }
+      ]
+    },
+    {
+      "code": "card_allow_for_minutes",
+      "as": "button",
+      "about": "Answer on a website, app or mouse approval card, with the time in minutes.",
+      "values": [
+        {
+          "name": "time",
+          "type": "duration"
+        }
+      ]
+    },
+    {
+      "code": "card_allow_once",
+      "as": "button",
+      "about": "Answer on an app or mouse and keyboard approval card granting only this use."
+    },
+    {
+      "code": "card_allow_public_always",
+      "as": "button",
+      "about": "Answer on a website approval card for all public websites. The optional wording for this_computer says it is only for the current computer.",
+      "values": [
+        {
+          "name": "where",
+          "type": "choice",
+          "options": [
+            "unsaid",
+            "this_computer"
+          ]
+        }
+      ]
+    },
+    {
+      "code": "card_allow_public_for_minutes",
+      "as": "button",
+      "about": "Answer on a website approval card for all public websites, with the time in minutes.",
+      "values": [
+        {
+          "name": "time",
+          "type": "duration"
+        }
+      ]
+    },
+    {
+      "code": "card_allow_until_closed",
+      "as": "button",
+      "about": "Answer on an app approval card granting access until the running app closes."
+    },
+    {
+      "code": "card_app_access",
+      "as": "sentence",
+      "about": "Text below an app approval card's title, describing what access to the app includes."
+    },
+    {
+      "code": "card_app_files_can_change",
+      "as": "sentence",
+      "about": "Text below an app approval card's title when other programs can change the app's files and approval is limited to this running process."
+    },
+    {
+      "code": "card_app_question",
+      "as": "title",
+      "about": "Title of an app approval card. With no fonso use 'this Fonso'; app is absent when there is no readable name.",
+      "values": [
+        {
+          "name": "app",
+          "type": "name",
+          "optional": true
+        },
+        {
+          "name": "fonso",
+          "type": "thing",
+          "of": "fonso",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "card_app_signature_changed",
+      "as": "sentence",
+      "about": "First text below the title when the app's signature differs from the one already approved."
+    },
+    {
+      "code": "card_browser_forget_question",
+      "as": "title",
+      "about": "Title of the approval card when the last Fonso browser could not be confirmed closed."
+    },
+    {
+      "code": "card_browser_forget_recheck",
+      "as": "sentence",
+      "about": "Text below the browser recovery approval card's title explaining that the check is repeated before clearing the launch record."
+    },
+    {
+      "code": "card_browser_profiles_kept",
+      "as": "sentence",
+      "about": "Text below the moved Fonso browser profiles approval card's title. Count is the number of profiles kept.",
+      "values": [
+        {
+          "name": "count",
+          "type": "count"
+        }
+      ]
+    },
+    {
+      "code": "card_browser_profiles_question",
+      "as": "title",
+      "about": "Title of the approval card when the Fonso browser folder has moved."
+    },
+    {
+      "code": "card_browser_started",
+      "as": "label",
+      "about": "Label of the row with the time when the last Fonso browser was started."
+    },
+    {
+      "code": "card_computer_always",
+      "as": "button",
+      "about": "Answer on an app or mouse approval card granting lasting access to the computer except terminals."
+    },
+    {
+      "code": "card_computer_always_detail",
+      "as": "sentence",
+      "about": "Second line of the lasting whole-computer answer, which excludes terminals."
+    },
+    {
+      "code": "card_computer_for_minutes",
+      "as": "button",
+      "about": "Answer on an app or mouse approval card granting access to the whole computer for the given time.",
+      "values": [
+        {
+          "name": "time",
+          "type": "duration"
+        }
+      ]
+    },
+    {
+      "code": "card_computer_for_minutes_detail",
+      "as": "sentence",
+      "about": "Second line of the timed whole-computer answer. A separate sentence explains terminal access unless the card already says it."
+    },
+    {
+      "code": "card_login_browser_untouched",
+      "as": "sentence",
+      "about": "Text below the save-login approval card's title clarifying that signing in doesn't alter the person's own browser."
+    },
+    {
+      "code": "card_login_capture_question",
+      "as": "title",
+      "about": "Title of the approval card asking to save the named site's login in the Credential Vault.",
+      "values": [
+        {
+          "name": "site",
+          "type": "name"
+        }
+      ]
+    },
+    {
+      "code": "card_login_copy_access",
+      "as": "sentence",
+      "about": "Text below the copy-login approval card's title. With no fonso use 'This Fonso'. The Fonso gets to use the site but can't access the cookies themselves.",
+      "values": [
+        {
+          "name": "fonso",
+          "type": "thing",
+          "of": "fonso",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "card_login_copy_question",
+      "as": "title",
+      "about": "Title of the approval card asking to copy the named site's login into the Fonso browser.",
+      "values": [
+        {
+          "name": "site",
+          "type": "name"
+        }
+      ]
+    },
+    {
+      "code": "card_login_may_sign_out",
+      "as": "sentence",
+      "about": "Text below the save-login approval card's title explaining that some sites only allow one sign-in at a time."
+    },
+    {
+      "code": "card_login_new_window",
+      "as": "sentence",
+      "about": "Text below the save-login approval card's title describing where the person signs in."
+    },
+    {
+      "code": "card_login_windows_backup",
+      "as": "sentence",
+      "about": "Text below the Windows save-login approval card's title about the temporary sign-in folder and third-party backup programs."
+    },
+    {
+      "code": "card_mouse_app_front",
+      "as": "sentence",
+      "about": "Text below the scoped mouse approval card's title about the named app; app is absent when there is no readable name.",
+      "values": [
+        {
+          "name": "app",
+          "type": "name",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "card_mouse_app_question",
+      "as": "title",
+      "about": "Title of a scoped mouse approval card; with no fonso use 'this Fonso', and app is absent when there is no readable name.",
+      "values": [
+        {
+          "name": "app",
+          "type": "name",
+          "optional": true
+        },
+        {
+          "name": "fonso",
+          "type": "thing",
+          "of": "fonso",
+          "optional": true
+        },
+        {
+          "name": "time",
+          "type": "duration"
+        }
+      ]
+    },
+    {
+      "code": "card_mouse_keyboard_access",
+      "as": "sentence",
+      "about": "Text below the mouse and keyboard approval card's title, describing what access includes."
+    },
+    {
+      "code": "card_mouse_keyboard_question",
+      "as": "title",
+      "about": "Title of a mouse and keyboard approval card; with no fonso use 'this Fonso'.",
+      "values": [
+        {
+          "name": "fonso",
+          "type": "thing",
+          "of": "fonso",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "card_mouse_stop",
+      "as": "sentence",
+      "about": "Text below the mouse or mouse and keyboard approval card's title explaining how to stop the Fonso."
+    },
+    {
+      "code": "card_shared_runtime",
+      "as": "sentence",
+      "about": "Text below an app approval card's title when the program can host other apps; app is absent when it has no readable name.",
+      "values": [
+        {
+          "name": "app",
+          "type": "name",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "card_site_browse",
+      "as": "sentence",
+      "about": "Text below a Browse website approval card's title, describing what Browse includes."
+    },
+    {
+      "code": "card_site_browse_already",
+      "as": "sentence",
+      "about": "Text below an Edit website approval card's title if the Fonso can already Browse."
+    },
+    {
+      "code": "card_site_browse_can_save",
+      "as": "sentence",
+      "about": "Text below a Browse website approval card's title, warning that the website can save something when clicked."
+    },
+    {
+      "code": "card_site_chrome",
+      "as": "sentence",
+      "about": "First text below a website approval card's title when the Fonso uses the person's Chrome."
+    },
+    {
+      "code": "card_site_edit",
+      "as": "sentence",
+      "about": "Text below an Edit website approval card's title, describing what Edit includes and when it asks again."
+    },
+    {
+      "code": "card_site_edit_can_save",
+      "as": "sentence",
+      "about": "Text below an Edit website approval card's title, warning that the website can save something on clicks and typing."
+    },
+    {
+      "code": "card_site_full",
+      "as": "sentence",
+      "about": "Text below a Full website approval card's title, describing what complete access includes."
+    },
+    {
+      "code": "card_site_local_network",
+      "as": "sentence",
+      "about": "Text below a website approval card's title when the page also shows content from the person's own network; with no fonso use 'This Fonso'.",
+      "values": [
+        {
+          "name": "fonso",
+          "type": "thing",
+          "of": "fonso",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "card_site_own_browser",
+      "as": "sentence",
+      "about": "First text below a website approval card's title when the Fonso uses its own browser."
+    },
+    {
+      "code": "card_site_public_browse_not_type",
+      "as": "sentence",
+      "about": "Second line of an all-public-websites answer when the title asks for Edit but the answer covers Browse only."
+    },
+    {
+      "code": "card_site_public_browse_only",
+      "as": "sentence",
+      "about": "Second line of an all-public-websites answer when the title asks for Full but the answer covers Browse only."
+    },
+    {
+      "code": "card_site_public_type_not_send",
+      "as": "sentence",
+      "about": "Second line of an all-public-websites answer when the title asks for Full but the answer covers Edit only."
+    },
+    {
+      "code": "card_site_question",
+      "as": "title",
+      "about": "Title of a website approval card with the names of all sites. With no fonso use 'this Fonso'; access is Browse, Edit or Full.",
+      "values": [
+        {
+          "name": "access",
+          "type": "choice",
+          "options": [
+            "browse",
+            "edit",
+            "full"
+          ]
+        },
+        {
+          "name": "fonso",
+          "type": "thing",
+          "of": "fonso",
+          "optional": true
+        },
+        {
+          "name": "sites",
+          "type": "names"
+        }
+      ]
+    },
+    {
+      "code": "card_site_question_count",
+      "as": "title",
+      "about": "Title of a website approval card when the names won't fit and stand in a separate row. With no fonso use 'this Fonso'; access is Browse, Edit or Full.",
+      "values": [
+        {
+          "name": "access",
+          "type": "choice",
+          "options": [
+            "browse",
+            "edit",
+            "full"
+          ]
+        },
+        {
+          "name": "count",
+          "type": "count"
+        },
+        {
+          "name": "fonso",
+          "type": "thing",
+          "of": "fonso",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "card_site_subdomains",
+      "as": "sentence",
+      "about": "Second line of a lasting site answer which covers the subdomains of all sites. Use its for one, their for more than one.",
+      "values": [
+        {
+          "name": "count",
+          "type": "count"
+        }
+      ]
+    },
+    {
+      "code": "card_site_subdomains_of_domains",
+      "as": "sentence",
+      "about": "Second line of a lasting site answer that includes named domains and their subdomains, not only the hosts requested. Use its for one, their for more than one.",
+      "values": [
+        {
+          "name": "domains",
+          "type": "names"
+        }
+      ]
+    },
+    {
+      "code": "card_site_subdomains_some",
+      "as": "sentence",
+      "about": "Second line of a lasting site answer when subdomains count only for the listed names.",
+      "values": [
+        {
+          "name": "sites",
+          "type": "names"
+        }
+      ]
+    },
+    {
+      "code": "card_sites",
+      "as": "label",
+      "about": "Label of the row listing the sites when the title only gives their count."
+    },
+    {
+      "code": "card_terminal_access",
+      "as": "sentence",
+      "about": "Text below a terminal card's title or second line of the timed whole-computer answer: terminal access can run commands as the person."
+    },
+    {
       "code": "change",
       "as": "label",
       "about": "The label of the preview that shows the proposed change to an event, reminder, contact or note."

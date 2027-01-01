@@ -19,7 +19,11 @@ fn holder(head: bool) -> GrantHolder {
     }
 }
 
-fn exported(windows_backup: bool) -> Vec<(String, FixtureCard)> {
+fn exported() -> Vec<(String, FixtureCard)> {
+    exported_for_capture(cfg!(all(windows, windows_agent_browser_reviewed)))
+}
+
+fn exported_for_capture(windows_backup: bool) -> Vec<(String, FixtureCard)> {
     let mut result = Vec::new();
     for head in [true, false] {
         let prefix = if head { "head" } else { "worker" };
@@ -134,7 +138,7 @@ fn exported_permission_cards_match_goldens_and_fail_closed() {
     };
     let windows_backup = !write && cfg!(all(windows, windows_agent_browser_reviewed));
     if write {
-        let (_, card) = exported(true)
+        let (_, card) = exported_for_capture(true)
             .into_iter()
             .find(|(name, _)| name == "head-login-capture.json")
             .unwrap();
@@ -146,7 +150,7 @@ fn exported_permission_cards_match_goldens_and_fail_closed() {
         .unwrap();
     }
     let mut sums = String::new();
-    let cards = exported(windows_backup);
+    let cards = exported_for_capture(windows_backup);
     assert_eq!(cards.len(), 32);
     for (name, card) in cards {
         assert_eq!(

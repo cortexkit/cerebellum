@@ -54,6 +54,144 @@ fn the_approved_examples_show_the_whole_question_and_short_answers() {
     check("your-chrome-full", "Let Cedar do everything on example.com?",
         "In your Chrome, signed in as you. Everything you can do there, including signing in, paying, sending and posting.", json!([]),
         &[timed, site_always, deny]);
+
+    let app_rows = |app: &str| {
+        json!([
+            {"label":"Publisher","value":"Example Publisher"}, {"label":"App","value":app}
+        ])
+    };
+    check("app-changed", "Let this Fonso use Editor?",
+        "This app's signature has changed since you allowed it. It may not be the same app any more. It can read this app and act in it.",
+        app_rows("com.example.Editor"), &[timed, deny]);
+    check("running-app", "Let this Fonso use Editor?",
+        "It can read this app and act in it. Other programs can change this app's files, so this ends when it closes.",
+        app_rows("com.example.Editor"), &[("Allow until it closes", None), deny]);
+    check("shared-runtime", "Let this Fonso use Python?",
+        "It can read this app and act in it. Different apps can run in Python. Your yes covers all of them.",
+        app_rows("com.apple.python3"), &[timed, whole_computer, deny]);
+    check(
+        "terminal-for-a-named-fonso",
+        "Let Cedar use Ghostty?",
+        "It can read this app and act in it. In a terminal it can run any command as you.",
+        app_rows(crate::computer_grants::terminal_apps::FIXTURE),
+        &[
+            timed,
+            (
+                whole_computer.0,
+                Some("Every app, with your mouse and keyboard."),
+            ),
+            deny,
+        ],
+    );
+    #[cfg(target_os = "linux")]
+    check(
+        "app-with-accessibility",
+        "Let this Fonso use Editor?",
+        "It can read this app and act in it.",
+        json!([{"label":"Publisher","value":"Example Publisher"}, {"label":"App","value":"com.example.Editor"},
+            {"label":"Accessibility","value":"This also switches on your desktop's accessibility support. Without it, Fonsos can't see your apps."}]),
+        &[timed, deny],
+    );
+
+    const EDIT: &str = "In its own browser. It can read, click and fill in fields. It asks again before it sends a form, as far as the browser can tell. Clicks and typing can already save something on some sites.";
+    check("website-edit-more-site", "Let Cedar type on example.com?",
+        "In its own browser. So far it can only browse there. It can read, click and fill in fields. It asks again before it sends a form, as far as the browser can tell. Clicks and typing can already save something on some sites.",
+        json!([]), &[timed, site_always, deny]);
+    check("website-with-a-local-page", "Let Cedar type on example.com?",
+        "In its own browser. It can read, click and fill in fields. It asks again before it sends a form, as far as the browser can tell. The page also shows content from your own network. Cedar would see that, too. Clicks and typing can already save something on some sites.",
+        json!([]), &[timed, site_always, deny]);
+    check(
+        "website-exact",
+        "Let Cedar type on http://localhost:3000?",
+        EDIT,
+        json!([]),
+        &[timed, ("Always allow", None), deny],
+    );
+    check(
+        "websites-with-subdomains",
+        "Let Cedar type on example.com and example.org?",
+        EDIT,
+        json!([]),
+        &[
+            timed,
+            ("Always allow", Some("Also on their subdomains.")),
+            deny,
+        ],
+    );
+    check(
+        "websites-one-with-subdomains",
+        "Let Cedar type on example.com and http://localhost:3000?",
+        EDIT,
+        json!([]),
+        &[
+            timed,
+            (
+                "Always allow",
+                Some("Also on the subdomains of example.com."),
+            ),
+            deny,
+        ],
+    );
+    check(
+        "website-on-this-computer",
+        "Let Cedar type on example.com?",
+        EDIT,
+        json!([]),
+        &[
+            timed,
+            ("Always allow, on this computer only", site_always.1),
+            ("Allow on all public websites for 30 minutes", None),
+            (
+                "Always allow on all public websites, on this computer only",
+                None,
+            ),
+            deny,
+        ],
+    );
+    let long_names = (0..9)
+        .map(|i| format!("a-rather-long-name-of-a-shop-{i}.example:8443"))
+        .collect::<Vec<_>>();
+    let sites = format!("{} and {}", long_names[..8].join(", "), long_names[8]);
+    check(
+        "websites-too-long-exact",
+        "Let Cedar type on these 9 sites?",
+        EDIT,
+        json!([{"label":"Sites", "value":sites}]),
+        &[timed, ("Always allow", None), deny],
+    );
+
+    check(
+        "login-import-by-hand-only",
+        "Copy your shop.example login into the Fonso browser?",
+        "This Fonso can then use this site as you. It can't read the cookies themselves.",
+        json!([{"label":"Safari", "value":"can't be copied from Safari"}, {"label":"From", "value":"A browser on this computer."}]),
+        &[("I'll sign in myself", None), deny],
+    );
+    let capture_prompt = "You sign in yourself, in a new browser window. Some sites then sign you out in your other browsers. Your own browser is not touched.";
+    let capture_prompt = if cfg!(all(windows, windows_agent_browser_reviewed)) {
+        format!("{capture_prompt} On Windows, the temporary sign-in folder isn't excluded from backup programs other than Windows' own, for the few minutes it exists.")
+    } else {
+        capture_prompt.to_owned()
+    };
+    check(
+        "login-capture",
+        "Save your shop.example login in the Credential Vault?",
+        &capture_prompt,
+        json!([{"label":"Account", "value":"work"}, {"label":"Storage", "value":"In the Credential Vault on this computer."}]),
+        &[("Allow", None), deny],
+    );
+
+    check(
+        "browser-profiles-moved",
+        "Use the Fonso browser profiles at their new location?",
+        "Keeps 3 browser profiles. Only Fonso browser profiles are affected.",
+        json!([{"label":"New location", "value":"/home/ada/browser/profiles"}]),
+        &[("Use them here", None), deny],
+    );
+    check("stuck-browser-with-an-old-lock", "Forget the last Fonso browser, so that a new one can open?",
+        "After a restart, CortexKit couldn't confirm that the last one had closed. It checks once more before it forgets it.",
+        json!([{"label":"Started", "value":"Time not recorded"}, {"label":"What the check found", "value":"No running program is using the Fonso browser profile; The browser's lock points to a program that has closed"}]),
+        &[("Forget it", None), ("Keep it locked", None)]);
 }
 
 fn uses_phrase(words: &Value, codes: &[&str]) -> bool {

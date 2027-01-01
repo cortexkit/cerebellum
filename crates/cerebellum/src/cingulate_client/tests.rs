@@ -358,7 +358,7 @@ fn website_and_app_cards_keep_their_authorization_fields() {
     let cards = todays_cards();
     for (kind, pin) in pins {
         let (_, name, body, deadline) = cards.iter().find(|(actual, ..)| *actual == kind).unwrap();
-        let mut params = request_for(kind, body, *deadline).params;
+        let mut params = request_for(kind, body, *deadline).params.clone();
         let fields = params.as_object_mut().unwrap();
         for field in ["title", "prompt", "facts"] {
             fields.remove(field);
