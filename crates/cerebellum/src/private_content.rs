@@ -16,13 +16,13 @@ pub(crate) use cerebellum_agent_data::private_content::{
     take_over_restored, LiveSessions, PrivateContent, ReplyPlane, Source, VerifiedSession,
     VisitRoutes, CAPABILITY, QUERY,
 };
-pub(crate) use cerebellum_core::file_replace::write_atomically;
 #[cfg(test)]
-pub(crate) use cerebellum_core::file_replace::{directory_faults, replacement_faults};
+pub(crate) use cerebellum_core::file_replace::directory_faults;
+pub(crate) use cerebellum_core::file_replace::write_atomically;
 
 #[cfg(test)]
 pub(crate) use cerebellum_agent_data::private_content::{
-    Retention, BROWSER_METADATA_FIELDS, FILE_NAME,
+    Retention, BROWSER_METADATA_FIELDS, FILE_NAME, PRIVATE_CONTENT_FORMAT,
 };
 
 #[cfg(test)]

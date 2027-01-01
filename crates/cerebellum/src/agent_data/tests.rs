@@ -96,6 +96,24 @@ fn seal(door: &FakeDoor, id: &str, prepared: &Value) {
         .insert(id.into(), prepared["items"].clone());
 }
 
+async fn op_refusal(planes: &Planes, op: Op) -> ErrorBody {
+    let (ty, body) = wire(
+        planes,
+        facts("entorhinal"),
+        json!({"method":op.method(),"params":params()}),
+    )
+    .await;
+    assert_eq!(ty, FrameType::Error, "{}: {body}", op.method());
+    let refusal: ErrorBody = serde_json::from_value(body).unwrap();
+    assert!(
+        cortexkit_role_agent_data::errors::allowed_refusals(op).contains(&refusal.code),
+        "{} cannot refuse with {}",
+        op.method(),
+        refusal.code,
+    );
+    refusal
+}
+
 /// The answer every query gets while it may not be cleared.
 fn closed_answer() -> Value {
     json!({"private_content":true,"sources":["person_browser","desktop_app","signed_in_site"]})

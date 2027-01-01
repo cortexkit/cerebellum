@@ -165,11 +165,8 @@ async fn a_stalled_post_rename_sync_allows_durable_replay_and_status_before_it_f
     let mut confirmation = route
         .planes
         .agent_data
-        .state
-        .lock()
+        .checkpoint_confirmation_for_test()
         .await
-        .confirming
-        .clone()
         .unwrap();
 
     let replay = route.start(2, Op::Activate, params()).await;
@@ -243,11 +240,8 @@ async fn status_recovery_admits_new_mutations_only_after_resync_succeeds() {
     let mut confirmation = route
         .planes
         .agent_data
-        .state
-        .lock()
+        .checkpoint_confirmation_for_test()
         .await
-        .confirming
-        .clone()
         .unwrap();
 
     route.status(4, "activated").await;

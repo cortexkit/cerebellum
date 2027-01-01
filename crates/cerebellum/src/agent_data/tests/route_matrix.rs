@@ -1,6 +1,6 @@
 use super::*;
 use crate::{egress, terminal_arbiter::TerminalArbiter, test_support::HANG_GUARD};
-use cerebellum_agent_data::for_tests::checkpoint_faults::{self, Point};
+use cerebellum_agent_data::for_tests::checkpoint_faults::{self as faults, Point};
 use std::{fs, io, sync::mpsc as blocking};
 use tokio::{
     io::DuplexStream,

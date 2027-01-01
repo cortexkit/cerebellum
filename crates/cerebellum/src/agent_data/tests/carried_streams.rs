@@ -39,10 +39,6 @@ impl Entorhinal {
         })
     }
 
-    fn settled() -> Arc<Self> {
-        Self::answering(Ok(json!({"agent_id":AGENT,"waiting":false})))
-    }
-
     fn waiting_for(cut: &str) -> Arc<Self> {
         Self::answering(Ok(pending(cut)))
     }

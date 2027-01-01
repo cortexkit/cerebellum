@@ -32,6 +32,14 @@ impl Participant {
         self.state.lock().await
     }
 
+    /// Observe the in-flight confirmation without holding the checkpoint lock.
+    #[cfg(unix)]
+    pub async fn checkpoint_confirmation_for_test(
+        &self,
+    ) -> Option<tokio::sync::watch::Receiver<()>> {
+        self.state.lock().await.confirming.clone()
+    }
+
     pub async fn cut_is_compact_for_test(&self, cut: &str) -> bool {
         let state = self.state.lock().await;
         let cut = &state.document.cuts[cut];

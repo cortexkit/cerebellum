@@ -7,7 +7,7 @@
 
 use super::*;
 use crate::private_content_marks_tests::{bind_tool_scope, head_stamp};
-use cerebellum_agent_data::for_tests::checkpoint_faults::{self, Point};
+use cerebellum_agent_data::for_tests::checkpoint_faults::{self as faults, Point};
 use std::io;
 
 mod storage;

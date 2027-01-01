@@ -3,7 +3,7 @@ use crate::{
     egress::request_id,
     terminal_arbiter::{run_arbitrated_route, TerminalArbiter},
 };
-use cerebellum_agent_data::for_tests::checkpoint_faults::{self, Point};
+use cerebellum_agent_data::for_tests::checkpoint_faults::{self as faults, Point};
 use cerebellum_core::format_floor::{read_floors, FORMAT_FLOOR_FILE};
 use std::{fs, io, time::Duration};
 use tokio::{sync::mpsc, time::Instant};

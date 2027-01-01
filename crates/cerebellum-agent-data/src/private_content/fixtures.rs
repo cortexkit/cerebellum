@@ -62,3 +62,9 @@ impl SavedMarks {
 pub fn read_marks(path: &Path) -> io::Result<Option<SavedMarks>> {
     load(path).map(|result| result.map(SavedMarks))
 }
+
+impl PrivateContent {
+    pub fn invalidate_activated_for_test(&self) {
+        self.publish_activated(None);
+    }
+}
