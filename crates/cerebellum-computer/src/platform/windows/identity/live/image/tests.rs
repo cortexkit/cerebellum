@@ -208,7 +208,13 @@ fn windows_a_program_put_in_a_running_programs_place_is_read_for_the_new_process
     // can't be opened again to change it.
     let mut another = std::fs::read(std::env::current_exe().unwrap()).unwrap();
     another.extend_from_slice(b"another build");
-    std::fs::write(&path, another).unwrap();
+    // It may also still look at the program that had this name until now.
+    let given_up = Instant::now() + Duration::from_secs(30);
+    while let Err(error) = std::fs::write(&path, &another) {
+        assert_eq!(error.raw_os_error(), Some(32), "{error}");
+        assert!(Instant::now() < given_up, "{error}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
     let second = Running::start(&path);
     let new = sha256(&path);
     assert_ne!(old, new);
