@@ -5,10 +5,10 @@
     <key>CFBundleIdentifier</key>
     <string>ck-cerebellum-pim</string>
     <key>NSCalendarsFullAccessUsageDescription</key>
-    <string>Browser and Computer Use reads the calendars you choose for your Fonsos.</string>
+    <string>Your Fonsos read the calendars you choose, and change them only where you allow it.</string>
     <key>NSRemindersFullAccessUsageDescription</key>
-    <string>Browser and Computer Use reads the reminder lists you choose for your Fonsos.</string>
+    <string>Your Fonsos read the reminder lists you choose, and change them only where you allow it.</string>
     <key>NSContactsUsageDescription</key>
-    <string>Browser and Computer Use reads contacts in the groups or accounts you choose for your Fonsos.</string>
+    <string>Your Fonsos read contacts in the groups or accounts you choose, and change them only where you allow it.</string>
 </dict>
 </plist>

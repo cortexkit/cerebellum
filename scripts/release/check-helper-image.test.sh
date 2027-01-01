@@ -101,17 +101,16 @@ for role in pim fda; do
     --unsigned "$scratch/$role-console" "$role"
 done
 
-# Reject earlier wording for each permission, including the version that
-# mentioned contact groups but omitted accounts.
+# Reject the earlier wording for each permission, which said that Fonsos only read.
 for key in NSCalendarsFullAccessUsageDescription NSRemindersFullAccessUsageDescription NSContactsUsageDescription; do
   cp "$pim_info" "$scratch/wrong-usage.plist"
   case "$key" in
     NSCalendarsFullAccessUsageDescription)
-      wording='Browser and Computer Use reads the calendars you choose for your Alfonsos.' ;;
+      wording='Browser and Computer Use reads the calendars you choose for your Fonsos.' ;;
     NSRemindersFullAccessUsageDescription)
-      wording='Browser and Computer Use reads the reminder lists you choose for your Alfonsos.' ;;
+      wording='Browser and Computer Use reads the reminder lists you choose for your Fonsos.' ;;
     NSContactsUsageDescription)
-      wording='Browser and Computer Use reads the contact groups you choose for your Alfonsos.' ;;
+      wording='Browser and Computer Use reads contacts in the groups or accounts you choose for your Fonsos.' ;;
   esac
   /usr/libexec/PlistBuddy -c "Set :$key $wording" "$scratch/wrong-usage.plist"
   build pim "$scratch/wrong-usage.plist" wrong-usage
