@@ -20,11 +20,11 @@ use tokio::{sync::mpsc, time::Instant};
 
 const MAX_WATCHES: usize = 4;
 
-pub(crate) const ADDRESSES: &str = "mail.source_addresses";
-pub(crate) const STATE: &str = "mail.source_state";
-pub(crate) const WATCH: &str = "mail.source_state_watch";
-pub(crate) const GAP: &str = "mail.gap_seen";
-pub(crate) const BATCH: &str = "mail.next_batch";
+pub const ADDRESSES: &str = "mail.source_addresses";
+pub const STATE: &str = "mail.source_state";
+pub const WATCH: &str = "mail.source_state_watch";
+pub const GAP: &str = "mail.gap_seen";
+pub const BATCH: &str = "mail.next_batch";
 pub(crate) const PAGE_MS: u64 = 10_000;
 pub(crate) const BATCH_MS: u64 = 20_000;
 
@@ -108,12 +108,12 @@ pub(crate) struct Connection {
     source: Mutex<Option<Arc<Service>>>,
     ended: tokio::sync::Notify,
     watches: Mutex<HashMap<(u16, u32, u64), usize>>,
-    #[cfg(test)]
+    #[cfg(any(test, module_fixtures))]
     pub(crate) before_queue: service::TestPause,
 }
 
 impl Connection {
-    #[cfg(test)]
+    #[cfg(any(test, module_fixtures))]
     pub(crate) fn picker_waiters(&self) -> usize {
         self.source
             .lock()
@@ -399,7 +399,7 @@ async fn serve(
             _ => return Ok(()),
         },
     };
-    #[cfg(test)]
+    #[cfg(any(test, module_fixtures))]
     connection.before_queue.arrive().await;
     let mut permit = Some(permit);
     let cancelled = unavailable();

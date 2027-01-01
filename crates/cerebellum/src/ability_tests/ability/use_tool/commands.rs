@@ -1,7 +1,6 @@
 use super::*;
 use crate::{
-    ability::MAIL_DRAFTS, ability_use::host_command::TestAdapter, journal::call_records::Lookup,
-    test_support::HANG_GUARD, TerminalArbiter,
+    ability::MAIL_DRAFTS, journal::call_records::Lookup, test_support::HANG_GUARD, TerminalArbiter,
 };
 #[cfg(app_commands_reviewed)]
 use crate::{ability_use::host_command::Outcome, journal::call_records::CallState};
@@ -23,11 +22,6 @@ mod send;
 #[cfg(app_commands_reviewed)]
 mod settlement;
 
-#[cfg(mail_reviewed)]
-mod restriction_harness;
-#[cfg(mail_reviewed)]
-pub(crate) use restriction_harness::CommandHarness;
-
 const INPUT: &str = r#"{"to":["test@example.com"],"subject":"private-message-marker","body":"private-body-marker"}"#;
 const ALT: &str = r#"{"to":["other@example.com"],"subject":"Other","body":"Other"}"#;
 
@@ -36,13 +30,6 @@ fn rig() -> Fixture {
     f.store().enable_unrestricted_mail_fixture(AGENT);
     f.head();
     f
-}
-
-fn with_adapter(f: &mut Fixture, adapter: TestAdapter) {
-    cerebellum_ability_service::for_tests::ability::set_invoke_app_command(
-        &mut Arc::get_mut(&mut f.planes.management).unwrap().abilities,
-        Some(adapter),
-    );
 }
 
 fn seed(f: &Fixture) {
@@ -54,78 +41,10 @@ fn seed_builtin(f: &Fixture, manifest: &[u8]) {
 }
 
 #[cfg(mail_reviewed)]
-fn seed_owner(store: &AbilityGrants, owner: &str) {
-    seed_owner_with(store, owner, builtin_mail_drafts_manifest());
-}
-
-fn seed_owner_with(store: &AbilityGrants, owner: &str, manifest: &[u8]) {
-    let version = AbilityVersion::from_package(&parse_builtin(manifest).unwrap());
-    let stamp = store.snapshot(owner, &version.ability).unwrap().stamp;
-    store
-        .compare_and_write(
-            GrantRow {
-                agent_id: owner.into(),
-                ability: version.ability,
-                reach: version.reach,
-                reach_digest: version.reach_digest,
-                acts_allowed: version.acts,
-                picks: Picks {
-                    apps: vec![],
-                    sites: vec![],
-                    stores: Default::default(),
-                },
-                granted_at_ms: 1,
-                machine_uuid: None,
-            },
-            stamp,
-        )
-        .unwrap()
-        .unwrap();
-}
-
-fn command(action: &str, input: &str, extra: &str, key: Option<&str>) -> String {
-    let key = key.map_or_else(String::new, |key| format!(r#", "call_key":"{key}""#));
-    format!(
-        r#"{{"name":"ability_use","arguments":{{"ability":"{MAIL_DRAFTS}","action":"{action}","input":{input}{extra}}}{key}}}"#
-    )
-}
-
-fn raw(channel: u16, corr: u64, body: impl Into<Vec<u8>>) -> Frame {
-    Frame::build(
-        FrameType::Request,
-        crate::control_flags(),
-        channel,
-        1,
-        corr,
-        body.into(),
-    )
-    .unwrap()
-}
-
-async fn wire_call(f: &Fixture, body: impl Into<Vec<u8>>) -> (FrameType, Value) {
-    exchange(f, raw(CHANNEL, 7, body)).await
-}
-
-async fn exchange(f: &Fixture, frame: Frame) -> (FrameType, Value) {
-    let (writer, mut outgoing) = mpsc::channel(8);
-    crate::handle_frame_for_test(frame, &writer, &f.planes)
-        .await
-        .unwrap();
-    let reply = receive(&mut outgoing).await;
-    assert!(outgoing.try_recv().is_err(), "one terminal reply");
-    reply
-}
-
-async fn receive(outgoing: &mut mpsc::Receiver<Frame>) -> (FrameType, Value) {
-    let reply = tokio::time::timeout(HANG_GUARD, outgoing.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    (
-        reply.header.ty,
-        serde_json::from_slice(&reply.body).unwrap(),
-    )
-}
+use crate::for_tests::abilities::mail::commands::seed_owner;
+use crate::for_tests::abilities::mail::commands::{
+    command, exchange, raw, receive, seed_owner_with, wire_call, with_adapter,
+};
 
 fn snapshot(f: &Fixture, key: &str) -> crate::journal::call_records::CallSnapshot {
     let Lookup::Own(snapshot) = f.planes.calls.lookup_exact("reserved:prefrontal", key) else {

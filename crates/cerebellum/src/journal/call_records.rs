@@ -1979,7 +1979,7 @@ impl CallRecords {
     }
 
     /// The reply body kept for a repeat of the call.
-    #[cfg(test)]
+    #[cfg(any(test, module_fixtures))]
     pub(crate) fn kept_body_for_test(&self, principal: &str, call_key: &str) -> Option<Vec<u8>> {
         let inner = self.lock();
         let entry = inner.entries.get(&(principal.into(), call_key.into()))?;

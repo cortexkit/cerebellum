@@ -71,11 +71,11 @@ pub struct Planes {
     pub(super) permission_setup: Arc<permission_setup::Signals>,
     #[cfg(any(target_os = "macos", test))]
     pub(super) permission_requests: Option<Arc<management_dispatch::permission_request::Tasks>>,
-    #[cfg(any(test, mail_source_reviewed))]
+    #[cfg(any(test, module_fixtures, mail_source_reviewed))]
     pub(super) mail_address: Option<Arc<mail_address::MailWorker>>,
-    #[cfg(any(test, mail_source_reviewed))]
+    #[cfg(any(test, module_fixtures, mail_source_reviewed))]
     pub(crate) assigned_mail: Option<mail_address::source::tool::Config>,
-    #[cfg(any(test, mail_source_reviewed))]
+    #[cfg(any(test, module_fixtures, mail_source_reviewed))]
     pub(super) mail_source: Arc<management_dispatch::mail_source::Connection>,
     #[cfg(all(permission_notice_reviewed, any(target_os = "macos", test)))]
     pub(super) permission_notices: Arc<permission_notice::PermissionNotices>,
@@ -500,7 +500,7 @@ impl Planes {
         })
     }
 
-    #[cfg(all(test, app_commands_reviewed, mail_reviewed))]
+    #[cfg(all(any(test, module_fixtures), app_commands_reviewed, mail_reviewed))]
     pub(crate) fn with_mail_records_at_for_test(
         store: Arc<crate::ability_grants::AbilityGrants>,
         records: std::path::PathBuf,
@@ -801,9 +801,9 @@ impl Planes {
             ),
             #[cfg(windows)]
             computer_admitted: Arc::default(),
-            #[cfg(any(test, mail_source_reviewed))]
+            #[cfg(any(test, module_fixtures, mail_source_reviewed))]
             mail_address: None,
-            #[cfg(any(test, mail_source_reviewed))]
+            #[cfg(any(test, module_fixtures, mail_source_reviewed))]
             assigned_mail: None,
             #[cfg(any(test, all(module_fixtures, windows, windows_agent_browser_reviewed)))]
             browser_detection_for_test: None,
@@ -840,7 +840,7 @@ impl Planes {
             // a request on their isolated planes reach a native question.
             #[cfg(any(target_os = "macos", test))]
             permission_requests: journal.is_durable().then(Arc::default),
-            #[cfg(any(test, mail_source_reviewed))]
+            #[cfg(any(test, module_fixtures, mail_source_reviewed))]
             mail_source: Arc::default(),
         };
         // Queries count the labels activated moves made effective, which the
@@ -914,11 +914,11 @@ impl Clone for Planes {
             permission_setup: Arc::clone(&self.permission_setup),
             #[cfg(any(target_os = "macos", test))]
             permission_requests: self.permission_requests.clone(),
-            #[cfg(any(test, mail_source_reviewed))]
+            #[cfg(any(test, module_fixtures, mail_source_reviewed))]
             mail_address: self.mail_address.clone(),
-            #[cfg(any(test, mail_source_reviewed))]
+            #[cfg(any(test, module_fixtures, mail_source_reviewed))]
             assigned_mail: self.assigned_mail.clone(),
-            #[cfg(any(test, mail_source_reviewed))]
+            #[cfg(any(test, module_fixtures, mail_source_reviewed))]
             mail_source: Arc::clone(&self.mail_source),
             #[cfg(all(permission_notice_reviewed, any(target_os = "macos", test)))]
             permission_notices: Arc::clone(&self.permission_notices),

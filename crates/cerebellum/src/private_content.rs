@@ -1145,7 +1145,7 @@ pub(crate) async fn write_delivery_marks(
     }
 }
 
-#[cfg(any(test, mail_source_reviewed))]
+#[cfg(any(test, module_fixtures, mail_source_reviewed))]
 pub(crate) async fn mark_assigned_mail(planes: &Planes, facts: &AcceptedBindFacts) -> bool {
     if facts
         .scope

@@ -15,11 +15,11 @@ use crate::{
         },
         Consumer, CHECK, PREFETCH, SERVICE,
     },
-    ability_tests::catalog::check_tests,
     call_context::{CALL_DEADLINE, ROUTE_GUARD},
     cingulate_client::{
         desk::ConsentDesk, features::CingulateFeatures, wire, Reply, ScriptedCingulate,
     },
+    for_tests::abilities::catalog as check_tests,
     test_support::HANG_GUARD,
     Planes, TerminalArbiter,
 };

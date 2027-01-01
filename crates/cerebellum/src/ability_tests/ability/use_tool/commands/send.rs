@@ -2,7 +2,7 @@ use super::*;
 
 use crate::{
     cingulate_client::{double::Reply, wire},
-    email_rules::{Add, ComputerId, Effect, RecipientScope, ReviewedAccount},
+    email_rules::{ComputerId, Effect, RecipientScope},
 };
 use cerebellum_ability_service::for_tests::mail_commands::{Change, Fake, Step, Step::*, TEXT};
 use std::time::Duration;
@@ -17,12 +17,11 @@ mod order;
 mod races;
 mod restart;
 mod review;
-pub(super) use review::cancel as cancel_command;
 mod shared;
 mod text;
 
-pub(super) const SEND: &str = r#"{"from":"From@example.net","to":["test@example.com","other@example.com"],"subject":"private-message-marker","body":"private-body-marker\n日本語\n"}"#;
-const MACHINE: &str = "11223344556677889900aabbccddeeff";
+use crate::for_tests::abilities::mail::commands::MACHINE;
+pub(super) use crate::for_tests::abilities::mail::commands::SEND;
 const REQUEST: &str = wire::CONSENT_REQUEST;
 const AWAIT: &str = wire::CONSENT_AWAIT;
 const WITHDRAW: &str = wire::CONSENT_WITHDRAW;
@@ -33,70 +32,8 @@ fn rig_for(fake: &Fake, preview_once: bool) -> Fixture {
     f
 }
 
-pub(super) fn with_store(fake: &Fake, store: Arc<AbilityGrants>, owner: &str) -> Fixture {
-    let mut f = Fixture::with_source(Platform::MacOs, FakeStore::default());
-    Arc::get_mut(&mut f.planes.management)
-        .unwrap()
-        .abilities
-        .ability_grants = Some(store);
-    f.bind(
-        CHANNEL,
-        "command-test-head",
-        false,
-        Some(owner),
-        true,
-        ABILITY_USE_CAPABILITY,
-    );
-    prepare_rig(f, fake, false)
-}
-
-pub(super) async fn allow_for_commands(f: &Fixture) {
-    add(f, Effect::Allow).await;
-}
-
-fn prepare_rig(mut f: Fixture, fake: &Fake, preview_once: bool) -> Fixture {
-    Arc::get_mut(&mut f.planes.management)
-        .unwrap()
-        .abilities
-        .set_mail_computer_fixture(ComputerId::from_connected_devices_self(MACHINE.into()));
-    f.service.report_features(Some(CingulateFeatures {
-        transient_preview_once: preview_once,
-        ..Default::default()
-    }));
-    with_adapter(&mut f, fake.driver());
-    let leftovers = &f.planes.management.abilities.email_rules.leftovers;
-    leftovers.connect(fake.remover());
-    f
-}
-
-async fn add(f: &Fixture, effect: Effect) -> String {
-    add_for(f, effect, &RecipientScope::Anyone {}).await
-}
-
-async fn add_for(f: &Fixture, effect: Effect, recipients: &RecipientScope) -> String {
-    f.planes
-        .management
-        .abilities
-        .email_rules
-        .add(
-            Add {
-                agent_id: AGENT,
-                computer: &ComputerId::from_connected_devices_self(MACHINE.into()).unwrap(),
-                accounts: &[ReviewedAccount {
-                    mail_account_id: "private-account-id".into(),
-                    addresses: vec!["From@EXAMPLE.net".into()],
-                }],
-                recipients,
-                effect,
-            },
-            || true,
-        )
-        .await
-        .unwrap()
-        .pop()
-        .unwrap()
-        .rule_id
-}
+pub(super) use crate::for_tests::abilities::mail::commands::with_store;
+use crate::for_tests::abilities::mail::commands::{add, add_for, prepare_rig};
 
 async fn send(f: &Fixture, input: &str) -> Value {
     wire_call(f, command("send", input, "", Some("send-key")))

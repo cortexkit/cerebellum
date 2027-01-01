@@ -306,7 +306,7 @@ pub(super) async fn handle_admitted_keyed_tool_request(
     writer: &mpsc::Sender<Frame>,
     planes: &Planes,
 ) -> Result<(), ModuleError> {
-    #[cfg(any(test, mail_source_reviewed))]
+    #[cfg(any(test, module_fixtures, mail_source_reviewed))]
     if (cfg!(mail_source_reviewed) || planes.assigned_mail.is_some())
         && cerebellum_ability::app_command::raw::top_level_names(&frame.body).is_ok_and(|names| {
             names
@@ -3132,7 +3132,7 @@ pub(super) fn agent_run_consent_refusal() -> Value {
 pub(super) use crate::runtime::replies::{flow_parent_refusal, session_flow_refusal};
 pub(crate) mod ability_calls;
 mod ability_routes;
-#[cfg(any(test, mail_source_reviewed))]
+#[cfg(any(test, module_fixtures, mail_source_reviewed))]
 pub(crate) mod assigned_mail;
 mod filing_scope;
 #[cfg(any(test, ability_package_host_reviewed))]

@@ -42,6 +42,11 @@ pub(super) async fn serve(
     }
 
     handle(frame, writer, facts, |row| async move {
+        // A synthetic desktop must not open the operator's permission dialog.
+        #[cfg(all(target_os = "macos", module_fixtures))]
+        if _planes.desktop_fixture {
+            return reading(row, State::Unavailable);
+        }
         if row == Row::MailAutomation {
             #[cfg(mail_source_reviewed)]
             return mail::request(_planes).await;

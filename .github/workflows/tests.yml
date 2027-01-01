@@ -190,8 +190,14 @@ jobs:
           listed=$(cargo test --locked -p cerebellum -p cerebellum-ability-service -p cerebellum-desktop -p cerebellum-permissions --lib -- ability --list)
           grep -Fxq 'ability::reader_tests::catalog_mapping_matches_entorhinal_resolver_token_vectors: test' <<< "$listed"
           grep -Fxq 'ability_tests::ability::use_tool::permission_ended::a_withheld_answer_says_that_the_ability_had_acted: test' <<< "$listed"
+          listed=$(cargo test --locked -p cerebellum --test abilities -- --list)
+          grep -Fxq 'catalog::service_fixture::lookup::key_isolation::installed_ability_across_host_change: test' <<< "$listed"
+          cargo test --locked -p cerebellum --test abilities -- catalog::
           cargo test --locked -p cerebellum -p cerebellum-ability-service -p cerebellum-desktop -p cerebellum-permissions --lib -- ability
           cargo test --locked -p cerebellum --features test-support --lib -- ability
+          listed=$(cargo test --locked -p cerebellum --features test-support --test abilities -- --list)
+          grep -Fxq 'ability::use_tool::packaged::folder_fixture_obeys_the_package_host_key: test' <<< "$listed"
+          cargo test --locked -p cerebellum --features test-support --test abilities -- ability::use_tool::packaged::
           cargo test --locked -p cerebellum-permissions --features module-test-support --lib -- ability
 
       # Sending email compiles only with its review key. The -ci value is
@@ -204,9 +210,11 @@ jobs:
         run: |
           listed=$(cargo test --locked -p cerebellum -p cerebellum-ability-service -p cerebellum-desktop -p cerebellum-permissions --lib -- mail email ability --list)
           grep -Fxq 'mail_address::assigned_tool::tests::the_tool_names_only_the_two_read_operations: test' <<< "$listed"
-          grep -Fxq 'ability_tests::mail_restrictions::commands::w16_reopened_watch_after_offline_draft_keeps_the_c10_receipt: test' <<< "$listed"
+          listed=$(cargo test --locked -p cerebellum --test abilities -- --list)
+          grep -Fxq 'mail_restrictions::commands::w16_reopened_watch_after_offline_draft_keeps_the_c10_receipt: test' <<< "$listed"
           cargo clippy --locked -p cerebellum -p cerebellum-ability-service -p cerebellum-desktop -p cerebellum-permissions --all-targets -- -D warnings
           cargo test --locked -p cerebellum -p cerebellum-ability-service -p cerebellum-desktop -p cerebellum-permissions --lib -- mail email ability
+          cargo test --locked -p cerebellum --test abilities -- mail_restrictions:: assigned_mail::
 
       # Run cerebellum's build script with the review keys release-build.sh
       # exports, without packaging anything, so a key that no longer matches

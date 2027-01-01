@@ -64,7 +64,7 @@ impl RouteBindings {
 
     /// Keep a ready reply enqueue on the same side of an unbind as its
     /// checked route. Contention is not proof that the route has ended.
-    #[cfg(any(test, mail_source_reviewed))]
+    #[cfg(any(test, module_fixtures, mail_source_reviewed))]
     pub(crate) fn try_at_bind<T>(
         &self,
         key: (u16, u32),

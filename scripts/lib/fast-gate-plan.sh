@@ -212,6 +212,13 @@ management_sources = (
     "profile/managed/*", "ability_access/*",
 )
 standalone_sources = {
+    # The ability program drives the module's catalog, readers and command routes.
+    "abilities": (
+        "lib.rs", "planes.rs", "for_tests/abilities*", "ability_tests/*",
+        "ability*", "mail_*", "notes_port*", "organizer_wording*", "photoshop_export*",
+        "tool_dispatch/ability_calls.rs", "tool_dispatch/assigned_mail.rs",
+        "module_runtime/ability_catalog_route.rs", "management_dispatch/ability_access*",
+    ),
     # Compiles the macOS launcher, its path functions and the launcher fixture
     # from these library files, and runs the hardened-runtime signing cases.
     "ability_helper_signing": (
@@ -368,6 +375,8 @@ if any(path.startswith((ability_root, *permission_inputs)) or path in (
         selected_packages.add("cerebellum-ability-service")
     if cerebellum_tests:
         select_module()
+        if "abilities" in cerebellum_tests:
+            selected_suites.add(("cerebellum", "abilities"))
 # These common helpers also exercise cerebellum's dispatch and lifecycle suites.
 core_lifecycle = {"runtime/clock.rs", "runtime/error.rs", "runtime/result_schema.rs"}
 core_dispatch = core_lifecycle | {"blocking_permits.rs", "call.rs", "call_context.rs", "call_queue.rs"}
@@ -415,6 +424,10 @@ module_sources.update({
 })
 if "browser_tests/launch_nonce.rs" in module_sources:
     module_sources.add("launch_nonce.rs")
+module_sources.update({
+    path.replace("crates/cerebellum/tests/abilities/", "ability_tests/", 1)
+    for path in files if path.startswith("crates/cerebellum/tests/abilities/")
+})
 module_sources.update({path.removeprefix("ability_tests/")
                        for path in module_sources if path.startswith("ability_tests/")})
 ability_boundary_origins = {

@@ -5,7 +5,9 @@ use std::{fs, path::PathBuf};
 
 use serde_json::Value;
 
-use super::mail_vectors::{check_sums, vectors};
+#[cfg(test)]
+use super::mail_vectors::check_sums;
+use super::mail_vectors::vectors;
 
 const RECORD: &str = "CEREBELLUM_ORGANIZER_RECORDING_OUTPUT";
 const SET: &str = "ability-changes-v1";
@@ -15,7 +17,7 @@ const SET: &str = "ability-changes-v1";
 /// `CEREBELLUM_ORGANIZER_CHANGES_REVIEW_REVISION` and
 /// `CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION` enabled: only that
 /// build lists the change operations.
-pub(crate) fn check(name: &str, mut samples: Value) {
+pub fn check(name: &str, mut samples: Value) {
     if let Some(output) = std::env::var_os(RECORD) {
         if !cfg!(organizer_changes_reviewed) && lists_operations(&samples) {
             panic!("this build doesn't list the change operations, so it can't record");

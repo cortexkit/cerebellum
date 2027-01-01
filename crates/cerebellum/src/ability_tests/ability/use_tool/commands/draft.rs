@@ -1,4 +1,5 @@
 use super::*;
+use crate::cingulate_client::{desk::ConsentDesk, ScriptedCingulate};
 
 mod automation;
 

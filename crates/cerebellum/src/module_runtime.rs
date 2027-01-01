@@ -24,15 +24,17 @@ pub(super) struct RegistryInputs<B = cortexkit_bus_client::BusClient> {
     bus: Arc<shared_bus::SharedBus<B>>,
     opener: Arc<dyn MailOpener>,
     #[cfg(not(test))]
-    shared_bus: Arc<shared_bus::SharedBus>,
+    shared_bus: Option<Arc<shared_bus::SharedBus>>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, module_fixtures))]
 impl<B> RegistryInputs<B> {
     pub(crate) fn for_test(bus: shared_bus::SharedBus<B>, opener: Arc<dyn MailOpener>) -> Self {
         Self {
             bus: Arc::new(bus),
             opener,
+            #[cfg(not(test))]
+            shared_bus: None,
         }
     }
 }
@@ -44,7 +46,7 @@ impl RegistryInputs {
         Self {
             bus: bus.clone(),
             opener: Arc::new(ability_catalog_route::from_config(config)),
-            shared_bus: bus,
+            shared_bus: Some(bus),
         }
     }
 }
@@ -217,7 +219,15 @@ pub(super) async fn run<B: crate::mail_restrictions::watch::Bus + Send + Sync + 
         let planes = prepared.planes.clone();
         planes.permission_setup.connect(&writer, &ack);
         #[cfg(all(target_os = "macos", not(test)))]
-        crate::permission_setup::restart::look_at_start(&planes);
+        {
+            #[cfg(module_fixtures)]
+            let check_desktop = !planes.desktop_fixture;
+            #[cfg(not(module_fixtures))]
+            let check_desktop = true;
+            if check_desktop {
+                crate::permission_setup::restart::look_at_start(&planes);
+            }
+        }
         *ready_slot = Some(prepared);
         #[cfg(all(target_os = "macos", mail_reviewed, not(test)))]
         if real_module {
@@ -232,7 +242,9 @@ pub(super) async fn run<B: crate::mail_restrictions::watch::Bus + Send + Sync + 
         let _permission_notices = real_module
             .then(|| crate::permission_notice::start(&config, &planes.permission_notices));
         #[cfg(not(test))]
-        let bus = registry.as_ref().map(|registry| &registry.shared_bus);
+        let bus = registry
+            .as_ref()
+            .and_then(|registry| registry.shared_bus.as_ref());
         let mail_reader = registry.as_ref().and_then(|registry| {
             let mark = real_module
                 .then(cerebellum_core::platform_dirs::data_home)

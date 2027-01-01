@@ -3,10 +3,10 @@
 //! the route chooses which reply to deliver.
 
 use super::{ConnectionDeadlines, DeliveryId, FlushAck, TerminalDelivery};
-#[cfg(any(test, mail_source_reviewed))]
+#[cfg(any(test, module_fixtures, mail_source_reviewed))]
 use crate::ability_use::release::DeliveryCheck;
 use crate::ability_use::release::StoredDelivery;
-#[cfg(not(any(test, mail_source_reviewed)))]
+#[cfg(not(any(test, module_fixtures, mail_source_reviewed)))]
 use crate::ability_use::release::UnassignedCheck as DeliveryCheck;
 use crate::ability_use::DeliveryGrant;
 use crate::grant_enforcement::reply_release::PageProof;
@@ -15,7 +15,7 @@ use std::sync::Arc;
 use subc_protocol::{Frame, FrameType};
 use tokio::{sync::mpsc, time::Instant};
 
-#[cfg(any(test, mail_source_reviewed))]
+#[cfg(any(test, module_fixtures, mail_source_reviewed))]
 mod assigned;
 mod mail;
 
@@ -28,9 +28,9 @@ impl TryFrom<StoredDelivery> for StoredReply {
     type Error = ModuleError;
 
     fn try_from(delivery: StoredDelivery) -> Result<Self, Self::Error> {
-        #[cfg(any(test, mail_source_reviewed))]
+        #[cfg(any(test, module_fixtures, mail_source_reviewed))]
         let (frame, check) = delivery.into_parts();
-        #[cfg(not(any(test, mail_source_reviewed)))]
+        #[cfg(not(any(test, module_fixtures, mail_source_reviewed)))]
         let (frame, check) = delivery.into_unassigned_parts().map_err(|_| closed())?;
         let check = match check {
             DeliveryCheck::Ability { grant, fallback } => Disclosure::Ability {
@@ -38,7 +38,7 @@ impl TryFrom<StoredDelivery> for StoredReply {
                 fallback: Some(fallback),
             },
             DeliveryCheck::Mail(mail) => Disclosure::Mail(mail),
-            #[cfg(any(test, mail_source_reviewed))]
+            #[cfg(any(test, module_fixtures, mail_source_reviewed))]
             DeliveryCheck::AssignedMail(mail) => Disclosure::AssignedMail(mail),
         };
         Ok(Self { frame, check })
@@ -142,7 +142,7 @@ pub(crate) enum Disclosure {
         fallback: Option<Frame>,
     },
     Mail(Box<crate::ability_use::release::mail::Delivery>),
-    #[cfg(any(test, mail_source_reviewed))]
+    #[cfg(any(test, module_fixtures, mail_source_reviewed))]
     AssignedMail(Box<crate::mail_address::source::tool::Delivery>),
 }
 
@@ -314,7 +314,7 @@ impl ConnectionDeadlines {
         if let Disclosure::Mail(mail) = reply.check {
             return Box::pin(self.send_mail(writer, reply.frame, *mail, planes, terminal)).await;
         }
-        #[cfg(any(test, mail_source_reviewed))]
+        #[cfg(any(test, module_fixtures, mail_source_reviewed))]
         if let Disclosure::AssignedMail(mail) = reply.check {
             return Box::pin(self.send_assigned_mail(writer, reply.frame, *mail, planes, terminal))
                 .await;
@@ -387,7 +387,7 @@ impl ConnectionDeadlines {
                         }
                         Disclosure::Single { .. } => Some(enqueue(frame.take().unwrap())),
                         Disclosure::Mail(_) => unreachable!("Mail has a separate queue cutoff"),
-                        #[cfg(any(test, mail_source_reviewed))]
+                        #[cfg(any(test, module_fixtures, mail_source_reviewed))]
                         Disclosure::AssignedMail(_) => {
                             unreachable!("assigned Mail has its own queue check")
                         }

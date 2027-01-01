@@ -124,11 +124,11 @@ pub(crate) fn management_bound_planes_with_admission_facts(
         private_content: Arc::new(private_content::PrivateContent::in_memory()),
         agent_data: Arc::new(agent_data::Participant::in_memory()),
         catalog: None,
-        #[cfg(any(test, mail_source_reviewed))]
+        #[cfg(any(test, module_fixtures, mail_source_reviewed))]
         mail_address: None,
-        #[cfg(any(test, mail_source_reviewed))]
+        #[cfg(any(test, module_fixtures, mail_source_reviewed))]
         assigned_mail: None,
-        #[cfg(any(test, mail_source_reviewed))]
+        #[cfg(any(test, module_fixtures, mail_source_reviewed))]
         mail_source: Arc::default(),
         image_handles: Arc::new(image_handles::ImageHandles::default()),
         signed_in: Arc::new(browser_signed_in::SignedInDomains::default()),

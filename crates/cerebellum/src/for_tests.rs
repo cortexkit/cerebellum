@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+pub mod abilities;
 #[cfg(target_os = "linux")]
 pub mod linux;
 mod terminal;

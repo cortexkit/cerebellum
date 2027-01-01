@@ -151,6 +151,10 @@ pub(super) fn require_browser_planes(planes: &Planes) {
 pub struct BrowserTestRoutes<'a>(&'a RouteBindings);
 
 impl BrowserTestRoutes<'_> {
+    pub(super) fn for_ability_fixture(routes: &RouteBindings) -> BrowserTestRoutes<'_> {
+        BrowserTestRoutes(routes)
+    }
+
     pub fn get(&self, channel: u16, epoch: u32) -> Option<AcceptedBindFacts> {
         self.0.get(channel, epoch)
     }

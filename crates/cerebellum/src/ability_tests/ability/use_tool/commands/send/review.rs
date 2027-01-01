@@ -97,20 +97,7 @@ pub(super) async fn start(f: &Fixture, body: &str) -> (mpsc::Sender<Frame>, mpsc
     (writer, outgoing)
 }
 
-pub(in super::super) async fn cancel(f: &Fixture, writer: &mpsc::Sender<Frame>) {
-    let frame = Frame::build(
-        FrameType::Cancel,
-        crate::control_flags(),
-        CHANNEL,
-        1,
-        7,
-        Vec::new(),
-    )
-    .unwrap();
-    crate::handle_frame_for_test(frame, writer, &f.planes)
-        .await
-        .unwrap();
-}
+pub(in super::super) use crate::for_tests::abilities::mail::commands::cancel;
 
 fn full_size() -> (String, Vec<String>, String, String) {
     let to: Vec<String> = (0..50)

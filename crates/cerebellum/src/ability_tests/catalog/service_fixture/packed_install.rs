@@ -13,7 +13,7 @@ use crate::ability_catalog::reconcile::tests::{
 };
 use crate::{
     ability_catalog::{CHECK, PREFETCH, SERVICE},
-    ability_tests::catalog::check_tests,
+    for_tests::abilities::catalog as check_tests,
     Planes,
 };
 use cerebellum_permissions::ability_catalog::test_packages::{self, Published};

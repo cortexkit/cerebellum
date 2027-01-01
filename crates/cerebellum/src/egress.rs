@@ -272,7 +272,7 @@ struct WriterQueue {
     rx: mpsc::Receiver<Frame>,
 }
 
-#[cfg(any(test, all(module_fixtures, windows, windows_agent_browser_reviewed)))]
+#[cfg(any(test, module_fixtures))]
 pub(crate) fn drain_writer<W>(
     write_half: W,
     rx: mpsc::Receiver<Frame>,
