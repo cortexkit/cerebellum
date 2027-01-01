@@ -8,7 +8,6 @@ use std::{
 use serde_json::{json, Value};
 use tokio::{sync::mpsc, task::JoinHandle, time::timeout};
 
-use super::{Home, Loaded};
 use crate::ability_catalog::{
     marker_watch::test_bus::{Driver, FakeBus},
     module_load::TEST_COMPILE_SLOT,
@@ -19,13 +18,15 @@ use crate::ability_catalog::{
             fixture_io::catalog_io,
             generation,
             grant_effects::{row, seed},
-            grant_store, publish_fixture, reports_queued, run, view, Route, ACK, DEP, INSTALL,
-            ROOT,
+            grant_store, publish_fixture, reports_queued, run, view, Changes, Home, Installation,
+            Route, ACK, DEP, INSTALL, ROOT,
         },
         CatalogIdentity,
     },
     Consumer,
 };
+
+type Loaded = Installation<Changes>;
 
 const SYNC: &str = "catalog.use_sync";
 const SET: &str = "catalog.use_set";

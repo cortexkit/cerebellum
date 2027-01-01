@@ -7,10 +7,10 @@ use super::Home;
 use crate::ability_catalog::reconcile::tests::{active, copy_store, publish_fixture, run, ROOT};
 use crate::{
     ability_catalog::{
-        check_tests::{bind, call, entorhinal},
         test_packages::{digest, Catalog, Fixture},
-        Consumer, CHECK, SERVICE,
+        CHECK, SERVICE,
     },
+    ability_tests::catalog::check_tests::{bind, call, entorhinal},
     HealthState, Planes,
 };
 
@@ -61,12 +61,12 @@ async fn checked_update(
         }
     }
 
-    let consumer = Arc::new(Consumer {
-        opener: Arc::new(Catalog::new(vec![package])),
-        copies: Some(copy_store(&install)),
-        installations: Some(Arc::clone(&install)),
-        triggers: Arc::default(),
-    });
+    let consumer = Arc::new(crate::ability_catalog::for_tests::consumer_with(
+        Arc::new(Catalog::new(vec![package])),
+        Some(copy_store(&install)),
+        Some(Arc::clone(&install)),
+        Arc::default(),
+    ));
     let mut planes = Planes::new(Arc::new(HealthState::default()));
     planes.catalog = Some(consumer);
     let (kind, body) = bind(&planes, Some(entorhinal()), SERVICE).await;

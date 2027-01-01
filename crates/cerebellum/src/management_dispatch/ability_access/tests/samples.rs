@@ -240,7 +240,7 @@ async fn authority_store_and_resolution_refusals_match_the_wire_samples() {
     sample(&f, "missing_ability", "ability_unknown").await;
     assert!(f.store().snapshot(AGENT, UNKNOWN).unwrap().row.is_some());
 
-    let home = crate::ability_catalog::service_fixture::Home::new();
+    let home = crate::ability_tests::catalog::service_fixture::Home::new();
     let removed = Fixture::after_uninstall(&home).await;
     sample(&removed, "missing_ability", "ability_not_installed").await;
     assert!(removed

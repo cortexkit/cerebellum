@@ -13,7 +13,8 @@ use crate::ability_catalog::{
     test_packages::Published,
 };
 use crate::{
-    ability_catalog::{check_tests, test_packages, Consumer, CHECK, PREFETCH, SERVICE},
+    ability_catalog::{test_packages, CHECK, PREFETCH, SERVICE},
+    ability_tests::catalog::check_tests,
     Planes,
 };
 
@@ -43,12 +44,12 @@ pub(crate) async fn install_and_grant(planes: &mut Planes, agent: &str, site: &s
     let route = next(1, pins, vec![bytes]);
     let home = Home::new();
     let install = home.load();
-    let consumer = Arc::new(Consumer {
-        opener: Arc::new(route.clone()),
-        copies: Some(copy_store(&install)),
-        installations: Some(Arc::clone(&install)),
-        triggers: Arc::default(),
-    });
+    let consumer = Arc::new(crate::ability_catalog::for_tests::consumer_with(
+        Arc::new(route.clone()),
+        Some(copy_store(&install)),
+        Some(Arc::clone(&install)),
+        Arc::default(),
+    ));
     planes.catalog = Some(Arc::clone(&consumer));
     Arc::get_mut(&mut planes.management)
         .unwrap()

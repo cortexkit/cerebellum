@@ -1,4 +1,6 @@
 use cerebellum_ability::package::{load_bytes, Package};
+
+mod use_reports;
 use serde_json::{json, Value};
 
 use crate::{ability_grants::Reach, ability_runtime};

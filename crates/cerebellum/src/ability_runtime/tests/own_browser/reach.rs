@@ -219,7 +219,7 @@ fn launcher_planes(site: SiteFixture) -> (Planes, Arc<Launcher>) {
 #[tokio::test]
 async fn install_check_package_reads_title_in_its_own_browser() {
     use crate::{
-        ability_catalog::service_fixture::install_and_grant, ability_use::OBSERVED_PROGRESS,
+        ability_tests::catalog::service_fixture::install_and_grant, ability_use::OBSERVED_PROGRESS,
         call_context::CALL_DEADLINE,
     };
 

@@ -17,8 +17,7 @@ use super::{
 };
 use crate::{
     ability_catalog::{
-        check_tests,
-        marker_watch::test_bus::{isolate_watch_refusal, Delivery, Driver, FakeBus},
+        for_tests::watch_bus::{isolate_watch_refusal, Delivery, Driver, FakeBus},
         reader::{CallError, CatalogOpener, CatalogReadReply, CatalogReadRoute, OpenedRoute},
         reconcile::tests::{
             active, assert_no_pending, calendar_fixture, capture_failures, copy_store,
@@ -30,6 +29,7 @@ use crate::{
         test_packages::Fixture,
         Consumer, PREFETCH, SERVICE,
     },
+    ability_tests::catalog::check_tests,
     call_context::{CALL_DEADLINE, ROUTE_GUARD},
     AcceptedBindFacts, Frame, FrameType, HealthState, Planes, TerminalArbiter,
 };
@@ -169,12 +169,12 @@ impl Rig {
         let install = home
             .try_load_with_opener(crate::ability::platform(), opener.clone())
             .unwrap();
-        let consumer = Arc::new(Consumer {
+        let consumer = Arc::new(crate::ability_catalog::for_tests::consumer_with(
             opener,
-            copies: Some(copy_store(&install)),
-            installations: Some(Arc::clone(&install)),
-            triggers: Arc::default(),
-        });
+            Some(copy_store(&install)),
+            Some(Arc::clone(&install)),
+            Arc::default(),
+        ));
         let mut planes = crate::isolated_test_planes(&Arc::new(HealthState::new()));
         planes.catalog = Some(consumer.clone());
         let management = Arc::get_mut(&mut planes.management).unwrap();
@@ -200,12 +200,12 @@ impl Rig {
             ._home
             .try_load_with_opener(crate::ability::platform(), opener.clone())
             .unwrap();
-        self.consumer = Arc::new(Consumer {
+        self.consumer = Arc::new(crate::ability_catalog::for_tests::consumer_with(
             opener,
-            copies: Some(copy_store(&self.install)),
-            installations: Some(Arc::clone(&self.install)),
-            triggers: Arc::clone(&self.consumer.triggers),
-        });
+            Some(copy_store(&self.install)),
+            Some(Arc::clone(&self.install)),
+            crate::ability_catalog::for_tests::trigger_handle(&self.consumer),
+        ));
         self.planes.catalog = Some(self.consumer.clone());
         Arc::get_mut(&mut self.planes.management)
             .unwrap()
@@ -1259,7 +1259,7 @@ async fn k4_installed_broad_mail_wakes_the_bus_but_builtin_mail_does_not() {
         std::future::ready(Ok((changed.clone(), changed, state_rx)))
     });
     let watcher = async {
-        let mut dials = WatchDials::new(&bus, Some(&rig.consumer.triggers), None);
+        let mut dials = WatchDials::new(&bus, Some(rig.consumer.triggers()), None);
         loop {
             let client = dials.next().await;
             let mut changes = (*client).clone();
@@ -1399,8 +1399,8 @@ async fn refused_watch_first_attended_use_applies_then_runs_only_after_the_card_
     }).await;
 }
 
-/// The same watch serves the installs and the Fonsos, but neither starts or
-/// repeats the other's work.
+/// A shared watch reports installation and registry changes without using
+/// either event to start the other's work.
 #[tokio::test(start_paused = true)]
 async fn registry_marker_signals_a_change_and_leaves_the_installs_alone() {
     let rig = Rig::new();
@@ -1451,10 +1451,18 @@ fn ability_reconcile_schedules_only_the_marker_watch_and_the_detached_commit() {
     // aren't independent task loops. Pin those sites and the sleeps for startup,
     // fallback, watch retry, empty-catalog confirmation, deferred copy retry and detached commit.
     for (source, spawns, blocking, sleeps, sleeps_until) in [
-        (include_str!("../marker_watch.rs"), 1, 0, 2, 1),
-        (include_str!("../mod.rs"), 0, 0, 0, 0),
         (
-            include_str!("../../../../cerebellum-permissions/src/ability_catalog/reconcile/mod.rs"),
+            include_str!("../../../ability_catalog/marker_watch.rs"),
+            1,
+            0,
+            2,
+            1,
+        ),
+        (include_str!("../../../ability_catalog/mod.rs"), 0, 0, 0, 0),
+        (
+            include_str!(
+                "../../../../../cerebellum-permissions/src/ability_catalog/reconcile/mod.rs"
+            ),
             0,
             0,
             0,
@@ -1462,7 +1470,7 @@ fn ability_reconcile_schedules_only_the_marker_watch_and_the_detached_commit() {
         ),
         (
             include_str!(
-                "../../../../cerebellum-permissions/src/ability_catalog/reconcile/commit.rs"
+                "../../../../../cerebellum-permissions/src/ability_catalog/reconcile/commit.rs"
             ),
             1,
             1,
@@ -1471,16 +1479,24 @@ fn ability_reconcile_schedules_only_the_marker_watch_and_the_detached_commit() {
         ),
         (
             include_str!(
-                "../../../../cerebellum-permissions/src/ability_catalog/reconcile/stage.rs"
+                "../../../../../cerebellum-permissions/src/ability_catalog/reconcile/stage.rs"
             ),
             0,
             1,
             0,
             1,
         ),
-        (include_str!("../prefetch.rs"), 0, 2, 0, 0),
         (
-            include_str!("../../../../cerebellum-permissions/src/ability_catalog/module_load.rs"),
+            include_str!("../../../ability_catalog/prefetch.rs"),
+            0,
+            2,
+            0,
+            0,
+        ),
+        (
+            include_str!(
+                "../../../../../cerebellum-permissions/src/ability_catalog/module_load.rs"
+            ),
             0,
             1,
             0,
@@ -1502,6 +1518,6 @@ fn ability_reconcile_schedules_only_the_marker_watch_and_the_detached_commit() {
             assert!(!code.contains(extra), "unexpected scheduling: {extra}");
         }
     }
-    let startup = include_str!("../../module_runtime.rs");
+    let startup = include_str!("../../../module_runtime.rs");
     assert_eq!(startup.matches("marker_watch::start(").count(), 1);
 }

@@ -21,10 +21,9 @@ use crate::ability_catalog::reconcile::{
     },
     Reconciler,
 };
-use crate::ability_catalog::service_fixture::calls::{invoke, reply, settings, tool_facts};
-use crate::ability_catalog::service_fixture::{planes, Home, Loaded};
+use crate::ability_tests::catalog::service_fixture::calls::{invoke, reply, settings, tool_facts};
+use crate::ability_tests::catalog::service_fixture::{planes, Home, Loaded};
 use crate::{
-    ability_catalog::Consumer,
     ability_grants::{
         card_picks::{self, PickError, Surface},
         turn_on::{AbilityVersion, CallAnswer, FreshChoices, Settlement, TurnOnSettlement},
@@ -115,12 +114,12 @@ impl World {
             .reader_mut()
             .pretend(platform);
         if known == Known::Unreadable {
-            planes.catalog = Some(Arc::new(Consumer {
-                opener: empty_route(),
-                copies: Some(copy_store(&install)),
-                installations: None,
-                triggers: Arc::default(),
-            }));
+            planes.catalog = Some(Arc::new(crate::ability_catalog::for_tests::consumer_with(
+                empty_route(),
+                Some(copy_store(&install)),
+                None,
+                Arc::default(),
+            )));
         }
         Self {
             _home: home,

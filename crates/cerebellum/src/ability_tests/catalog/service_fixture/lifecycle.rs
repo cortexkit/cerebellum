@@ -4,7 +4,6 @@ use super::{
 };
 use crate::{
     ability_catalog::{
-        check_tests,
         reader::{CallError, CatalogOpener, OpenedRoute},
         reconcile::{
             tests::{
@@ -17,6 +16,7 @@ use crate::{
         test_packages::{Fixture, Published},
         Consumer, CHECK, PREFETCH, SERVICE,
     },
+    ability_tests::catalog::check_tests,
     call_context::{CALL_DEADLINE, ROUTE_GUARD},
     cingulate_client::{
         desk::ConsentDesk, features::CingulateFeatures, wire, Reply, ScriptedCingulate,
@@ -288,12 +288,12 @@ impl Rig {
 }
 
 fn consumer(install: &Arc<Reconciler>, opener: impl CatalogOpener + 'static) -> Arc<Consumer> {
-    Arc::new(Consumer {
-        opener: Arc::new(opener),
-        copies: Some(copy_store(install)),
-        installations: Some(Arc::clone(install)),
-        triggers: Arc::default(),
-    })
+    Arc::new(crate::ability_catalog::for_tests::consumer_with(
+        Arc::new(opener),
+        Some(copy_store(install)),
+        Some(Arc::clone(install)),
+        Arc::default(),
+    ))
 }
 
 fn ready(revision: u64, pins: &[Value], bytes: Vec<Published>) -> Route {

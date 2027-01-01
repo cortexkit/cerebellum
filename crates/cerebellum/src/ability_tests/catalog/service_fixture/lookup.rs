@@ -49,16 +49,16 @@ fn host_outcome(enabled: &'static str) -> &'static str {
 }
 
 async fn prefetch(install: &Arc<Reconciler>, bytes: Published, pin: &Value) {
-    let consumer = crate::ability_catalog::Consumer {
-        opener: Arc::new(Route::new(Value::Null, vec![bytes])),
-        copies: Some(copy_store(install)),
-        installations: Some(install.clone()),
-        triggers: Arc::default(),
-    };
+    let consumer = crate::ability_catalog::for_tests::consumer_with(
+        Arc::new(Route::new(Value::Null, vec![bytes])),
+        Some(copy_store(install)),
+        Some(install.clone()),
+        Arc::default(),
+    );
     assert_eq!(
-        crate::ability_catalog::prefetch::prefetch(
+        crate::ability_catalog::for_tests::prefetch(
             json!({"generation_id": "next", "packages": [pin]}),
-            Some(&consumer),
+            &consumer,
             untimed_deadline(),
         )
         .await
@@ -88,7 +88,7 @@ fn names(entries: &[Value]) -> Vec<&str> {
         .collect()
 }
 
-pub(in crate::ability_catalog) async fn grant(
+pub(in crate::ability_tests::catalog) async fn grant(
     planes: &Planes,
     agent: &str,
     name: &str,

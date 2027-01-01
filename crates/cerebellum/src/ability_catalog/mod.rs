@@ -8,14 +8,12 @@ mod review;
 pub(crate) mod route;
 
 #[cfg(test)]
-mod check_tests;
-#[cfg(test)]
-pub(crate) mod service_fixture;
+pub(crate) mod for_tests;
 #[cfg(test)]
 mod tests;
 
 #[cfg(test)]
-use cerebellum_permissions::ability_catalog::test_packages;
+pub(crate) use cerebellum_permissions::ability_catalog::test_packages;
 pub(crate) use cerebellum_permissions::ability_catalog::{
     copy_store, module_load, reader, reconcile, verify, wording,
 };
@@ -32,8 +30,8 @@ use crate::{call_context::CALL_DEADLINE, AcceptedBindFacts, ModuleError, RouteSu
 pub(crate) const CAPABILITY: &str = "ck-catalog-consumer-ability/v1";
 pub(crate) const REPLACES_CAPABILITY: &str = "ck-catalog-consumer-check-replaces/v1";
 pub(crate) const SERVICE: &str = "catalog-consumer";
-const CHECK: &str = "catalog_consumer.check";
-const PREFETCH: &str = "catalog_consumer.prefetch";
+pub(crate) const CHECK: &str = "catalog_consumer.check";
+pub(crate) const PREFETCH: &str = "catalog_consumer.prefetch";
 pub(crate) const OPERATIONS: [&str; 2] = [CHECK, PREFETCH];
 
 pub(crate) struct Consumer {

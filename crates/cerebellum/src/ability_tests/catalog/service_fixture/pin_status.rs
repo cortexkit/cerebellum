@@ -23,16 +23,17 @@ impl CatalogOpener for Offline {
     }
 }
 
-pub(in crate::ability_catalog) async fn assert_offline_refusal(install: &Loaded) {
+pub(super) async fn assert_offline_refusal(install: &Loaded) {
     let expected = if cfg!(ability_package_host_reviewed) {
         REVOKED
     } else {
         "ability_host_unavailable"
     };
     let mut planes = planes(install);
-    Arc::get_mut(planes.catalog.as_mut().unwrap())
-        .unwrap()
-        .opener = Arc::new(Offline);
+    crate::ability_catalog::for_tests::set_opener(
+        Arc::get_mut(planes.catalog.as_mut().unwrap()).unwrap(),
+        Arc::new(Offline),
+    );
     let before = grant_store(install).snapshot(AGENT, ROOT).unwrap();
     let entry = &install.applied_snapshot().packages[ROOT];
     assert!(

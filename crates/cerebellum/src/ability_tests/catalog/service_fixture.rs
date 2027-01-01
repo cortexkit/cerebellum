@@ -7,20 +7,19 @@ mod lifecycle;
 mod lookup;
 #[cfg(ability_package_host_reviewed)]
 mod packed_install;
-pub(in crate::ability_catalog) mod pin_status;
+mod pin_status;
 mod replaces;
 mod saved_permissions;
-mod use_reports;
 mod watch_triggers;
 
 #[cfg(ability_package_host_reviewed)]
 pub(crate) use packed_install::install_and_grant;
 
-use super::reconcile::{
+use crate::ability_catalog::reconcile::{
     tests::{self, NoticeQueue},
     PublishBatch, Reconciler,
 };
-use super::Consumer;
+use crate::ability_catalog::Consumer;
 use crate::{event_publish::Publisher, HealthState, Planes};
 use std::sync::Arc;
 
@@ -37,12 +36,12 @@ impl NoticeQueue for Publisher {
 }
 
 pub(crate) fn consumer(install: &Arc<Reconciler>) -> Arc<Consumer> {
-    Arc::new(Consumer {
-        opener: tests::empty_route(),
-        copies: Some(tests::copy_store(install)),
-        installations: Some(Arc::clone(install)),
-        triggers: Arc::default(),
-    })
+    Arc::new(crate::ability_catalog::for_tests::consumer_with(
+        tests::empty_route(),
+        Some(tests::copy_store(install)),
+        Some(Arc::clone(install)),
+        Arc::default(),
+    ))
 }
 
 pub(crate) fn planes(install: &Loaded) -> Planes {

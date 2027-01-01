@@ -1,7 +1,8 @@
 use super::*;
 use crate::{
-    ability_catalog::{check_tests, reconcile::tests::Unsupported, CHECK, PREFETCH, SERVICE},
+    ability_catalog::{reconcile::tests::Unsupported, CHECK, PREFETCH, SERVICE},
     ability_grants::turn_on::AbilityVersion,
+    ability_tests::catalog::check_tests,
     cingulate_client::{desk::ConsentDesk, ScriptedCingulate},
 };
 use cerebellum_ability::{
@@ -132,12 +133,12 @@ async fn package_host_release_key_isolated() {
     let (unsupported, other_pin) = publish_fixture(unlisted, REVOKED, "1.0.0", "inc", true);
     let pins = [pin, other_pin];
     let route = next(1, &pins, vec![supported, unsupported]);
-    let consumer = Arc::new(crate::ability_catalog::Consumer {
-        opener: Arc::new(route.clone()),
-        copies: Some(copy_store(&install)),
-        installations: Some(install.clone()),
-        triggers: Arc::default(),
-    });
+    let consumer = Arc::new(crate::ability_catalog::for_tests::consumer_with(
+        Arc::new(route.clone()),
+        Some(copy_store(&install)),
+        Some(install.clone()),
+        Arc::default(),
+    ));
     let mut planes = planes(&install);
     planes.catalog = Some(consumer.clone());
     Arc::get_mut(&mut planes.management)

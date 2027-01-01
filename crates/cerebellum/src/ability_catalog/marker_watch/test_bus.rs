@@ -4,28 +4,26 @@ use tokio::sync::mpsc;
 
 use super::*;
 
-pub(in crate::ability_catalog) async fn isolate_watch_refusal<T>(
-    future: impl Future<Output = T>,
-) -> T {
+pub(crate) async fn isolate_watch_refusal<T>(future: impl Future<Output = T>) -> T {
     TEST_LAST_REFUSAL.scope(Default::default(), future).await
 }
 
 #[derive(Clone)]
-pub(in crate::ability_catalog) struct FakeBus {
+pub(crate) struct FakeBus {
     state: watch::Receiver<ConnectionState>,
     replacements: watch::Receiver<u64>,
     opened: mpsc::UnboundedSender<Option<Delivery>>,
     refuse: Arc<AtomicBool>,
 }
 
-pub(in crate::ability_catalog) struct Driver {
+pub(crate) struct Driver {
     pub state: watch::Sender<ConnectionState>,
     pub replacements: watch::Sender<u64>,
     pub opened: mpsc::UnboundedReceiver<Option<Delivery>>,
     pub refuse: Arc<AtomicBool>,
 }
 
-pub(in crate::ability_catalog) struct Delivery(mpsc::UnboundedSender<Result<BucketItem, BusError>>);
+pub(crate) struct Delivery(mpsc::UnboundedSender<Result<BucketItem, BusError>>);
 
 impl Delivery {
     pub fn put(&self, key: &str, value: &str) {

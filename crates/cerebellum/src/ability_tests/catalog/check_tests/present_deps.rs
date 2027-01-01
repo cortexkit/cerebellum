@@ -5,7 +5,7 @@ use subc_protocol::{Frame, FrameType};
 #[tokio::test]
 async fn persona_sample_is_rejected_as_an_unsupported_kind() {
     let sample: Value = serde_json::from_str(include_str!(
-        "../../../test-vectors/catalog-present-deps-v1/persona-present-base.json"
+        "../../../../test-vectors/catalog-present-deps-v1/persona-present-base.json"
     ))
     .unwrap();
     assert_eq!(sample[0]["case"], "check-child");

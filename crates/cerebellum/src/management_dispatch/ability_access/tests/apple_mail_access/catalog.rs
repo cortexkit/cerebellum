@@ -1,10 +1,8 @@
 use super::*;
 use crate::{
-    ability_catalog::{
-        reconcile::tests::answer_empty_catalog,
-        service_fixture::{consumer, Home},
-    },
+    ability_catalog::reconcile::tests::answer_empty_catalog,
     ability_grants::{AppReach, MacosIdentity},
+    ability_tests::catalog::service_fixture::{consumer, Home},
 };
 
 const INSTALLED: &str = "@example/ability-mail-app";

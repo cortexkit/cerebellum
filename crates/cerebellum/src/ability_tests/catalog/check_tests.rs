@@ -8,15 +8,15 @@ use tokio::{sync::mpsc, time::Instant};
 
 use crate::{call_context::CALL_DEADLINE, HealthState, Planes};
 
-use super::copy_store::CopyStore;
-use super::test_packages::{
+use crate::ability_catalog::{copy_store::CopyStore, for_tests, module_load};
+use cerebellum_permissions::ability_catalog::test_packages::{
     append_ustar, digest, Catalog, Change, Fixture, Published, ARCHIVE, MODULE,
 };
 
 const CHANNEL: u16 = 7;
 const EPOCH: u32 = 1;
 
-pub(super) fn entorhinal() -> Principal {
+pub(crate) fn entorhinal() -> Principal {
     Principal::Reserved {
         module_id: "entorhinal".into(),
     }
@@ -24,12 +24,7 @@ pub(super) fn entorhinal() -> Principal {
 
 fn planes(opener: Arc<Catalog>) -> Planes {
     let mut planes = Planes::new(Arc::new(HealthState::default()));
-    planes.catalog = Some(Arc::new(super::Consumer {
-        opener,
-        copies: None,
-        installations: None,
-        triggers: Arc::default(),
-    }));
+    planes.catalog = Some(Arc::new(for_tests::consumer(opener)));
     planes
 }
 
@@ -45,7 +40,7 @@ fn request(channel: u16, body: Value) -> Frame {
     .unwrap()
 }
 
-pub(super) async fn bind(
+pub(crate) async fn bind(
     planes: &Planes,
     principal: Option<Principal>,
     service_id: &str,
@@ -80,7 +75,7 @@ fn decode(frame: Frame) -> (FrameType, Value) {
     )
 }
 
-pub(super) fn consumer_request(method: &str, packages: &[Value]) -> Frame {
+pub(crate) fn consumer_request(method: &str, packages: &[Value]) -> Frame {
     request(
         CHANNEL,
         json!({"method": method, "params": {
@@ -93,11 +88,10 @@ pub(super) fn consumer_request(method: &str, packages: &[Value]) -> Frame {
 
 mod guide;
 mod install_review_vectors;
-#[path = "prefetch_tests.rs"]
 mod prefetch_tests;
 mod present_deps;
 
-pub(super) async fn call(planes: &Planes, method: &str, packages: &[Value]) -> (FrameType, Value) {
+pub(crate) async fn call(planes: &Planes, method: &str, packages: &[Value]) -> (FrameType, Value) {
     decode(call_frame(planes, consumer_request(method, packages)).await)
 }
 
@@ -377,7 +371,7 @@ async fn check_reads_only_pinned_blobs_for_its_review() {
     );
     assert_eq!(ty, FrameType::Response, "{reply}");
     let reply = &reply["result"];
-    let section = include_str!("goldens/one_root.txt").trim_end_matches('\n');
+    let section = include_str!("../../ability_catalog/goldens/one_root.txt").trim_end_matches('\n');
     let facts = &reply["card_facts"];
     let digest = facts["digest"].as_str().unwrap();
     assert_eq!(digest.len(), 64);
@@ -470,7 +464,7 @@ async fn check_shares_the_nineteen_second_deadline_across_packages() {
     second.ck["version"] = second.ability["version"].clone();
     let check = Check::new(vec![fixture, second.publish()], None, 5).await;
     let start = Instant::now();
-    let (ty, reply) = super::module_load::TEST_COMPILE_SLOT
+    let (ty, reply) = module_load::TEST_COMPILE_SLOT
         .scope(&SLOT, check.run())
         .await;
     assert_eq!(ty, FrameType::Error, "{reply}");

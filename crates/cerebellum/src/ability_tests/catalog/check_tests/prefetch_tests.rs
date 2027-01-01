@@ -17,9 +17,10 @@ impl Prefetch {
         let path = home.path().canonicalize().unwrap();
         let root = path.join("cortexkit/cerebellum/abilities/packages");
         let mut check = Check::new(packages, change, 0).await;
-        Arc::get_mut(check.planes.catalog.as_mut().unwrap())
-            .unwrap()
-            .copies = Some(Arc::new(CopyStore::startup(&path)));
+        for_tests::set_copies(
+            Arc::get_mut(check.planes.catalog.as_mut().unwrap()).unwrap(),
+            Arc::new(CopyStore::startup(&path)),
+        );
         let packages = check.pins.clone();
         Self {
             home,
