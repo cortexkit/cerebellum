@@ -183,6 +183,10 @@ impl ChangeDesk for NativeChange {
         self.0.text(id, end).map_err(map_refusal)
     }
 
+    fn field_permission(&self) -> Result<(), ChangeStop> {
+        field_permission()
+    }
+
     fn field_turn(&mut self, end: Instant) -> Result<Self::FieldTurn, ChangeStop> {
         field_permission()?;
         let queue_by = end.min(Instant::now() + Duration::from_secs(1));

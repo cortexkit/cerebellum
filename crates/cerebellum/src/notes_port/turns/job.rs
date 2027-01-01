@@ -29,6 +29,8 @@ pub(in crate::notes_port) trait ChangeDesk: NotesDesk {
     fn locked(&mut self, id: &str, end: Instant) -> Result<bool>;
     fn facts(&mut self, id: &str, end: Instant) -> Result<NoteSummary>;
     fn text(&mut self, id: &str, end: Instant) -> Result<String>;
+    /// What keeps this computer from reading a note's lists and ticks.
+    fn field_permission(&self) -> Result<()>;
     fn field_turn(&mut self, end: Instant) -> Result<Self::FieldTurn>;
     fn make(
         &mut self,
@@ -297,6 +299,9 @@ impl Job {
         if revision::compare(change.operation(), &item.revision, &fresh_plain)
             == revision::Comparison::TicksNotRead
         {
+            // Without the permission no read has the ticks, so reading again
+            // would never help: say what's missing.
+            desk.field_permission()?;
             return Err(refused("ticks_not_read"));
         }
         let start = Instant::now();

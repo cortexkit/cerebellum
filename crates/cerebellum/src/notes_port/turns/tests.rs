@@ -80,6 +80,7 @@ impl Control {
 struct Fake {
     field: Field,
     has_field: bool,
+    may_read_fields: bool,
     selected: String,
     folder: Option<String>,
     shared: Option<bool>,
@@ -222,6 +223,14 @@ impl ChangeDesk for Fake {
     fn text(&mut self, _: &str, _: Clock) -> Result<String, ChangeStop> {
         Ok(self.field.text.clone())
     }
+    fn field_permission(&self) -> Result<(), ChangeStop> {
+        if self.may_read_fields {
+            Ok(())
+        } else {
+            Err(refused("accessibility_permission_unavailable"))
+        }
+    }
+
     fn field_turn(&mut self, _: Clock) -> Result<(), ChangeStop> {
         Ok(())
     }
@@ -281,6 +290,7 @@ fn arrange_with_reads(script: Write) -> (Arc<NotesTurns>, FakeState, Arc<Worker<
     let fake = Arc::new(StdMutex::new(Fake {
         field: field("Milk"),
         has_field: true,
+        may_read_fields: true,
         selected: "n".into(),
         folder: Some("raw".into()),
         shared: Some(false),
@@ -492,6 +502,22 @@ async fn notes_first_inspect_never_writes_and_plain_revision_allows_only_delete(
         .inspect(request("notes.delete", false), deadline(), gate())
         .await;
     assert!(matches!(out, Ok(InspectReply::Inspected { .. })));
+    assert_eq!(fake.lock().unwrap().writes, 0);
+}
+
+#[tokio::test]
+async fn notes_edit_without_the_control_permission_names_it() {
+    let (source, fake) = arrange(Write::Exact);
+    fake.lock().unwrap().may_read_fields = false;
+    for op in ["notes.append", "notes.edit"] {
+        let out = source.inspect(request(op, false), deadline(), gate()).await;
+        assert!(matches!(
+            out,
+            Err(ChangeStop::SourceRefused(
+                "accessibility_permission_unavailable"
+            ))
+        ));
+    }
     assert_eq!(fake.lock().unwrap().writes, 0);
 }
 
