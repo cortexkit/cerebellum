@@ -7,6 +7,52 @@ use crate::ability_helper::{
     self as host, ErrorCode, PermissionStatus, Reply, Request, TokenStatus,
 };
 
+#[tokio::test(start_paused = true)]
+async fn helper_frames_use_big_endian_lengths_and_enforce_both_byte_caps() {
+    use super::{read_frame, write_frame, REPLY_MAX, REQUEST_MAX};
+    use std::time::Duration;
+    let (mut writer, mut reader) = tokio::io::duplex(32);
+    write_frame(&mut writer, &json!({"x":1}), REQUEST_MAX)
+        .await
+        .unwrap();
+    let mut bytes = [0; 11];
+    reader.read_exact(&mut bytes).await.unwrap();
+    assert_eq!(&bytes, b"\0\0\0\x07{\"x\":1}");
+    assert!(
+        write_frame(&mut writer, &"x".repeat(REQUEST_MAX), REQUEST_MAX)
+            .await
+            .is_err()
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1), reader.read_u8())
+            .await
+            .is_err(),
+        "oversized request sent bytes"
+    );
+    let (mut writer, mut reader) = tokio::io::duplex(REQUEST_MAX.max(REPLY_MAX) + 4);
+    let maximum = "x".repeat(REQUEST_MAX - 2);
+    write_frame(&mut writer, &maximum, REQUEST_MAX)
+        .await
+        .unwrap();
+    assert_eq!(
+        read_frame::<String>(&mut reader, REQUEST_MAX)
+            .await
+            .unwrap(),
+        maximum
+    );
+    let maximum = "x".repeat(REPLY_MAX - 2);
+    write_frame(&mut writer, &maximum, REPLY_MAX).await.unwrap();
+    assert_eq!(
+        read_frame::<String>(&mut reader, REPLY_MAX).await.unwrap(),
+        maximum
+    );
+    writer.write_u32((REPLY_MAX + 1) as u32).await.unwrap();
+    assert!(
+        read_frame::<Value>(&mut reader, REPLY_MAX).await.is_err(),
+        "reject header before reading or allocating its body"
+    );
+}
+
 async fn host_frame(value: &impl Serialize, max: usize) -> Vec<u8> {
     let (mut writer, mut reader) = tokio::io::duplex(1024);
     host::write_frame(&mut writer, value, max).await.unwrap();
@@ -43,7 +89,7 @@ where
 
 #[tokio::test]
 async fn pre_move_helper_frames_round_trip_byte_identically() {
-    // Captured from the host before the wire types moved, including the length headers.
+    // Captured from the host, including the length headers.
     const CHOICES: &[u8] = b"\0\0\0\x5b{\"method\":\"choices\",\"token\":\"cap/contacts.read@1\",\"key\":\"group\",\"limit\":null,\"cursor\":null}";
     const STATUS: &[u8] = b"\0\0\0\x57{\"type\":\"status\",\"tokens\":[{\"token\":\"cap/mail.read@1\",\"status\":\"format_unrecognized\"}]}";
     const ERROR: &[u8] = b"\0\0\0\x2f{\"type\":\"error\",\"code\":\"ability_source_failed\"}";

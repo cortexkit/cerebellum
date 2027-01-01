@@ -21,12 +21,10 @@ use tokio::{
     time::{advance, Duration, Instant},
 };
 
+#[path = "helper_tests/choice_offers.rs"]
+mod choice_offers;
 #[path = "helper_tests/offers.rs"]
 mod offers;
-#[path = "helper_tests/server.rs"]
-mod server;
-#[path = "helper_tests/wire.rs"]
-mod wire;
 
 #[derive(Clone, Copy)]
 enum Fault {
@@ -1393,49 +1391,4 @@ async fn helper_scope_check_discards_whole_page_and_cursor_and_get_id_cap_sends_
     assert_eq!(fake.frames.lock().unwrap().len(), before);
     assert_eq!(fake.starts.load(Ordering::SeqCst), starts);
     assert_eq!(rows(&planes).await.len(), entries);
-}
-
-#[tokio::test(start_paused = true)]
-async fn helper_frames_use_big_endian_lengths_and_enforce_both_byte_caps() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let (mut writer, mut reader) = tokio::io::duplex(32);
-    write_frame(&mut writer, &json!({"x":1}), REQUEST_MAX)
-        .await
-        .unwrap();
-    let mut bytes = [0; 11];
-    reader.read_exact(&mut bytes).await.unwrap();
-    assert_eq!(&bytes, b"\0\0\0\x07{\"x\":1}");
-    assert!(
-        write_frame(&mut writer, &"x".repeat(REQUEST_MAX), REQUEST_MAX)
-            .await
-            .is_err()
-    );
-    assert!(
-        tokio::time::timeout(Duration::from_millis(1), reader.read_u8())
-            .await
-            .is_err(),
-        "oversized request sent bytes"
-    );
-    let (mut writer, mut reader) = tokio::io::duplex(REQUEST_MAX.max(REPLY_MAX) + 4);
-    let maximum = "x".repeat(REQUEST_MAX - 2);
-    write_frame(&mut writer, &maximum, REQUEST_MAX)
-        .await
-        .unwrap();
-    assert_eq!(
-        read_frame::<String>(&mut reader, REQUEST_MAX)
-            .await
-            .unwrap(),
-        maximum
-    );
-    let maximum = "x".repeat(REPLY_MAX - 2);
-    write_frame(&mut writer, &maximum, REPLY_MAX).await.unwrap();
-    assert_eq!(
-        read_frame::<String>(&mut reader, REPLY_MAX).await.unwrap(),
-        maximum
-    );
-    writer.write_u32((REPLY_MAX + 1) as u32).await.unwrap();
-    assert!(
-        read_frame::<Value>(&mut reader, REPLY_MAX).await.is_err(),
-        "reject header before reading or allocating its body"
-    );
 }

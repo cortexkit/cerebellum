@@ -1,9 +1,8 @@
-use std::path::Path;
+use std::{path::Path, time::Instant};
 
 use cerebellum_ability::{
     helper_server::{Server, SystemClock, Transport},
-    items::GroupKind,
-    page::{ScopeChoice, CHOICE_LABEL_BYTES, MAX_PAGE_BYTES},
+    page::{ScopeChoice, CHOICE_LABEL_BYTES},
 };
 use tokio::{
     io::{self as async_io, AsyncReadExt, AsyncWriteExt, DuplexStream},
@@ -12,9 +11,9 @@ use tokio::{
     time,
 };
 
-use super::super::*;
-use super::{assert_calls, frame, Calls, Instant, TestStore, Timeline};
+use super::*;
 use crate::ability_grants::card_text::store_options;
+use crate::ability_helper::for_tests::{assert_calls, choice, choice_store, cut, Calls};
 
 const COMMIT: &str = "choice-page-test";
 
@@ -32,20 +31,14 @@ impl Launcher for ChoiceServer {
         Box::pin(async move {
             let (client, helper) = async_io::duplex(64 * 1024);
             let transport = BlockingTransport(Handle::current(), helper);
-            let store = TestStore {
-                choices: self.choices.clone(),
-                calls: self.calls.clone(),
-                ..Default::default()
-            };
+            let choices = self.choices.clone();
+            let calls = self.calls.clone();
             let server = task::spawn_blocking(move || {
                 Server::new(
                     transport,
                     SystemClock,
                     COMMIT.into(),
-                    move || {
-                        store.record("factory");
-                        store
-                    },
+                    move || choice_store(choices, calls),
                     || Some(()),
                     |_, ()| true,
                 )
@@ -94,22 +87,6 @@ impl Transport for BlockingTransport {
 
     fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
         self.0.block_on(self.1.write_all(bytes))
-    }
-}
-
-/// An account as the helper sends it: cut to the serialized label bound.
-fn cut(mut account: String) -> String {
-    cerebellum_ability::caps::cut_string(&mut account, CHOICE_LABEL_BYTES);
-    account
-}
-
-fn choice(id: impl Into<String>, label: impl Into<String>, account: Option<String>) -> ScopeChoice {
-    ScopeChoice {
-        id: id.into(),
-        label: label.into(),
-        kind: None,
-        account,
-        detail: None,
     }
 }
 
@@ -219,32 +196,6 @@ async fn byte_cut_choice_pages_keep_capped_accounts_and_qualify_labels_on_the_ca
 }
 
 #[tokio::test]
-async fn an_account_longer_than_a_label_is_cut_so_the_choice_still_fits_a_page() {
-    // An account only qualifies a label on the card, so the helper cuts it to
-    // the label bound; one choice can no longer outgrow a whole page this way.
-    let account = "\0".repeat(MAX_PAGE_BYTES / 6 + 1);
-    let cut_account = cut(account.clone());
-    let (replies, calls) = choice_replies(
-        &[Request::Choices {
-            token: Token::Calendar,
-            key: "calendar".into(),
-            limit: Some(1),
-            cursor: None,
-            saved: Vec::new(),
-        }],
-        Arc::from([choice("a", "Work", Some(account))]),
-    )
-    .await;
-    assert_eq!(
-        replies,
-        [json!({"type":"result", "value": {"choices": [
-            {"id":"a", "label":"Work", "account": cut_account}
-        ]}})]
-    );
-    assert_calls(&calls, &["factory", "choices"]);
-}
-
-#[tokio::test]
 async fn choices_beyond_the_host_page_bound_refuse_without_a_partial_offer() {
     let (result, calls) = offer(
         (0..12_801)
@@ -263,86 +214,4 @@ async fn choices_beyond_the_host_page_bound_refuse_without_a_partial_offer() {
     let mut expected = vec!["factory", "status"];
     expected.extend(["choices"; 64]);
     assert_calls(&calls, &expected);
-}
-
-fn contacts_choices(key: &str, limit: Option<usize>, cursor: Option<String>) -> Request {
-    Request::Choices {
-        token: Token::Contacts,
-        key: key.into(),
-        limit,
-        cursor,
-        saved: Vec::new(),
-    }
-}
-
-async fn choice_replies(requests: &[Request], choices: Arc<[ScopeChoice]>) -> (Vec<Value>, Calls) {
-    let mut reads = Vec::new();
-    for request in requests {
-        reads.push((Duration::ZERO, frame(request).await));
-    }
-    let timeline = Timeline::new(reads, vec![]);
-    let calls = timeline.serve(TestStore {
-        choices,
-        ..Default::default()
-    });
-    let replies = timeline
-        .replies()
-        .await
-        .into_iter()
-        .skip(1)
-        .map(|(_, reply)| reply)
-        .collect();
-    (replies, calls)
-}
-
-#[tokio::test]
-async fn choices_default_to_one_hundred_and_continue_with_a_changed_limit() {
-    let choices: Arc<[ScopeChoice]> = (0..101)
-        .rev()
-        .map(|n| ScopeChoice {
-            kind: Some(GroupKind::Group),
-            ..choice(format!("g:{n:03}"), "Group", (n == 0).then(String::new))
-        })
-        .collect();
-    let (replies, _) =
-        choice_replies(&[contacts_choices("group", None, None)], choices.clone()).await;
-    let first = &replies[0]["value"];
-    let page = first["choices"].as_array().unwrap();
-    assert_eq!(page.len(), 100);
-    assert_eq!(
-        page[0],
-        json!({"id":"g:000", "label":"Group", "kind":"group", "account":""})
-    );
-    assert_eq!(
-        page[99],
-        json!({"id":"g:099", "label":"Group", "kind":"group"})
-    );
-    let next = first["next_cursor"].as_str().unwrap().to_owned();
-    let (replies, _) =
-        choice_replies(&[contacts_choices("group", Some(1), Some(next))], choices).await;
-    assert_eq!(
-        replies,
-        [json!({"type":"result", "value": {"choices": [
-            {"id":"g:100", "label":"Group", "kind":"group"}
-        ]}})]
-    );
-}
-
-#[tokio::test]
-async fn invalid_choice_request_refuses_before_reading_the_store() {
-    let (replies, calls) = choice_replies(
-        &[
-            contacts_choices("group", Some(0), None),
-            contacts_choices("group", Some(201), None),
-            contacts_choices("calendar", None, None),
-            contacts_choices("group", None, Some("not-a-cursor".into())),
-        ],
-        Arc::from([]),
-    )
-    .await;
-    assert_eq!(
-        replies,
-        vec![json!({"type":"error", "code":"ability_source_failed"}); 4]
-    );
-    assert_calls(&calls, &["factory"]);
 }

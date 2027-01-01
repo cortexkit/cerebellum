@@ -479,5 +479,11 @@ pub async fn write_frame<T: Serialize>(
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
 
+#[cfg(test)]
+pub(crate) mod for_tests;
 #[cfg(all(target_os = "macos", test))]
 mod macos_tests;
+#[cfg(test)]
+mod test_server;
+#[cfg(test)]
+mod test_wire;
