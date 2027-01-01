@@ -1,6 +1,5 @@
 use super::{macos::AbilityHelperLauncher, *};
-use crate::ability_source::UnitKind;
-use crate::TerminalArbiter;
+use crate::{ability::call::for_tests::WaitingCall, ability_source::UnitKind};
 use cerebellum_macos::CodeSigningError;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -8,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 // The launcher fixture and helper peers are shared with the standalone
 // `ability_helper_signing` test binary. That binary runs every case that
 // starts a helper copy of the test executable directly through the launcher;
-// the cases here need the private session manager and terminal arbiter.
+// the cases here exercise the private session manager with an idle call.
 mod shared_fixture;
 pub(super) use shared_fixture::Fixture;
 use shared_fixture::{
@@ -16,18 +15,8 @@ use shared_fixture::{
     PEER_OK, WRONG_ID, WRONG_LEAF,
 };
 
-fn gate() -> TerminalArbiter {
-    TerminalArbiter::new(
-        subc_protocol::Frame::build(
-            subc_protocol::FrameType::Request,
-            crate::control_flags(),
-            19,
-            1,
-            7,
-            b"{}".to_vec(),
-        )
-        .unwrap(),
-    )
+fn gate() -> WaitingCall {
+    WaitingCall::new()
 }
 
 #[tokio::test]
