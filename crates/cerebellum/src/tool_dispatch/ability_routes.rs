@@ -7,7 +7,7 @@ use cerebellum_permissions::cingulate_client::live_call::{LiveCall, NotLive};
 use crate::ability::routes::AbilityRoutes;
 use crate::{AcceptedBindFacts, RouteBindings};
 
-#[cfg(any(mail_command_worker, test, organizer_changes_reviewed))]
+#[cfg(any(mail_command_worker, test, module_fixtures, organizer_changes_reviewed))]
 use crate::ability::routes::BindProof;
 
 impl AbilityRoutes for RouteBindings {
@@ -23,7 +23,7 @@ impl AbilityRoutes for RouteBindings {
         crate::consent_drain::live_call_for_route(facts, &self, route)
     }
 
-    #[cfg(any(mail_command_worker, test, organizer_changes_reviewed))]
+    #[cfg(any(mail_command_worker, test, module_fixtures, organizer_changes_reviewed))]
     fn bind(
         self: Arc<Self>,
         facts: &AcceptedBindFacts,
@@ -42,14 +42,14 @@ impl AbilityRoutes for RouteBindings {
     }
 }
 
-#[cfg(any(mail_command_worker, test, organizer_changes_reviewed))]
+#[cfg(any(mail_command_worker, test, module_fixtures, organizer_changes_reviewed))]
 struct AdmissionBind {
     routes: Arc<RouteBindings>,
     sequence: Option<u64>,
     facts: AcceptedBindFacts,
 }
 
-#[cfg(any(mail_command_worker, test, organizer_changes_reviewed))]
+#[cfg(any(mail_command_worker, test, module_fixtures, organizer_changes_reviewed))]
 impl BindProof for AdmissionBind {
     fn present(&self, channel: u16, epoch: u32) -> bool {
         self.routes.get(channel, epoch).is_some_and(|mut current| {

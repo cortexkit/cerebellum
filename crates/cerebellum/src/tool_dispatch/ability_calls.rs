@@ -36,12 +36,12 @@ impl CallNotes for CallRecords {
     }
 }
 
-#[cfg(any(mail_command_worker, test, organizer_changes_reviewed))]
+#[cfg(any(mail_command_worker, test, module_fixtures, organizer_changes_reviewed))]
 struct ModuleMoveHold {
     _hold: crate::agent_data::released::Hold,
 }
 
-#[cfg(any(mail_command_worker, test, organizer_changes_reviewed))]
+#[cfg(any(mail_command_worker, test, module_fixtures, organizer_changes_reviewed))]
 impl crate::ability::call::MoveHold for ModuleMoveHold {}
 
 impl Planes {
@@ -94,13 +94,18 @@ impl Planes {
         Services {
             lookup: self.ability_lookup(),
             activity: &self.activity,
-            #[cfg(any(mail_command_worker, test, organizer_changes_reviewed))]
+            #[cfg(any(mail_command_worker, test, module_fixtures, organizer_changes_reviewed))]
             hold_move: Some(Box::new(|facts| {
                 Box::new(ModuleMoveHold {
                     _hold: self.agent_data.extend_call(facts),
                 })
             })),
-            #[cfg(not(any(mail_command_worker, test, organizer_changes_reviewed)))]
+            #[cfg(not(any(
+                mail_command_worker,
+                test,
+                module_fixtures,
+                organizer_changes_reviewed
+            )))]
             hold_move: None,
             calls: self.calls.clone(),
             cancel_for: Box::new(|address| self.cancellations.get(address)),
