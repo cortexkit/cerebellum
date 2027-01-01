@@ -3,7 +3,7 @@
 //! by itself.
 
 use super::{leftovers::Module, *};
-use crate::ability_use::host_command::mail::tests::OTHER_CALLS_SIGNATURE;
+use cerebellum_ability_service::for_tests::mail_commands::OTHER_CALLS_SIGNATURE;
 use std::sync::atomic::AtomicBool;
 
 const COMMANDS: [&str; 2] = ["create_draft", "send"];

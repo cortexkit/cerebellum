@@ -152,6 +152,13 @@ standalone_source_plans() {
     browser_own_golden browser_session_wire browsers conformance flow_live it scope_revocation_live shutdown_endings || return 1
   expect_source_suites crates/cerebellum-chrome/src/user_browser_bridge/session.rs \
     bridge_peer_ci browser_own_golden browser_session_wire browsers conformance flow_live it scope_revocation_live shutdown_endings || return 1
+  expect_source_suites crates/cerebellum-ability-service/src/mail_rule_save.rs conformance it || return 1
+  local ability_plan path
+  for path in crates/cerebellum-ability-service/src/mail_rule_save.rs \
+    crates/cerebellum/ability_reviews.rs crates/windows-agent-browser-review.rs; do
+    ability_plan="$(cd "$repo_root" && plan_for_files "$path" "$metadata")" || return 1
+    grep -Fxq 'L|cerebellum-ability-service' <<< "$ability_plan" || return 1
+  done
   expect_source_suites crates/cerebellum/src/doctor.rs conformance doctor doctor_windows it || return 1
   expect_source_suites crates/cerebellum/src/doctor/linux/edit.rs conformance doctor it || return 1
   expect_source_suites crates/cerebellum/src/doctor/windows/manifest.rs conformance doctor_windows it || return 1
@@ -186,7 +193,7 @@ standalone_source_plans() {
     browsers conformance flow_live it scope_revocation_live || return 1
   expect_source_suites crates/cerebellum-browser/src/profile/managed/mod.rs \
     browser_own_golden browser_session_wire browsers conformance flow_live format_floor it scope_revocation_live || return 1
-  expect_source_suites crates/cerebellum/src/ability/managed.rs \
+  expect_source_suites crates/cerebellum-ability-service/src/ability/managed.rs \
     conformance flow_live it mail_privacy photoshop_privacy scope_revocation_live || return 1
   expect_source_suites crates/cerebellum/src/scope_watch.rs \
     browsers conformance flow_live it registration_live scope_revocation_live shutdown_endings || return 1
@@ -200,9 +207,9 @@ standalone_source_plans() {
     conformance flow_live it manifest_flag registration_live scope_revocation_live vault_deposit_live || return 1
   expect_source_suites crates/cerebellum/src/new_module.rs conformance it || return 1
   expect_source_suites crates/cerebellum-macos/src/event_tap.rs hardware_observer_health || return 1
-  expect_source_suites crates/cerebellum/src/ability_helper.rs ability_helper_signing conformance it || return 1
-  expect_source_suites crates/cerebellum/src/ability_helper/macos.rs ability_helper_signing conformance it || return 1
-  expect_source_suites crates/cerebellum/src/ability_helper/macos_tests/shared_fixture.rs \
+  expect_source_suites crates/cerebellum-ability-service/src/ability_helper.rs ability_helper_signing conformance it || return 1
+  expect_source_suites crates/cerebellum-ability-service/src/ability_helper/macos.rs ability_helper_signing conformance it || return 1
+  expect_source_suites crates/cerebellum-ability-service/src/ability_helper/macos_tests/shared_fixture.rs \
     ability_helper_signing conformance it || return 1
   expect_source_suites crates/cerebellum/tests/ability_helper_signing.rs ability_helper_signing it || return 1
   expect_source_suites crates/cerebellum-permissions/src/test_support/hang_guard.rs \
@@ -287,16 +294,16 @@ crates/cerebellum-core/src/peer_route.rs browser_own_golden browser_session_wire
 crates/cerebellum-core/src/person_wait.rs conformance it registration_live
 crates/cerebellum-core/src/wall_time.rs browser_own_golden browser_session_wire browsers conformance flow_live it scope_revocation_live shutdown_endings
 crates/cerebellum/src/cingulate_daemon.rs browser_own_golden browser_session_wire browsers conformance flow_live it mail_privacy photoshop_privacy scope_revocation_live
-crates/cerebellum/src/ability/choices.rs conformance it mail_privacy photoshop_privacy
+crates/cerebellum-ability-service/src/ability/choices.rs conformance it mail_privacy photoshop_privacy
 crates/cerebellum-permissions/src/ability_catalog/reader.rs conformance it
-crates/cerebellum/src/ability_catalog/service_fixture.rs conformance it
+crates/cerebellum/src/ability_tests/catalog/service_fixture.rs conformance it
 crates/cerebellum-permissions/src/ability_catalog/test_packages.rs conformance it
 crates/cerebellum-permissions/src/ability_catalog/reconcile/mod.rs browser_own_golden browser_session_wire browsers conformance desktop flow_live it manifest_flag photoshop_privacy scope_revocation_live shutdown_endings
 crates/cerebellum-permissions/src/ability_catalog/reconcile/resolve.rs conformance it photoshop_privacy
 crates/cerebellum-permissions/src/ability_catalog/reconcile/resolve/packaged.rs conformance it
 crates/cerebellum-permissions/src/ability_grants/invocation/commit.rs browser_own_golden browser_session_wire browsers conformance desktop flow_live it mail_privacy photoshop_privacy
 crates/cerebellum-permissions/src/ability_grants/tests/invocation.rs browser_own_golden browser_session_wire browsers conformance flow_live it photoshop_privacy
-crates/cerebellum/src/ability/managed.rs conformance flow_live it mail_privacy photoshop_privacy scope_revocation_live
+crates/cerebellum-ability-service/src/ability/managed.rs conformance flow_live it mail_privacy photoshop_privacy scope_revocation_live
 crates/cerebellum-permissions/src/agent_grants/agent_names.rs browser_own_golden browser_session_wire browsers conformance desktop durable_permissions flow_live hardware_observer_health it scope_revocation_live
 crates/cerebellum-permissions/src/agent_grants/app_use_approval.rs browser_own_golden browser_session_wire browsers conformance desktop durable_permissions flow_live hardware_observer_health it scope_revocation_live
 crates/cerebellum-permissions/src/agent_grants/app_use_approval/operator_confirm.rs browser_own_golden browser_session_wire browsers conformance desktop durable_permissions flow_live hardware_observer_health it scope_revocation_live
@@ -593,12 +600,12 @@ PY
 mac_mode() {
   uname() { echo Darwin; }
   require_part_host mac && ! require_part_host linux || return 1
-  packages=(cerebellum cerebellum-ability cerebellum-core cerebellum-computer cerebellum-desktop cerebellum-macos cerebellum-native-host cerebellum-permissions)
-  lib_packages=(cerebellum cerebellum-ability cerebellum-core cerebellum-computer cerebellum-desktop cerebellum-macos cerebellum-permissions)
+  packages=(cerebellum cerebellum-ability cerebellum-ability-service cerebellum-core cerebellum-computer cerebellum-desktop cerebellum-macos cerebellum-native-host cerebellum-permissions)
+  lib_packages=(cerebellum cerebellum-ability cerebellum-ability-service cerebellum-core cerebellum-computer cerebellum-desktop cerebellum-macos cerebellum-permissions)
   suites=(cerebellum-core:it cerebellum:it cerebellum-ability:model cerebellum-macos:preview_hide)
   select_mac_plan
-  [ "${packages[*]}" = 'cerebellum cerebellum-ability cerebellum-computer cerebellum-desktop cerebellum-macos cerebellum-native-host cerebellum-permissions' ] || return 1
-  [ "${lib_packages[*]}" = 'cerebellum cerebellum-ability cerebellum-computer cerebellum-desktop cerebellum-macos cerebellum-permissions' ] || return 1
+  [ "${packages[*]}" = 'cerebellum cerebellum-ability cerebellum-ability-service cerebellum-computer cerebellum-desktop cerebellum-macos cerebellum-native-host cerebellum-permissions' ] || return 1
+  [ "${lib_packages[*]}" = 'cerebellum cerebellum-ability cerebellum-ability-service cerebellum-computer cerebellum-desktop cerebellum-macos cerebellum-permissions' ] || return 1
   [ "${suites[*]}" = 'cerebellum:it cerebellum-ability:model cerebellum-macos:preview_hide' ] || return 1
   packages=(cerebellum-linux)
   lib_packages=(cerebellum-core)

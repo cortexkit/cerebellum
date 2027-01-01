@@ -9,7 +9,6 @@ use crate::ability_grants::GuardRefusal;
 #[cfg(ability_package_host_reviewed)]
 use crate::ability_grants::{AbilityGrants, InvocationGuard};
 use crate::ability_runtime::{
-    for_tests::inner::{AdmissionRefusal, AdmittedBlock, InvocationMarks},
     inner::{Kind, Request},
     SeamOutcome, SeamResult,
 };
@@ -17,6 +16,9 @@ use crate::computer_grants::ExpectedApp;
 use crate::private_content::{PrivateContent, ReplyPlane};
 use crate::tool_dispatch::plane::{InnerChecks, PlaneCall};
 use crate::{AcceptedBindFacts, CallObservation, HealthState, Planes};
+use cerebellum_ability_service::for_tests::runtime::inner::{
+    AdmissionRefusal, AdmittedBlock, InvocationMarks,
+};
 
 #[cfg(all(ability_package_host_reviewed, target_os = "macos"))]
 mod app_consent;
@@ -29,8 +31,10 @@ const DERIVED: &str = "fixture-conversation/ability/example";
 const TARGET: &str = "fixture-ability-scope";
 const PARENT: &str = "fixture-head";
 #[cfg(ability_package_host_reviewed)]
-use crate::ability_runtime::for_tests::{bind_site_guard, guard_with_store, UNPICKED_SITE};
-use crate::ability_runtime::for_tests::{guard, ORIGIN};
+use cerebellum_ability_service::for_tests::runtime::{
+    bind_site_guard, guard_with_store, UNPICKED_SITE,
+};
+use cerebellum_ability_service::for_tests::runtime::{guard, ORIGIN};
 
 fn facts(observation: &CallObservation) -> AcceptedBindFacts {
     let principal = Principal::Reserved {

@@ -1,8 +1,9 @@
 use crate::{
-    ability_catalog::{reader::CallError, route::for_tests as route_fixture},
+    ability_catalog::reader::CallError,
     mail_restrictions::{ACCESS, ACK, RESTRICTIONS},
     module_runtime::ability_catalog_route::supervised_open_body,
 };
+use cerebellum_ability_service::for_tests::catalog::route as route_fixture;
 use cortexkit_test_support::ScratchDir;
 use serde_json::{json, Value};
 use subc_protocol::claim::{Claim, ClaimPresentReply, ClaimPresentRequest};
@@ -200,7 +201,7 @@ async fn round_trip(
 #[tokio::test]
 async fn r1_attested_handoff_receives_the_recorded_cerebellum_ack() {
     let recording: Value = serde_json::from_slice(include_bytes!(
-        "../../mail_restrictions/reader/fixtures/restriction-ack-cerebellum.json"
+        "../../../../cerebellum-ability-service/src/mail_restrictions/reader/fixtures/restriction-ack-cerebellum.json"
     ))
     .unwrap();
     assert_eq!(recording["caller"], STAMP);

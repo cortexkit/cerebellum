@@ -182,20 +182,21 @@ mod photoshop {
         let mut fixture = Fixture::with_source(Platform::MacOs, FakeStore::default());
         let reached = Arc::new(Mutex::new(Vec::new()));
         let commands = Arc::clone(&reached);
-        Arc::get_mut(&mut fixture.planes.management)
-            .unwrap()
-            .abilities
-            .ability_access_fixture
-            .invoke_app_command = Some(Arc::new(move |_, args| {
-            commands.lock().unwrap().push(match args {
-                CommandArgs::PhotoshopDocuments => "documents",
-                CommandArgs::PhotoshopExport(_) => "export",
-                CommandArgs::MailCreateDraft(_) | CommandArgs::MailSend(_) => {
-                    panic!("a Photoshop call became a Mail command")
-                }
-            });
-            Box::pin(async { Outcome::Created })
-        }));
+        cerebellum_ability_service::for_tests::ability::set_invoke_app_command(
+            &mut Arc::get_mut(&mut fixture.planes.management)
+                .unwrap()
+                .abilities,
+            Some(Arc::new(move |_, args| {
+                commands.lock().unwrap().push(match args {
+                    CommandArgs::PhotoshopDocuments => "documents",
+                    CommandArgs::PhotoshopExport(_) => "export",
+                    CommandArgs::MailCreateDraft(_) | CommandArgs::MailSend(_) => {
+                        panic!("a Photoshop call became a Mail command")
+                    }
+                });
+                Box::pin(async { Outcome::Created })
+            })),
+        );
         if turned_on {
             let manifest = host_builtin(PHOTOSHOP_EXPORT).unwrap().manifest;
             let version = AbilityVersion::from_package(&parse_builtin(manifest).unwrap());

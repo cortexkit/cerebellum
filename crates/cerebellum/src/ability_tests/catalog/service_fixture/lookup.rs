@@ -2,6 +2,8 @@ use super::{
     calls::{invoke, invoke_with_args, reply, settings},
     planes, Home, Loaded,
 };
+#[cfg(ability_package_host_reviewed)]
+use crate::ability_catalog::reader::CatalogOpener;
 use crate::ability_catalog::{
     reader::CallError,
     reconcile::{
@@ -15,13 +17,13 @@ use crate::ability_catalog::{
         },
         CatalogIdentity, Reconciler,
     },
-    test_packages::Published,
 };
-#[cfg(ability_package_host_reviewed)]
-use crate::ability_catalog::{reader::CatalogOpener, test_packages::Catalog};
 #[cfg(target_os = "linux")]
 use crate::ability_grants::{turn_on::AbilityVersion, GrantRow, Picks};
 use crate::{test_support::cause_samples, Planes};
+#[cfg(ability_package_host_reviewed)]
+use cerebellum_permissions::ability_catalog::test_packages::Catalog;
+use cerebellum_permissions::ability_catalog::test_packages::Published;
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -49,14 +51,14 @@ fn host_outcome(enabled: &'static str) -> &'static str {
 }
 
 async fn prefetch(install: &Arc<Reconciler>, bytes: Published, pin: &Value) {
-    let consumer = crate::ability_catalog::for_tests::consumer_with(
+    let consumer = cerebellum_ability_service::for_tests::catalog::consumer_with(
         Arc::new(Route::new(Value::Null, vec![bytes])),
         Some(copy_store(install)),
         Some(install.clone()),
         Arc::default(),
     );
     assert_eq!(
-        crate::ability_catalog::for_tests::prefetch(
+        cerebellum_ability_service::for_tests::catalog::prefetch(
             json!({"generation_id": "next", "packages": [pin]}),
             &consumer,
             untimed_deadline(),

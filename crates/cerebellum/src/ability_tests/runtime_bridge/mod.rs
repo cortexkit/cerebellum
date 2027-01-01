@@ -1,14 +1,14 @@
 use crate::{
     ability_grants::invocation::commit::{CommitFacts, BLOCK_COMMIT},
-    ability_runtime::{
-        for_tests::bridge::{finish_unanswered_acting_block, ObservedBrowser, OBSERVE_JOB},
-        Invocation, Progress, INFLIGHT_GRACE,
-    },
+    ability_runtime::INFLIGHT_GRACE,
     control_flags,
     terminal_arbiter::run_arbitrated_route,
     Frame, FrameType, TerminalArbiter,
 };
 use cerebellum_ability_host::CallKind;
+use cerebellum_ability_service::for_tests::runtime::bridge::{
+    finish_unanswered_acting_block, Invocation, ObservedBrowser, OBSERVE_JOB,
+};
 use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
 use tokio::{sync::mpsc, time::Instant};
@@ -47,7 +47,7 @@ async fn bridge_jobs_start_fresh_commit_blocks_and_only_own_browser_reenters_wor
         services: planes.ability_invocation(),
         facts: &facts,
         terminal,
-        guard: crate::ability_runtime::invocation_guard_for_test(),
+        guard: cerebellum_ability_service::for_tests::runtime::guard(),
         cancel: None,
         deadline: Instant::now() + Duration::from_secs(5),
         request: key,
@@ -144,10 +144,7 @@ async fn arbiter(end: End) -> Value {
             let _ = (&mut chosen).await;
             return Ok(());
         }
-        let mut progress = Progress {
-            host_calls: 1,
-            acted: false,
-        };
+        let mut progress = cerebellum_ability_service::for_tests::runtime::one_pending_host_call();
         finish_unanswered_acting_block(commit, &mut progress).await;
         let mut body = json!({"outcome":"ability_deadline"});
         progress.annotate_failure(&mut body);

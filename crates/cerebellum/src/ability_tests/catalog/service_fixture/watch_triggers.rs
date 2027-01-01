@@ -4,6 +4,7 @@ use std::{
     time::Duration,
 };
 
+use cerebellum_permissions::ability_catalog::test_packages::Fixture;
 use serde_json::{json, Map, Value};
 use tokio::{
     sync::{mpsc, oneshot, Mutex as AsyncMutex, Notify, Semaphore},
@@ -17,7 +18,6 @@ use super::{
 };
 use crate::{
     ability_catalog::{
-        for_tests::watch_bus::{isolate_watch_refusal, Delivery, Driver, FakeBus},
         reader::{CallError, CatalogOpener, CatalogReadReply, CatalogReadRoute, OpenedRoute},
         reconcile::tests::{
             active, assert_no_pending, calendar_fixture, capture_failures, copy_store,
@@ -26,12 +26,14 @@ use crate::{
             grant_store, next, publish_fixture, recorded_failure_codes, recorded_failure_count,
             reports_queued, untimed_deadline, view, Route, ACK, INSTALL, ROOT,
         },
-        test_packages::Fixture,
         Consumer, PREFETCH, SERVICE,
     },
     ability_tests::catalog::check_tests,
     call_context::{CALL_DEADLINE, ROUTE_GUARD},
     AcceptedBindFacts, Frame, FrameType, HealthState, Planes, TerminalArbiter,
+};
+use cerebellum_ability_service::for_tests::catalog::watch_bus::{
+    isolate_watch_refusal, Delivery, Driver, FakeBus,
 };
 
 const AGENT: &str = "agent";
@@ -169,17 +171,20 @@ impl Rig {
         let install = home
             .try_load_with_opener(crate::ability::platform(), opener.clone())
             .unwrap();
-        let consumer = Arc::new(crate::ability_catalog::for_tests::consumer_with(
-            opener,
-            Some(copy_store(&install)),
-            Some(Arc::clone(&install)),
-            Arc::default(),
-        ));
+        let consumer = Arc::new(
+            cerebellum_ability_service::for_tests::catalog::consumer_with(
+                opener,
+                Some(copy_store(&install)),
+                Some(Arc::clone(&install)),
+                Arc::default(),
+            ),
+        );
         let mut planes = crate::isolated_test_planes(&Arc::new(HealthState::new()));
         planes.catalog = Some(consumer.clone());
         let management = Arc::get_mut(&mut planes.management).unwrap();
         management.abilities.ability_grants = Some(grant_store(&install).clone());
-        management.abilities.abilities = Arc::new(crate::ability::fake_calendar_plane());
+        management.abilities.abilities =
+            Arc::new(cerebellum_ability_service::for_tests::ability::stores::fake_calendar_plane());
         Self {
             _home: home,
             install,
@@ -200,12 +205,14 @@ impl Rig {
             ._home
             .try_load_with_opener(crate::ability::platform(), opener.clone())
             .unwrap();
-        self.consumer = Arc::new(crate::ability_catalog::for_tests::consumer_with(
-            opener,
-            Some(copy_store(&self.install)),
-            Some(Arc::clone(&self.install)),
-            crate::ability_catalog::for_tests::trigger_handle(&self.consumer),
-        ));
+        self.consumer = Arc::new(
+            cerebellum_ability_service::for_tests::catalog::consumer_with(
+                opener,
+                Some(copy_store(&self.install)),
+                Some(Arc::clone(&self.install)),
+                cerebellum_ability_service::for_tests::catalog::trigger_handle(&self.consumer),
+            ),
+        );
         self.planes.catalog = Some(self.consumer.clone());
         Arc::get_mut(&mut self.planes.management)
             .unwrap()
@@ -1227,10 +1234,8 @@ async fn initial_dial_failure_parks_until_an_inbound_trigger() {
 #[cfg(ability_package_host_reviewed)]
 #[tokio::test]
 async fn k4_installed_broad_mail_wakes_the_bus_but_builtin_mail_does_not() {
-    use crate::{
-        ability_catalog::marker_watch::WatchDials, ability_grants::GuardRefusal,
-        module_runtime::shared_bus::SharedBus,
-    };
+    use crate::{ability_grants::GuardRefusal, module_runtime::shared_bus::SharedBus};
+    use cerebellum_ability_service::for_tests::catalog::next_watch_connections;
     use cortexkit_bus_client::ConnectionState;
     use std::{
         pin::Pin,
@@ -1258,14 +1263,10 @@ async fn k4_installed_broad_mail_wakes_the_bus_but_builtin_mail_does_not() {
         dialed.send((changes, state)).unwrap();
         std::future::ready(Ok((changed.clone(), changed, state_rx)))
     });
-    let watcher = async {
-        let mut dials = WatchDials::new(&bus, Some(rig.consumer.triggers()), None);
-        loop {
-            let client = dials.next().await;
-            let mut changes = (*client).clone();
-            while changes.changed().await.is_ok() {}
-        }
-    };
+    let watcher = next_watch_connections(&rig.consumer, &bus, async |client| {
+        let mut changes = (*client).clone();
+        while changes.changed().await.is_ok() {}
+    });
     tokio::pin!(watcher);
     fn drive(watcher: Pin<&mut impl Future<Output = ()>>) {
         assert_eq!(
@@ -1452,13 +1453,21 @@ fn ability_reconcile_schedules_only_the_marker_watch_and_the_detached_commit() {
     // fallback, watch retry, empty-catalog confirmation, deferred copy retry and detached commit.
     for (source, spawns, blocking, sleeps, sleeps_until) in [
         (
-            include_str!("../../../ability_catalog/marker_watch.rs"),
+            include_str!(
+                "../../../../../cerebellum-ability-service/src/ability_catalog/marker_watch.rs"
+            ),
             1,
             0,
             2,
             1,
         ),
-        (include_str!("../../../ability_catalog/mod.rs"), 0, 0, 0, 0),
+        (
+            include_str!("../../../../../cerebellum-ability-service/src/ability_catalog/mod.rs"),
+            0,
+            0,
+            0,
+            0,
+        ),
         (
             include_str!(
                 "../../../../../cerebellum-permissions/src/ability_catalog/reconcile/mod.rs"
@@ -1487,7 +1496,9 @@ fn ability_reconcile_schedules_only_the_marker_watch_and_the_detached_commit() {
             1,
         ),
         (
-            include_str!("../../../ability_catalog/prefetch.rs"),
+            include_str!(
+                "../../../../../cerebellum-ability-service/src/ability_catalog/prefetch.rs"
+            ),
             0,
             2,
             0,

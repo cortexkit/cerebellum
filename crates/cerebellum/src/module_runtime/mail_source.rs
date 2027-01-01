@@ -56,10 +56,7 @@ mod connection {
             },
         )?;
         planes.mail_source.install(source);
-        planes.assigned_mail = Some(Config {
-            machine,
-            data_home: home,
-        });
+        planes.assigned_mail = Some(Config::new(machine, home));
         let bus = Arc::clone(bus);
         let hints = tokio::spawn(async move {
             while let Some(hint) = hints.recv().await {

@@ -459,9 +459,35 @@ dependencies = [
 name = "cerebellum-ability-service"
 version = "0.4.0"
 dependencies = [
+ "base64 0.22.1",
+ "cerebellum-ability",
+ "cerebellum-ability-host",
+ "cerebellum-ability-pim",
+ "cerebellum-browser",
+ "cerebellum-computer",
+ "cerebellum-core",
+ "cerebellum-desktop",
+ "cerebellum-linux",
  "cerebellum-macos",
  "cerebellum-permissions",
+ "cortexkit-bus-client",
+ "cortexkit-mail-source",
+ "cortexkit-role-agent-data",
+ "cortexkit-role-tool-provider",
+ "cortexkit-test-support",
+ "futures-util",
+ "getrandom 0.2.17",
+ "icu_normalizer",
+ "jpeg-encoder",
+ "png",
+ "rustix",
+ "serde",
  "serde_json",
+ "sha2",
+ "subc-protocol",
+ "subc-transport",
+ "tokio",
+ "unicode-segmentation",
 ]
 
 [[package]]

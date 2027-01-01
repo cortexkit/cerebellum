@@ -8,7 +8,8 @@ use tokio::{sync::mpsc, time::Instant};
 
 use crate::{call_context::CALL_DEADLINE, HealthState, Planes};
 
-use crate::ability_catalog::{copy_store::CopyStore, for_tests, module_load};
+use crate::ability_catalog::{copy_store::CopyStore, module_load};
+use cerebellum_ability_service::for_tests::catalog as for_tests;
 use cerebellum_permissions::ability_catalog::test_packages::{
     append_ustar, digest, Catalog, Change, Fixture, Published, ARCHIVE, MODULE,
 };
@@ -371,7 +372,10 @@ async fn check_reads_only_pinned_blobs_for_its_review() {
     );
     assert_eq!(ty, FrameType::Response, "{reply}");
     let reply = &reply["result"];
-    let section = include_str!("../../ability_catalog/goldens/one_root.txt").trim_end_matches('\n');
+    let section = include_str!(
+        "../../../../cerebellum-ability-service/src/ability_catalog/goldens/one_root.txt"
+    )
+    .trim_end_matches('\n');
     let facts = &reply["card_facts"];
     let digest = facts["digest"].as_str().unwrap();
     assert_eq!(digest.len(), 64);

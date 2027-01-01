@@ -27,12 +27,9 @@ use serde_json::{json, Value};
 use tokio::sync::{Notify, Semaphore};
 
 use super::HANG_GUARD;
-use crate::{
-    ability_use::host_command::{Outcome, TestAdapter},
-    photoshop_export::command::{
-        self, Automation, Dialogs, Ended, Moment, Photoshop, RequestError, RequestTime,
-        Surroundings, Why,
-    },
+use crate::ability_use::host_command::{Outcome, TestAdapter};
+use cerebellum_ability_service::for_tests::photoshop::{
+    self as command, Automation, Dialogs, Ended, Moment, Photoshop, RequestError, RequestTime, Why,
 };
 
 /// Time that no test uses up.
@@ -493,20 +490,19 @@ impl Stage {
     pub(crate) fn adapter(&self, mail: TestAdapter) -> TestAdapter {
         let watch = self.watch.clone();
         let free_space = self.free_space.clone();
-        let surroundings = Surroundings {
-            temporary: self.person.join("temporary"),
-            home: self.person.join("home"),
-            turn: self.turn.clone(),
-            dialogs_before: Default::default(),
-            time: PLENTY,
-            watch: Some(Arc::new(move |moment| {
+        let surroundings = command::surroundings(
+            self.person.join("temporary"),
+            self.person.join("home"),
+            self.turn.clone(),
+            PLENTY,
+            move |moment| {
                 let look = watch.lock().unwrap().clone();
                 if let Some(look) = look {
                     look(moment);
                 }
-            })),
-            free_space: Some(Arc::new(move || free_space.load(Ordering::SeqCst))),
-        };
+            },
+            move || free_space.load(Ordering::SeqCst),
+        );
         let (app, time, entered) = (self.app.clone(), self.time.clone(), self.entered.clone());
         let lose_worker = self.lose_worker.clone();
         Arc::new(move |context, args| {
@@ -522,10 +518,7 @@ impl Stage {
                     Outcome::Photoshop(command::documents(context, time, find).await)
                 }),
                 CommandArgs::PhotoshopExport(export) => {
-                    let surroundings = Surroundings {
-                        time,
-                        ..surroundings.clone()
-                    };
+                    let surroundings = command::with_time(&surroundings, time);
                     let lost = lose_worker.clone();
                     Box::pin(async move {
                         tokio::select! {

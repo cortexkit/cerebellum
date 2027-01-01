@@ -1,17 +1,20 @@
 use cerebellum_ability::notes::{revision, Field, Format, Run, TextRange};
 
 use super::*;
-use crate::notes_port::turns::for_tests::{self, Control, DuringCard};
+use cerebellum_ability_service::for_tests::notes::{self, Control, DuringCard};
 
 const NOTES: &str = "@cortexkit/ability-notes";
 const SHARED: &str = "notes.append, in a shared folder, once only";
 
 fn notes(unanswered: bool) -> (Rig, Control) {
     let mut rig = rig();
-    let (turns, writes) = for_tests::fixture(unanswered);
-    let fixture = &mut rig.management().abilities.ability_access_fixture;
-    fixture.notes_turns = Some(turns);
-    fixture.computer = Some(("Studio", "Etc/UTC"));
+    let (turns, writes) = notes::fixture(unanswered);
+    let abilities = &mut rig.management().abilities;
+    cerebellum_ability_service::for_tests::ability::set_notes_turns(abilities, Some(turns));
+    cerebellum_ability_service::for_tests::ability::set_computer(
+        abilities,
+        Some(("Studio", "Etc/UTC")),
+    );
     rig.seed_picks(AGENT, Token::Notes, &["picked"]);
     turn_on(&rig.changes(), &[rig.grant(NOTES)]);
     rig.approval_features(true, true);

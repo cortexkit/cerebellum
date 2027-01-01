@@ -2,7 +2,7 @@ use std::{sync::Mutex, time::Duration};
 
 use super::*;
 use crate::{
-    ability_runtime::{test_guest::BROWSER_GUEST, Failure, Invocation, Progress},
+    ability_runtime::{test_guest::BROWSER_GUEST, Failure, Progress},
     agent_grants::{AgentGrants, BrowserTarget, GrantHolder, GrantSubject},
     browser_session::{
         BrowserSessionLauncher, CleanupStage, LaunchedBrowser, NavigationDriveError,
@@ -15,6 +15,7 @@ use crate::{
     cingulate_client::{answer_time::THIRTY_MINUTES_MS, wire::CONSENT_AWAIT, Reply},
     Frame, FrameType, RouteIdentity, TerminalArbiter, Value,
 };
+use cerebellum_ability_service::for_tests::runtime::bridge::Invocation;
 use cerebellum_core::identity::{ProfileDisposition, SessionKind};
 use tokio::{sync::Semaphore, time::Instant};
 

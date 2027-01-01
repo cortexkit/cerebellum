@@ -136,13 +136,10 @@ async fn each_missing_condition_files_the_card_without_the_offer() {
         }),
         ("this computer's id is unknown", |f, _, _| {
             before_filing(f, |management| {
-                *management
-                    .abilities
-                    .email_computer
-                    .fixture
-                    .self_now
-                    .lock()
-                    .unwrap() = Some(None);
+                cerebellum_ability_service::for_tests::ability::set_current_mail_computer(
+                    &management.abilities,
+                    None,
+                );
             });
         }),
         ("a block matches", |f, disk, blocked| {
@@ -237,7 +234,7 @@ async fn the_offer_ends_earlier_by_the_time_of_that_read() {
     for fake in [Fake::sole_owner(), Fake::default()] {
         let mut f = rig_with(&fake);
         let driver = fake.driver_with(|context| {
-            context.deadline = Some(Instant::now() + Duration::from_secs(60));
+            context.set_deadline_for_test(Instant::now() + Duration::from_secs(60));
         });
         with_adapter(&mut f, driver);
         let asked = ask(&f, TO_ZOE).await;

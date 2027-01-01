@@ -13,7 +13,6 @@ use crate::{
             },
             Reconciler,
         },
-        test_packages::{Fixture, Published},
         Consumer, CHECK, PREFETCH, SERVICE,
     },
     ability_tests::catalog::check_tests,
@@ -24,6 +23,7 @@ use crate::{
     test_support::HANG_GUARD,
     Planes, TerminalArbiter,
 };
+use cerebellum_permissions::ability_catalog::test_packages::{Fixture, Published};
 use serde_json::{json, Value};
 use std::sync::{
     atomic::{AtomicU64, Ordering::Relaxed},
@@ -68,7 +68,8 @@ impl Rig {
         Arc::get_mut(&mut planes.management)
             .unwrap()
             .abilities
-            .abilities = crate::ability::fake_calendar_plane().into();
+            .abilities =
+            cerebellum_ability_service::for_tests::ability::stores::fake_calendar_plane().into();
         let offline_attempts = Arc::default();
         planes.catalog = Some(consumer(&install, Offline(Arc::clone(&offline_attempts))));
         let consent = ScriptedCingulate::new().accept_execution_reports();
@@ -288,12 +289,14 @@ impl Rig {
 }
 
 fn consumer(install: &Arc<Reconciler>, opener: impl CatalogOpener + 'static) -> Arc<Consumer> {
-    Arc::new(crate::ability_catalog::for_tests::consumer_with(
-        Arc::new(opener),
-        Some(copy_store(install)),
-        Some(Arc::clone(install)),
-        Arc::default(),
-    ))
+    Arc::new(
+        cerebellum_ability_service::for_tests::catalog::consumer_with(
+            Arc::new(opener),
+            Some(copy_store(install)),
+            Some(Arc::clone(install)),
+            Arc::default(),
+        ),
+    )
 }
 
 fn ready(revision: u64, pins: &[Value], bytes: Vec<Published>) -> Route {

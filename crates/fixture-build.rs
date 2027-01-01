@@ -1,4 +1,4 @@
-//! Bind a crate's test fixtures only in a development build without review keys.
+//! Bind a crate's test fixtures only in an unoptimized development build without a real review key.
 
 #[path = "cerebellum-permissions/fixture_request.rs"]
 mod fixture_request;

@@ -33,10 +33,7 @@ async fn a_mail_dispatch_gives_back_its_hold_on_error_panic_and_cancellation() {
                 Ending::Panic => panic!("synthetic reader stopped"),
                 Ending::Cancel(block) => {
                     block.started.notify_one();
-                    let mut done = block.done.lock().unwrap();
-                    while !*done {
-                        done = block.wake.wait(done).unwrap();
-                    }
+                    block.wait_for_release();
                     Err(Refusal::ScopeStale)
                 }
             }
@@ -229,7 +226,7 @@ async fn a_call_stopped_in_the_queue_never_calls_source() {
     let (planes, source) = setup(Data::default(), Platform::MacOs);
     let unit = unit_in(&planes, Token::Calendar).unwrap();
     let holder = unit
-        .arrive(Arc::new(TerminalArbiter::new(request(
+        .arrive_for_test(Arc::new(TerminalArbiter::new(request(
             json!({"method":CALL}),
         ))))
         .unwrap()
@@ -334,7 +331,7 @@ async fn unsupported_os_refuses_before_the_busy_unit_and_status_omits_its_tokens
     ));
     let unit = unit_in(&planes, Token::Calendar).unwrap();
     let holder = unit
-        .arrive(Arc::new(TerminalArbiter::new(request(
+        .arrive_for_test(Arc::new(TerminalArbiter::new(request(
             json!({"method":CALL}),
         ))))
         .unwrap()

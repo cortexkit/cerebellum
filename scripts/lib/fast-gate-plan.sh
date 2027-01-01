@@ -311,6 +311,7 @@ permission_root = "crates/cerebellum-permissions/"
 desktop_root = "crates/cerebellum-desktop/"
 browser_root = "crates/cerebellum-browser/"
 chrome_root = "crates/cerebellum-chrome/"
+ability_root = "crates/cerebellum-ability-service/"
 
 
 def select_module():
@@ -355,6 +356,18 @@ if any(path.startswith(chrome_root) or path in (
         selected_packages.add("cerebellum-chrome")
     if cerebellum_tests:
         select_module()
+if any(path.startswith((ability_root, *permission_inputs)) or path in (
+           "crates/cerebellum/ability_reviews.rs", "crates/cerebellum/ability_review_agreement.rs",
+           "crates/cerebellum-ability/notes-review.rs", "crates/cerebellum-ability/organizer-changes-review.rs",
+           "crates/cerebellum-ability/src/package/builtin/host.rs",
+           "crates/fixture-build.rs", "crates/cerebellum-permissions/fixture_request.rs",
+           "crates/build-provenance.rs", "crates/release-cargo-config.rs",
+           "crates/windows-agent-browser-review.rs",
+       ) for path in files):
+    if "cerebellum-ability-service" in test_targets:
+        selected_packages.add("cerebellum-ability-service")
+    if cerebellum_tests:
+        select_module()
 # These common helpers also exercise cerebellum's dispatch and lifecycle suites.
 core_lifecycle = {"runtime/clock.rs", "runtime/error.rs", "runtime/result_schema.rs"}
 core_dispatch = core_lifecycle | {"blocking_permits.rs", "call.rs", "call_context.rs", "call_queue.rs"}
@@ -377,13 +390,13 @@ if core_sources & core_lifecycle:
 all_cerebellum_suites = workspace_wide or any(
     path in files for path in ("crates/cerebellum/Cargo.toml", permission_root + "Cargo.toml",
                                desktop_root + "Cargo.toml", browser_root + "Cargo.toml",
-                               chrome_root + "Cargo.toml")
+                               chrome_root + "Cargo.toml", ability_root + "Cargo.toml")
 )
 # Extracted sources kept their paths below src/ and their suites.
 module_sources = {
     path.removeprefix(prefix) for path in files
     for prefix in ("crates/cerebellum/src/", permission_root + "src/", desktop_root + "src/",
-                   browser_root + "src/", chrome_root + "src/")
+                   browser_root + "src/", chrome_root + "src/", ability_root + "src/")
     if path.startswith(prefix)
 }
 module_sources.update({
@@ -402,6 +415,8 @@ module_sources.update({
 })
 if "browser_tests/launch_nonce.rs" in module_sources:
     module_sources.add("launch_nonce.rs")
+module_sources.update({path.removeprefix("ability_tests/")
+                       for path in module_sources if path.startswith("ability_tests/")})
 ability_boundary_origins = {
     "ability/managed.rs": ("ability_access/managed.rs",),
     "bus_health.rs": ("event_publish.rs", "event_publish/health.rs"),
@@ -414,6 +429,37 @@ ability_boundary_origins = {
 }
 for path in module_sources & ability_boundary_origins.keys():
     module_sources.update(ability_boundary_origins[path])
+# The retained module tests still exercise the same readers and routes after
+# they leave the product modules' test trees.
+ability_fixture_origins = {
+    "ability_tests/eds.rs": "ability/tests/eds_source_tests.rs",
+    "ability_tests/outlook_guard.rs": "ability/tests/outlook_guard_tests.rs",
+    "ability_tests/outlook_source.rs": "ability/tests/outlook_source_tests.rs",
+    "ability_tests/retired_wire.rs": "ability/tests/retired_wire.rs",
+    "ability_tests/ability/use_tool.rs": "ability/tests/use_tool.rs",
+    "ability_tests/readers.rs": "ability/tests.rs",
+    "ability_tests/runtime.rs": "ability_runtime/tests.rs",
+    "ability_tests/runtime_bridge/mod.rs": "ability_runtime/bridge/tests.rs",
+    "ability_tests/source_stop.rs": "ability_source/tests.rs",
+    "ability/reader_tests.rs": "ability/tests/serving_tests.rs",
+    "ability_helper/test_server.rs": "ability/tests/helper_tests/server.rs",
+    "ability_helper/test_wire.rs": "ability/tests/helper_tests/wire.rs",
+}
+module_sources.update(ability_fixture_origins[path] for path in module_sources & ability_fixture_origins.keys())
+for path in tuple(module_sources):
+    for moved, previous in (
+        ("ability_tests/ability/use_tool/", "ability/tests/use_tool/"),
+        ("ability_tests/assigned_mail/", "mail_address/apple/tests/assigned/source/"),
+        ("ability_tests/catalog/", "ability_catalog/"),
+        ("ability_tests/mail_restrictions/", "mail_restrictions/reader/tests/"),
+        ("ability_tests/readers/", "ability/tests/"),
+        ("ability_tests/runtime/", "ability_runtime/tests/"),
+        ("ability_tests/runtime_bridge/", "ability_runtime/bridge/tests/"),
+        ("ability/reader_tests/", "ability/tests/"),
+        ("ability_helper/test_server/", "ability/tests/helper_tests/server/"),
+    ):
+        if path.startswith(moved):
+            module_sources.add(previous + path.removeprefix(moved))
 # A change at an extracted path must still exercise the suites of its former
 # module sources. Keep each origin here so their ordinary rules stay in force.
 core_source_origins = {
@@ -469,7 +515,7 @@ module_sources.update({
 permission_source_origins = {
     "ability/choices.rs": ("ability_grants/card_picks.rs", "ability_grants/turn_on/settlement.rs"),
     "ability_catalog/reader.rs": ("ability_catalog/mod.rs", "ability_catalog/route.rs"),
-    "ability_catalog/test_packages.rs": ("ability_catalog/check_tests.rs", "ability_catalog/tests.rs"),
+    "ability_catalog/test_packages.rs": ("ability_catalog/check_tests.rs", "ability_tests/catalog/check_tests.rs", "ability_catalog/tests.rs"),
     "ability_catalog/reconcile/mod.rs": ("ability_catalog/mod.rs", "ability_grants/mod.rs", "runtime/release.rs"),
     "ability_catalog/reconcile/resolve.rs": ("ability_catalog/lookup.rs", "ability.rs"),
     "ability_catalog/reconcile/resolve/packaged.rs": ("ability_catalog/lookup/packaged.rs",),

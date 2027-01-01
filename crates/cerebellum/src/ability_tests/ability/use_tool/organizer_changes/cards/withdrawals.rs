@@ -339,14 +339,16 @@ async fn a_withdrawal_after_the_final_check_still_refuses_the_change() {
         let (checked, go_on) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
         let hold = (checked.clone(), go_on.clone());
         let rig = ready_with(|rig| {
-            let fixture = &mut rig.management().abilities.ability_access_fixture;
-            fixture.before_change_commit = Some(Arc::new(move || {
-                let (checked, go_on) = hold.clone();
-                Box::pin(async move {
-                    checked.notify_one();
-                    go_on.notified().await;
-                })
-            }));
+            cerebellum_ability_service::for_tests::ability::set_before_change_commit(
+                &mut rig.management().abilities,
+                Some(Arc::new(move || {
+                    let (checked, go_on) = hold.clone();
+                    Box::pin(async move {
+                        checked.notify_one();
+                        go_on.notified().await;
+                    })
+                })),
+            );
         })
         .await;
         let page = Page::open(&rig).await;

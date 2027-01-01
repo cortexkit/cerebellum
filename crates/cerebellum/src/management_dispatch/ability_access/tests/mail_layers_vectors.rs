@@ -110,17 +110,17 @@ async fn mail_c17_a_limit_after_confirmation_wins_the_locked_save() {
         .as_ref()
         .unwrap()
         .clone();
-    management
-        .abilities
-        .ability_access_fixture
-        .before_grant_commit = Some(Arc::new(move || {
-        let store = store.clone();
-        Box::pin(async move {
-            store
-                .observe_mail_limit(AGENT, std::num::NonZeroU64::MIN)
-                .unwrap();
-        })
-    }));
+    cerebellum_ability_service::for_tests::ability::set_before_grant_commit(
+        &mut management.abilities,
+        Some(Arc::new(move || {
+            let store = store.clone();
+            Box::pin(async move {
+                store
+                    .observe_mail_limit(AGENT, std::num::NonZeroU64::MIN)
+                    .unwrap();
+            })
+        })),
+    );
     let offer = call(
         &f.planes,
         CHOICES,

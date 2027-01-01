@@ -283,21 +283,20 @@ fn example(f: &mut Fixture) -> Arc<Mutex<Option<Value>>> {
         {"title":"Writer", "linux":{"desktop_id":"org.example.writer.desktop"}},
     ]);
     let manifest = Arc::new(Mutex::new(Some(manifest)));
-    Arc::get_mut(&mut f.planes.management)
-        .unwrap()
-        .abilities
-        .ability_access_fixture
-        .resolve = Some(Box::new({
-        let manifest = manifest.clone();
-        move |name| {
-            assert_eq!(name, EXAMPLE);
-            manifest
-                .lock()
-                .unwrap()
-                .as_ref()
-                .map(|value| parse_builtin(&serde_json::to_vec(value).unwrap()).unwrap())
-        }
-    }));
+    cerebellum_ability_service::for_tests::ability::set_resolve(
+        &mut Arc::get_mut(&mut f.planes.management).unwrap().abilities,
+        Some(Box::new({
+            let manifest = manifest.clone();
+            move |name| {
+                assert_eq!(name, EXAMPLE);
+                manifest
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|value| parse_builtin(&serde_json::to_vec(value).unwrap()).unwrap())
+            }
+        })),
+    );
     manifest
 }
 
@@ -698,20 +697,19 @@ async fn management_cancel_after_confirmation_cannot_commit() {
     let mut f = Fixture::new();
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
-    Arc::get_mut(&mut f.planes.management)
-        .unwrap()
-        .abilities
-        .ability_access_fixture
-        .before_grant_commit = Some(Arc::new({
-        let (entered, release) = (entered.clone(), release.clone());
-        move || {
+    cerebellum_ability_service::for_tests::ability::set_before_grant_commit(
+        &mut Arc::get_mut(&mut f.planes.management).unwrap().abilities,
+        Some(Arc::new({
             let (entered, release) = (entered.clone(), release.clone());
-            Box::pin(async move {
-                entered.notify_one();
-                release.notified().await;
-            })
-        }
-    }));
+            move || {
+                let (entered, release) = (entered.clone(), release.clone());
+                Box::pin(async move {
+                    entered.notify_one();
+                    release.notified().await;
+                })
+            }
+        })),
+    );
     let offer = choices(&f, ABILITY).await;
     let (writer, mut outgoing) = mpsc::channel(8);
     start(&f, &writer, 7, grant_params(&offer, first_pick(&offer))).await;

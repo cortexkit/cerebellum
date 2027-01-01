@@ -11,8 +11,8 @@ async fn mail_release_an_issued_command_stays_uncertain_and_redacts_on_replay() 
         &mut f,
         Arc::new(move |context, _| {
             count.fetch_add(1, Ordering::SeqCst);
-            assert!(context.terminal.begin_mutation().is_ok());
-            context.terminal.witness().mark_committed();
+            assert!(context.terminal().begin_mutation().is_ok());
+            context.terminal().witness().mark_committed();
             Box::pin(async {
                 Outcome::TextMayRemain {
                     outcome: Box::new(Outcome::SendUncertain),
@@ -80,16 +80,16 @@ async fn a_running_key_and_a_restarted_started_record_never_run_a_second_send() 
         Arc::new({
             let (entered, release, sends) = (entered.clone(), release.clone(), sends.clone());
             move |context, args| {
-                assert_eq!(context.key.as_deref(), Some("running"));
-                assert_eq!(context.request, (CHANNEL, 1, 7));
-                assert!(context.deadline.unwrap() > Instant::now());
-                assert!(context.route.is_some());
-                assert!(!context.cancel.as_ref().unwrap().is_cancelled());
+                assert_eq!(context.key(), Some("running"));
+                assert_eq!(context.request(), (CHANNEL, 1, 7));
+                assert!(context.deadline().unwrap() > Instant::now());
+                assert!(context.has_route());
+                assert!(!context.cancel_handle().unwrap().is_cancelled());
                 assert!(
                     TerminalArbiter::current().is_none(),
                     "task locals are not inherited"
                 );
-                assert!(context.guard.check().is_ok());
+                assert!(context.guard().check().is_ok());
                 let CommandArgs::MailSend(draft) = args else {
                     panic!("wrong decoder")
                 };
@@ -98,8 +98,8 @@ async fn a_running_key_and_a_restarted_started_record_never_run_a_second_send() 
                 Box::pin(async move {
                     entered.notify_one();
                     release.notified().await;
-                    assert!(context.terminal.begin_mutation().is_ok());
-                    context.terminal.witness().mark_committed();
+                    assert!(context.terminal().begin_mutation().is_ok());
+                    context.terminal().witness().mark_committed();
                     sends.fetch_add(1, Ordering::SeqCst);
                     Outcome::Sent
                 })
@@ -182,15 +182,15 @@ async fn evicted_and_restarted_records_reply_from_their_state_not_the_adapter() 
             let invocations = invocations.clone();
             move |context, args| {
                 invocations.fetch_add(1, Ordering::SeqCst);
-                let outcome = match context.key.as_deref().unwrap() {
+                let outcome = match context.key().unwrap() {
                     "blocked" => Outcome::Refused("blocked_by_rule"),
                     "sender" => Outcome::Refused("sender_not_configured"),
                     key => {
-                        assert!(context.terminal.begin_mutation().is_ok());
+                        assert!(context.terminal().begin_mutation().is_ok());
                         if key == "never-issued" {
                             Outcome::Refused("content_mismatch")
                         } else {
-                            context.terminal.witness().mark_committed();
+                            context.terminal().witness().mark_committed();
                             match args {
                                 CommandArgs::MailCreateDraft(_) => Outcome::Created,
                                 CommandArgs::MailSend(_) if key == "uncertain" => {
@@ -332,10 +332,10 @@ async fn keyless_drafts_remain_separate_invocations_with_their_own_request_ident
             let requests = requests.clone();
             move |context, input| {
                 assert!(matches!(input, CommandArgs::MailCreateDraft(_)));
-                assert!(context.key.is_none());
-                assert!(context.terminal.begin_mutation().is_ok());
-                context.terminal.witness().mark_committed();
-                requests.lock().unwrap().push(context.request);
+                assert!(context.key().is_none());
+                assert!(context.terminal().begin_mutation().is_ok());
+                context.terminal().witness().mark_committed();
+                requests.lock().unwrap().push(context.request());
                 Box::pin(async { Outcome::Created })
             }
         }),
@@ -368,14 +368,14 @@ async fn late_worker_ends_its_guard_and_audits_actual_outcome_after_the_outer_te
         Arc::new({
             let (entered, release, guard) = (entered.clone(), release.clone(), guard.clone());
             move |context, _| {
-                *guard.lock().unwrap() = Some(context.guard.clone());
+                *guard.lock().unwrap() = Some(context.guard().clone());
                 context.take_over_activity_for_test();
                 let (entered, release) = (entered.clone(), release.clone());
                 Box::pin(async move {
                     entered.notify_one();
                     release.notified().await;
-                    assert!(context.terminal.stopped());
-                    assert!(context.cancel.as_ref().unwrap().is_cancelled());
+                    assert!(context.terminal().stopped());
+                    assert!(context.cancel_handle().unwrap().is_cancelled());
                     Outcome::Refused("withdrawn")
                 })
             }

@@ -1,5 +1,5 @@
 use super::*;
-use crate::ability_use::host_command::mail::tests::Automation;
+use cerebellum_ability_service::for_tests::mail_commands::Automation;
 use std::sync::atomic::AtomicBool;
 use tokio::{sync::oneshot, time::timeout};
 
@@ -87,7 +87,7 @@ async fn unanswered_automation_question_outlives_the_call_and_a_late_allow_count
             let first = AtomicBool::new(true);
             move |context| {
                 if first.swap(false, Ordering::SeqCst) {
-                    context.deadline = Some(Instant::now() + Duration::from_secs(2));
+                    context.set_deadline_for_test(Instant::now() + Duration::from_secs(2));
                 }
             }
         }),
@@ -133,7 +133,7 @@ async fn withdrawal_ends_the_wait_for_automation_permission() {
         &mut f,
         fake.driver_with({
             let guard = Arc::clone(&guard);
-            move |context| *guard.lock().unwrap() = Some(Arc::clone(&context.guard))
+            move |context| *guard.lock().unwrap() = Some(Arc::clone(context.guard()))
         }),
     );
     seed(&f);

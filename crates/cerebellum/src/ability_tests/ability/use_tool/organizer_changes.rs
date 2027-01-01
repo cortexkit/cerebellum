@@ -17,20 +17,13 @@ use super::*;
 use crate::{
     ability_grants::organizer::fixture::{Labels, Rule, Store, StoredAbility},
     ability_helper::{
-        change_turn::ApplyOutcome, read_frame, write_frame, Channel, ErrorCode, HelperFuture,
-        Launcher, PermissionStatus, Process, Reply as HelperReply, TokenStatus, REPLY_MAX,
-        REQUEST_MAX,
+        read_frame, write_frame, Channel, ErrorCode, HelperFuture, Launcher, PermissionStatus,
+        Process, Reply as HelperReply, TokenStatus, REPLY_MAX, REQUEST_MAX,
     },
-    ability_use::{
-        host_command::Outcome,
-        organizer::{
-            reads::Reads,
-            replies::{applied, StandingApproval::AsAnswered},
-            Admitted,
-        },
-    },
+    ability_use::{host_command::Outcome, organizer::Admitted},
     journal::call_records::{CallRecords, CallState, InMemoryCallRecordStorage, Lookup},
 };
+use cerebellum_ability_service::for_tests::organizer::{applied, ApplyOutcome, Reads};
 
 mod cards;
 
@@ -219,10 +212,10 @@ impl Rig {
             Arc::get_mut(&mut rig.management().abilities.abilities).unwrap(),
             launcher,
         );
-        rig.management()
-            .abilities
-            .ability_access_fixture
-            .serve_changes = true;
+        cerebellum_ability_service::for_tests::ability::set_serve_changes(
+            &mut rig.management().abilities,
+            true,
+        );
         // A store that knows about changes takes grants only from a save.
         rig.management().abilities.ability_grants = Some(Arc::new(rig.grants_on_disk()));
         rig.seed_picks(AGENT, Token::Reminders, &["home", "work"]);
@@ -355,13 +348,13 @@ impl Rig {
 
     /// Take admitted changes instead of refusing them.
     fn finish_with(&mut self, finish: impl Fn(Admitted) -> Outcome + Send + Sync + 'static) {
-        self.management()
-            .abilities
-            .ability_access_fixture
-            .finish_change = Some(Arc::new(move |admitted| {
-            let outcome = finish(admitted);
-            Box::pin(async { outcome })
-        }));
+        cerebellum_ability_service::for_tests::ability::set_finish_change(
+            &mut self.management().abilities,
+            Some(Arc::new(move |admitted| {
+                let outcome = finish(admitted);
+                Box::pin(async { outcome })
+            })),
+        );
     }
 
     fn save_complete_rule(&self) -> Rule {
@@ -604,14 +597,17 @@ async fn the_revision_of_a_finished_change_counts_as_read_but_a_resent_reply_doe
     let saved = Arc::new(Mutex::new("2"));
     let next = saved.clone();
     rig.finish_with(move |admitted| {
-        assert!(matches!(admitted.decision, Decision::AskOnce { .. }));
+        assert!(matches!(
+            admitted.decision_for_test(),
+            Decision::AskOnce { .. }
+        ));
         let done = ApplyOutcome::Done {
             id: "task".into(),
             revision: Some((*next.lock().unwrap()).into()),
             added_alerts: false,
         };
-        admitted.admission.reads.record_saved("home", &done);
-        applied(Operation::RemindersComplete, done, AsAnswered)
+        admitted.record_saved_for_test("home", &done);
+        applied(Operation::RemindersComplete, done)
     });
     rig.list(&[reminder("1", &[])]).await;
     rig.inspect_replies(inspected_task("1"));
@@ -646,7 +642,7 @@ async fn a_create_needs_no_read_and_stays_bound_to_the_opt_in_it_started_under()
     let admitted = Arc::new(AtomicUsize::new(0));
     let count = admitted.clone();
     rig.finish_with(move |admitted| {
-        assert!(admitted.read.is_none());
+        assert!(!admitted.needs_read_for_test());
         count.fetch_add(1, Ordering::SeqCst);
         Outcome::Created
     });
@@ -678,13 +674,12 @@ async fn a_matching_standing_rule_allows_the_change_until_it_is_removed() {
     let id = rule.id.clone();
     rig.finish_with(move |admitted| {
         let changes = changes.clone();
-        let Decision::AllowedByStandingRule { .. } = admitted.decision else {
+        let Decision::AllowedByStandingRule { .. } = admitted.decision_for_test() else {
             return Outcome::Refused("asks");
         };
-        let attempt = &admitted.admission.permission;
-        assert!(!attempt.is_withdrawn());
+        assert!(!admitted.withdrawn_for_test());
         assert!(changes.remove_rule(&id).unwrap());
-        assert!(attempt.is_withdrawn());
+        assert!(admitted.withdrawn_for_test());
         Outcome::Created
     });
     rig.list(&[reminder("1", &[])]).await;
@@ -713,10 +708,10 @@ async fn a_change_that_was_handed_over_is_answered_after_its_access_is_withdrawn
         );
         drop(management);
         rig.finish_with(move |admitted| {
-            assert!(changes.hand_over_permission(admitted.admission.permission));
+            assert!(admitted.hand_over_for_test(&changes));
             turn_off(&changes);
             grants.revoke(AGENT, REMINDERS).unwrap().unwrap();
-            applied(Operation::RemindersComplete, outcome.clone(), AsAnswered)
+            applied(Operation::RemindersComplete, outcome.clone())
         });
         rig.list(&[reminder("1", &[])]).await;
         rig.inspect_replies(inspected_task("1"));
@@ -735,7 +730,7 @@ async fn a_create_whose_worker_fails_is_uncertain_only_after_its_commit() {
         let mut rig = rig();
         rig.finish_with(move |admitted| {
             if committed {
-                admitted.admission.terminal.witness().mark_committed();
+                admitted.mark_committed_for_test();
             }
             panic!("the worker failed");
         });
@@ -804,10 +799,11 @@ async fn a_change_that_asks_has_a_complete_text_and_one_under_a_rule_has_none() 
     let shown = Arc::new(Mutex::new(Vec::new()));
     let seen = shown.clone();
     rig.finish_with(move |admitted| {
-        assert!(matches!(admitted.expected, ExpectedResult::Present { .. }));
-        seen.lock()
-            .unwrap()
-            .push(admitted.preview.map(|preview| preview.text));
+        assert!(matches!(
+            admitted.expected_for_test(),
+            ExpectedResult::Present { .. }
+        ));
+        seen.lock().unwrap().push(admitted.preview_text_for_test());
         Outcome::Created
     });
     rig.list(&[reminder("1", &[])]).await;
@@ -848,7 +844,7 @@ async fn a_contact_is_changed_only_when_the_card_can_name_all_its_groups() {
     let admitted = Arc::new(AtomicUsize::new(0));
     let count = admitted.clone();
     rig.finish_with(move |admitted| {
-        let text = admitted.preview.unwrap().text;
+        let text = admitted.preview_text_for_test().unwrap();
         assert!(text.contains("- The group “private-team”"), "{text}");
         count.fetch_add(1, Ordering::SeqCst);
         Outcome::Created

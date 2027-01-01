@@ -13,7 +13,9 @@ use tokio::{
 
 use super::*;
 use crate::ability_grants::card_text::store_options;
-use crate::ability_helper::for_tests::{assert_calls, choice, choice_store, cut, Calls};
+use cerebellum_ability_service::for_tests::ability_helper::{
+    assert_calls, choice, choice_store, cut, Calls,
+};
 
 const COMMIT: &str = "choice-page-test";
 

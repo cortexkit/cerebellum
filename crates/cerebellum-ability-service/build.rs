@@ -31,6 +31,8 @@ mod release_cargo_config;
 )]
 #[path = "../cerebellum/review_keys.rs"]
 mod review_keys;
+#[path = "../windows-agent-browser-review.rs"]
+mod windows_agent_browser_review;
 
 fn main() {
     review_keys::refuse_release_desk_probe();

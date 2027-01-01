@@ -16,15 +16,14 @@ use tokio::{sync::oneshot, time::timeout};
 
 use crate::{
     journal::call_records::{CallRecords, InMemoryCallRecordStorage},
+    AcceptedBindFacts, HealthState, Planes,
+};
+use cerebellum_ability_service::for_tests::{
     mail_address::{
-        for_tests::{
-            confirmed_batch, first, reply, row, sample, some_text, trial_with, Event, Fact, Fake,
-            Letter, Mail, Trial, Value, A, ADDRESS, B, ONE, OTHER, TWO,
-        },
-        source::tool::Config,
+        clocked_config, confirmed_batch, first, reply, row, sample, some_text, trial_with, Event,
+        Fact, Fake, Letter, Mail, Trial, Value, A, ADDRESS, B, ONE, OTHER, TWO,
     },
     mail_restrictions::SourceRegistry as Registry,
-    AcceptedBindFacts, HealthState, Planes,
 };
 
 const HEAD: u16 = 10;
@@ -108,11 +107,11 @@ impl Fixture {
             .abilities
             .ability_grants = Some(registry.store());
         planes.mail_address = Some(Arc::new(worker));
-        planes.assigned_mail = Some(Config {
-            machine: MachineId::parse(Registry::MACHINE).unwrap(),
-            data_home: registry.home().to_owned(),
-            clock: Some(NOW),
-        });
+        planes.assigned_mail = Some(clocked_config(
+            MachineId::parse(Registry::MACHINE).unwrap(),
+            registry.home().to_owned(),
+            NOW,
+        ));
         let file = InMemoryCallRecordStorage::new();
         planes.calls = Arc::new(CallRecords::open(Box::new(file.clone()), NOW));
         let initial_file = file.contents();

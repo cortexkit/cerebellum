@@ -138,10 +138,10 @@ fn mac() -> Mac {
     let mut rig = Rig::with_helper(Arc::new(launcher), seen, &["g:family", "g:team"]);
     // These tests are compiled only into a build with both review keys, which
     // offers changes without this switch.
-    rig.management()
-        .abilities
-        .ability_access_fixture
-        .serve_changes = false;
+    cerebellum_ability_service::for_tests::ability::set_serve_changes(
+        &mut rig.management().abilities,
+        false,
+    );
     rig.turn_on();
     rig.approval_features(true, true);
     Mac { rig, helper }

@@ -149,17 +149,9 @@ impl ManagementPlane {
         computer_grants: Arc<ComputerGrants>,
     ) -> Self {
         Self {
-            abilities: Abilities {
-                abilities: Arc::default(),
-                ability_grants: Some(Arc::new(crate::ability_grants::AbilityGrants::in_memory())),
-                email_rules: Default::default(),
-                email_computer: Default::default(),
-                #[cfg(feature = "test-support")]
-                ability_package_folder: None,
-                ability_fleet_identity: Default::default(),
-                #[cfg(any(test, app_commands_test_support))]
-                ability_access_fixture: Default::default(),
-            },
+            abilities: Abilities::new(Some(Arc::new(
+                crate::ability_grants::AbilityGrants::in_memory(),
+            ))),
             apps: Arc::new(Apps {
                 computer_grants,
                 app_state_sessions: Arc::new(AppStateSessions::new()),

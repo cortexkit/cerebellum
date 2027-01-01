@@ -3,7 +3,11 @@
 //! the route chooses which reply to deliver.
 
 use super::{ConnectionDeadlines, DeliveryId, FlushAck, TerminalDelivery};
-use crate::ability_use::release::{DeliveryCheck, StoredDelivery};
+#[cfg(any(test, mail_source_reviewed))]
+use crate::ability_use::release::DeliveryCheck;
+use crate::ability_use::release::StoredDelivery;
+#[cfg(not(any(test, mail_source_reviewed)))]
+use crate::ability_use::release::UnassignedCheck as DeliveryCheck;
 use crate::ability_use::DeliveryGrant;
 use crate::grant_enforcement::reply_release::PageProof;
 use crate::{ModuleError, Planes, TerminalArbiter};
@@ -20,9 +24,14 @@ pub(crate) struct StoredReply {
     pub(crate) check: Disclosure,
 }
 
-impl From<StoredDelivery> for StoredReply {
-    fn from(delivery: StoredDelivery) -> Self {
+impl TryFrom<StoredDelivery> for StoredReply {
+    type Error = ModuleError;
+
+    fn try_from(delivery: StoredDelivery) -> Result<Self, Self::Error> {
+        #[cfg(any(test, mail_source_reviewed))]
         let (frame, check) = delivery.into_parts();
+        #[cfg(not(any(test, mail_source_reviewed)))]
+        let (frame, check) = delivery.into_unassigned_parts().map_err(|_| closed())?;
         let check = match check {
             DeliveryCheck::Ability { grant, fallback } => Disclosure::Ability {
                 grant,
@@ -32,7 +41,7 @@ impl From<StoredDelivery> for StoredReply {
             #[cfg(any(test, mail_source_reviewed))]
             DeliveryCheck::AssignedMail(mail) => Disclosure::AssignedMail(mail),
         };
-        Self { frame, check }
+        Ok(Self { frame, check })
     }
 }
 

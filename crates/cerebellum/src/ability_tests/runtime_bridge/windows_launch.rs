@@ -1,15 +1,13 @@
 use super::*;
-use crate::ability_runtime::{
-    for_tests::{
-        bridge::{FakeBlock, AFTER_BLOCK_REPLY, FAKE_WINDOWS_LAUNCH},
-        guard,
-    },
-    test_guest::scripted,
-    Failure,
-};
+use crate::ability_runtime::{Failure, Progress};
 use crate::cingulate_client::wire::Execution;
 use crate::computer_capability::app_launch::{image_refusal_reply, resume_failure_reply};
 use crate::terminal_arbiter::{approved_app_cards, TerminalCause};
+use cerebellum_ability_service::for_tests::runtime::{
+    bridge::{FakeBlock, AFTER_BLOCK_REPLY, FAKE_WINDOWS_LAUNCH},
+    guard,
+    test_guest::scripted,
+};
 use std::future;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -150,7 +148,7 @@ async fn run_two_blocks(first: &'static str, second: &'static str, stop_after: u
             )
             .await;
         assert!(matches!(result, Err(Failure::Stopped)), "{result:?}");
-        worker_acted.store(progress.acted, Ordering::SeqCst);
+        worker_acted.store(progress.acted(), Ordering::SeqCst);
         Ok(())
     };
     run_arbitrated_route(

@@ -1,10 +1,8 @@
 use crate::{
-    ability_source::{
-        for_tests::{block, stop_poll, Fake, Request},
-        QueueError, SourceLease, SourceOutcome, SourceUnit, UnitKind,
-    },
+    ability_source::{QueueError, SourceLease, SourceOutcome, SourceUnit, UnitKind},
     TerminalArbiter,
 };
+use cerebellum_ability_service::for_tests::ability_source::{block, stop_poll, Fake, Request};
 use std::{sync::Arc, time::Duration};
 use tokio::time::Instant;
 
@@ -32,7 +30,7 @@ fn stop(terminal: &TerminalArbiter) {
 }
 
 async fn lease(unit: &SourceUnit) -> SourceLease {
-    unit.arrive(gate()).unwrap().wait().await.unwrap()
+    unit.arrive_for_test(gate()).unwrap().wait().await.unwrap()
 }
 
 #[tokio::test(start_paused = true)]
@@ -42,7 +40,7 @@ async fn queued_stop_leaves_no_source_call_or_dispatch_mark_and_unblocks_success
     let source = Arc::new(Fake::default());
     let holder = lease(&unit).await;
     let stopped = gate();
-    let ticket = unit.arrive(stopped.clone()).unwrap();
+    let ticket = unit.arrive_for_test(stopped.clone()).unwrap();
     let queued_source = source.clone();
     let waiting = tokio::spawn(async move {
         let mut lease = ticket.wait().await?;
@@ -67,7 +65,12 @@ async fn stop_after_acquisition_starts_nothing_but_dispatched_work_finishes_with
     let unit = SourceUnit::new(UnitKind::Outlook);
     let source = Arc::new(Fake::default());
     let stopped = gate();
-    let mut before_dispatch = unit.arrive(stopped.clone()).unwrap().wait().await.unwrap();
+    let mut before_dispatch = unit
+        .arrive_for_test(stopped.clone())
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
     stop(&stopped);
     assert_eq!(
         before_dispatch
@@ -79,7 +82,12 @@ async fn stop_after_acquisition_starts_nothing_but_dispatched_work_finishes_with
     drop(before_dispatch);
 
     let stopped = gate();
-    let mut dispatched = unit.arrive(stopped.clone()).unwrap().wait().await.unwrap();
+    let mut dispatched = unit
+        .arrive_for_test(stopped.clone())
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
     let (blocked, release) = block();
     let dispatched_source = source.clone();
     let work = tokio::spawn(async move {

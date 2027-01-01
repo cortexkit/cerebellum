@@ -74,7 +74,7 @@ async fn every_view_checks_the_same_grants_and_terminal_stop() {
     scope_call(
         terminal.clone(),
         grant_enforcement::scope(crate::CancelHandle::pending(), async {
-            let invocation = crate::ability_runtime::invocation_guard_for_test();
+            let invocation = cerebellum_ability_service::for_tests::runtime::guard();
             grant_enforcement::track_invocation(&invocation);
             let grants = grant_enforcement::current_grants().unwrap();
             assert!(Arc::ptr_eq(

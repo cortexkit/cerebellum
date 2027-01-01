@@ -58,7 +58,11 @@ pub(crate) async fn handle(
     let address = (h.ver, h.channel, h.epoch, h.corr);
     let send_frame = |frame| -> ReplyFuture<'_> { Box::pin(crate::send(writer, frame)) };
     let send_stored = |reply| -> ReplyFuture<'_> {
-        Box::pin(crate::egress::StoredReply::from(reply).send(writer, planes))
+        Box::pin(async move {
+            crate::egress::StoredReply::try_from(reply)?
+                .send(writer, planes)
+                .await
+        })
     };
     let services = service::Services {
         store: planes.management.abilities.ability_grants.as_ref(),

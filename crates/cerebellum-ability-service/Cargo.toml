@@ -8,12 +8,53 @@ publish = false
 description = "Serve abilities and Mail for ck-cerebellum."
 
 [features]
-test-support = []
-module-test-support = []
+test-support = ["cerebellum-desktop/test-support", "cerebellum-permissions/test-support", "dep:cortexkit-test-support"]
+module-test-support = ["cerebellum-desktop/module-test-support", "cerebellum-permissions/module-test-support"]
+desk-probe = ["cerebellum-desktop/desk-probe", "cerebellum-macos/desk-probe"]
 
 [dependencies]
+base64 = "0.22"
+cerebellum-ability = { path = "../cerebellum-ability" }
+cerebellum-ability-host = { path = "../cerebellum-ability-host" }
+cerebellum-browser = { path = "../cerebellum-browser" }
+cerebellum-computer = { path = "../cerebellum-computer" }
+cerebellum-core = { path = "../cerebellum-core" }
+cerebellum-desktop = { path = "../cerebellum-desktop" }
+cerebellum-permissions = { path = "../cerebellum-permissions" }
+cortexkit-bus-client = "=0.7.5"
+cortexkit-mail-source = "=0.1.0"
+cortexkit-role-agent-data = { workspace = true }
+cortexkit-role-tool-provider = "=0.15.49"
+cortexkit-test-support = { version = "=0.1.20", optional = true }
+futures-util = { version = "=0.3.34", default-features = false, features = ["std"] }
+getrandom = "=0.2.17"
+icu_normalizer = { version = "=2.4.0", default-features = false, features = ["compiled_data"] }
+png = "=0.17.16"
+serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
+subc-protocol = { workspace = true }
+subc-transport = { workspace = true }
+tokio = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.4", features = ["fs", "process"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+cerebellum-linux = { path = "../cerebellum-linux" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 cerebellum-macos = { path = "../cerebellum-macos" }
-cerebellum-permissions = { path = "../cerebellum-permissions" }
+unicode-segmentation = "=1.12.0"
+
+[dev-dependencies]
+cerebellum-browser = { path = "../cerebellum-browser", features = ["test-support"] }
+cerebellum-core = { path = "../cerebellum-core", features = ["test-support"] }
+cerebellum-desktop = { path = "../cerebellum-desktop", features = ["test-support"] }
+cerebellum-permissions = { path = "../cerebellum-permissions", features = ["test-support"] }
+cortexkit-test-support = "=0.1.20"
+jpeg-encoder = "=0.6.1"
+tokio = { workspace = true, features = ["test-util"] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+cerebellum-ability-pim = { path = "../cerebellum-ability-pim", features = ["test-support"] }

@@ -202,24 +202,25 @@ async fn unbound_photoshop_is_hidden_even_with_a_saved_grant() {
 async fn app_command_choices_and_confirmed_grant_reach_only_the_guarded_handler() {
     let mut f = fixture(Platform::MacOs);
     let observed = Arc::new(Mutex::new(Vec::new()));
-    Arc::get_mut(&mut f.planes.management)
-        .unwrap()
-        .abilities
-        .ability_access_fixture
-        .invoke_app_command = Some(Arc::new({
-        let observed = Arc::clone(&observed);
-        move |_, args| {
-            let (command, outcome) = match args {
-                CommandArgs::MailCreateDraft(_) => (AppCommand::MailCreateDraft, Outcome::Created),
-                CommandArgs::MailSend(_) => (AppCommand::MailSend, Outcome::Sent),
-                CommandArgs::PhotoshopDocuments | CommandArgs::PhotoshopExport(_) => {
-                    panic!("the Mail fixture received a Photoshop command")
-                }
-            };
-            observed.lock().unwrap().push(command);
-            Box::pin(async move { outcome })
-        }
-    }));
+    cerebellum_ability_service::for_tests::ability::set_invoke_app_command(
+        &mut Arc::get_mut(&mut f.planes.management).unwrap().abilities,
+        Some(Arc::new({
+            let observed = Arc::clone(&observed);
+            move |_, args| {
+                let (command, outcome) = match args {
+                    CommandArgs::MailCreateDraft(_) => {
+                        (AppCommand::MailCreateDraft, Outcome::Created)
+                    }
+                    CommandArgs::MailSend(_) => (AppCommand::MailSend, Outcome::Sent),
+                    CommandArgs::PhotoshopDocuments | CommandArgs::PhotoshopExport(_) => {
+                        panic!("the Mail fixture received a Photoshop command")
+                    }
+                };
+                observed.lock().unwrap().push(command);
+                Box::pin(async move { outcome })
+            }
+        })),
+    );
 
     let reader = stored_version(&f, builtin_manifest(Token::Mail));
     let key = Some("app-command-grants:1");

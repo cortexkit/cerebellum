@@ -11,12 +11,12 @@ use subc_protocol::{
 use crate::{
     ability::{AbilityPlane, MAIL_DRAFTS},
     ability_grants::{turn_on::AbilityVersion, AbilityGrants, GrantRow, Picks},
-    ability_use::host_command::mail::tests::{Fake, Step::*},
     cingulate_client::{desk::ConsentDesk, features::CingulateFeatures, ScriptedCingulate},
     email_rules::{self, Add, ComputerId, Effect, RecipientScope, ReviewedAccount},
     journal::call_records::{CallRecords, InMemoryCallRecordStorage},
     AcceptedBindFacts, HealthState, Planes,
 };
+use cerebellum_ability_service::for_tests::mail_commands::{Fake, Step::*};
 
 pub use super::mail_vectors::{excludes, recording, ACCOUNT, MESSAGE, SCOPE};
 
@@ -64,10 +64,10 @@ impl Fixture {
         grants.enable_unrestricted_mail_fixture(AGENT);
         seed(&grants);
         management.abilities.ability_grants = Some(grants);
-        management
-            .abilities
-            .ability_access_fixture
-            .invoke_app_command = Some(fake.driver());
+        cerebellum_ability_service::for_tests::ability::set_invoke_app_command(
+            &mut management.abilities,
+            Some(fake.driver()),
+        );
         let computer = ComputerId::from_connected_devices_self(MACHINE.into()).unwrap();
         management
             .abilities

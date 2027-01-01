@@ -36,12 +36,14 @@ impl NoticeQueue for Publisher {
 }
 
 pub(crate) fn consumer(install: &Arc<Reconciler>) -> Arc<Consumer> {
-    Arc::new(crate::ability_catalog::for_tests::consumer_with(
-        tests::empty_route(),
-        Some(tests::copy_store(install)),
-        Some(Arc::clone(install)),
-        Arc::default(),
-    ))
+    Arc::new(
+        cerebellum_ability_service::for_tests::catalog::consumer_with(
+            tests::empty_route(),
+            Some(tests::copy_store(install)),
+            Some(Arc::clone(install)),
+            Arc::default(),
+        ),
+    )
 }
 
 pub(crate) fn planes(install: &Loaded) -> Planes {

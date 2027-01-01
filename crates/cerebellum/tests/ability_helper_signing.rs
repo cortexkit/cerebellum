@@ -25,13 +25,13 @@ mod ability_source {
 #[path = "../../cerebellum-permissions/src/test_support/hang_guard.rs"]
 mod test_support;
 
-#[path = "../src/ability_helper/paths.rs"]
+#[path = "../../cerebellum-ability-service/src/ability_helper/paths.rs"]
 mod paths;
 
-#[path = "../src/ability_helper/macos.rs"]
+#[path = "../../cerebellum-ability-service/src/ability_helper/macos.rs"]
 mod macos;
 
-#[path = "../src/ability_helper/macos_tests/shared_fixture.rs"]
+#[path = "../../cerebellum-ability-service/src/ability_helper/macos_tests/shared_fixture.rs"]
 mod shared_fixture;
 
 mod macos_tests {

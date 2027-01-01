@@ -1,14 +1,14 @@
 use super::*;
-use crate::ability_runtime::{
-    for_tests::bridge::{BrowserFixture, TestAnswer as Answer, TestEnding as Ending},
-    inner::Request,
-};
+use crate::ability_runtime::inner::Request;
 use crate::browser_session::{
     BrowserClickOutcome, BrowserClickPosition, BrowserInputEvent, ClickDriveError, ClickNavigation,
 };
 use crate::snapshot_store::{
     AxRecord, BackendNodeIdentity, CommittedDocument, FrameDocument, RefRecord, SnapshotKind,
     SnapshotRef,
+};
+use cerebellum_ability_service::for_tests::runtime::bridge::{
+    BrowserFixture, TestAnswer as Answer, TestEnding as Ending,
 };
 
 const CHILD_TEXT: &str = "private child text without a ref";
@@ -222,9 +222,9 @@ fn launcher_planes(site: SiteFixture) -> (Planes, Arc<Launcher>) {
 #[tokio::test]
 async fn install_check_package_reads_title_in_its_own_browser() {
     use crate::{
-        ability_tests::catalog::service_fixture::install_and_grant, ability_use::OBSERVED_PROGRESS,
-        call_context::CALL_DEADLINE,
+        ability_tests::catalog::service_fixture::install_and_grant, call_context::CALL_DEADLINE,
     };
+    use cerebellum_ability_service::for_tests::ability_use::OBSERVED_PROGRESS;
 
     const TITLE: &str = r#"Catalog fixture · "Page title" \n"#;
     const ABILITY: &str = "@cortexkit/ability-install-check";

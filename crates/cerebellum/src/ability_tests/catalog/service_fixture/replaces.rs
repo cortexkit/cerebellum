@@ -6,13 +6,11 @@ use subc_protocol::FrameType;
 use super::Home;
 use crate::ability_catalog::reconcile::tests::{active, copy_store, publish_fixture, run, ROOT};
 use crate::{
-    ability_catalog::{
-        test_packages::{digest, Catalog, Fixture},
-        CHECK, SERVICE,
-    },
+    ability_catalog::{CHECK, SERVICE},
     ability_tests::catalog::check_tests::{bind, call, entorhinal},
     HealthState, Planes,
 };
+use cerebellum_permissions::ability_catalog::test_packages::{digest, Catalog, Fixture};
 
 const NEW_VERSION: &str = "1.1.0";
 
@@ -61,12 +59,14 @@ async fn checked_update(
         }
     }
 
-    let consumer = Arc::new(crate::ability_catalog::for_tests::consumer_with(
-        Arc::new(Catalog::new(vec![package])),
-        Some(copy_store(&install)),
-        Some(Arc::clone(&install)),
-        Arc::default(),
-    ));
+    let consumer = Arc::new(
+        cerebellum_ability_service::for_tests::catalog::consumer_with(
+            Arc::new(Catalog::new(vec![package])),
+            Some(copy_store(&install)),
+            Some(Arc::clone(&install)),
+            Arc::default(),
+        ),
+    );
     let mut planes = Planes::new(Arc::new(HealthState::default()));
     planes.catalog = Some(consumer);
     let (kind, body) = bind(&planes, Some(entorhinal()), SERVICE).await;

@@ -4,10 +4,7 @@ use crate::outlook_guard::{
     Setting,
 };
 use crate::{
-    ability::{
-        for_tests::{available, Availability, SourceRead, StatusSource},
-        Refusal,
-    },
+    ability::Refusal,
     ability_tests::readers::for_readers::{
         assert_refusal, body, call, exchange, fixture, flow, list, reserved, DESCRIBE,
         SCOPE_CHOICES,
@@ -18,6 +15,9 @@ use cerebellum_ability::{
     page::ScopeChoice,
     tokens::{Platform, Token},
     BoundScope, ValidatedArgs,
+};
+use cerebellum_ability_service::for_tests::ability::{
+    available, Availability, SourceRead, StatusSource,
 };
 use serde_json::json;
 use std::sync::{

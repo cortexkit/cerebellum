@@ -8,11 +8,9 @@ use super::*;
 
 #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
 mod notes;
-use crate::{
-    ability_grants::organizer::fixture::{Phase, Step},
-    ability_use::organizer::replies::Refusal,
-};
+use crate::ability_grants::organizer::fixture::{Phase, Step};
 use cerebellum_ability::helper_server::pim_changes::{ChangeRefusal, InspectReply};
+use cerebellum_ability_service::for_tests::organizer::ask;
 use sha2::{Digest, Sha256};
 
 mod privacy;
@@ -75,14 +73,14 @@ fn done(revision: &str) -> ApplyOutcome {
 }
 
 async fn finish(admitted: Admitted, last: Arc<Final>, helper: Arc<Helper>) -> Outcome {
-    let approved = match admitted.ask().await {
+    let approved = match ask(admitted).await {
         Ok(approved) => approved,
         Err(refusal) => return Outcome::ChangeRefused(refusal),
     };
-    assert!(!approved.admission().terminal.witness().committed());
+    assert!(!approved.committed());
     let stops = *last.stops.lock().unwrap();
     if stops == Some(Stops::BeforeCheck) {
-        return approved.refused(Refusal::new("expired"));
+        return approved.refused("expired");
     }
     let fresh = last.fresh.lock().unwrap().take();
     let fresh = fresh.unwrap_or_else(|| helper.inspect.lock().unwrap().clone());
@@ -95,15 +93,18 @@ async fn finish(admitted: Admitted, last: Arc<Final>, helper: Arc<Helper>) -> Ou
         Err(refusal) => return Outcome::ChangeRefused(refusal),
     };
     if stops == Some(Stops::AfterCheck) {
-        return finalized.completion.refused(Refusal::new("withdrawn"));
+        return finalized.refused("withdrawn");
     }
     // What an `apply` is made from.
-    assert!(fresh == *finalized.inspection);
-    assert!(matches!(finalized.expected, ExpectedResult::Present { .. }));
-    assert!(!finalized.admission.terminal.witness().committed());
-    let by_rule = finalized.by_rule;
+    assert!(fresh == *finalized.inspection());
+    assert!(matches!(
+        finalized.expected(),
+        ExpectedResult::Present { .. }
+    ));
+    assert!(!finalized.committed());
+    let by_rule = finalized.by_rule();
     finalized
-        .apply_for_test(|| {
+        .apply(|| {
             last.by_rule.lock().unwrap().push(by_rule);
             last.applies.fetch_add(1, Ordering::SeqCst);
             if let Some(run) = last.during_apply.lock().unwrap().take() {
@@ -127,12 +128,12 @@ async fn asking() -> (Rig, Arc<Final>) {
         by_rule: Mutex::default(),
     });
     let (state, helper) = (last.clone(), rig.helper.clone());
-    rig.management()
-        .abilities
-        .ability_access_fixture
-        .finish_change = Some(Arc::new(move |admitted| {
-        Box::pin(finish(admitted, state.clone(), helper.clone()))
-    }));
+    cerebellum_ability_service::for_tests::ability::set_finish_change(
+        &mut rig.management().abilities,
+        Some(Arc::new(move |admitted| {
+            Box::pin(finish(admitted, state.clone(), helper.clone()))
+        })),
+    );
     rig.approval_features(true, true);
     rig.list(&[reminder("1", &[])]).await;
     rig.inspect_replies(inspected_task("1"));

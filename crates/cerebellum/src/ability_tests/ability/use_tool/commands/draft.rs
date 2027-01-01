@@ -2,7 +2,7 @@ use super::*;
 
 mod automation;
 
-use crate::ability_use::host_command::mail::tests::{
+use cerebellum_ability_service::for_tests::mail_commands::{
     cancel_only_invocation_after_mark, check_single_mark, Change, Fake, Step, Step::*, TEXT,
 };
 use std::time::Duration;
@@ -542,7 +542,7 @@ async fn desk_refusal_without_an_outer_stop_delivers_one_cancelled_terminal() {
         &mut f,
         fake.driver_with(move |context| {
             context
-                .terminal
+                .terminal_for_test()
                 .track_consent_for_test(Arc::clone(&desk), ASK)
         }),
     );

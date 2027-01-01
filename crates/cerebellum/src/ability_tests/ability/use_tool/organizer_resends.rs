@@ -7,13 +7,13 @@ use cortexkit_test_support::ScratchDir;
 use super::*;
 use crate::{
     ability_grants::organizer::fixture::{Store, StoredAbility},
-    ability_use::KeptGrant,
     flat_tools::COMPUTER_USE,
     journal::call_records::{
         principal_label, Begin, CallRecords, CallScope, CallTicket, DispatchEvidence,
         InMemoryCallRecordStorage, ReplayAction, ReplayTool, ScopeIdentity, Settlement,
     },
 };
+use cerebellum_ability_service::for_tests::organizer::kept_change;
 use cerebellum_core::journal::CallOriginRecord;
 
 const EDIT: &str = "events.edit";
@@ -58,6 +58,18 @@ fn rig() -> Rig {
     rig.restart_records();
     rig.turn_on();
     rig
+}
+
+#[test]
+fn a_kept_change_requires_both_the_grant_and_its_live_opt_in() {
+    let rig = rig();
+    assert!(kept_change(rig.store(), AGENT, CALENDAR).is_some());
+    rig.turn_off();
+    assert!(rig.store().snapshot(AGENT, CALENDAR).unwrap().row.is_some());
+    assert!(kept_change(rig.store(), AGENT, CALENDAR).is_none());
+    rig.turn_on();
+    rig.store().revoke(AGENT, CALENDAR).unwrap().unwrap();
+    assert!(kept_change(rig.store(), AGENT, CALENDAR).is_none());
 }
 
 impl Rig {
@@ -116,11 +128,10 @@ impl Rig {
 
     /// Bind the permission the change runs under now.
     fn bind_change(&self, key: &str) {
-        let stamp = self.store().snapshot(AGENT, CALENDAR).unwrap().stamp;
         self.planes.calls.bind_ability_grant(
             "reserved:prefrontal".into(),
             key.into(),
-            KeptGrant::for_change(CALENDAR.into(), stamp, self.generation()),
+            kept_change(self.store(), AGENT, CALENDAR).unwrap(),
         );
     }
 

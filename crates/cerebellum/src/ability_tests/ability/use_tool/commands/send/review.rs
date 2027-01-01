@@ -366,7 +366,7 @@ async fn cancelled_unanswered_filing_releases_review_and_guard_while_withdrawing
     with_adapter(
         &mut f,
         fake.driver_with(move |context| {
-            assert!(capture.set(Arc::clone(&context.guard)).is_ok());
+            assert!(capture.set(Arc::clone(context.guard())).is_ok());
         }),
     );
     let (filing, file_reply) = controlled(&f, REQUEST);

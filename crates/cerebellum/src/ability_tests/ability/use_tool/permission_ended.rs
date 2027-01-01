@@ -142,7 +142,8 @@ async fn a_permission_that_ends_while_a_repeated_answer_waits_to_be_sent_withhol
 async fn a_withheld_answer_says_that_the_ability_had_acted() {
     let fixture = fixture_with(None);
     let stamp = fixture.store().snapshot(AGENT, CALENDAR).unwrap().stamp;
-    let kept = crate::ability_use::for_tests::kept_after_one_action(CALENDAR, stamp);
+    let kept =
+        cerebellum_ability_service::for_tests::ability_use::kept_after_one_action(CALENDAR, stamp);
     fixture.store().revoke(AGENT, CALENDAR).unwrap().unwrap();
     let answer = json!({"ability": CALENDAR, "result": TITLE});
 

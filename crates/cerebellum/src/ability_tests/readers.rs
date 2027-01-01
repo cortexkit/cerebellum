@@ -1,11 +1,5 @@
 use crate::{
     ability::{
-        for_tests::{
-            available,
-            reader::{self, CALL, DESCRIBE, SCOPE_CHOICES, SETUP},
-            status::{Block, FakeStatus, Release},
-            stores, Availability, StatusSource,
-        },
         platform,
         serving::{ReadReply, ReadRequest, ReadResult},
         AbilityPlane, Refusal, StoreCall,
@@ -23,6 +17,12 @@ use cerebellum_ability::{
     schema::token_schemas,
     tokens::{Platform, Token},
     validate_args, validate_scope, BoundScope, ValidatedArgs,
+};
+use cerebellum_ability_service::for_tests::ability::{
+    available,
+    reader::{self, CALL, DESCRIBE, SCOPE_CHOICES, SETUP},
+    status::{Block, FakeStatus, Release},
+    stores, Availability, StatusSource,
 };
 use serde_json::{json, Map, Value};
 use std::sync::{
@@ -43,8 +43,12 @@ pub(crate) mod for_readers {
     pub(crate) use super::{
         assert_refusal, body, exchange, facts, fixture, flow, principal, request,
     };
-    pub(crate) use crate::ability::for_tests::reader::{call, list, CALL, DESCRIBE, SCOPE_CHOICES};
-    pub(crate) use crate::ability::for_tests::status::{Block, FakeStatus, Release};
+    pub(crate) use cerebellum_ability_service::for_tests::ability::reader::{
+        call, list, CALL, DESCRIBE, SCOPE_CHOICES,
+    };
+    pub(crate) use cerebellum_ability_service::for_tests::ability::status::{
+        Block, FakeStatus, Release,
+    };
 }
 
 pub(crate) fn principal(name: &str) -> Option<Principal> {
@@ -79,7 +83,10 @@ pub(crate) fn flow() -> AcceptedBindFacts {
 }
 
 fn unit_in(planes: &Planes, token: Token) -> Option<&SourceUnit> {
-    crate::ability::for_tests::unit(&planes.management.abilities.abilities, token)
+    cerebellum_ability_service::for_tests::ability::unit(
+        &planes.management.abilities.abilities,
+        token,
+    )
 }
 
 pub(crate) fn fixture(source: Arc<dyn StatusSource>, platform: Platform) -> Planes {
@@ -94,7 +101,7 @@ pub(crate) fn fixture(source: Arc<dyn StatusSource>, platform: Platform) -> Plan
 
 async fn wait_for_status_to_release(unit: &SourceUnit) {
     let gate = Arc::new(TerminalArbiter::new(request(json!({"method": DESCRIBE}))));
-    let waiting = unit.arrive(gate).unwrap().wait();
+    let waiting = unit.arrive_for_test(gate).unwrap().wait();
     tokio::pin!(waiting);
     loop {
         tokio::select! {
@@ -334,7 +341,7 @@ async fn assert_pending(method: &str, route: AcceptedBindFacts, code: &str) {
     let gate = Arc::new(TerminalArbiter::new(request(json!({"method": method}))));
     let holder = unit_in(&planes, Token::Calendar)
         .unwrap()
-        .arrive(gate)
+        .arrive_for_test(gate)
         .unwrap()
         .wait()
         .await
@@ -413,7 +420,7 @@ async fn busy_unit_describe_uses_queue_limit_and_still_returns_tokens() {
     let gate = Arc::new(TerminalArbiter::new(request(json!({"method":DESCRIBE}))));
     let holder = unit_in(&planes, Token::Calendar)
         .unwrap()
-        .arrive(gate)
+        .arrive_for_test(gate)
         .unwrap()
         .wait()
         .await
@@ -454,7 +461,7 @@ async fn queued_then_hung_status_gets_a_source_budget_after_the_queue_wait() {
     let gate = Arc::new(TerminalArbiter::new(request(json!({"method": DESCRIBE}))));
     let holder = unit_in(&planes, Token::Calendar)
         .unwrap()
-        .arrive(gate)
+        .arrive_for_test(gate)
         .unwrap()
         .wait()
         .await

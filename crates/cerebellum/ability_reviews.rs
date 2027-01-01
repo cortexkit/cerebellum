@@ -1,8 +1,16 @@
 //! Build the same ability switches in the module and in the ability service.
 
-use super::{notes_review, organizer_changes_review, review_keys};
+use super::{notes_review, organizer_changes_review, review_keys, windows_agent_browser_review};
 
 pub(super) fn bind(module_test_support_feature: &str) {
+    use windows_agent_browser_review::{windows_agent_browser_reviewed, WINDOWS_AGENT_BROWSER_KEY};
+    println!("cargo:rerun-if-env-changed={WINDOWS_AGENT_BROWSER_KEY}");
+    bind_cfg(
+        "windows_agent_browser_reviewed",
+        windows_agent_browser_reviewed(
+            &std::env::var(WINDOWS_AGENT_BROWSER_KEY).unwrap_or_default(),
+        ),
+    );
     let module_test_support = std::env::var_os(module_test_support_feature).is_some();
     use review_keys::ABILITY_PACKAGE_HOST_KEY as KEY;
     println!("cargo:rerun-if-env-changed={KEY}");

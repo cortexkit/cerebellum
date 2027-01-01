@@ -4,7 +4,6 @@
 use super::*;
 use crate::{
     journal::call_records::{CallRecords, CallState, InMemoryCallRecordStorage, RETENTION},
-    photoshop_export::command::{self, Automation, Dialogs, Ended, Moment, Why},
     test_support::pretend_photoshop::{
         entries, Act,
         Sent::{
@@ -15,6 +14,9 @@ use crate::{
     TerminalCause,
 };
 use cerebellum_ability::{app_command::PhotoshopFormat, package::PHOTOSHOP_EXPORT};
+use cerebellum_ability_service::for_tests::photoshop::{
+    self as command, Automation, Dialogs, Ended, Moment, Why,
+};
 use cortexkit_test_support::ScratchDir;
 use std::{
     path::Path,
@@ -70,7 +72,7 @@ fn desk(open: &[(i32, &str)]) -> Desk {
     let scratch = ScratchDir::new("pretend-photoshop");
     let stage = Stage::new(scratch.path(), open);
     #[cfg(app_commands_reviewed)]
-    let mail = crate::ability_use::host_command::mail::tests::Fake::default().driver();
+    let mail = cerebellum_ability_service::for_tests::mail_commands::Fake::default().driver();
     #[cfg(not(app_commands_reviewed))]
     let mail: TestAdapter = Arc::new(|_, _| panic!("the Photoshop key does not enable Mail"));
     let mut f = rig();
@@ -209,11 +211,12 @@ impl Desk {
 
     /// Run `step` once the next call's activity has been recorded.
     fn after_activity(&mut self, step: impl Fn() + Send + Sync + 'static) {
-        Arc::get_mut(&mut self.f.planes.management)
-            .unwrap()
-            .abilities
-            .ability_access_fixture
-            .audit_written = Some(Box::new(step));
+        cerebellum_ability_service::for_tests::ability::set_audit_written(
+            &mut Arc::get_mut(&mut self.f.planes.management)
+                .unwrap()
+                .abilities,
+            Some(Box::new(step)),
+        );
     }
 
     /// Run `step` once, when the next answer already waits to be sent.
@@ -1288,11 +1291,11 @@ async fn a_lost_mail_worker_keeps_its_answers() {
         let adapter: TestAdapter = Arc::new(move |context, _| {
             if marked {
                 let cutoff = Instant::now() + HANG_GUARD;
-                let checked = Arc::clone(&context.terminal)
+                let checked = Arc::clone(context.terminal())
                     .check_mutation(cutoff)
                     .unwrap();
                 assert!(checked.begin(cutoff).is_ok());
-                context.terminal.witness().mark_committed();
+                context.terminal().witness().mark_committed();
             }
             panic!("the worker is lost")
         });

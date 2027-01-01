@@ -3,7 +3,7 @@
 // The module compiles this same list with its own cfgs, rather than comparing
 // two values reported by the build scripts before rustc sees their flags.
 #[doc(hidden)]
-pub const ENABLED: [bool; 12] = [
+pub const ENABLED: [bool; 13] = [
     cfg!(ability_package_host_reviewed),
     cfg!(any_app_commands_reviewed),
     cfg!(app_commands_reviewed),
@@ -16,4 +16,5 @@ pub const ENABLED: [bool; 12] = [
     cfg!(notes_reviewed),
     cfg!(organizer_changes_reviewed),
     cfg!(photoshop_export_reviewed),
+    cfg!(windows_agent_browser_reviewed),
 ];

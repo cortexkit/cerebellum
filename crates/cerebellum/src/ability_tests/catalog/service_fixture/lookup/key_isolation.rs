@@ -133,18 +133,21 @@ async fn package_host_release_key_isolated() {
     let (unsupported, other_pin) = publish_fixture(unlisted, REVOKED, "1.0.0", "inc", true);
     let pins = [pin, other_pin];
     let route = next(1, &pins, vec![supported, unsupported]);
-    let consumer = Arc::new(crate::ability_catalog::for_tests::consumer_with(
-        Arc::new(route.clone()),
-        Some(copy_store(&install)),
-        Some(install.clone()),
-        Arc::default(),
-    ));
+    let consumer = Arc::new(
+        cerebellum_ability_service::for_tests::catalog::consumer_with(
+            Arc::new(route.clone()),
+            Some(copy_store(&install)),
+            Some(install.clone()),
+            Arc::default(),
+        ),
+    );
     let mut planes = planes(&install);
     planes.catalog = Some(consumer.clone());
     Arc::get_mut(&mut planes.management)
         .unwrap()
         .abilities
-        .abilities = crate::ability::fake_calendar_plane().into();
+        .abilities =
+        cerebellum_ability_service::for_tests::ability::stores::fake_calendar_plane().into();
     let consent = ScriptedCingulate::new();
     planes.consent = Arc::new(ConsentDesk::new(Arc::new(consent.clone())));
 

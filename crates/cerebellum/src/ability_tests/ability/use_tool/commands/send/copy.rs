@@ -2,7 +2,7 @@
 //! email goes out with the copy, and nobody else may be there.
 
 use super::*;
-use crate::ability_use::host_command::mail::tests::Added;
+use cerebellum_ability_service::for_tests::mail_commands::Added;
 
 /// The sender as Mail shows it. The account lists it in this spelling, too.
 const ME: &[&str] = &["From@EXAMPLE.net"];

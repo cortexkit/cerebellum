@@ -6,10 +6,8 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 use super::*;
-use crate::{
-    ability_helper::change_turn::{ChangeDeadline, ChangeTurn},
-    test_support::HANG_GUARD,
-};
+use crate::test_support::HANG_GUARD;
+use cerebellum_ability_service::for_tests::organizer::{hold_turn, HeldTurn};
 
 /// How long an `apply` may take, so it must start that much before the call has
 /// to be answered.
@@ -62,7 +60,7 @@ impl Rig {
         activity_endings(&export, &[COMPLETE])
     }
 
-    pub(super) async fn take_turn(&self) -> ChangeTurn {
+    pub(super) async fn take_turn(&self) -> HeldTurn {
         let turns = self
             .planes
             .management
@@ -70,9 +68,9 @@ impl Rig {
             .abilities
             .change_turns()
             .unwrap();
-        let deadline = ChangeDeadline::new(Instant::now() + 6 * SOURCE);
+        let deadline = Instant::now() + 6 * SOURCE;
         let terminal = TerminalArbiter::new(request(json!({})));
-        turns.take(deadline, &terminal).await.ok().unwrap()
+        hold_turn(turns, deadline, &terminal).await.unwrap()
     }
 
     /// Complete the reminder with this call key.
@@ -264,10 +262,10 @@ async fn a_rule_needs_current_revocations_at_the_commit_and_at_the_handoff() {
             };
             let at_commit = at_handoff.then(|| Arc::new(begin.clone()) as Arc<_>);
             let rig = ready_with(|rig| {
-                rig.management()
-                    .abilities
-                    .ability_access_fixture
-                    .after_change_commit = at_commit;
+                cerebellum_ability_service::for_tests::ability::set_after_change_commit(
+                    &mut rig.management().abilities,
+                    at_commit,
+                );
             })
             .await;
             *planes.lock().unwrap() = Arc::downgrade(&rig.planes.management);
@@ -442,15 +440,15 @@ async fn a_change_that_is_too_late_after_its_commit_was_never_sent() {
     let call_ends = Arc::new(std::sync::OnceLock::<Instant>::new());
     let known = call_ends.clone();
     let rig = ready_with(|rig| {
-        rig.management()
-            .abilities
-            .ability_access_fixture
-            .after_change_commit = Some(Arc::new(move || {
-            let last_start = *known.get().unwrap() - SOURCE;
-            let left = last_start.saturating_duration_since(Instant::now());
-            assert!(!left.is_zero(), "the change got to its commit in time");
-            std::thread::sleep(left);
-        }));
+        cerebellum_ability_service::for_tests::ability::set_after_change_commit(
+            &mut rig.management().abilities,
+            Some(Arc::new(move || {
+                let last_start = *known.get().unwrap() - SOURCE;
+                let left = last_start.saturating_duration_since(Instant::now());
+                assert!(!left.is_zero(), "the change got to its commit in time");
+                std::thread::sleep(left);
+            })),
+        );
     })
     .await;
     rig.save_complete_rule();
@@ -476,10 +474,10 @@ async fn a_change_that_is_too_late_after_its_commit_was_never_sent() {
 async fn a_worker_that_fails_after_the_commit_also_says_what_became_of_the_approval() {
     for choice in ["once", "always"] {
         let rig = ready_with(|rig| {
-            rig.management()
-                .abilities
-                .ability_access_fixture
-                .after_change_commit = Some(Arc::new(|| panic!("the worker failed")));
+            cerebellum_ability_service::for_tests::ability::set_after_change_commit(
+                &mut rig.management().abilities,
+                Some(Arc::new(|| panic!("the worker failed"))),
+            );
         })
         .await;
         let (_, reply) = rig.complete_answered("1", choice).await;

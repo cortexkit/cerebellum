@@ -6,12 +6,12 @@ use super::{
     review::{filed, requester_approve, scripted_file, start},
     *,
 };
-use crate::ability_use::host_command::mail::tests::Automation;
 use crate::mail_restart::{
     self,
     tests::{started_long_ago, wanted, Act, Desk, OnQuit, Seen},
     Ended, MailRestarts, Unmet,
 };
+use cerebellum_ability_service::for_tests::mail_commands::Automation;
 
 const FIRST: &str = "Alfonso restarted Apple Mail first, because Mail had reached its limit for emails made by programs.";
 const RESTARTING: &str = "Alfonso is restarting Apple Mail, because Mail had reached its limit for emails made by programs. Nothing was sent. Try again in a minute.";

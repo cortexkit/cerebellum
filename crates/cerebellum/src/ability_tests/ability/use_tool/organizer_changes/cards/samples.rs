@@ -233,7 +233,10 @@ fn edit_contact() -> Sample {
 /// A Mac called "Studio" in London, whose Fonso has read the item.
 async fn ready(sample: &Sample) -> Rig {
     let mut rig = rig();
-    rig.management().abilities.ability_access_fixture.computer = Some(("Studio", "Europe/London"));
+    cerebellum_ability_service::for_tests::ability::set_computer(
+        &mut rig.management().abilities,
+        Some(("Studio", "Europe/London")),
+    );
     rig.approval_features(true, true);
     if let Some(id) = sample.input.get("id") {
         let read = json!({"item": {"id": id, "list": "home", "calendar": "first",

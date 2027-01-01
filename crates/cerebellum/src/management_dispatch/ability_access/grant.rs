@@ -209,7 +209,7 @@ impl Call<'_> {
             allowed.filter(|_| organizer.as_ref().is_none_or(CapturedChange::gives_nothing));
         let selections = &request.picks;
         if let Some(row) = allowed {
-            let platform = self.planes.management.abilities.abilities.platform;
+            let platform = self.planes.management.abilities.abilities.platform();
             match withdrawal::withdrawn_picks(row, platform, selections) {
                 Ok(Some(picks)) => {
                     return Ok(Checked {
@@ -363,13 +363,9 @@ impl Call<'_> {
 
     #[cfg(test)]
     async fn hold_before_commit(&self) {
-        if let Some(hold) = &self
-            .planes
-            .management
-            .abilities
-            .ability_access_fixture
-            .before_grant_commit
-        {
+        if let Some(hold) = cerebellum_ability_service::for_tests::ability::before_grant_commit(
+            &self.planes.management.abilities,
+        ) {
             hold().await;
         }
     }

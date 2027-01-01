@@ -39,11 +39,10 @@ fn rig() -> Fixture {
 }
 
 fn with_adapter(f: &mut Fixture, adapter: TestAdapter) {
-    Arc::get_mut(&mut f.planes.management)
-        .unwrap()
-        .abilities
-        .ability_access_fixture
-        .invoke_app_command = Some(adapter);
+    cerebellum_ability_service::for_tests::ability::set_invoke_app_command(
+        &mut Arc::get_mut(&mut f.planes.management).unwrap().abilities,
+        Some(adapter),
+    );
 }
 
 fn seed(f: &Fixture) {
@@ -454,9 +453,10 @@ async fn command_preparation_checks_the_original_deadline_before_the_key_and_aft
     let (proxy, frames) = mpsc::channel(8);
     let planes = f.planes.clone();
     crate::run_arbitrated_route(
-        crate::ability_use::HOST_DECODED_AT.scope(end, async move {
-            crate::handle_keyed_tool_request(valid, &proxy, &planes).await
-        }),
+        cerebellum_ability_service::for_tests::ability_use::HOST_DECODED_AT
+            .scope(end, async move {
+                crate::handle_keyed_tool_request(valid, &proxy, &planes).await
+            }),
         frames,
         writer,
         f.planes.clone(),
@@ -530,11 +530,10 @@ async fn denied_turn_on_and_failed_spawn_are_audited_once_by_the_handler() {
     let mut f = rig();
     never_invoke(&mut f);
     seed(&f);
-    Arc::get_mut(&mut f.planes.management)
-        .unwrap()
-        .abilities
-        .ability_access_fixture
-        .fail_app_command_spawn = true;
+    cerebellum_ability_service::for_tests::ability::set_fail_app_command_spawn(
+        &mut Arc::get_mut(&mut f.planes.management).unwrap().abilities,
+        true,
+    );
     let (_, reply) = wire_call(&f, command("send", INPUT, "", Some("spawn-failure"))).await;
     assert_eq!(reply["outcome"], "internal_error");
     assert_eq!(snapshot(&f, "spawn-failure").state, CallState::Refused);

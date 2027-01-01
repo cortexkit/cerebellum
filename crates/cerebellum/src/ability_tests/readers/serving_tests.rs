@@ -1,9 +1,9 @@
 use super::*;
-use crate::ability::{
-    for_tests::reader::{call, item, list, Data},
-    serving::SourceRead,
-};
 use cerebellum_ability::{filter::TaggedItem, items::Reminder, page::ScopeChoice, Item};
+use cerebellum_ability_service::for_tests::ability::{
+    reader::{call, item, list, Data},
+    SourceRead,
+};
 
 #[path = "helper_tests.rs"]
 pub(super) mod helper_tests;
@@ -127,7 +127,7 @@ async fn queued_read_taken_just_before_limit_reports_source_timeout() {
     let planes = Arc::new(planes);
     let unit = unit_in(&planes, Token::Calendar).unwrap();
     let holder = unit
-        .arrive(Arc::new(TerminalArbiter::new(request(
+        .arrive_for_test(Arc::new(TerminalArbiter::new(request(
             json!({"method":CALL}),
         ))))
         .unwrap()
@@ -187,13 +187,10 @@ async fn fresh_calendar_choices_never_outlive_the_call_that_requested_them() {
             self.reads.fetch_add(1, Ordering::SeqCst);
             if self.stop == Stop::During {
                 self.block.started.notify_one();
-                let done = self.block.done.lock().unwrap();
-                let (done, _) = self
-                    .block
-                    .wake
-                    .wait_timeout_while(done, HANG_GUARD, |done| !*done)
-                    .unwrap();
-                assert!(*done, "the call never released the calendar read");
+                assert!(
+                    self.block.released_within(HANG_GUARD),
+                    "the call never released the calendar read"
+                );
             }
             Ok(vec![ScopeChoice {
                 id: "one".into(),

@@ -31,7 +31,8 @@ const PHOTOSHOP_TESTS: &str = "crates/cerebellum-macos/src/photoshop/tests.rs";
 const DICTIONARY: &str = "crates/cerebellum-macos/src/photoshop/dictionary.md";
 const ENTRY: &str = "crates/cerebellum/src/lib.rs";
 const BINARY: &str = "crates/cerebellum/src/main.rs";
-const DESK_CHECK: &str = "crates/cerebellum/src/ability_use/host_command/mail/desk.rs";
+const DESK_CHECK: &str =
+    "crates/cerebellum-ability-service/src/ability_use/host_command/mail/desk.rs";
 const INBOX_PROBE: &str = "crates/cerebellum/examples/mail_inbox_probe/run.rs";
 const NOTES_SEAM: &str = "crates/cerebellum-macos/src/apple_notes/mod.rs";
 const NOTES_CHECK: &str = "crates/cerebellum/examples/notes_desk_check/run.rs";
@@ -41,8 +42,8 @@ const PHOTOSHOP_CHECK: &str = "crates/cerebellum/examples/photoshop_desk_check/r
 const OPENER_TESTS: &[&str] = &[
     "crates/cerebellum-macos/src/apple_mail/tests.rs",
     "crates/cerebellum-macos/src/photoshop/tests.rs",
-    "crates/cerebellum/src/ability_use/host_command/mail/native.rs",
-    "crates/cerebellum/src/mail_address/apple/native.rs",
+    "crates/cerebellum-ability-service/src/ability_use/host_command/mail/native.rs",
+    "crates/cerebellum-ability-service/src/mail_address/apple/native.rs",
 ];
 
 /// Known ways to script apps or check Automation permission: the script runner,
@@ -642,7 +643,7 @@ fn mail_events_never_make_macos_ask_and_no_test_reaches_the_question() {
         [
             "crates/cerebellum-macos/src/apple_mail/inbox.rs",
             "crates/cerebellum-macos/src/apple_mail/tests.rs",
-            "crates/cerebellum/src/ability_use/host_command/mail/native.rs",
+            "crates/cerebellum-ability-service/src/ability_use/host_command/mail/native.rs",
             "crates/cerebellum/src/management_dispatch/permission_request/mail.rs",
         ]
     );

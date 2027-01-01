@@ -40,6 +40,8 @@ use cortexkit_windows_program_info::{embed, module_name, Program};
 use review_keys::review_env;
 
 fn main() {
+    // The standalone signing test includes the service's launcher source.
+    println!("cargo:rustc-check-cfg=cfg(ability_fixtures)");
     fixture_build::bind_fixtures(
         "cerebellum",
         "module_fixtures",
@@ -51,7 +53,6 @@ fn main() {
     for arg in windows_program_linking::program_link_args() {
         println!("cargo:rustc-link-arg-bins={arg}");
     }
-    bind_windows_agent_browser_review();
     bind_takeover_timed_approval_review();
     bind_permission_notice_review();
     ability_reviews::bind("CARGO_FEATURE_TEST_SUPPORT");
@@ -90,18 +91,5 @@ fn bind_permission_notice_review() {
         Ok(true) => println!("cargo:rustc-cfg=permission_notice_reviewed"),
         Ok(false) => {}
         Err(message) => panic!("{KEY}: {message}"),
-    }
-}
-
-fn bind_windows_agent_browser_review() {
-    use windows_agent_browser_review::{
-        windows_agent_browser_reviewed, WINDOWS_AGENT_BROWSER_KEY as KEY,
-    };
-
-    println!("cargo:rerun-if-env-changed={KEY}");
-    println!("cargo:rustc-check-cfg=cfg(windows_agent_browser_reviewed)");
-    let revision = std::env::var(KEY).unwrap_or_default();
-    if windows_agent_browser_reviewed(&revision) {
-        println!("cargo:rustc-cfg=windows_agent_browser_reviewed");
     }
 }

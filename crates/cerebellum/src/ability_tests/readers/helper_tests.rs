@@ -4,6 +4,7 @@ use crate::ability_grants::{
     Reach,
 };
 use crate::{ability_helper::*, ability_source::SOURCE_LIMIT, terminal_arbiter::TerminalCause};
+use cerebellum_ability_service::for_tests::ability_helper::Manager;
 use std::{
     collections::VecDeque,
     future::Future,
@@ -920,7 +921,7 @@ async fn helper_open_prompt_stop_kills_within_one_second_and_holds_unit_until_re
     let next_gate = Arc::new(TerminalArbiter::new(request(setup_request(
         Token::Contacts,
     ))));
-    let next = unit.arrive(next_gate).unwrap().wait();
+    let next = unit.arrive_for_test(next_gate).unwrap().wait();
     tokio::pin!(next);
     tokio::select! { biased; _ = &mut next => panic!("unit must remain held"), _ = tokio::task::yield_now() => {} }
     fake.hold_reap.store(false, Ordering::SeqCst);

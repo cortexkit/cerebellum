@@ -30,7 +30,7 @@ pub(super) async fn assert_offline_refusal(install: &Loaded) {
         "ability_host_unavailable"
     };
     let mut planes = planes(install);
-    crate::ability_catalog::for_tests::set_opener(
+    cerebellum_ability_service::for_tests::catalog::set_opener(
         Arc::get_mut(planes.catalog.as_mut().unwrap()).unwrap(),
         Arc::new(Offline),
     );

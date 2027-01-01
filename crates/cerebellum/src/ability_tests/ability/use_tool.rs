@@ -1,8 +1,5 @@
 use crate::{
-    ability::{
-        for_tests::stores::{self, FakeStore},
-        Refusal, StoreCall,
-    },
+    ability::{Refusal, StoreCall},
     ability_grants::{turn_on::AbilityVersion, AbilityGrants, GrantRow, Picks},
     ability_source::{SourceUnit, UnitKind},
     ability_tests::readers::for_readers::{fixture, principal, request, Block, Release},
@@ -17,6 +14,7 @@ use cerebellum_ability::{
     package::{builtin_manifest, parse_builtin},
     tokens::{Platform, Token},
 };
+use cerebellum_ability_service::for_tests::ability::stores::{self, FakeStore};
 use serde_json::{json, Value};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -319,7 +317,7 @@ fn calendar_unit(fixture: &Fixture) -> &SourceUnit {
 }
 
 async fn hold_calendar(unit: &SourceUnit) -> crate::ability_source::SourceLease {
-    unit.arrive(Arc::new(TerminalArbiter::new(request(json!({})))))
+    unit.arrive_for_test(Arc::new(TerminalArbiter::new(request(json!({})))))
         .unwrap()
         .wait()
         .await

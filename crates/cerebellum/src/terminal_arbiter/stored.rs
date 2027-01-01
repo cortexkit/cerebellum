@@ -59,29 +59,23 @@ impl TerminalArbiter {
         let text = if self.witness.committed() {
             mail::CommandText::uncertain(command.sends)
         } else {
-            mail::CommandText {
+            mail::CommandText::stopped({
                 #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
-                residual_warning: (full["residual_message"] == true).then(|| {
+                let warning = (full["residual_message"] == true).then(|| {
                     crate::ability_use::host_command::mail::residual_warning(command.sends)
-                }),
-                ..Default::default()
-            }
+                });
+                #[cfg(not(any(mail_command_worker, all(test, mail_reviewed))))]
+                let warning = None;
+                warning
+            })
         };
         // The worker did not choose this reply. Take one snapshot of the rule
         // so the safe copy and its flags describe the same state.
         #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
-        let rule = self.rule_save.disclosure();
-        #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
-        let full = {
-            let mut full = full;
-            rule.disclose(&mut full);
-            full
-        };
-        let summary = mail::CommandSummary::from_typed_reply(&full, text, |_safe| {
-            #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
-            rule.disclose(_safe);
-        });
-        let policy = mail::Policy::ability(Default::default(), Some(summary));
+        let rule = Some(self.rule_save.disclosure());
+        #[cfg(not(any(mail_command_worker, all(test, mail_reviewed))))]
+        let rule = None;
+        let policy = mail::Policy::for_stopped_command(full, text, rule);
         let safe =
             policy.safe(crate::ability_grants::GuardRefusal::MailLimitUnknown { retryable: false });
         debug_assert!(matches!(safe, SafeReply::Redacted(_)));

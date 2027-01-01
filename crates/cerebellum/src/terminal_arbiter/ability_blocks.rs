@@ -24,11 +24,7 @@ impl Blocks {
         let Failure::Reply(mut reply) = crate::ability_grants::GuardRefusal::Deadline.into() else {
             unreachable!("deadline has a typed refusal")
         };
-        Progress {
-            host_calls: self.host_calls,
-            acted,
-        }
-        .annotate_mail_failure(&mut reply);
+        Progress::annotate_stopped_mail(self.host_calls, acted, &mut reply);
         Some(call.choose_reply(SafeReply::Withheld(reply)).body().clone())
     }
 

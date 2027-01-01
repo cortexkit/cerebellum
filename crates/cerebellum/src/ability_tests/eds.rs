@@ -1,14 +1,5 @@
 use crate::{
-    ability::{
-        for_tests::{
-            eds::{
-                self, Bus, BusFactory, Client, EdsSource, Kind, Source as EdsContainer,
-                ACCEPTED_BUS_NAMES,
-            },
-            unavailable_reason, StatusSource,
-        },
-        Refusal,
-    },
+    ability::Refusal,
     ability_grants::card_picks::{PickError, PickRequest},
     ability_tests::readers::for_readers::{
         assert_refusal, body, facts, fixture, request, reserved, CALL, DESCRIBE, SCOPE_CHOICES,
@@ -18,6 +9,12 @@ use crate::{
 use cerebellum_ability::{
     events::occurrence_id,
     tokens::{Platform, Token},
+};
+use cerebellum_ability_service::for_tests::ability::{
+    eds::{
+        self, Bus, BusFactory, Client, EdsSource, Kind, Source as EdsContainer, ACCEPTED_BUS_NAMES,
+    },
+    unavailable_reason, StatusSource,
 };
 use serde_json::{json, Value};
 use std::{

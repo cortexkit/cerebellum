@@ -996,14 +996,17 @@ async fn fixture_miss_before_first_refresh_keeps_both_agents_saved_grants() {
     let catalog = home.load_for(Arc::clone(abilities.ability_grants.as_ref().unwrap()));
     assert!(catalog.never_refreshed());
     let misses = Arc::new(AtomicUsize::new(0));
-    abilities.ability_access_fixture.resolve = Some(Box::new({
-        let misses = Arc::clone(&misses);
-        move |name| {
-            assert_eq!(name, UNKNOWN);
-            misses.fetch_add(1, Ordering::Relaxed);
-            None
-        }
-    }));
+    cerebellum_ability_service::for_tests::ability::set_resolve(
+        abilities,
+        Some(Box::new({
+            let misses = Arc::clone(&misses);
+            move |name| {
+                assert_eq!(name, UNKNOWN);
+                misses.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+        })),
+    );
     f.planes.catalog = Some(service_fixture::consumer(&catalog));
 
     f.seed_named(UNKNOWN, true, &["live"]);

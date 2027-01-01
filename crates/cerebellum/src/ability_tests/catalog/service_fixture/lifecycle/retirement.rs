@@ -1,6 +1,7 @@
 use super::*;
 use crate::ability_catalog::reconcile::tests::queued_report_incarnations;
-use crate::ability_runtime::{test_guest::scripted, AFTER_BLOCK_REPLY};
+use crate::ability_runtime::test_guest::scripted;
+use cerebellum_ability_service::for_tests::runtime::bridge::AFTER_BLOCK_REPLY;
 
 fn two_step_guest() -> Fixture {
     let mut fixture = calendar_fixture();

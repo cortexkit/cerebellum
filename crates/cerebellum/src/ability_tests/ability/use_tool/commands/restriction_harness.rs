@@ -1,7 +1,6 @@
 use super::*;
-use crate::{
-    ability_grants::mail_limit::RecordedMail, ability_use::host_command::mail::tests::Fake,
-};
+use crate::ability_grants::mail_limit::RecordedMail;
+use cerebellum_ability_service::for_tests::mail_commands::Fake;
 use std::sync::OnceLock;
 
 /// A real keyed ability request with synthetic Mail events and no desk prompt.
@@ -25,7 +24,13 @@ impl CommandHarness {
         with_adapter(
             &mut fixture,
             fake.driver_with(move |context| {
-                let _ = capture.set(context.guard.mail_call().expect("admitted Mail").recorded());
+                let _ = capture.set(
+                    context
+                        .guard()
+                        .mail_call()
+                        .expect("admitted Mail")
+                        .recorded(),
+                );
             }),
         );
         Self { fixture, admitted }

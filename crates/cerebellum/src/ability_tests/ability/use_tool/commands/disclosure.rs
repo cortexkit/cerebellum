@@ -75,9 +75,9 @@ async fn mail_command_c9_redacts_at_the_final_queue_in_both_encodings_and_on_rep
             &mut f,
             Arc::new(move |context, _| {
                 count.fetch_add(1, Ordering::SeqCst);
-                context.terminal.rule_save().unwrap().saved();
-                assert!(context.terminal.begin_mutation().is_ok());
-                context.terminal.witness().mark_committed();
+                context.terminal().rule_save().unwrap().saved();
+                assert!(context.terminal().begin_mutation().is_ok());
+                context.terminal().witness().mark_committed();
                 Box::pin(async {
                     Outcome::TextMayRemain {
                         outcome: Box::new(Outcome::Copied {
@@ -123,7 +123,7 @@ async fn mail_command_c9_redacts_at_the_final_queue_in_both_encodings_and_on_rep
 
 #[tokio::test]
 async fn mail_command_c12_redacts_a_real_sender_refusal_but_not_while_permitted() {
-    let fake = crate::ability_use::host_command::mail::tests::Fake::sole_owner();
+    let fake = cerebellum_ability_service::for_tests::mail_commands::Fake::sole_owner();
     let store = Arc::new(AbilityGrants::in_memory());
     store.enable_unrestricted_mail_fixture(AGENT);
     seed_owner(&store, AGENT);
@@ -148,7 +148,7 @@ async fn mail_command_c12_redacts_a_real_sender_refusal_but_not_while_permitted(
     let safe = json!({"outcome": "sender_not_configured"});
     assert_eq!(receive(&mut out).await.1, safe);
     assert_eq!(wire_call(&f, req).await.1, safe);
-    use crate::ability_use::host_command::mail::tests::Step::Accounts;
+    use cerebellum_ability_service::for_tests::mail_commands::Step::Accounts;
     assert_eq!(fake.steps(), [Accounts, Accounts]);
 }
 
@@ -254,8 +254,8 @@ pub(super) fn watched_store(home: &std::path::Path) -> WatchedStore {
 
 #[tokio::test]
 async fn mail_c19_a_send_filing_with_an_early_allow_is_withdrawn_if_refresh_fails() {
-    use crate::ability_use::host_command::mail::tests::{Fake, Step};
     use crate::cingulate_client::{features::CingulateFeatures, wire, Reply};
+    use cerebellum_ability_service::for_tests::mail_commands::{Fake, Step};
 
     let home = cortexkit_test_support::ScratchDir::new("mail-send-filing");
     let (store, registry, watch, _reads) = watched_store(home.path());
@@ -317,7 +317,7 @@ async fn mail_c19_a_send_filing_with_an_early_allow_is_withdrawn_if_refresh_fail
 
 #[tokio::test]
 async fn mail_command_c8_a_lost_watch_after_make_keeps_the_draft_warning() {
-    use crate::ability_use::host_command::mail::tests::{Fake, Step};
+    use cerebellum_ability_service::for_tests::mail_commands::{Fake, Step};
     let home = cortexkit_test_support::ScratchDir::new("command-watch-loss");
     let (store, _, watch, _reads) = watched_store(home.path());
     let mut fake = Fake::sole_owner();
@@ -347,7 +347,7 @@ async fn mail_command_c8_a_lost_watch_after_make_keeps_the_draft_warning() {
 
 #[tokio::test]
 async fn mail_command_c10_the_final_check_freezes_the_renewed_watch_for_reply_and_replay() {
-    use crate::ability_use::host_command::mail::tests::{Fake, Step};
+    use cerebellum_ability_service::for_tests::mail_commands::{Fake, Step};
     for (before_callback, after_issue) in [(false, false), (false, true), (true, false)] {
         let home = cortexkit_test_support::ScratchDir::new("command-renewed-authority");
         let (store, registry, watch, _reads) = watched_store(home.path());
@@ -451,7 +451,7 @@ async fn mail_command_c10_silent_replay_uses_its_own_cutoff_and_marker_does_not_
     for interruption in ["silent", "marker", "lost watch", "changed residence"] {
         let home = cortexkit_test_support::ScratchDir::new("command-replay-authority");
         let (store, registry, watch, mut reads) = watched_store(home.path());
-        let fake = crate::ability_use::host_command::mail::tests::Fake::sole_owner();
+        let fake = cerebellum_ability_service::for_tests::mail_commands::Fake::sole_owner();
         let mut f = send::with_store(&fake, store, AGENT);
         let issued = Arc::new(AtomicUsize::new(0));
         let count = issued.clone();
@@ -459,8 +459,8 @@ async fn mail_command_c10_silent_replay_uses_its_own_cutoff_and_marker_does_not_
             &mut f,
             Arc::new(move |context, _| {
                 count.fetch_add(1, Ordering::SeqCst);
-                assert!(context.terminal.begin_mutation().is_ok());
-                context.terminal.witness().mark_committed();
+                assert!(context.terminal().begin_mutation().is_ok());
+                context.terminal().witness().mark_committed();
                 Box::pin(async {
                     Outcome::Copied {
                         outcome: Box::new(Outcome::Sent),

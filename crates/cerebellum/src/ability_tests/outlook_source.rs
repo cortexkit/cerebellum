@@ -1,9 +1,6 @@
 use crate::outlook_guard::*;
 use crate::{
-    ability::{
-        for_tests::{self, outlook::*, unavailable_reason, StatusSource},
-        Refusal,
-    },
+    ability::Refusal,
     ability_tests::readers::for_readers::{
         assert_refusal, body, exchange, fixture, flow, reserved, Block, Release, CALL, DESCRIBE,
         SCOPE_CHOICES,
@@ -15,6 +12,9 @@ use cerebellum_ability::{
     time::ReminderDue,
     tokens::{Platform, Token},
     ValidatedArgs,
+};
+use cerebellum_ability_service::for_tests::ability::{
+    self as for_tests, outlook::*, unavailable_reason, StatusSource,
 };
 use serde_json::{json, Value};
 use std::{
@@ -239,10 +239,7 @@ impl Session for FakeSession {
         }
         if let Some(block) = &self.factory.block {
             block.started.notify_one();
-            let mut done = block.done.lock().unwrap();
-            while !*done {
-                done = block.wake.wait(done).unwrap();
-            }
+            block.wait_for_release();
         }
         self.factory
             .items

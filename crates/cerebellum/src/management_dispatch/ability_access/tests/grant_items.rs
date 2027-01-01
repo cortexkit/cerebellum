@@ -40,30 +40,29 @@ fn fixture_with(
         {"title":"Writer", "linux":{"desktop_id":"org.example.writer.desktop"}},
     ]);
     let routes = Arc::clone(&f.planes.routes);
-    Arc::get_mut(&mut f.planes.management)
-        .unwrap()
-        .abilities
-        .ability_access_fixture
-        .resolve = Some(Box::new(move |name| {
-        let title = if let Some(index) = name.strip_prefix(NUMBERED) {
-            format!("Example notes number {index}")
-        } else if let Some(index) = name.strip_prefix(SHORT) {
-            format!("Note {index}")
-        } else if LONG.contains(&name) {
-            format!("{:x<80}", "Long title ")
-        } else if name == NOTES {
-            "Notes".into()
-        } else {
-            return None;
-        };
-        let mut manifest = manifest.clone();
-        manifest["name"] = json!(name);
-        manifest["title"] = json!(title);
-        if name == NOTES {
-            on_notes(&routes, &mut manifest);
-        }
-        Some(parse_builtin(&serde_json::to_vec(&manifest).unwrap()).unwrap())
-    }));
+    cerebellum_ability_service::for_tests::ability::set_resolve(
+        &mut Arc::get_mut(&mut f.planes.management).unwrap().abilities,
+        Some(Box::new(move |name| {
+            let title = if let Some(index) = name.strip_prefix(NUMBERED) {
+                format!("Example notes number {index}")
+            } else if let Some(index) = name.strip_prefix(SHORT) {
+                format!("Note {index}")
+            } else if LONG.contains(&name) {
+                format!("{:x<80}", "Long title ")
+            } else if name == NOTES {
+                "Notes".into()
+            } else {
+                return None;
+            };
+            let mut manifest = manifest.clone();
+            manifest["name"] = json!(name);
+            manifest["title"] = json!(title);
+            if name == NOTES {
+                on_notes(&routes, &mut manifest);
+            }
+            Some(parse_builtin(&serde_json::to_vec(&manifest).unwrap()).unwrap())
+        })),
+    );
     f
 }
 

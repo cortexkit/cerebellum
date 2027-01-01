@@ -8,15 +8,15 @@ use super::{
     calls::{reply, settings},
     Home,
 };
-use crate::ability_catalog::{
-    reconcile::tests::{copy_store, grant_store, next, untimed_deadline, ACK, INSTALL},
-    test_packages::Published,
+use crate::ability_catalog::reconcile::tests::{
+    copy_store, grant_store, next, untimed_deadline, ACK, INSTALL,
 };
 use crate::{
-    ability_catalog::{test_packages, CHECK, PREFETCH, SERVICE},
+    ability_catalog::{CHECK, PREFETCH, SERVICE},
     ability_tests::catalog::check_tests,
     Planes,
 };
+use cerebellum_permissions::ability_catalog::test_packages::{self, Published};
 
 const NAME: &str = "@cortexkit/ability-install-check";
 
@@ -44,12 +44,14 @@ pub(crate) async fn install_and_grant(planes: &mut Planes, agent: &str, site: &s
     let route = next(1, pins, vec![bytes]);
     let home = Home::new();
     let install = home.load();
-    let consumer = Arc::new(crate::ability_catalog::for_tests::consumer_with(
-        Arc::new(route.clone()),
-        Some(copy_store(&install)),
-        Some(Arc::clone(&install)),
-        Arc::default(),
-    ));
+    let consumer = Arc::new(
+        cerebellum_ability_service::for_tests::catalog::consumer_with(
+            Arc::new(route.clone()),
+            Some(copy_store(&install)),
+            Some(Arc::clone(&install)),
+            Arc::default(),
+        ),
+    );
     planes.catalog = Some(Arc::clone(&consumer));
     Arc::get_mut(&mut planes.management)
         .unwrap()

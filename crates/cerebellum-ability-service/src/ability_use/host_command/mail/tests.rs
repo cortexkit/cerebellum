@@ -1,0 +1,995 @@
+use std::{
+    collections::VecDeque,
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
+};
+
+use cerebellum_ability::app_command::CommandArgs;
+
+use super::*;
+use crate::ability_use::host_command::TestAdapter;
+
+use Step::*;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Step {
+    Accounts,
+    Make,
+    SetSender,
+    SetSubject,
+    AddTo,
+    ListSignatures,
+    MakeSignature,
+    ReadSignature,
+    /// Ask which signature Mail itself gave the message.
+    NameBefore,
+    /// Give the message the signature.
+    SetSignature,
+    /// Read the name of the message's signature.
+    NameSignature,
+    DeleteSignature,
+    /// List the signatures again after a deletion.
+    ListAgain,
+    ReadBack,
+    ReReadAccounts,
+    /// The Save of a message that is about to be sent.
+    SaveBeforeSend,
+    FinalReadBack,
+    /// Read the name of the message's signature after its deletion.
+    FinalSignature,
+    Save,
+    Send,
+    Id,
+}
+
+/// Put the text in. The call has listed the signatures before Make.
+#[cfg(any(test, ability_fixtures))]
+pub const TEXT: [Step; 7] = [
+    MakeSignature,
+    ReadSignature,
+    NameBefore,
+    SetSignature,
+    NameSignature,
+    DeleteSignature,
+    ListAgain,
+];
+
+impl Step {
+    /// Whether the event names the outgoing message.
+    pub fn names_the_message(self) -> bool {
+        !matches!(
+            self,
+            Accounts
+                | Make
+                | ReReadAccounts
+                | ListSignatures
+                | MakeSignature
+                | ReadSignature
+                | DeleteSignature
+                | ListAgain
+        )
+    }
+}
+
+pub type Added = Option<&'static [&'static str]>;
+
+#[derive(Clone, Copy)]
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "Fault injection is used by the Mail unit tests")
+)]
+pub enum Change {
+    Sender,
+    AliasAdded,
+    AliasMoved,
+    DisableAccount,
+    /// The disabled second account has the sender's address too.
+    AddressInDisabledAccount,
+    EnableSecondAccount,
+    /// Something is in the message's content, which must stay empty.
+    Content,
+    ExtraTo,
+    ReorderTo,
+    /// Somebody else is in Cc.
+    Cc,
+    Bcc,
+    /// These are in Cc and Bcc. `None` when Mail doesn't say who it is.
+    Added {
+        cc: Added,
+        bcc: Added,
+    },
+    Attachment,
+    /// The signature holds another text than the one that was set.
+    OtherText,
+    /// The signature's text comes back without the space that Mail adds.
+    NoAddedSpace,
+    /// The signature's text comes back with a second space.
+    SecondSpace,
+    /// The message has another signature.
+    OtherSignature,
+    /// The message has the temporary signature of another email.
+    ForeignText,
+    /// The message names no signature.
+    NoSignature,
+    /// Mail lists no signatures, because it hasn't loaded them yet.
+    NotLoaded,
+    Subject,
+    SenderDisplayName,
+    LostReply,
+    /// The native call gave up waiting for Mail.
+    TimedOut,
+    /// The same, and Mail makes the signature only after it has answered the next
+    /// question for the names of all signatures.
+    MadeLate,
+    Unconfirmed,
+    ObjectGone,
+    Identity,
+    Permission,
+    Build,
+    NotRunning,
+    Panic,
+    SpendBudget,
+    Spend(Duration),
+}
+
+type Hook = Arc<dyn Fn(Step) -> Option<Change> + std::marker::Send + Sync>;
+type Events = Vec<(Step, Option<usize>)>;
+
+#[derive(Clone, Default)]
+pub struct Fake {
+    events: Arc<Mutex<Events>>,
+    /// The person has quit Mail, so it gets no event.
+    pub closed: Arc<AtomicBool>,
+    /// How often somebody looked for Mail while it was closed.
+    looks: Arc<AtomicUsize>,
+    /// The person's signatures in Mail, each with its name and text.
+    signatures: Arc<Mutex<Vec<(String, String)>>>,
+    /// One that Mail was asked to make and hasn't made yet.
+    late: Arc<Mutex<Option<(String, String)>>>,
+    /// What each message got as its text.
+    texts: Arc<Mutex<Vec<String>>>,
+    /// Mail gives every new message a signature by itself, here the last one in
+    /// the list.
+    pub chooses_signatures: bool,
+    /// The text of each signature that Mail gave a new message by itself.
+    chosen: Arc<Mutex<Vec<String>>>,
+    text_lock: Arc<Mutex<()>>,
+    /// Which run of Mail this is. An adapter that found an earlier one can't
+    /// talk to it.
+    run: Arc<AtomicUsize>,
+    /// What the next readings of Mail's worker threads say. The last one stays.
+    /// Without one, the number can't be read.
+    threads: Arc<Mutex<VecDeque<Threads>>>,
+    contexts: Arc<Mutex<Vec<Arc<dyn crate::ability::call::AbilityCall>>>>,
+    ids: Arc<AtomicUsize>,
+    single_address: bool,
+    /// No other account has the sender's address, so a rule can be saved.
+    sole_owner: bool,
+    sender: Arc<Mutex<Option<String>>>,
+    pub hook: Option<Hook>,
+    /// How long each call has from when it reaches Mail.
+    #[cfg(any(test, ability_fixtures))]
+    pub time_for_a_call: Option<Duration>,
+    #[cfg(all(any(test, ability_fixtures), mail_reviewed))]
+    pub automation: Option<Arc<Automation>>,
+    #[cfg(any(test, ability_fixtures))]
+    pub checks: TestChecks,
+    /// Runs once the handoff is registered, before the event is recorded.
+    #[cfg(any(test, ability_fixtures))]
+    pub before_event: Option<Hook>,
+    #[cfg(any(test, ability_fixtures))]
+    pub after_issue: Option<Hook>,
+}
+
+#[cfg(all(any(test, ability_fixtures), mail_reviewed))]
+pub struct Automation {
+    question: Arc<crate::mail_address::automation::Question>,
+    state: std::sync::atomic::AtomicI32,
+    answer: Mutex<Option<tokio::sync::oneshot::Receiver<i32>>>,
+    pub opened: tokio::sync::Notify,
+    pub asks: AtomicUsize,
+}
+
+#[cfg(all(any(test, ability_fixtures), mail_reviewed))]
+impl Automation {
+    pub fn new(state: i32) -> (Arc<Self>, tokio::sync::oneshot::Sender<i32>) {
+        let (send, answer) = tokio::sync::oneshot::channel();
+        (
+            Arc::new(Self {
+                question: Arc::default(),
+                state: state.into(),
+                answer: Mutex::new(Some(answer)),
+                opened: Default::default(),
+                asks: 0.into(),
+            }),
+            send,
+        )
+    }
+
+    pub fn is_asking(&self) -> bool {
+        self.question.is_asking()
+    }
+
+    pub fn waiters(&self) -> usize {
+        self.question.waiters()
+    }
+
+    pub fn forget_answer(&self) {
+        self.state.store(-1744, Ordering::SeqCst);
+    }
+
+    pub async fn answered(&self) -> bool {
+        self.question
+            .wait_until_idle(Instant::now() + crate::test_support::HANG_GUARD)
+            .await
+    }
+}
+
+#[cfg(any(test, ability_fixtures))]
+pub struct OtherCall<'a> {
+    _held: std::sync::MutexGuard<'a, ()>,
+}
+
+impl Fake {
+    #[cfg(any(test, ability_fixtures))]
+    pub fn single_address() -> Self {
+        Self {
+            single_address: true,
+            ..Self::default()
+        }
+    }
+
+    #[cfg(any(test, ability_fixtures))]
+    pub fn sole_owner() -> Self {
+        Self {
+            sole_owner: true,
+            ..Self::default()
+        }
+    }
+
+    /// Leave the sender's account with its one address.
+    #[cfg(any(test, ability_fixtures))]
+    pub fn only_address(&mut self) {
+        self.single_address = true;
+    }
+
+    #[cfg(any(test, ability_fixtures))]
+    pub fn sender(&self) -> Option<String> {
+        self.sender.lock().unwrap().clone()
+    }
+
+    /// How many of Mail's worker threads are blocked at each reading from now on.
+    #[cfg(any(test, ability_fixtures))]
+    pub fn blocks(&self, readings: &[u32]) {
+        let threads = readings
+            .iter()
+            .map(|&blocked| Threads { blocked, state: 0 });
+        *self.threads.lock().unwrap() = threads.collect();
+    }
+
+    /// The readings that nobody has made yet. The last one always stays.
+    #[cfg(any(test, ability_fixtures))]
+    pub fn readings_left(&self) -> usize {
+        self.threads.lock().unwrap().len()
+    }
+
+    /// Mail ends, by itself or because the module or the person closes it.
+    #[cfg(any(test, ability_fixtures))]
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.run.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Mail is opened again. No program has made a message in it yet.
+    #[cfg(any(test, ability_fixtures))]
+    pub fn open_again(&self) {
+        self.blocks(&[0]);
+        self.closed.store(false, Ordering::SeqCst);
+    }
+
+    #[cfg(any(test, ability_fixtures))]
+    pub fn run(&self) -> usize {
+        self.run.load(Ordering::SeqCst)
+    }
+
+    #[cfg(any(test, ability_fixtures))]
+    pub fn text_lock(&self) -> Arc<Mutex<()>> {
+        Arc::clone(&self.text_lock)
+    }
+
+    #[cfg(all(any(test, ability_fixtures), app_commands_reviewed, mail_reviewed))]
+    pub fn share_text_lock_with(&mut self, other: &Self) {
+        self.text_lock = other.text_lock();
+    }
+
+    pub fn driver(&self) -> TestAdapter {
+        self.driver_with(|_| {})
+    }
+
+    #[cfg(all(any(test, ability_fixtures), mail_reviewed))]
+    pub fn automation_driver(&self) -> TestAdapter {
+        self.driver_with(|context| context.automation_end = context.deadline)
+    }
+
+    pub fn driver_with(
+        &self,
+        setup: impl Fn(&mut Context) + std::marker::Send + Sync + 'static,
+    ) -> TestAdapter {
+        let fake = self.clone();
+        Arc::new(move |mut context, args| {
+            let driver = fake.drive(&mut context);
+            setup(&mut context);
+            match args {
+                CommandArgs::MailCreateDraft(draft) => {
+                    Box::pin(create_draft(context, draft, driver))
+                }
+                CommandArgs::MailSend(draft) => Box::pin(send::run(context, draft, driver)),
+                CommandArgs::PhotoshopDocuments | CommandArgs::PhotoshopExport(_) => {
+                    panic!("the Mail fixture received a Photoshop command")
+                }
+            }
+        })
+    }
+
+    fn drive(&self, context: &mut Context) -> Driver {
+        self.contexts
+            .lock()
+            .unwrap()
+            .push(Arc::clone(&context.terminal));
+        #[cfg(any(test, ability_fixtures))]
+        {
+            context.test_checks = self.checks.clone();
+            if let Some(time) = self.time_for_a_call {
+                context.deadline = Some(Instant::now() + time);
+            }
+        }
+        Driver::new(self)
+    }
+
+    /// Removes temporary signatures outside a call, as the module does.
+    #[cfg(all(any(test, ability_fixtures), mail_reviewed))]
+    pub fn remover(&self) -> crate::mail_leftovers::Remover {
+        let fake = self.clone();
+        Arc::new(move |leftovers, named_none| {
+            removal::remove_leftovers(&mut Driver::new(&fake), leftovers, named_none)
+        })
+    }
+
+    #[cfg(any(test, ability_fixtures))]
+    pub fn looks(&self) -> usize {
+        self.looks.load(Ordering::SeqCst)
+    }
+
+    /// How many have the lock for the text or wait for it. This number is only
+    /// good for comparing: each copy of this Mail counts as well.
+    #[cfg(any(test, ability_fixtures))]
+    pub fn lock_users(&self) -> usize {
+        Arc::strong_count(&self.text_lock)
+    }
+
+    pub fn events(&self) -> Vec<(Step, Option<usize>)> {
+        self.events.lock().unwrap().clone()
+    }
+
+    pub fn steps(&self) -> Vec<Step> {
+        self.events().into_iter().map(|(step, _)| step).collect()
+    }
+
+    #[cfg(any(test, ability_fixtures))]
+    pub fn add_signature(&self, name: &str) {
+        let signature = (name.to_owned(), "a signature's text".to_owned());
+        self.signatures.lock().unwrap().push(signature);
+    }
+
+    #[cfg(any(test, ability_fixtures))]
+    pub fn signatures(&self) -> Vec<String> {
+        let signatures = self.signatures.lock().unwrap();
+        signatures.iter().map(|(name, _)| name.clone()).collect()
+    }
+
+    #[cfg(any(test, ability_fixtures))]
+    pub fn clear_signatures(&self) {
+        self.signatures.lock().unwrap().clear();
+    }
+
+    #[cfg(any(test, ability_fixtures))]
+    pub fn texts(&self) -> Vec<String> {
+        self.texts.lock().unwrap().clone()
+    }
+
+    #[cfg(any(test, ability_fixtures))]
+    pub fn chosen(&self) -> Vec<String> {
+        self.chosen.lock().unwrap().clone()
+    }
+
+    /// Another call has the text's lock for as long as this lives.
+    #[cfg(any(test, ability_fixtures))]
+    pub fn other_call(&self) -> OtherCall<'_> {
+        OtherCall {
+            _held: self.text_lock.lock().unwrap(),
+        }
+    }
+
+    #[cfg(any(test, ability_fixtures))]
+    pub fn terminal(&self) -> Arc<dyn crate::ability::call::AbilityCall> {
+        Arc::clone(&self.contexts.lock().unwrap()[0])
+    }
+}
+
+#[cfg(test)]
+fn draft_work(fake: &Fake, deadline: Instant) -> Work<Driver> {
+    let CommandArgs::MailCreateDraft(draft) = cerebellum_ability::app_command::decode(
+        cerebellum_ability::app_command::AppCommand::MailCreateDraft,
+        br#"{"to":["test@example.com"],"subject":"Draft","body":"Body"}"#,
+    )
+    .unwrap() else {
+        panic!("expected a draft");
+    };
+    let temporary = Arc::new(Temporary::new(Arc::default()));
+    let driver = Driver::new(fake);
+    Work::new(driver, draft, Command::CreateDraft, deadline, temporary)
+}
+
+#[test]
+fn a_second_look_at_mails_threads_is_paid_from_the_budget() {
+    let deadline = || Instant::now() + Duration::from_secs(60);
+    for (readings, waits, refused) in [
+        (&[47][..], 0, None),
+        (&[48, 47], 1, None),
+        (&[48, 48], 1, Some(RESTART_NEEDED)),
+    ] {
+        let fake = Fake::default();
+        fake.blocks(readings);
+        let mut work = draft_work(&fake, deadline());
+        let started = std::time::Instant::now();
+        let refusal = work.check_can_make().err().map(|refusal| refusal.code);
+        assert_eq!(refusal, refused, "{readings:?}");
+        let waited = BETWEEN_READINGS * waits;
+        assert_eq!(work.budget.remaining, ADAPTER_BUDGET - waited);
+        assert!(started.elapsed() >= waited);
+    }
+
+    // A call without time for the wait doesn't begin it.
+    let fake = Fake::default();
+    fake.blocks(&[48, 48]);
+    let mut work = draft_work(&fake, deadline());
+    work.budget.remaining = BETWEEN_READINGS;
+    let refusal = work.check_can_make().err().map(|refusal| refusal.code);
+    assert_eq!(refusal, Some("expired"));
+    assert_eq!(fake.readings_left(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_checks_before_the_commit_leave_its_event_the_whole_time() {
+    let now = Instant::now();
+    let deadline = now + Duration::from_secs(2);
+    let mut work = draft_work(&Fake::default(), deadline);
+    let reserve = Driver::COMMIT_TIMEOUT + Duration::from_millis(400);
+    assert_eq!(work.commit_cutoff(), deadline - reserve);
+
+    work.budget.remaining = reserve - Duration::from_millis(1);
+    assert_eq!(work.commit_cutoff(), now);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_wait_for_the_permissions_leaves_the_last_event_the_whole_time() {
+    let event = Driver::COMMIT_TIMEOUT;
+    let ms = Duration::from_millis;
+    for (left, wait) in [
+        (event + ms(5_000), ms(1_000)),
+        (event + ms(400), ms(400)),
+        (event, ms(0)),
+        (event / 2, ms(0)),
+    ] {
+        let mut work = draft_work(&Fake::default(), Instant::now() + left);
+        let longest = work
+            .budget
+            .event(|time| Ok(Work::<Driver, NewEmail>::permissions_wait(time)));
+        assert_eq!(longest, Ok(wait), "{left:?}");
+    }
+}
+
+#[cfg(any(test, ability_fixtures))]
+pub fn check_single_mark() -> TestAdapter {
+    Arc::new(|context, _| {
+        Box::pin(async move {
+            let context = Arc::new(context);
+            let cutoff = context.deadline.unwrap();
+            assert!(context
+                .commit
+                .mark(&context, cutoff, || Ok(()))
+                .await
+                .is_ok());
+            let Err(refusal) = context
+                .commit
+                .mark(&context, cutoff, || panic!("second claim"))
+                .await
+            else {
+                panic!("the same invocation obtained two commit marks");
+            };
+            assert!(!context.terminal.witness().committed());
+            Outcome::MailRefused(refusal)
+        })
+    })
+}
+
+#[cfg(any(test, ability_fixtures))]
+pub fn cancel_only_invocation_after_mark(fake: &Fake) -> TestAdapter {
+    fake.driver_with(|context| {
+        let guard = Arc::clone(&context.guard);
+        context.test_checks.after_mark = Some(Arc::new(move || guard.end("cancelled")));
+    })
+}
+
+struct Driver {
+    fake: Fake,
+    /// The run of Mail that it found with its first event.
+    run: std::sync::OnceLock<usize>,
+    passes: usize,
+    accounts: usize,
+    lists: usize,
+    names: usize,
+}
+
+/// The temporary signature of an email of another call.
+pub const OTHER_CALLS_SIGNATURE: &str =
+    "Alfonso temporary text 1a2b3c4d-5e6f-4708-9a1b-2c3d4e5f6071";
+
+struct Message {
+    id: usize,
+    signature: Option<String>,
+    data: super::ReadBack,
+}
+
+impl Driver {
+    fn new(fake: &Fake) -> Self {
+        Self {
+            fake: fake.clone(),
+            run: Default::default(),
+            passes: 0,
+            accounts: 0,
+            lists: 0,
+            names: 0,
+        }
+    }
+
+    fn event(
+        &self,
+        step: Step,
+        time: &mut Window,
+        target: Option<usize>,
+    ) -> Result<Option<Change>, MailError> {
+        if time.deadline <= Instant::now() || time.budget.is_zero() {
+            return Err(MailError::Expired);
+        }
+        if self.fake.closed.load(Ordering::SeqCst) {
+            self.fake.looks.fetch_add(1, Ordering::SeqCst);
+            return Err(MailError::NotRunning);
+        }
+        let run = self.fake.run.load(Ordering::SeqCst);
+        if *self.run.get_or_init(|| run) != run {
+            return Err(MailError::IdentityChanged);
+        }
+        self.fake.events.lock().unwrap().push((step, target));
+        let change = self.fake.hook.as_ref().and_then(|hook| hook(step));
+        time.spent = match change {
+            Some(Change::SpendBudget) => time.budget,
+            Some(Change::Spend(spent)) => spent.min(time.budget),
+            _ => Duration::from_millis(5).min(time.budget),
+        };
+        Ok(change)
+    }
+}
+
+impl Driver {
+    fn chosen_signature(&self) -> Option<String> {
+        if !self.fake.chooses_signatures {
+            return None;
+        }
+        let signatures = self.fake.signatures.lock().unwrap();
+        let (name, text) = signatures.last()?;
+        self.fake.chosen.lock().unwrap().push(text.clone());
+        Some(name.clone())
+    }
+
+    fn stored_text(&self, name: &str) -> Result<String, MailError> {
+        let signatures = self.fake.signatures.lock().unwrap();
+        let found = signatures.iter().find(|(other, _)| other == name);
+        found
+            .map(|(_, text)| text.clone())
+            .ok_or(MailError::ObjectGone)
+    }
+}
+
+fn owned(addresses: &[&str]) -> Vec<String> {
+    addresses.iter().map(|&address| address.into()).collect()
+}
+
+fn failure(change: Option<Change>) -> Result<(), MailError> {
+    match change {
+        Some(Change::LostReply) => Err(MailError::Failed),
+        Some(Change::TimedOut | Change::MadeLate) => Err(MailError::NotAnswered),
+        Some(Change::ObjectGone) => Err(MailError::ObjectGone),
+        Some(Change::Identity) => Err(MailError::IdentityChanged),
+        Some(Change::Permission) => Err(MailError::AutomationDenied),
+        Some(Change::Build) => Err(MailError::BuildFailed),
+        Some(Change::NotRunning) => Err(MailError::NotRunning),
+        Some(Change::Panic) => panic!("planted blocking worker panic"),
+        _ => Ok(()),
+    }
+}
+
+/// Whether Mail carried the event out. It does so even when its answer was
+/// lost or came too late.
+fn done(change: Option<Change>) -> bool {
+    matches!(change, Some(Change::LostReply | Change::TimedOut)) || failure(change).is_ok()
+}
+
+fn end(handoff: super::Token, change: Option<Change>) {
+    if matches!(change, Some(Change::TimedOut)) {
+        handoff.timed_out();
+    }
+}
+
+impl Adapter for Driver {
+    type Message = Message;
+    const MAKE_TIMEOUT: Duration = Duration::from_millis(600);
+    const EVENT_TIMEOUT: Duration = Duration::from_secs(1);
+    const READ_BACK_TIMEOUT: Duration = Duration::from_secs(3);
+    const ACCOUNTS_TIMEOUT: Duration = Duration::from_secs(2);
+    const COMMIT_TIMEOUT: Duration = Duration::from_millis(600);
+
+    fn text_lock(&self) -> Arc<Mutex<()>> {
+        Arc::clone(&self.fake.text_lock)
+    }
+
+    fn worker_threads(&mut self, _: Instant) -> Option<Threads> {
+        let mut threads = self.fake.threads.lock().unwrap();
+        if threads.len() > 1 {
+            threads.pop_front()
+        } else {
+            threads.front().copied()
+        }
+    }
+
+    fn rebind(&mut self) {
+        self.run = Default::default();
+    }
+
+    #[cfg(all(any(test, ability_fixtures), mail_reviewed))]
+    fn automation_question(&self) -> Option<Arc<crate::mail_address::automation::Question>> {
+        let automation = self.fake.automation.as_ref()?;
+        Some(Arc::clone(&automation.question))
+    }
+
+    #[cfg(all(any(test, ability_fixtures), mail_reviewed))]
+    fn automation_permission(&mut self, _: Instant) -> Result<Option<automation::Ask>, MailError> {
+        let automation = Arc::clone(self.fake.automation.as_ref().unwrap());
+        match automation.state.load(Ordering::SeqCst) {
+            0 => Ok(None),
+            -1743 => Err(MailError::AutomationDenied),
+            -1744 => Ok(Some(Box::new(move || {
+                automation.asks.fetch_add(1, Ordering::SeqCst);
+                automation.opened.notify_one();
+                if let Some(answer) = automation.answer.lock().unwrap().take() {
+                    automation
+                        .state
+                        .store(answer.blocking_recv().unwrap_or(-1743), Ordering::SeqCst);
+                }
+            }))),
+            _ => panic!("unknown permission state in Mail fixture"),
+        }
+    }
+
+    #[cfg(all(mail_reviewed, any(test, ability_fixtures, target_os = "macos")))]
+    fn run(&self) -> Option<crate::mail_leftovers::Run> {
+        self.run.get().map(|run| crate::mail_leftovers::Run {
+            // Another run can have the same process id.
+            pid: 1,
+            started: *run as u64,
+        })
+    }
+
+    fn accounts(&mut self, time: &mut Window) -> Result<Vec<Account>, MailError> {
+        let step = if self.accounts == 0 {
+            Accounts
+        } else {
+            ReReadAccounts
+        };
+        self.accounts += 1;
+        let change = self.event(step, time, None)?;
+        failure(change)?;
+        let moved = matches!(change, Some(Change::AliasMoved));
+        let mut addresses = vec![if moved {
+            "other@example.net"
+        } else {
+            "From@EXAMPLE.net"
+        }
+        .into()];
+        if !self.fake.single_address || matches!(change, Some(Change::AliasAdded)) {
+            addresses.push("private-mail-alias@example.net".into());
+        }
+        if !self.fake.single_address {
+            addresses.push("Display <ineligible@example.net>".into());
+        }
+        let enabled_second = matches!(change, Some(Change::EnableSecondAccount));
+        Ok(vec![
+            Account {
+                id: "private-account-id".into(),
+                enabled: !matches!(change, Some(Change::DisableAccount)),
+                addresses,
+            },
+            Account {
+                id: "second-account-id".into(),
+                enabled: moved || enabled_second,
+                addresses: vec![if enabled_second
+                    || (self.fake.sole_owner
+                        && !matches!(change, Some(Change::AddressInDisabledAccount)))
+                {
+                    "second@example.net"
+                } else {
+                    "From@example.net"
+                }
+                .into()],
+            },
+        ])
+    }
+
+    fn make(&mut self, time: &mut Window) -> Result<Message, MailError> {
+        failure(self.event(Make, time, None)?)?;
+        Ok(Message {
+            id: self.fake.ids.fetch_add(1, Ordering::SeqCst),
+            signature: self.chosen_signature(),
+            data: super::ReadBack {
+                sender: String::new(),
+                to: Vec::new(),
+                cc: Some(Vec::new()),
+                bcc: Some(Vec::new()),
+                attachment_count: 0,
+                subject: String::new(),
+                content: Some(String::new()),
+            },
+        })
+    }
+
+    fn set(
+        &mut self,
+        time: &mut Window,
+        target: &mut Message,
+        field: Set<'_>,
+    ) -> Result<(), MailError> {
+        let step = match field {
+            Set::Sender(value) => {
+                let change = self.event(SetSender, time, Some(target.id))?;
+                *self.fake.sender.lock().unwrap() = Some(value.into());
+                target.data.sender = value.into();
+                return failure(change);
+            }
+            Set::Subject(value) => {
+                target.data.subject = value.into();
+                SetSubject
+            }
+            Set::Recipient(value) => {
+                target.data.to.push(value.into());
+                AddTo
+            }
+        };
+        failure(self.event(step, time, Some(target.id))?)
+    }
+
+    fn signature_names(&mut self, time: &mut Window) -> Result<Vec<String>, MailError> {
+        let step = if self.lists == 0 {
+            ListSignatures
+        } else {
+            ListAgain
+        };
+        self.lists += 1;
+        let change = self.event(step, time, None)?;
+        failure(change)?;
+        if matches!(change, Some(Change::NotLoaded)) {
+            return Ok(Vec::new());
+        }
+        let mut signatures = self.fake.signatures.lock().unwrap();
+        let names = signatures.iter().map(|(name, _)| name.clone()).collect();
+        signatures.extend(self.fake.late.lock().unwrap().take());
+        Ok(names)
+    }
+
+    fn make_signature(
+        &mut self,
+        time: &mut Window,
+        name: &str,
+        text: &str,
+    ) -> Result<(), MailError> {
+        let change = self.event(MakeSignature, time, None)?;
+        let signature = (name.to_owned(), text.to_owned());
+        if matches!(change, Some(Change::MadeLate)) {
+            *self.fake.late.lock().unwrap() = Some(signature);
+        } else if done(change) {
+            self.fake.signatures.lock().unwrap().push(signature);
+        }
+        failure(change)
+    }
+
+    fn signature_text(&mut self, time: &mut Window, name: &str) -> Result<String, MailError> {
+        let change = self.event(ReadSignature, time, None)?;
+        failure(change)?;
+        let mut text = self.stored_text(name)?;
+        if !text.ends_with('\n') && !matches!(change, Some(Change::NoAddedSpace)) {
+            text.push(' ');
+        }
+        match change {
+            Some(Change::OtherText) => text = text.replace('\n', " "),
+            Some(Change::SecondSpace) => text.push(' '),
+            _ => {}
+        }
+        Ok(text)
+    }
+
+    fn delete_signature(&mut self, time: &mut Window, name: &str) -> Result<(), MailError> {
+        failure(self.event(DeleteSignature, time, None)?)?;
+        let mut signatures = self.fake.signatures.lock().unwrap();
+        let before = signatures.len();
+        signatures.retain(|(other, _)| other != name);
+        if signatures.len() == before {
+            return Err(MailError::ObjectGone);
+        }
+        Ok(())
+    }
+
+    fn set_message_signature(
+        &mut self,
+        time: &mut Window,
+        target: &mut Message,
+        name: &str,
+    ) -> Result<(), MailError> {
+        let change = self.event(SetSignature, time, Some(target.id))?;
+        if done(change) {
+            let text = self.stored_text(name)?;
+            self.fake.texts.lock().unwrap().push(text);
+            target.signature = Some(name.into());
+        }
+        failure(change)
+    }
+
+    fn message_signature(
+        &mut self,
+        time: &mut Window,
+        target: &mut Message,
+    ) -> Result<Option<String>, MailError> {
+        let step = match self.names {
+            0 => NameBefore,
+            1 => NameSignature,
+            _ => FinalSignature,
+        };
+        self.names += 1;
+        let change = self.event(step, time, Some(target.id))?;
+        failure(change)?;
+        Ok(match change {
+            Some(Change::OtherSignature) => Some("Work".into()),
+            Some(Change::ForeignText) => Some(OTHER_CALLS_SIGNATURE.into()),
+            Some(Change::NoSignature) => None,
+            _ => target.signature.clone(),
+        })
+    }
+
+    fn save_before_send(
+        &mut self,
+        time: &mut Window,
+        target: &mut Message,
+    ) -> Result<(), MailError> {
+        let change = self.event(SaveBeforeSend, time, Some(target.id))?;
+        failure(change)
+    }
+
+    fn read_back(
+        &mut self,
+        time: &mut Window,
+        target: &mut Message,
+    ) -> Result<super::ReadBack, MailError> {
+        let step = if self.passes == 0 {
+            ReadBack
+        } else {
+            FinalReadBack
+        };
+        self.passes += 1;
+        let change = self.event(step, time, Some(target.id))?;
+        failure(change)?;
+        let data = &target.data;
+        let mut read = super::ReadBack {
+            sender: data.sender.clone(),
+            to: data.to.clone(),
+            cc: Some(Vec::new()),
+            bcc: Some(Vec::new()),
+            attachment_count: 0,
+            subject: data.subject.clone(),
+            content: data.content.clone(),
+        };
+        match change {
+            Some(Change::Sender) => read.sender = "someone@example.net".into(),
+            Some(Change::Content) => read.content = Some("x".into()),
+            Some(Change::ExtraTo) => read.to.push("extra@example.net".into()),
+            Some(Change::ReorderTo) => read.to.reverse(),
+            Some(Change::Cc) => read.cc = Some(owned(&["extra@example.net"])),
+            Some(Change::Bcc) => read.bcc = Some(owned(&["extra@example.net"])),
+            Some(Change::Added { cc, bcc }) => {
+                read.cc = cc.map(owned);
+                read.bcc = bcc.map(owned);
+            }
+            Some(Change::Attachment) => read.attachment_count = 1,
+            Some(Change::Subject) => read.subject.push('!'),
+            Some(Change::SenderDisplayName) => read.sender = "Name <From@EXAMPLE.NET>".into(),
+            _ => {}
+        }
+        Ok(read)
+    }
+
+    fn save(
+        &mut self,
+        time: &mut Window,
+        target: &mut Message,
+        issue: impl FnOnce() -> Result<super::Token, MailError>,
+    ) -> Result<(), MailError> {
+        if time.deadline <= Instant::now() || time.budget.is_zero() {
+            return Err(MailError::Expired);
+        }
+        let change = self.fake.hook.as_ref().and_then(|hook| hook(Save));
+        if matches!(change, Some(Change::Identity | Change::Build)) {
+            return failure(change);
+        }
+        let handoff = issue()?;
+        #[cfg(any(test, ability_fixtures))]
+        if let Some(hook) = &self.fake.before_event {
+            hook(Save);
+        }
+        self.fake
+            .events
+            .lock()
+            .unwrap()
+            .push((Save, Some(target.id)));
+        #[cfg(any(test, ability_fixtures))]
+        if let Some(hook) = &self.fake.after_issue {
+            hook(Save);
+        }
+        end(handoff, change);
+        failure(change)
+    }
+
+    fn id(&mut self, time: &mut Window, target: &mut Message) -> Result<(), MailError> {
+        failure(self.event(Id, time, Some(target.id))?)
+    }
+
+    fn send<I: FnOnce() -> Result<super::Token, MailError>>(
+        &mut self,
+        time: &mut Window,
+        target: &mut Message,
+        prepare: impl FnOnce() -> Result<I, MailError>,
+    ) -> Result<bool, MailError> {
+        if time.deadline <= Instant::now() || time.budget.is_zero() {
+            return Err(MailError::Expired);
+        }
+        let change = self.fake.hook.as_ref().and_then(|hook| hook(Send));
+        if matches!(change, Some(Change::Identity | Change::Build)) {
+            return failure(change).map(|()| false);
+        }
+        let handoff = prepare()?()?;
+        #[cfg(any(test, ability_fixtures))]
+        if let Some(hook) = &self.fake.before_event {
+            hook(Send);
+        }
+        self.fake
+            .events
+            .lock()
+            .unwrap()
+            .push((Send, Some(target.id)));
+        #[cfg(any(test, ability_fixtures))]
+        if let Some(hook) = &self.fake.after_issue {
+            hook(Send);
+        }
+        end(handoff, change);
+        failure(change)?;
+        Ok(!matches!(change, Some(Change::Unconfirmed)))
+    }
+}

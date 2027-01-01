@@ -114,12 +114,14 @@ impl World {
             .reader_mut()
             .pretend(platform);
         if known == Known::Unreadable {
-            planes.catalog = Some(Arc::new(crate::ability_catalog::for_tests::consumer_with(
-                empty_route(),
-                Some(copy_store(&install)),
-                None,
-                Arc::default(),
-            )));
+            planes.catalog = Some(Arc::new(
+                cerebellum_ability_service::for_tests::catalog::consumer_with(
+                    empty_route(),
+                    Some(copy_store(&install)),
+                    None,
+                    Arc::default(),
+                ),
+            ));
         }
         Self {
             _home: home,

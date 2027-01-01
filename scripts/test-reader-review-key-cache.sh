@@ -748,6 +748,9 @@ agreement
 expect_refused 'ability review switches that differ across the crate boundary' \
   'ability review switches disagree' agreement -- --cfg ability_package_host_reviewed
 
+# `cargo rustc` above emitted linkable code; warm the `cargo check` target before
+# requiring it to reuse metadata.
+ability_check > /dev/null 2>&1
 for input in \
   'APP_COMMANDS app-commands-ci' \
   'ABILITY_PACKAGE_HOST ability-package-host-ci' \
@@ -755,7 +758,8 @@ for input in \
   'NOTES desk-check-only/ci' \
   'MACOS_ABILITY_READERS desk-check-only/ci' \
   'PHOTOSHOP_EXPORT photoshop-export-ci' \
-  'MAIL_SOURCE mail-source-ci'; do
+  'MAIL_SOURCE mail-source-ci' \
+  'WINDOWS_AGENT_BROWSER windows-browser-ci'; do
   read -r name value <<< "$input"
   input="CEREBELLUM_${name}_REVIEW_REVISION"
   expect_fresh "ability service build before $input changes" ability_check

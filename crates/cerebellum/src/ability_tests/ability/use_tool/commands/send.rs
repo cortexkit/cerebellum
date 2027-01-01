@@ -1,10 +1,10 @@
 use super::*;
 
 use crate::{
-    ability_use::host_command::mail::tests::{Change, Fake, Step, Step::*, TEXT},
     cingulate_client::{double::Reply, wire},
     email_rules::{Add, ComputerId, Effect, RecipientScope, ReviewedAccount},
 };
+use cerebellum_ability_service::for_tests::mail_commands::{Change, Fake, Step, Step::*, TEXT};
 use std::time::Duration;
 use tokio::sync::oneshot;
 

@@ -22,6 +22,19 @@ pub fn has_substitute_desktop(plane: &RunningComputerPlane) -> bool {
     plane.substitute_desktop_for_test
 }
 
+#[cfg(target_os = "macos")]
+pub fn assert_not_native_desktop(desktop_fixture: bool) {
+    assert!(
+        !desktop_fixture,
+        "a desktop fixture tried to use the native desktop"
+    );
+}
+
+#[cfg(target_os = "macos")]
+pub fn assert_substitute_desktop(desktop_fixture: bool, plane: &RunningComputerPlane) {
+    assert_not_native_desktop(desktop_fixture && !has_substitute_desktop(plane));
+}
+
 /// Scripted readings for a plane used by a wire test.
 pub trait ComputerPlaneFixture: Sized {
     fn with_app_use(self, live: LiveAppUse) -> Self;

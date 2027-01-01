@@ -1,15 +1,17 @@
 use crate::{
     mail_address::{
-        for_tests::{
-            first, last_mail_second, reply, row, sample, trial_with, Event, EventError, Fact, Fake,
-            Letter, Mail, Property, Trial, Value, A, ADDRESS, B, ONE, OTHER, TWO,
-        },
         source::service::{Service, TestPause},
         State,
     },
-    mail_restrictions::SourceRegistry as Registry,
     planes::isolated_test_planes,
     AcceptedBindFacts, HealthState, Planes,
+};
+use cerebellum_ability_service::for_tests::{
+    mail_address::{
+        first, last_mail_second, reply, row, sample, trial_with, Event, EventError, Fact, Fake,
+        Letter, Mail, Property, Trial, Value, A, ADDRESS, B, ONE, OTHER, TWO,
+    },
+    mail_restrictions::SourceRegistry as Registry,
 };
 use serde_json::{json, Value as Json};
 use std::{
@@ -1342,7 +1344,10 @@ async fn plain_mail_refusals_keep_their_bytes_and_send_only_one_answer() {
     let (writer, mut queued_reader) = queued
         .start(frame(BASAL, 1, REQUEST, draw(ONE, 2, Json::Null)))
         .await;
-    assert_eq!(decoded(recv(&mut queued_reader).await)["result"]["count"], 1);
+    assert_eq!(
+        decoded(recv(&mut queued_reader).await)["result"]["count"],
+        1
+    );
     drop(writer);
 
     let registry = first().await;
@@ -1360,10 +1365,12 @@ async fn plain_mail_refusals_keep_their_bytes_and_send_only_one_answer() {
     tokio::time::advance(Duration::from_secs(30)).await;
     only_answer(writer, reader, TIMEOUT).await;
     assert!(continue_reply.send(()).is_err());
-    assert!(timeout(crate::test_support::HANG_GUARD, queued_reader.recv())
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        timeout(crate::test_support::HANG_GUARD, queued_reader.recv())
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]

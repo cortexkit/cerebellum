@@ -1,19 +1,18 @@
 use crate::{
     ability_grants::AbilityGrants,
     ability_tests::ability::CommandHarness,
-    ability_use::host_command::mail::tests::{Fake, Step, Step::*},
     journal::call_records::{
         CallRecordError, CallRecordStorage, CallRecords, InMemoryCallRecordStorage,
     },
-    mail_restrictions::{
-        for_tests::{
-            access, cutoff, inventory, live_reply, mark_file, marked_rig_at, membership, offline,
-            reached, Peer, Reply, Rig, B, C, ID, LIMITED, MEMBER, UNKNOWN,
-        },
-        watch::Update,
-        ACCESS, ACK, RESTRICTIONS,
-    },
+    mail_restrictions::{watch::Update, ACCESS, ACK, RESTRICTIONS},
     test_support::HANG_GUARD,
+};
+use cerebellum_ability_service::for_tests::{
+    mail_commands::{Fake, Step, Step::*},
+    mail_restrictions::{
+        access, cutoff, inventory, live_reply, mark_file, marked_rig_at, membership, offline,
+        reached, Peer, Reply, Rig, B, C, ID, LIMITED, MEMBER, UNKNOWN,
+    },
 };
 use cortexkit_test_support::ScratchDir;
 use serde_json::json;

@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     ability_grants::{turn_on::AbilityVersion, AppReach, GrantRow, MacosIdentity, Picks, Reach},
-    ability_runtime::{test_guest::scripted, Failure, Invocation, Progress},
+    ability_runtime::{test_guest::scripted, Failure, Progress},
     computer_capability,
     computer_grants::{GrantNeed, SignedByFixtureTeam},
     computer_grants_wire_tests::drain_call,
@@ -9,6 +9,7 @@ use crate::{
     journal::call_records::CallRecords,
     TerminalArbiter,
 };
+use cerebellum_ability_service::for_tests::runtime::bridge::Invocation;
 use cerebellum_computer::{
     app_state::source::{
         AppStateReadError, AppStateSource, ElementActionError, ElementHandle, RawAppState,

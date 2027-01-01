@@ -12,7 +12,7 @@ pub(super) const VALID_WASM: &[u8] = include_bytes!(
 );
 
 #[cfg(all(feature = "test-support", ability_package_host_reviewed))]
-use crate::ability_runtime::test_guest::{scripted_returning, STORE_GUEST};
+use cerebellum_ability_service::for_tests::runtime::test_guest::{scripted_returning, STORE_GUEST};
 
 pub(super) fn write_package(folder: &Path, name: &str, manifest: &[u8], module: &[u8]) {
     let path = folder.join(name);
@@ -104,15 +104,16 @@ async fn a_fixture_miss_still_checks_the_package_folder_before_removing_access()
     let mut fixture = fixture(folder.path());
     let misses = Arc::new(AtomicUsize::new(0));
     let calls = misses.clone();
-    Arc::get_mut(&mut fixture.planes.management)
-        .unwrap()
-        .abilities
-        .ability_access_fixture
-        .resolve = Some(Box::new(move |name| {
-        assert_eq!(name, NAME);
-        calls.fetch_add(1, Ordering::Relaxed);
-        None
-    }));
+    cerebellum_ability_service::for_tests::ability::set_resolve(
+        &mut Arc::get_mut(&mut fixture.planes.management)
+            .unwrap()
+            .abilities,
+        Some(Box::new(move |name| {
+            assert_eq!(name, NAME);
+            calls.fetch_add(1, Ordering::Relaxed);
+            None
+        })),
+    );
 
     // The read-only lookup must still find the valid package on disk.
     seed(&fixture);
@@ -506,7 +507,7 @@ enum Withdrawn {
 #[cfg(all(feature = "test-support", ability_package_host_reviewed))]
 #[tokio::test]
 async fn an_installed_answer_is_withheld_whenever_its_permission_ends_before_it_leaves() {
-    use crate::ability_use::AROUND_AUDIT_ROW;
+    use cerebellum_ability_service::for_tests::ability_use::AROUND_AUDIT_ROW;
 
     for envelope in [
         json!({"ok":{"items":[{"title":"private title"}]}}),

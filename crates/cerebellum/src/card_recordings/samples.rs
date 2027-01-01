@@ -389,7 +389,7 @@ pub(super) fn all() -> Vec<Sample> {
     cards.push(organizer_card());
     #[cfg(mail_reviewed)]
     cards.extend(
-        crate::ability_use::host_command::mail::sample_cards()
+        cerebellum_ability_service::for_tests::mail_commands::sample_cards()
             .into_iter()
             .map(|(name, body)| Sample {
                 name,
@@ -406,26 +406,12 @@ pub(super) fn all() -> Vec<Sample> {
 }
 
 fn organizer_card() -> Sample {
-    use crate::{
-        ability_use::organizer::approval::params,
-        organizer_wording::preview::for_tests::reminder_sample,
-    };
-    use cerebellum_ability::changes::Operation;
-
-    let filing = params(
-        Operation::RemindersComplete,
-        "reminders.complete",
-        true,
-        "review",
-        reminder_sample(),
-    )
-    .unwrap();
-    let mut params = filing.params;
+    let (mut params, words) = cerebellum_ability_service::for_tests::organizer::organizer_card();
     params["expires_in_ms"] = json!(600_000);
     Sample {
         name: "organizer-reminders-complete",
         kind: None,
-        body: json!({"params": params, "words": filing.words.unwrap()}),
+        body: json!({"params": params, "words": words}),
     }
 }
 

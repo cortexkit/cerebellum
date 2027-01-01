@@ -206,19 +206,18 @@ async fn a_saved_photoshop_permission_works_with_its_key_on_macos_only() {
         let mut f = fixture(platform);
         let reached = Arc::new(Mutex::new(Vec::new()));
         let commands = Arc::clone(&reached);
-        Arc::get_mut(&mut f.planes.management)
-            .unwrap()
-            .abilities
-            .ability_access_fixture
-            .invoke_app_command = Some(Arc::new(move |_, args| {
-            commands.lock().unwrap().push(match args {
-                CommandArgs::MailCreateDraft(_) => AppCommand::MailCreateDraft,
-                CommandArgs::MailSend(_) => AppCommand::MailSend,
-                CommandArgs::PhotoshopDocuments => AppCommand::PhotoshopDocuments,
-                CommandArgs::PhotoshopExport(_) => AppCommand::PhotoshopExport,
-            });
-            Box::pin(async { Outcome::Created })
-        }));
+        cerebellum_ability_service::for_tests::ability::set_invoke_app_command(
+            &mut Arc::get_mut(&mut f.planes.management).unwrap().abilities,
+            Some(Arc::new(move |_, args| {
+                commands.lock().unwrap().push(match args {
+                    CommandArgs::MailCreateDraft(_) => AppCommand::MailCreateDraft,
+                    CommandArgs::MailSend(_) => AppCommand::MailSend,
+                    CommandArgs::PhotoshopDocuments => AppCommand::PhotoshopDocuments,
+                    CommandArgs::PhotoshopExport(_) => AppCommand::PhotoshopExport,
+                });
+                Box::pin(async { Outcome::Created })
+            })),
+        );
         let rows = [
             stored_version(&f, builtin_mail_drafts_manifest()),
             stored_version(&f, photoshop_manifest()),

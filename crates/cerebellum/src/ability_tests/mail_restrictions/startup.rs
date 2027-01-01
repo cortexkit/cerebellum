@@ -22,19 +22,19 @@ use tokio::{
 };
 
 use crate::{
-    ability::counting_mail_plane,
     ability_grants::{AbilityGrants, GuardRefusal},
     cingulate_client::{desk::ConsentDesk, ScriptedCingulate},
-    mail_restrictions::{
-        for_tests::{
-            access, cutoff, inventory, seed_read, Peer, Reply, A, HARD, ID, LIMITED, UNKNOWN,
-        },
-        watch::for_tests::{self as fake_bus, Dial, Driver},
-        ACCESS, ACK, RESTRICTIONS,
-    },
+    mail_restrictions::{ACCESS, ACK, RESTRICTIONS},
     module_runtime::{self, RegistryInputs},
     test_support::HANG_GUARD,
     ModuleConfig, ModuleEnding,
+};
+use cerebellum_ability_service::for_tests::{
+    ability::stores::counting_mail_plane,
+    mail_restrictions::{
+        access, cutoff, inventory, seed_read, Peer, Reply, A, HARD, ID, LIMITED, UNKNOWN,
+    },
+    mail_watch::{self as fake_bus, Dial, Driver},
 };
 use cortexkit_test_support::ScratchDir;
 use serde_json::{json, Value};
@@ -544,11 +544,8 @@ async fn u1_registry_without_current_read_methods_never_authorizes_at_startup() 
 #[cfg(all(app_commands_reviewed, mail_reviewed))]
 #[tokio::test]
 async fn k5_bus_reconnect_keeps_the_native_drain_and_failed_settlement() {
-    use crate::{
-        ability_tests::ability::CommandHarness,
-        ability_use::host_command::mail::tests::{Fake, Step},
-        journal::call_records::CallRecords,
-    };
+    use crate::{ability_tests::ability::CommandHarness, journal::call_records::CallRecords};
+    use cerebellum_ability_service::for_tests::mail_commands::{Fake, Step};
     use cortexkit_bus_client::ConnectionState;
     use std::{
         num::NonZeroU64,

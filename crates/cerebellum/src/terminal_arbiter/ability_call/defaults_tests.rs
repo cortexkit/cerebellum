@@ -101,6 +101,35 @@ fn a_call_without_a_mutation_check_refuses_before_recording_a_dispatch() {
         call.clone().check_mutation(Instant::now()),
         Err(MutationDenied::Stopped)
     ));
+    assert!(matches!(
+        call.stop_cause(),
+        Some(TerminalCause::RouteClosed)
+    ));
+    #[cfg(any(mail_command_worker, any_app_commands_reviewed))]
+    {
+        assert!(call.request_identity().is_none());
+        assert!(!call.ordinary_grants_live());
+    }
+    #[cfg(any(mail_command_worker, mail_reviewed))]
+    {
+        assert!(call.rule_save().is_none());
+        let mut reserved = false;
+        assert!(matches!(
+            call.reserve_mail_event(
+                Instant::now(),
+                crate::ability::call::MailReservation::Final,
+                &mut || {
+                    reserved = true;
+                    Ok(())
+                }
+            ),
+            Err(TerminalCause::RouteClosed)
+        ));
+        assert!(!reserved);
+        call.mail_make_did_not_reach();
+    }
+    #[cfg(mail_reviewed)]
+    assert_eq!(call.mail_evidence_for_test(), (false, false));
     assert!(!call.witness().committed());
 }
 

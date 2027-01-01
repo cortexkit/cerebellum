@@ -14,11 +14,17 @@ async fn withdraw(f: &Fixture, writer: &mpsc::Sender<Frame>, what: &str) {
         "drain" => f.planes.management.agent_grants().revoke_drain.begin(),
         "cancel" => cancel(f, writer).await,
         "other computer" | "no computer" => {
-            let fixture = &f.planes.management.abilities.email_computer.fixture;
-            assert!(fixture.self_id.is_some());
+            let abilities = &f.planes.management.abilities;
+            assert!(
+                cerebellum_ability_service::for_tests::ability::mail_computer_has_initial_id(
+                    abilities
+                )
+            );
             let current = (what == "other computer")
                 .then(|| ComputerId::from_connected_devices_self("0".repeat(32)).unwrap());
-            *fixture.self_now.lock().unwrap() = Some(current);
+            cerebellum_ability_service::for_tests::ability::set_current_mail_computer(
+                abilities, current,
+            );
         }
         "the rule" => {
             let saved = rules(f).await.pop().unwrap();
@@ -179,7 +185,7 @@ async fn a_turn_in_mail_that_comes_too_late_saves_and_sends_nothing() {
     let fake = Fake::sole_owner();
     let mut f = rig_with(&fake);
     let driver = fake.driver_with(|context| {
-        context.deadline = Some(Instant::now() + Duration::from_secs(60));
+        context.set_deadline_for_test(Instant::now() + Duration::from_secs(60));
     });
     with_adapter(&mut f, driver);
     let asked = ask(&f, TO_ZOE).await;

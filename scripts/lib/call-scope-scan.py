@@ -20,6 +20,8 @@ MODULE = OWNER.parent
 BROWSER_TEST = Path("crates/cerebellum-browser/src/test_call.rs")
 CHROME_ROOT = Path("crates/cerebellum-chrome/src")
 CHROME_OWNER = CHROME_ROOT / "user_browser/call.rs"
+ABILITY_ROOT = Path("crates/cerebellum-ability-service/src")
+ABILITY_OWNER = ABILITY_ROOT / "ability/call.rs"
 RELEASE = Path("scripts/release-build.sh")
 ABILITY_FIXTURE_PATH = ["cerebellum_ability_service", ":", ":", "for_tests"]
 MODULE_FIXTURE_CFGS = ("test", "module_fixtures")
@@ -41,7 +43,7 @@ SLOT_PATHS = (
 MODE_OWNER = Path("crates/cerebellum-core/src/call_context.rs")
 MODE_INSTALLERS = {
     MODULE / "lib.rs",
-    MODULE / "ability_runtime/bridge.rs",
+    ABILITY_ROOT / "ability_runtime/bridge.rs",
 }
 FILING_OWNER = MODULE / "tool_dispatch/filing_scope.rs"
 MODE_SCOPE = [".", "scope", "(", "facts", ".", "call_mode", ".", "clone", "(", ")", ","]
@@ -289,6 +291,8 @@ def scan(root):
                         report(slot, f"only {MODE_OWNER} may declare CALL_MODE")
                     if words[slot] == "CHROME_CALL" and relative != CHROME_OWNER:
                         report(slot, f"only {CHROME_OWNER} may declare CHROME_CALL")
+                    if words[slot] == "ABILITY_CALL" and relative != ABILITY_OWNER:
+                        report(slot, f"only {ABILITY_OWNER} may declare ABILITY_CALL")
                     allowed.add(slot)
 
         for i, word in enumerate(words):

@@ -28,8 +28,6 @@ mod tool_dispatch;
 use control::*;
 use management_dispatch::*;
 use planes::isolated_test_planes;
-#[cfg(test)]
-use planes::RouteTestHandler;
 pub use planes::{JournalPersistence, PlaneJournalStorage, Planes};
 pub use runtime::bind_facts::{AcceptedBindFacts, RouteBindings};
 use runtime::clock::wall_clock_ms;
@@ -41,26 +39,24 @@ use tool_dispatch::*;
 #[cfg(test)]
 use website_grants::standing_offer_agent;
 
-mod ability;
+use cerebellum_ability_service::{
+    ability, ability_catalog, ability_runtime, ability_use, mail_address, mail_restrictions,
+};
 #[path = "../ability_review_agreement.rs"]
 mod ability_review_agreement;
-#[cfg(all(feature = "desk-probe", any(target_os = "macos", all(test, unix))))]
-pub mod macos_abilities_desk;
-#[cfg(any(test, notes_reviewed, all(target_os = "macos", feature = "desk-probe")))]
-#[doc(hidden)]
-pub mod notes_port;
-#[cfg(all(feature = "desk-probe", target_os = "macos"))]
-pub use ability_use::host_command::mail::desk as mail_desk;
-#[cfg(all(feature = "desk-probe", target_os = "macos"))]
-pub use mail_address::desk as mail_address_desk;
-mod ability_catalog;
-pub mod ability_helper;
-mod ability_runtime;
-pub mod ability_source;
 #[cfg(test)]
 mod ability_tests;
-mod ability_use;
+#[cfg(all(feature = "desk-probe", any(target_os = "macos", all(test, unix))))]
+pub mod macos_abilities_desk;
+#[cfg(all(feature = "desk-probe", target_os = "macos"))]
+pub use ability_use::host_command::mail::desk as mail_desk;
+#[cfg(any(test, notes_reviewed, all(target_os = "macos", feature = "desk-probe")))]
+#[doc(hidden)]
+pub use cerebellum_ability_service::notes_port;
+pub use cerebellum_ability_service::{ability_helper, ability_source};
 pub use cerebellum_desktop::action_result_line;
+#[cfg(all(feature = "desk-probe", target_os = "macos"))]
+pub use mail_address::desk as mail_address_desk;
 mod agent_data;
 pub(crate) use cerebellum_browser::browser_choice;
 pub use cerebellum_browser::{
@@ -150,13 +146,9 @@ pub use cerebellum_browser::launch_recovery;
 mod legacy_activity_files;
 pub use cerebellum_browser::login_capture;
 mod login_fill_consent;
-pub use cerebellum_browser::login_import;
-mod mail_address;
-mod mail_restrictions;
 #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
 use cerebellum_ability_service::mail_rule_save;
-#[cfg(target_os = "macos")]
-use cerebellum_ability_service::mail_threads;
+pub use cerebellum_browser::login_import;
 pub mod management;
 mod management_bounds;
 pub mod manifest;
@@ -167,7 +159,7 @@ mod module_runtime;
 pub use cerebellum_browser::network;
 pub use cerebellum_desktop::open_app_history;
 mod open_work;
-mod organizer_wording;
+use cerebellum_ability_service::organizer_wording;
 pub use cerebellum_browser::outlook_guard;
 #[cfg(any(test, all(target_os = "macos", permission_notice_reviewed)))]
 #[cfg_attr(test, allow(dead_code, reason = "no test watches the real Mac"))]
@@ -196,7 +188,6 @@ mod permissions;
     allow(dead_code, reason = "only the attended check on a Mac uses all of it")
 )]
 mod photoshop_desk;
-mod photoshop_export;
 mod private_content;
 #[cfg(test)]
 #[path = "../tests/support/private_content_marks.rs"]
@@ -1868,9 +1859,7 @@ fn login_consent_request(
 }
 
 #[cfg(test)]
-tokio::task_local! {
-    static COMPUTER_CONSENT_PARK_LIMIT_FOR_TEST: Duration;
-}
+use cerebellum_ability_service::for_tests::COMPUTER_CONSENT_PARK_LIMIT_FOR_TEST;
 
 /// Everything a computer call on this route needs to ask for a grant and wait.
 ///
@@ -1922,7 +1911,7 @@ pub async fn run_entry() -> Result<(), ModuleError> {
     #[cfg(notes_reviewed)]
     cerebellum_macos::apple_notes::open_events_for_module();
     #[cfg(all(target_os = "macos", photoshop_export_reviewed))]
-    photoshop_export::command::clean_up_at_start();
+    cerebellum_ability_service::photoshop_export::clean_up_at_start();
     record_private_state_tightening();
     // The liveness lock has already created the browser directory. Mark it
     // even if Chrome isn't configured. A failed check must not stop recovery

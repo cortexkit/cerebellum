@@ -1,6 +1,8 @@
 use super::*;
-use crate::ability_runtime::{for_tests::bridge::AFTER_BLOCK_REPLY, test_guest::scripted};
 use crate::{ability_grants::GuardRefusal, terminal_arbiter::TerminalCause};
+use cerebellum_ability_service::for_tests::runtime::{
+    bridge::AFTER_BLOCK_REPLY, test_guest::scripted,
+};
 use cortexkit_test_support::ScratchDir;
 use tokio::sync::oneshot;
 
@@ -200,8 +202,8 @@ async fn stop_after_aborted_navigation(cause: TerminalCause, reason: &str) {
             matches!(result, Err(Failure::Reply(ref reply)) if reply["outcome"] == "ability_grant_required"),
             "{result:?}"
         );
-        assert_eq!(progress.host_calls, 1);
-        assert!(!progress.acted);
+        assert_eq!(progress.host_calls(), 1);
+        assert!(!progress.acted());
         assert_eq!(worker_launcher.closed.lock().unwrap().len(), 1);
         // The bridge has joined the worker and closed the browser. Choose the
         // outer stop now, before the grant-refusal reply can win.
@@ -310,7 +312,7 @@ async fn revoked_ability_cannot_resume_navigation_from_a_site_card() {
         matches!(result, Err(Failure::Reply(ref reply)) if reply["outcome"] == "ability_grant_required"),
         "{result:?}"
     );
-    assert_eq!(progress.host_calls, 1);
+    assert_eq!(progress.host_calls(), 1);
     assert!(launcher.navigations.lock().unwrap().is_empty());
     assert_eq!(launcher.closed.lock().unwrap().len(), 1);
     assert!(!cancel.handle().is_cancelled());

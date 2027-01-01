@@ -360,9 +360,9 @@ fn every_app_command_source_file_is_covered_by_the_reviews() {
         "crates/cerebellum-macos/src/apple_events/native.rs",
         "crates/cerebellum-macos/src/apple_mail/mod.rs",
         "crates/cerebellum-macos/src/photoshop/requests.rs",
-        "crates/cerebellum/src/ability_use/host_command/mail/send.rs",
+        "crates/cerebellum-ability-service/src/ability_use/host_command/mail/send.rs",
         "crates/cerebellum-permissions/src/email_rules.rs",
-        "crates/cerebellum/src/photoshop_export/command.rs",
+        "crates/cerebellum-ability-service/src/photoshop_export/command.rs",
         "scripts/desk-build-mail.sh",
         "scripts/release/signing-inputs.sh",
     ] {

@@ -10,8 +10,6 @@ mod why;
 use std::{collections::BTreeMap, sync::Arc};
 
 use cerebellum_ability::address::same_pick;
-#[cfg(test)]
-use cerebellum_ability::package::Package;
 use cerebellum_core::identity::{PairedBind, PairedDevice};
 use serde_json::{json, Map, Value};
 use subc_protocol::{call_mode::CallMode, Frame, Principal, RouteTarget};
@@ -780,37 +778,6 @@ fn resolve_named(
             NamedResolution::Invalid(error) => Err(why::unresolved(error)),
         },
     )
-}
-
-#[cfg(test)]
-type TestResolver = Box<dyn Fn(&str) -> Option<Package> + Send + Sync>;
-
-#[cfg(any(test, app_commands_test_support))]
-#[derive(Default)]
-pub(crate) struct Fixtures {
-    #[cfg(test)]
-    pub(crate) resolve: Option<TestResolver>,
-    #[cfg(test)]
-    before_grant_commit: Option<crate::RouteTestHandler>,
-    pub(crate) invoke_app_command: Option<crate::ability_use::host_command::TestAdapter>,
-    #[cfg(test)]
-    pub(crate) fail_app_command_spawn: bool,
-    #[cfg(test)]
-    pub(crate) serve_changes: bool,
-    #[cfg(all(test, notes_reviewed, organizer_changes_reviewed))]
-    pub(crate) notes_turns: Option<std::sync::Arc<crate::notes_port::turns::NotesTurns>>,
-    #[cfg(test)]
-    pub(crate) finish_change: Option<crate::ability_use::organizer::TestFinish>,
-    #[cfg(test)]
-    pub(crate) before_change_commit: Option<crate::RouteTestHandler>,
-    #[cfg(test)]
-    pub(crate) after_change_commit: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
-    #[cfg(test)]
-    pub(crate) computer: Option<(&'static str, &'static str)>,
-    /// Runs once an `ability_use` call's journal entry is written, before the
-    /// call goes on to its reply.
-    #[cfg(test)]
-    pub(crate) audit_written: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 #[cfg(test)]
