@@ -328,6 +328,7 @@ impl ManagementPlane {
         session: &crate::cingulate_client::desk::DeskSession<'_>,
         timing: crate::website_grants::website_offer::WebsiteTiming,
         approvals: crate::computer_grants::ApprovalSettings,
+        fonso: Option<&cerebellum_permissions::consent_card::Fonso>,
     ) -> Result<(), Ending> {
         let PreparedConsent::Browser(pending) = &mut question.prepared else {
             return Ok(());
@@ -339,7 +340,18 @@ impl ManagementPlane {
             session,
             timing,
             approvals,
+            fonso,
         )
+    }
+
+    pub(crate) async fn card_fonso(
+        &self,
+        holder: Option<&cerebellum_permissions::agent_grants::GrantHolder>,
+    ) -> Option<cerebellum_permissions::consent_card::Fonso> {
+        self.abilities
+            .ability_fleet_identity()?
+            .card_fonso(holder?)
+            .await
     }
 }
 /// A permission snapshot not yet filed under a consent-service card id.

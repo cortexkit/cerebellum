@@ -1,22 +1,16 @@
 {
   "default": "deny",
   "expires_in_ms": 1800000,
-  "facts": [
-    {
-      "label": "Full site access on the sites named on this card",
-      "value": "Read, click, fill in forms and make lasting changes. This includes saving, sending, posting and submitting sign-in forms, payment forms and forms the browser can't fully check."
-    }
-  ],
+  "facts": [],
   "kind": "consent",
   "late_execution": "execute",
   "material_damage": true,
   "on_expiry": "deny",
   "options": [
     {
-      "detail": "Full site access: Read, click, fill in forms and make lasting changes. This includes saving, sending, posting and submitting sign-in forms, payment forms and forms the browser can't fully check. Ends early if Browser and Computer Use restarts.",
       "effect": "grant",
       "id": "allow_30m",
-      "label": "Allow on example.com for up to 30 minutes, without subdomains"
+      "label": "Allow for 30 minutes"
     },
     {
       "effect": "decline",
@@ -24,7 +18,7 @@
       "label": "Don't allow"
     }
   ],
-  "prompt": "Fonso's own browser: allow Full site access, including sign-in and payment forms?",
+  "prompt": "In its own browser. Everything you can do there, including signing in, paying, sending and posting.",
   "requester_ref": "pf:card-golden",
   "scope": {
     "hazards": [
@@ -41,6 +35,6 @@
     "kind": "site",
     "label": "example.com"
   },
-  "title": "Allow browser access",
+  "title": "Let this Fonso do everything on example.com?",
   "urgency": "high"
 }

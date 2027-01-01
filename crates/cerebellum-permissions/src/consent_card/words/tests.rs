@@ -213,13 +213,99 @@ fn sources() -> BTreeMap<String, String> {
     found
 }
 
-/// The translators work on each entry, so none stands there for nothing.
+/// Older senders still use these phrases, even if current cards no longer do.
+const SUPERSEDED_CARD_PHRASES: &[&str] = &[
+    "AccessOnListedSites",
+    "AccessOnPublicSites",
+    "AllowAccessInYourChrome",
+    "AllowAppControl",
+    "AllowBrowserAccess",
+    "AllowInAppForAWhile",
+    "AllowMouseAndKeyboard",
+    "AllowMouseInApp",
+    "AllowOnListedSitesForAWhile",
+    "AllowOnPublicSitesForAWhile",
+    "AllowOnSitesForAWhile",
+    "AllowThisCallOnce",
+    "AllowThisTakeoverOnce",
+    "AllowUntilAppCloses",
+    "AlwaysAllowApp",
+    "AlwaysAllowComputer",
+    "AlwaysAllowOnListedSites",
+    "AlwaysAllowOnPublicSites",
+    "AlwaysAllowOnSites",
+    "ApplicationChanged",
+    "AskForApp",
+    "AskForMoreWebsiteAccess",
+    "AskForMouseAndKeyboard",
+    "AskForMouseInApp",
+    "AskForWebsiteAccess",
+    "AskToClearTheRecord",
+    "AskToCopyLogin",
+    "AskToSaveLogin",
+    "AskToUseProfilesHere",
+    "BeforeClearing",
+    "Browser",
+    "BrowserLaunched",
+    "BrowserProfilesMoved",
+    "ChecksRunAgain",
+    "Commands",
+    "CopyALogin",
+    "Covers",
+    "CoversEveryApp",
+    "CoversEveryAppButTerminals",
+    "DifferentAppsRunInIt",
+    "DomainsAre",
+    "EndsEarlyAfterARestart",
+    "FixTheFonsoBrowser",
+    "FrontAndPointerInAnyApp",
+    "InANewEmptyWindow",
+    "KeepsProfiles",
+    "LastBrowserNotConfirmedClosed",
+    "Limit",
+    "MaySignYouOutElsewhere",
+    "MouseInAppCovers",
+    "NamedAccessCovers",
+    "NoCookieIsRead",
+    "NumberOfProfiles",
+    "OnlyOverHttps",
+    "OtherBrowsers",
+    "OtherProgramsCanChangeIt",
+    "Privacy",
+    "ProfilesAffected",
+    "PublicSitesAskAgain",
+    "ReadingAndActingInApp",
+    "SaveALogin",
+    "ShowsYourOwnNetwork",
+    "SignatureHasChanged",
+    "Site",
+    "SiteCanSaveByItself",
+    "SitesAre",
+    "SubdomainsOnlyOverHttps",
+    "TerminalRunsCommands",
+    "ToStop",
+    "TouchMouseOrKeyboard",
+    "UseAppForAWhile",
+    "UseComputerForAWhile",
+    "Warning",
+    "WhatAccessCovers",
+    "Why",
+    "YourOwnChrome",
+    "YourOwnNetwork",
+];
+
 #[test]
-fn every_phrase_of_the_list_is_used_on_a_card_or_permission_row() {
+fn the_list_preserves_old_phrases_and_current_senders_use_the_rest() {
     let mut sources = sources();
     // The type itself uses one of them. In the list the names stand without `Phrase::`.
     let own = include_str!("../words.rs");
     sources.insert("consent_card/words.rs".into(), own.to_owned());
+    for retired in SUPERSEDED_CARD_PHRASES {
+        assert!(
+            NAMES.contains(retired),
+            "missing historical phrase: {retired}"
+        );
+    }
     for name in NAMES {
         let used = format!("Phrase::{name}");
         let is_used = |text: &String| {
@@ -228,7 +314,10 @@ fn every_phrase_of_the_list_is_used_on_a_card_or_permission_row() {
                 !next.is_some_and(|next| next.is_alphanumeric())
             })
         };
-        assert!(sources.values().any(is_used), "{name}");
+        assert!(
+            SUPERSEDED_CARD_PHRASES.contains(name) || sources.values().any(is_used),
+            "{name}"
+        );
     }
 }
 

@@ -129,8 +129,8 @@ fn a_program_that_copies_another_apps_card_still_shows_its_own_facts() {
             assert_eq!(facts(&need), expected);
             assert!(!real_facts.contains(&facts(&need)));
             let card = card(&need);
-            let prompt = card["params"]["prompt"].as_str().unwrap();
-            assert!(!prompt.contains(['(', ')', '\n']), "{prompt}");
+            let title = card["params"]["title"].as_str().unwrap();
+            assert!(!title.contains(['(', ')', '\n']), "{title}");
         }
     }
 }
@@ -158,7 +158,7 @@ async fn a_forged_display_name_selects_another_package_but_grants_it_nothing() {
     // The call that reached the other package asks about that package.
     let card =
         approve_settings_fixture_card(&service, &grants, &forged, &consent, "allow_30m").await;
-    assert_eq!(card["prompt"], "Allow access to Windows Calculator?");
+    assert_eq!(card["title"], "Let this Fonso use Windows Calculator?");
     assert_eq!(
         publisher_and_app(&card),
         [

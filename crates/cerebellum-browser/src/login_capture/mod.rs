@@ -2704,13 +2704,18 @@ const CAPTURE_CONSENT_URGENCY: cerebellum_permissions::consent_card::Urgency =
 
 /// Built before a browser exists so no captured cookie can enter the question.
 pub fn consent_question(request: &CaptureRequest) -> Value {
+    capture_card(request, cfg!(all(windows, windows_agent_browser_reviewed)))
+}
+
+/// Render either platform's disclosure for the recorded card fixtures.
+#[cfg(browser_fixtures)]
+pub fn sample_capture_question(request: &CaptureRequest, windows_backup: bool) -> Value {
+    capture_card(request, windows_backup)
+}
+
+fn capture_card(request: &CaptureRequest, windows_backup: bool) -> Value {
     use cerebellum_permissions::consent_card::*;
     let site = &request.credential_domain;
-    let system = if cfg!(all(windows, windows_agent_browser_reviewed)) {
-        words::CaptureSystem::Windows
-    } else {
-        words::CaptureSystem::Any
-    };
     let mut facts = vec![Fact::new(
         Phrase::Account,
         Said::as_written(&request.account),
@@ -2721,17 +2726,17 @@ pub fn consent_question(request: &CaptureRequest) -> Value {
     if let Some(page) = addresses::opened_page(request) {
         facts.push(Fact::new(Phrase::OpenedAfterSignIn, Said::as_written(page)));
     }
-    facts.extend([
-        Fact::new(Phrase::Browser, Phrase::InANewEmptyWindow { system }),
-        Fact::new(Phrase::Storage, Phrase::InYourLoginStore),
-        Fact::new(Phrase::OtherBrowsers, Phrase::MaySignYouOutElsewhere),
-    ]);
+    facts.push(Fact::new(Phrase::Storage, Phrase::InYourLoginStore));
+    let mut prompt = vec![Phrase::CardLoginNewWindow, Phrase::CardLoginMaySignOut];
+    if windows_backup {
+        prompt.push(Phrase::CardLoginWindowsBackup);
+    }
     ConsentCard {
-        title: Phrase::SaveALogin.into(),
-        prompt: Phrase::AskToSaveLogin {
+        title: Phrase::CardLoginCaptureQuestion {
             site: Name::new(site),
         }
         .into(),
+        prompt: Said::sentences(prompt.into_iter().map(Said::from)),
         target: Target {
             kind: TargetKind::Site,
             label: Said::as_written(site),

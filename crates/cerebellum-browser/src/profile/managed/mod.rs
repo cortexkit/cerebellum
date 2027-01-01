@@ -713,27 +713,23 @@ impl Profiles {
 fn profile_root_rebind_card(
     root_path: &str,
     record_count: usize,
-    prompt: cerebellum_permissions::consent_card::Said,
     scope: cerebellum_permissions::consent_card::Scope,
 ) -> Value {
     use cerebellum_permissions::consent_card::*;
     ConsentCard {
-        title: Phrase::BrowserProfilesMoved.into(),
-        prompt,
+        title: Phrase::CardBrowserProfilesQuestion.into(),
+        prompt: Said::sentences([
+            Phrase::CardBrowserProfilesKept {
+                count: record_count as u64,
+            }
+            .into(),
+            Phrase::OnlyFonsoProfiles.into(),
+        ]),
         target: Target {
             kind: TargetKind::Machine,
             label: Phrase::TheFonsoBrowserProfiles.into(),
         },
-        facts: vec![
-            Fact::new(Phrase::Location, Said::as_written(root_path)),
-            Fact::new(
-                Phrase::ProfilesAffected,
-                Phrase::NumberOfProfiles {
-                    count: record_count as u64,
-                },
-            ),
-            Fact::new(Phrase::Limit, Phrase::OnlyFonsoProfiles),
-        ],
+        facts: vec![Fact::new(Phrase::Location, Said::as_written(root_path))],
         grants: vec![ConsentOption::grant("allow", Phrase::UseThemHere)],
         decline: ConsentOption::decline("deny", Phrase::DontAllow),
         expires_in: PHONE_CONSENT_DEADLINE,
@@ -747,31 +743,15 @@ fn profile_root_rebind_card(
     .render()
 }
 
-/// The question on the Windows card, which has a second line.
-#[cfg(any(windows, test, browser_fixtures))]
-fn windows_rebind_prompt(record_count: usize) -> cerebellum_permissions::consent_card::Said {
-    use cerebellum_permissions::consent_card::{Phrase, Said};
-    let count = record_count as u64;
-    Said::lines([
-        Phrase::AskToUseProfilesHere.into(),
-        Phrase::KeepsProfiles { count }.into(),
-    ])
-}
-
-/// The card about moved profiles as either system makes it, for tests of cards.
+/// A card about moved profiles with a sample scope for tests.
 #[cfg(any(test, browser_fixtures))]
 #[doc(hidden)]
-pub fn sample_rebind_question(root_path: &str, record_count: usize, windows: bool) -> Value {
-    let prompt = if windows {
-        windows_rebind_prompt(record_count)
-    } else {
-        cerebellum_permissions::consent_card::Phrase::AskToUseProfilesHere.into()
-    };
+pub fn sample_rebind_question(root_path: &str, record_count: usize) -> Value {
     let scope = cerebellum_permissions::consent_card::Scope::new()
         .with("old_identity", json!({"digest": "a1b2c3"}))
         .with("new_identity", json!({"formula": 2, "inode": 42}))
         .with("generation", 7);
-    profile_root_rebind_card(root_path, record_count, prompt, scope)
+    profile_root_rebind_card(root_path, record_count, scope)
 }
 
 #[cfg(any(not(windows), test, browser_fixtures))]
@@ -780,7 +760,6 @@ pub fn profile_root_rebind_question(root_path: &str, preview: &RebindReport) -> 
     profile_root_rebind_card(
         root_path,
         preview.record_count,
-        cerebellum_permissions::consent_card::Phrase::AskToUseProfilesHere.into(),
         profile_root_rebind_scope(preview),
     )
 }
@@ -792,12 +771,7 @@ fn windows_profile_root_rebind_question(root_path: &str, preview: &ActiveRebindR
         .with("old_identity", facts_without_path(&preview.old_identity))
         .with("new_identity", facts_without_path(&preview.new_identity))
         .with("generation", preview.generation_before);
-    profile_root_rebind_card(
-        root_path,
-        preview.record_count,
-        windows_rebind_prompt(preview.record_count),
-        scope,
-    )
+    profile_root_rebind_card(root_path, preview.record_count, scope)
 }
 
 /// The registry transition an allowing answer applies only if it still holds:
@@ -830,22 +804,20 @@ fn profile_root_rebind_scope(
 pub fn launch_recovery_clear_question(preview: &ClearPreview) -> Value {
     use cerebellum_permissions::consent_card::*;
     ConsentCard {
-        title: Phrase::FixTheFonsoBrowser.into(),
-        prompt: Phrase::AskToClearTheRecord.into(),
+        title: Phrase::CardBrowserForgetQuestion.into(),
+        prompt: Phrase::CardBrowserForgetRecheck.into(),
         target: Target {
             kind: TargetKind::Machine,
             label: Phrase::TheFonsoBrowserProfile.into(),
         },
         facts: vec![
             Fact::new(
-                Phrase::BrowserLaunched,
+                Phrase::CardBrowserStarted,
                 preview
                     .launched_at
                     .map_or(Phrase::TimeNotRecorded, |at| Phrase::LaunchedAt { at }),
             ),
             Fact::new(Phrase::Checked, clearance_checks(&preview.evidence)),
-            Fact::new(Phrase::Why, Phrase::LastBrowserNotConfirmedClosed),
-            Fact::new(Phrase::BeforeClearing, Phrase::ChecksRunAgain),
         ],
         grants: vec![ConsentOption::grant("clear", Phrase::ClearIt)],
         decline: ConsentOption::decline("keep", Phrase::KeepItLocked),

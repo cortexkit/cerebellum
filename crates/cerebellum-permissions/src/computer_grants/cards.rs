@@ -2,7 +2,8 @@
 
 use super::*;
 use crate::agent_grants::{GrantHolder, GrantSubject};
-use crate::consent_card::{ConsentOption, Fact, Fonso, Name, Phrase, Said};
+use crate::consent_card::words::Where;
+use crate::consent_card::{ConsentOption, Fact, Phrase, Said};
 use cerebellum_ability::label::{
     clean_app_description, clean_app_identifier, clean_publisher, MAX_APP_IDENTIFIER_BYTES,
     MAX_APP_NAME_BYTES,
@@ -120,15 +121,9 @@ impl ComputerGrants {
 pub(super) fn render_options(
     need: &GrantNeed,
     offered: &[&str],
-    fonso: Option<&Fonso>,
-    #[cfg(takeover_timed_approval_reviewed)] timed_app: Option<&str>,
+    #[cfg(takeover_timed_approval_reviewed)] timed_app: bool,
 ) -> Vec<ConsentOption> {
-    let app = match need {
-        GrantNeed::App { display_name, .. } => display_name.as_str(),
-        GrantNeed::Takeover => "the computer",
-    };
-    let for_a_while = || Phrase::UseAppForAWhile {
-        app: Name::of_app(app),
+    let for_a_while = || Phrase::CardAllowForMinutes {
         time: super::THIRTY_MINUTES,
     };
     offered
@@ -137,59 +132,40 @@ pub(super) fn render_options(
             Some(match *id {
                 #[cfg(any(windows, test, permission_fixtures))]
                 super::process_approval::ALLOW_RUNNING_APP => {
-                    let GrantNeed::App { code, .. } = need else {
+                    let GrantNeed::App { .. } = need else {
                         return None;
                     };
                     let label = if need.is_terminal() {
                         for_a_while()
                     } else {
-                        Phrase::AllowUntilAppCloses
+                        Phrase::CardAllowUntilClosed
                     };
                     ConsentOption::grant(*id, label)
-                        .with_detail(code.process_approval_reason().warning())
                 }
-                ALLOW_30M => {
-                    let option = ConsentOption::grant(*id, for_a_while());
-                    if need.is_shared_runtime() {
-                        option.with_detail(super::shared_runtimes::WARNING)
-                    } else {
-                        option
-                    }
-                }
+                ALLOW_30M => ConsentOption::grant(*id, for_a_while()),
                 ALLOW_ALWAYS => ConsentOption::grant(
                     *id,
-                    Phrase::AlwaysAllowApp {
-                        app: Name::of_app(app),
+                    Phrase::CardAllowAlways {
+                        r#where: Where::Unsaid,
                     },
                 ),
                 ALLOW_ONCE => {
                     #[cfg(takeover_timed_approval_reviewed)]
-                    if let Some(app) = timed_app {
-                        return Some(ConsentOption::grant(
-                            *id,
-                            Phrase::AllowInAppForAWhile {
-                                app: Name::of_app(app),
-                                time: super::THIRTY_MINUTES,
-                            },
-                        ));
+                    if timed_app {
+                        return Some(ConsentOption::grant(*id, for_a_while()));
                     }
-                    let label = if matches!(need, GrantNeed::Takeover) {
-                        Phrase::AllowThisTakeoverOnce
-                    } else {
-                        Phrase::AllowThisCallOnce
-                    };
-                    ConsentOption::grant(*id, label)
+                    ConsentOption::grant(*id, Phrase::CardAllowOnce)
                 }
                 COMPUTER_30M => ConsentOption::grant(
                     *id,
-                    Phrase::UseComputerForAWhile {
+                    Phrase::CardComputerForMinutes {
                         time: super::THIRTY_MINUTES,
                     },
                 )
-                .with_detail(whole_computer_detail(need, fonso))
+                .with_detail(whole_computer_detail(need))
                 .danger(),
-                COMPUTER_ALWAYS => ConsentOption::grant(*id, Phrase::AlwaysAllowComputer)
-                    .with_detail(Phrase::CoversEveryAppButTerminals)
+                COMPUTER_ALWAYS => ConsentOption::grant(*id, Phrase::CardComputerAlways)
+                    .with_detail(Phrase::CardComputerAlwaysDetail)
                     .danger(),
                 _ => return None,
             })
@@ -199,13 +175,13 @@ pub(super) fn render_options(
 
 /// What the 30 minutes for the whole computer open. They cover terminals, which
 /// nothing else on the card of another app says. A terminal's own card already
-/// says it as a fact.
-fn whole_computer_detail(need: &GrantNeed, fonso: Option<&Fonso>) -> Said {
-    let covers = Said::from(Phrase::CoversEveryApp);
+/// says it below the title.
+fn whole_computer_detail(need: &GrantNeed) -> Said {
+    let covers = Said::from(Phrase::CardComputerForMinutesDetail);
     if need.is_terminal() {
         return covers;
     }
-    Said::sentences([covers, super::terminal_apps::warning(fonso).into()])
+    Said::sentences([covers, Phrase::CardTerminalAccess.into()])
 }
 
 pub(super) fn subject(

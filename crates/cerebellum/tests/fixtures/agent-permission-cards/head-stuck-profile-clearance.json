@@ -3,20 +3,12 @@
   "expires_in_ms": 1800000,
   "facts": [
     {
-      "label": "Browser launched",
+      "label": "Started",
       "value": "Time not recorded"
     },
     {
       "label": "What the check found",
       "value": "No running program is using the Fonso browser profile; The browser's lock file is gone"
-    },
-    {
-      "label": "Why",
-      "value": "After a restart, CortexKit couldn't confirm the last Fonso browser had closed."
-    },
-    {
-      "label": "Before that",
-      "value": "These checks run again."
     }
   ],
   "kind": "consent",
@@ -35,7 +27,7 @@
       "label": "Keep it locked"
     }
   ],
-  "prompt": "Forget the last Fonso browser, so that a new one can open?",
+  "prompt": "After a restart, CortexKit couldn't confirm that the last one had closed. It checks once more before it forgets it.",
   "requester_ref": "pf:card-golden",
   "scope": {
     "profile_uuid": "7f0c2a8e-0000-4000-8000-000000000001",
@@ -45,6 +37,6 @@
     "kind": "machine",
     "label": "the Fonso browser profile"
   },
-  "title": "Fix the Fonso browser",
+  "title": "Forget the last Fonso browser, so that a new one can open?",
   "urgency": "normal"
 }

@@ -1,34 +1,16 @@
 {
   "default": "deny",
   "expires_in_ms": 120000,
-  "facts": [
-    {
-      "label": "Browser",
-      "value": "Your own Chrome, signed in as you"
-    },
-    {
-      "label": "Site",
-      "value": "https://example.com"
-    },
-    {
-      "label": "Browse on the sites named on this card",
-      "value": "Read pages and click ordinary links and buttons."
-    },
-    {
-      "label": "Warning",
-      "value": "A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds."
-    }
-  ],
+  "facts": [],
   "kind": "consent",
   "late_execution": "execute",
   "material_damage": true,
   "on_expiry": "deny",
   "options": [
     {
-      "detail": "Browse: Read pages and click ordinary links and buttons. Ends early if Browser and Computer Use restarts.",
       "effect": "grant",
       "id": "allow_30m",
-      "label": "Allow on example.com for up to 30 minutes, without subdomains"
+      "label": "Allow for 30 minutes"
     },
     {
       "effect": "decline",
@@ -36,7 +18,7 @@
       "label": "Don't allow"
     }
   ],
-  "prompt": "Your Chrome: allow Browse access?",
+  "prompt": "In your Chrome, signed in as you. It can read pages and use ordinary links and buttons. A click can already save something on some sites.",
   "requester_ref": "pf:card-golden",
   "scope": {
     "browser": "user",
@@ -50,6 +32,6 @@
     "kind": "site",
     "label": "https://example.com"
   },
-  "title": "Allow access in your Chrome",
+  "title": "Let this Fonso browse example.com?",
   "urgency": "high"
 }

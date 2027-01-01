@@ -164,15 +164,18 @@ impl Question {
         }
     }
 
-    pub(super) fn card_fields(&self) -> (Phrase, Phrase, Target, Scope) {
+    pub(super) fn card_fields(
+        &self,
+        fonso: Option<&crate::consent_card::Fonso>,
+    ) -> (Phrase, Target, Scope) {
         let app = Name::of_app(self.app());
         let time = THIRTY_MINUTES;
         (
-            Phrase::AllowMouseInApp {
-                app: app.clone(),
+            Phrase::CardMouseAppQuestion {
+                fonso: fonso.cloned(),
+                app,
                 time,
             },
-            Phrase::AskForMouseInApp { app, time },
             Target {
                 kind: TargetKind::App,
                 label: Said::app(self.app()),
@@ -185,10 +188,8 @@ impl Question {
     }
 
     pub(super) fn disclosure(&self) -> Phrase {
-        // Cingulate displays the requester separately from these card facts.
-        Phrase::MouseInAppCovers {
+        Phrase::CardMouseAppFront {
             app: Name::of_app(self.app()),
-            time: THIRTY_MINUTES,
         }
     }
 

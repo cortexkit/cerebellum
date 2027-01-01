@@ -11,7 +11,7 @@ use cerebellum_permissions::cingulate_client::subject;
 use cerebellum_permissions::computer_grants::ApprovalSettings;
 use cerebellum_permissions::consent_card::words::WhichBrowser;
 use cerebellum_permissions::consent_card::{
-    ConsentCard, ConsentOption, Fact, LateExecution, Phrase, Said, Scope, Target, TargetKind,
+    ConsentCard, ConsentOption, Fonso, LateExecution, Phrase, Said, Scope, Target, TargetKind,
     Urgency,
 };
 use cerebellum_permissions::permission_cards::website_subject::{encode, WebsiteGrantTerms};
@@ -19,7 +19,7 @@ use cerebellum_permissions::website_access::{
     all_public_offer, WebsiteAccessDemand, WebsiteAccessOffer,
 };
 use cerebellum_permissions::website_grants::website_offer::{
-    website_access_copy, website_option, Counts, Scopes, Subdomains,
+    website_access_copy, website_option, Counts,
 };
 use cerebellum_permissions::website_grants::BrowserGrantChoice;
 use serde_json::{json, Value};
@@ -39,6 +39,7 @@ impl Context<'_> {
         holder: GrantHolder,
         grant: &InvocationGrant,
         peer: PeerScope,
+        fonso: Option<&Fonso>,
     ) -> Result<FrozenSiteOffer, Value> {
         let device_check = session
             .everyday_device_check(approvals.device_check)
@@ -69,7 +70,7 @@ impl Context<'_> {
                 .collect::<Vec<_>>();
             let public = all_public_offer(site_terms.severity, &site_terms.hazards, &ids)
                 .map_err(|_| delivery_failed())?;
-            let body = site_question(&grant.origin, site, public, choices, escalation);
+            let body = site_question(&grant.origin, site, public, choices, escalation, fonso);
             Ok(GrantCardRequest::user_browser_site(
                 &body,
                 CONSENT_DEADLINE,
@@ -124,7 +125,7 @@ impl Context<'_> {
             severity: Severity::new(OBSERVE, false, false),
             hazards: Default::default(),
         };
-        // Read rows only for the headline; don't take a grant reservation.
+        // Read rows only for the disclosure about existing access; don't take a grant reservation.
         // The snapshot checks the machine and elapsed lease, not the wall
         // expiry label of a temporary website grant.
         store
@@ -151,7 +152,7 @@ pub fn requested_site_question(
     let demand = WebsiteAccessDemand::new(Severity::new(tier, false, false), hazards).unwrap();
     let site = demand.offer(cerebellum_permissions::website_access::WebsiteAccessMode::ByLevel);
     let public = cerebellum_permissions::website_grants::website_offer::public_of(site, choices);
-    site_question(origin, site, public, choices, false)
+    site_question(origin, site, public, choices, false, None)
 }
 
 pub fn site_question(
@@ -160,18 +161,21 @@ pub fn site_question(
     public: Option<WebsiteAccessOffer>,
     choices: &[BrowserGrantChoice],
     escalation: bool,
+    fonso: Option<&Fonso>,
 ) -> Value {
-    let (prompt, access_facts) = website_access_copy(WhichBrowser::Yours, site, public, escalation);
-    let mut facts = vec![
-        Fact::new(Phrase::Browser, Phrase::YourOwnChrome),
-        Fact::new(Phrase::Site, Said::as_written(origin)),
-    ];
-    facts.extend(access_facts);
     let origins = [origin.to_string()];
-    let subdomains = Subdomains::of(&origins);
+    let (title, prompt, facts) = website_access_copy(
+        WhichBrowser::Yours,
+        site,
+        escalation,
+        &origins,
+        fonso,
+        false,
+    );
+    let sites_in_title = facts.is_empty();
     ConsentCard {
-        title: Phrase::AllowAccessInYourChrome.into(),
-        prompt: prompt.into(),
+        title,
+        prompt,
         target: Target {
             kind: TargetKind::Site,
             label: Said::as_written(origin),
@@ -179,28 +183,15 @@ pub fn site_question(
         facts,
         grants: choices
             .iter()
-            .map(|&choice| match choice {
-                BrowserGrantChoice::SiteThirtyMinutes => website_option(
+            .map(|&choice| {
+                website_option(
                     choice,
-                    Scopes::exact(&origins),
-                    subdomains,
+                    &origins,
                     site,
+                    public,
                     Counts::Unsaid,
-                ),
-                BrowserGrantChoice::OriginAlways => website_option(
-                    choice,
-                    Scopes::always(&origins),
-                    subdomains,
-                    site,
-                    Counts::Unsaid,
-                ),
-                _ => website_option(
-                    choice,
-                    Scopes::default(),
-                    Subdomains::None,
-                    public.expect("offered public terms"),
-                    Counts::Unsaid,
-                ),
+                    sites_in_title,
+                )
             })
             .collect(),
         decline: ConsentOption::decline(SITE_DENY, Phrase::DontAllow),

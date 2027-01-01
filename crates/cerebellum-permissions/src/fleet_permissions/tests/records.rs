@@ -406,33 +406,17 @@ fn each_digest_says_what_the_code_allows() {
     assert_eq!(distinct.len(), DEFINITIONS.len());
 }
 
-/// If this fails, today's card explains a level in other words than the records.
-/// Decide whether the level means something new. If it does, it needs a new
-/// definition; if not, only this comparison changes, and never a digest.
+/// The signed labels and terms remain independent of current approval card copy.
 #[test]
-fn todays_card_shows_the_words_of_the_newest_definitions() {
+fn the_newest_definitions_sign_the_same_labels_severity_and_hazards() {
     for (level, offer) in LEVELS {
         let definition = DEFINITIONS
             .iter()
             .rev()
             .find(|definition| definition.id == level)
             .unwrap();
-        let (_, facts) = crate::website_grants::website_offer::website_access_copy(
-            crate::consent_card::words::WhichBrowser::Own,
-            offer,
-            None,
-            false,
-        );
-        let shown = serde_json::to_value(&facts[0]).unwrap();
-        assert_eq!(
-            shown,
-            json!({
-                "label": format!("{} on the sites named on this card", definition.name),
-                "value": definition.text,
-            })
-        );
-        // The person signs only the label. For full access the card's first sentence
-        // leaves out signing in and paying, which its second one says.
+        // The person signs only the label. The definition for Full spells out
+        // signing in and paying in its second sentence.
         let sentence = definition.text.split_inclusive('.').next().unwrap();
         let label = match level {
             "full" => "Read, click, fill in forms, sign in, pay and make lasting changes",

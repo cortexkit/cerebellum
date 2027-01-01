@@ -280,13 +280,17 @@ fn no_name_is_listed_twice_for_one_way_to_identify_an_app() {
 }
 
 #[test]
-fn the_warning_names_the_fonso_when_its_name_is_known() {
+fn the_legacy_warning_names_the_fonso_when_its_name_is_known() {
+    use crate::consent_card::{Fonso, Phrase};
     assert_eq!(
-        warning(Fonso::named("agent-cedar", "Cedar").as_ref()).english(),
+        Phrase::TerminalRunsCommands {
+            fonso: Fonso::named("agent-cedar", "Cedar")
+        }
+        .english(),
         "In a terminal, Cedar can run any command as you."
     );
     assert_eq!(
-        warning(None).english(),
+        Phrase::TerminalRunsCommands { fonso: None }.english(),
         "In a terminal, this Fonso can run any command as you."
     );
 }

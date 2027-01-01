@@ -12,7 +12,8 @@ const ROUTER: &str = "http://192.168.1.1";
 const ADVERTISEMENT: &str = "https://ads.example.net";
 const WHY: &str = "This page shows content from the person's own network, so it needs their approval for this site.";
 const KEPT_CHANGING: &str = "The page kept changing while its picture was taken, so there is no picture. Wait a moment and take the screenshot again, or take a snapshot to read the page.";
-const FACT: &str = "This page also shows content from your own network. If you allow it, the Fonso sees that, too.";
+const DISCLOSURE: &str =
+    "The page also shows content from your own network. This Fonso would see that, too.";
 
 fn frame(id: &str, parent: Option<&str>, origin: &str, url: String) -> FrameDocument {
     FrameDocument {
@@ -62,8 +63,10 @@ async fn card_for(fixture: &Fixture, route: &Route) -> Value {
 }
 
 fn says_so(card: &Value) -> bool {
-    let facts = card["params"]["facts"].as_array().unwrap();
-    facts.iter().any(|fact| fact["value"] == FACT)
+    card["params"]["prompt"]
+        .as_str()
+        .unwrap()
+        .contains(DISCLOSURE)
 }
 
 const WITHOUT_ALL_SITES: [&str; 3] = ["allow_30m", "allow_origin_always", "deny"];
@@ -128,11 +131,7 @@ async fn the_card_says_that_the_page_shows_the_persons_own_network() {
         "{picture}"
     );
     assert_eq!(cards.len(), 1);
-    assert_eq!(
-        cards[0]["params"]["facts"][0]["value"], FACT,
-        "{}",
-        cards[0]
-    );
+    assert!(says_so(&cards[0]), "{}", cards[0]);
     assert_eq!(option_ids(&cards[0]), WITHOUT_ALL_SITES);
 }
 

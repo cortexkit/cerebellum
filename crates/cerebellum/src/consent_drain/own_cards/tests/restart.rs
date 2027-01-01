@@ -28,7 +28,13 @@ async fn ask_website(planes: &Planes) -> String {
             crate::management::Question::from(question.expect("a card about the website"));
         let timing = WebsiteTiming::InAdvance;
         management
-            .freeze_browser_offer(&mut question, &session, timing, planes.approval_settings())
+            .freeze_browser_offer(
+                &mut question,
+                &session,
+                timing,
+                planes.approval_settings(),
+                None,
+            )
             .unwrap();
         let raised = browser_consent::raise(
             management,

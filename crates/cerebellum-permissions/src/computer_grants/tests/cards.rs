@@ -905,10 +905,10 @@ async fn writable_app_approval_only_covers_the_exact_running_process() {
         .map(|option| option["id"].as_str().unwrap())
         .collect();
     assert_eq!(choices, ["allow_running_app", "deny"]);
-    assert_eq!(request["options"][0]["label"], "Allow until the app closes");
+    assert_eq!(request["options"][0]["label"], "Allow until it closes");
     assert_eq!(
-        request["options"][0]["detail"],
-        "Other programs can change this app's files."
+        request["prompt"],
+        "It can read this app and act in it. Other programs can change this app's files, so this ends when it closes."
     );
     assert!(service.answer(
         card.header.corr,
@@ -993,10 +993,10 @@ fn a_shared_runtime_card_says_that_different_apps_can_run_in_it() {
     let choices = [process_approval::ALLOW_RUNNING_APP, DENY];
     let card = question_body(&need, &choices, false, None);
     let option = &card["params"]["options"][0];
-    assert_eq!(option["label"], "Allow until the app closes");
+    assert_eq!(option["label"], "Allow until it closes");
     assert_eq!(
-        option["detail"],
-        "Different apps can run in this program. Your yes covers all of them."
+        card["params"]["prompt"],
+        "It can read this app and act in it. Different apps can run in Node.js. Your yes covers all of them."
     );
 }
 
@@ -1675,13 +1675,14 @@ fn an_app_name_with_a_colon_stays_readable_on_its_card() {
     use cerebellum_ability::label::app_name_or_identity;
 
     let texts = texts_on_card(app_name_or_identity("Alien: Isolation", ""));
-    for expected in [
-        "Allow access to Alien Isolation?",
-        "Allow Alien Isolation for 30 minutes",
-        "Always allow Alien Isolation",
-    ] {
-        assert!(texts.iter().any(|text| text == expected), "{texts:?}");
-    }
+    assert_eq!(texts[0], "Let this Fonso use Alien Isolation?");
+    assert_eq!(texts[2], "Alien Isolation");
+    assert!(
+        texts[3..]
+            .iter()
+            .all(|text| !text.contains("Alien Isolation")),
+        "{texts:?}"
+    );
 }
 
 /// An app is recognised by its signature. An approval given while its card

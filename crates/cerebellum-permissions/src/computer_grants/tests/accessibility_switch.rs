@@ -58,7 +58,7 @@ async fn only_the_shown_warning_and_a_live_yes_switch_on_accessibility() {
                 assert_eq!(warning.is_some(), before == Some(false));
                 if let Some(position) = warning {
                     assert_eq!(facts[position]["label"], "Accessibility");
-                    assert_eq!(facts[position - 1]["label"], "Commands");
+                    assert_eq!(position, facts.len() - 1);
                 }
                 // A card sent without the sentence never acquires it, even
                 // if the desktop goes off before the person answers.

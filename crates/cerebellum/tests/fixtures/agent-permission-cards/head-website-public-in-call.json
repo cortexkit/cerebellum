@@ -1,46 +1,30 @@
 {
   "default": "deny",
   "expires_in_ms": 1800000,
-  "facts": [
-    {
-      "label": "Edit on the sites named on this card",
-      "value": "Browse, type and change form fields."
-    },
-    {
-      "label": "Edit on all public websites",
-      "value": "Browse, type and change form fields. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms."
-    },
-    {
-      "label": "Warning",
-      "value": "A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds."
-    }
-  ],
+  "facts": [],
   "kind": "consent",
   "late_execution": "execute",
   "material_damage": true,
   "on_expiry": "deny",
   "options": [
     {
-      "detail": "Edit: Browse, type and change form fields. Ends early if Browser and Computer Use restarts.",
       "effect": "grant",
       "id": "allow_30m",
-      "label": "Allow on example.com for up to 30 minutes, without subdomains"
+      "label": "Allow for 30 minutes"
     },
     {
-      "detail": "Edit: Browse, type and change form fields. Only over HTTPS on the standard port (443).",
+      "detail": "Also on its subdomains.",
       "effect": "grant",
       "id": "allow_origin_always",
-      "label": "Always allow on example.com and its subdomains"
+      "label": "Always allow"
     },
     {
-      "detail": "Edit: Browse, type and change form fields. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms. Ends early if Browser and Computer Use restarts.",
       "effect": "grant",
       "group": "danger",
       "id": "allow_all_sites_30m",
-      "label": "Allow on all public websites for up to 30 minutes"
+      "label": "Allow on all public websites for 30 minutes"
     },
     {
-      "detail": "Edit: Browse, type and change form fields. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms.",
       "effect": "grant",
       "group": "danger",
       "id": "allow_all_sites_always",
@@ -52,7 +36,7 @@
       "label": "Don't allow"
     }
   ],
-  "prompt": "Fonso's own browser: allow Edit access on the sites named on this card, or Edit on all public websites?",
+  "prompt": "In its own browser. It can read, click and fill in fields. It asks again before it sends a form, as far as the browser can tell. Clicks and typing can already save something on some sites.",
   "requester_ref": "pf:card-golden",
   "scope": {
     "origins": [
@@ -64,6 +48,6 @@
     "kind": "site",
     "label": "example.com"
   },
-  "title": "Allow browser access",
+  "title": "Let this Fonso type on example.com?",
   "urgency": "high"
 }

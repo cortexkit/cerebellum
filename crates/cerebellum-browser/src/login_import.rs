@@ -287,7 +287,14 @@ impl LoginImportPlan {
     }
 
     pub fn question(&self, _agent: &str) -> Value {
-        import_question(&self.origin, &self.host, &self.presence)
+        self.question_with_fonso(None)
+    }
+
+    pub fn question_with_fonso(
+        &self,
+        fonso: Option<&cerebellum_permissions::consent_card::Fonso>,
+    ) -> Value {
+        import_question(&self.origin, &self.host, &self.presence, fonso)
     }
 
     pub fn refusal(&self, code: &'static str, remedy: &'static str) -> ImportResult {
@@ -527,7 +534,12 @@ const IMPORT_DECLINE: &str = "deny";
 /// hand; `presence` says which browsers hold a login and why the others can't
 /// give one.
 #[doc(hidden)]
-pub fn import_question(origin: &str, host: &str, presence: &[BrowserPresence]) -> Value {
+pub fn import_question(
+    origin: &str,
+    host: &str,
+    presence: &[BrowserPresence],
+    fonso: Option<&cerebellum_permissions::consent_card::Fonso>,
+) -> Value {
     use cerebellum_permissions::consent_card::{words::BrowserLogin, *};
     let mut grants: Vec<_> = presence
         .iter()
@@ -544,6 +556,7 @@ pub fn import_question(origin: &str, host: &str, presence: &[BrowserPresence]) -
     grants.push(ConsentOption::grant("hand_off", Phrase::ISignInMyself));
     let mut facts: Vec<_> = presence
         .iter()
+        .filter(|b| b.transfer != "available")
         .map(|b| {
             Fact::new(
                 Said::as_written(&b.name),
@@ -555,19 +568,20 @@ pub fn import_question(origin: &str, host: &str, presence: &[BrowserPresence]) -
                         Some("os_protected") => BrowserLogin::ProtectedBySystem,
                         Some("unreadable") => BrowserLogin::Unreadable,
                         Some("safari_transfer_unsupported") => BrowserLogin::Safari,
-                        _ if b.transfer == "available" => BrowserLogin::Available,
                         _ => BrowserLogin::NotCopyable,
                     },
                 },
             )
         })
         .collect();
-    facts.push(Fact::new(Phrase::Privacy, Phrase::NoCookieIsRead));
     facts.push(Fact::new(Phrase::From, Phrase::ABrowserOnThisComputer));
     ConsentCard {
-        title: Phrase::CopyALogin.into(),
-        prompt: Phrase::AskToCopyLogin {
+        title: Phrase::CardLoginCopyQuestion {
             site: Name::new(host),
+        }
+        .into(),
+        prompt: Phrase::CardLoginCopyAccess {
+            fonso: fonso.cloned(),
         }
         .into(),
         target: Target {
@@ -2221,17 +2235,23 @@ mod tests {
                     reason: Some(reason),
                 });
             }
-            let card = plan.question("agent_private");
+            let fonso =
+                cerebellum_permissions::consent_card::Fonso::named("agent_private", "Cedar");
+            let card = plan.question_with_fonso(fonso.as_ref());
             let facts = &card["params"]["facts"];
-            assert_eq!(facts[0]["value"], "login available");
-            assert_eq!(facts[1]["value"], "can't be copied (different keychain)");
-            assert_eq!(facts[2]["value"], "nothing saved");
-            assert_eq!(facts[3]["value"], "only a temporary login is saved");
-            assert_eq!(facts[4]["value"], "can't read saved logins");
-            assert_eq!(facts[5]["value"], "can't be copied from Safari");
+            assert_eq!(facts[0]["value"], "can't be copied (different keychain)");
+            assert_eq!(facts[1]["value"], "nothing saved");
+            assert_eq!(facts[2]["value"], "only a temporary login is saved");
+            assert_eq!(facts[3]["value"], "can't read saved logins");
+            assert_eq!(facts[4]["value"], "can't be copied from Safari");
+            assert_eq!(facts[5]["value"], "A browser on this computer.");
             assert_eq!(
-                facts[6]["value"],
-                "The Fonso can then use this site as you. No Fonso or worker reads the cookies themselves."
+                card["params"]["options"][0]["label"],
+                "Copy my login from Google Chrome"
+            );
+            assert_eq!(
+                card["params"]["prompt"],
+                "Cedar can then use this site as you. It can't read the cookies themselves."
             );
             crate::consent_card::assert_contract(
                 &card,

@@ -23,6 +23,7 @@ use serde_json::{Map, Value};
 use super::ConsentCard;
 use cerebellum_ability::changes::Operation;
 
+mod approval;
 mod organizer;
 pub use organizer::{ListedChange, StandingChange};
 
@@ -1176,6 +1177,156 @@ phrases! {
             BrowserLogin::Safari => "can't be copied from Safari",
             BrowserLogin::NotCopyable => "can't be copied",
         },
+    CardAllowAlways { r#where: Where } = "card_allow_always", BUTTON,
+        "Answer on a website or app approval card. The optional wording for this_computer says it is only for the current computer.":
+        format!("Always allow{}", r#where.suffix()),
+    CardAllowForMinutes { time: Duration } = "card_allow_for_minutes", BUTTON,
+        "Answer on a website, app or mouse approval card, with the time in minutes.":
+        format!("Allow for {}", minutes(time)),
+    CardAllowOnce = "card_allow_once", BUTTON,
+        "Answer on an app or mouse and keyboard approval card granting only this use.":
+        "Allow once",
+    CardAllowPublicAlways { r#where: Where } = "card_allow_public_always", BUTTON,
+        "Answer on a website approval card for all public websites. The optional wording for this_computer says it is only for the current computer.":
+        format!("Always allow on all public websites{}", r#where.suffix()),
+    CardAllowPublicForMinutes { time: Duration } = "card_allow_public_for_minutes", BUTTON,
+        "Answer on a website approval card for all public websites, with the time in minutes.":
+        format!("Allow on all public websites for {}", minutes(time)),
+    CardAllowUntilClosed = "card_allow_until_closed", BUTTON,
+        "Answer on an app approval card granting access until the running app closes.":
+        "Allow until it closes",
+    CardAppAccess = "card_app_access", SENTENCE,
+        "Text below an app approval card's title, describing what access to the app includes.":
+        "It can read this app and act in it.",
+    CardAppFilesCanChange = "card_app_files_can_change", SENTENCE,
+        "Text below an app approval card's title when other programs can change the app's files and approval is limited to this running process.":
+        "Other programs can change this app's files, so this ends when it closes.",
+    CardAppQuestion { fonso: Option<Fonso>, app: Option<Name> } = "card_app_question", TITLE,
+        "Title of an app approval card. With no fonso use 'this Fonso'; app is absent when there is no readable name.":
+        format!("Let {} use {}?", approval::who(fonso), app_name(app)),
+    CardAppSignatureChanged = "card_app_signature_changed", SENTENCE,
+        "First text below the title when the app's signature differs from the one already approved.":
+        "This app's signature has changed since you allowed it. It may not be the same app any more.",
+    CardBrowserForgetQuestion = "card_browser_forget_question", TITLE,
+        "Title of the approval card when the last Fonso browser could not be confirmed closed.":
+        "Forget the last Fonso browser, so that a new one can open?",
+    CardBrowserForgetRecheck = "card_browser_forget_recheck", SENTENCE,
+        "Text below the browser recovery approval card's title explaining that the check is repeated before clearing the launch record.":
+        "After a restart, CortexKit couldn't confirm that the last one had closed. It checks once more before it forgets it.",
+    CardBrowserProfilesKept { count: u64 } = "card_browser_profiles_kept", SENTENCE,
+        "Text below the moved Fonso browser profiles approval card's title. Count is the number of profiles kept.":
+        format!("Keeps {}.", counted_noun("browser profile", *count)),
+    CardBrowserProfilesQuestion = "card_browser_profiles_question", TITLE,
+        "Title of the approval card when the Fonso browser folder has moved.":
+        "Use the Fonso browser profiles at their new location?",
+    CardBrowserStarted = "card_browser_started", LABEL,
+        "Label of the row with the time when the last Fonso browser was started.":
+        "Started",
+    CardComputerAlways = "card_computer_always", BUTTON,
+        "Answer on an app or mouse approval card granting lasting access to the computer except terminals.":
+        "Always allow the whole computer, except terminals",
+    CardComputerAlwaysDetail = "card_computer_always_detail", SENTENCE,
+        "Second line of the lasting whole-computer answer, which excludes terminals.":
+        "Every other app, with your mouse and keyboard.",
+    CardComputerForMinutes { time: Duration } = "card_computer_for_minutes", BUTTON,
+        "Answer on an app or mouse approval card granting access to the whole computer for the given time.":
+        format!("Allow the whole computer for {}", minutes(time)),
+    CardComputerForMinutesDetail = "card_computer_for_minutes_detail", SENTENCE,
+        "Second line of the timed whole-computer answer. A separate sentence explains terminal access unless the card already says it.":
+        "Every app, with your mouse and keyboard.",
+    CardLoginCaptureQuestion { site: Name } = "card_login_capture_question", TITLE,
+        "Title of the approval card asking to save the named site's login in the Credential Vault.":
+        format!("Save your {site} login in the Credential Vault?"),
+    CardLoginCopyAccess { fonso: Option<Fonso> } = "card_login_copy_access", SENTENCE,
+        "Text below the copy-login approval card's title. With no fonso use 'This Fonso'. The Fonso gets to use the site but can't access the cookies themselves.":
+        format!("{} can then use this site as you. It can't read the cookies themselves.", fonso.as_ref().map_or("This Fonso", |fonso| &fonso.name)),
+    CardLoginCopyQuestion { site: Name } = "card_login_copy_question", TITLE,
+        "Title of the approval card asking to copy the named site's login into the Fonso browser.":
+        format!("Copy your {site} login into the Fonso browser?"),
+    CardLoginMaySignOut = "card_login_may_sign_out", SENTENCE,
+        "Text below the save-login approval card's title explaining that some sites only allow one sign-in at a time.":
+        "Some sites then sign you out in your other browsers.",
+    CardLoginNewWindow = "card_login_new_window", SENTENCE,
+        "Text below the save-login approval card's title describing where the person signs in.":
+        "You sign in yourself, in a new browser window.",
+    CardLoginWindowsBackup = "card_login_windows_backup", SENTENCE,
+        "Text below the Windows save-login approval card's title about the temporary sign-in folder and third-party backup programs.":
+        "On Windows, the temporary sign-in folder isn't excluded from backup programs other than Windows' own, for the few minutes it exists.",
+    CardMouseAppFront { app: Option<Name> } = "card_mouse_app_front", SENTENCE,
+        "Text below the scoped mouse approval card's title about the named app; app is absent when there is no readable name.":
+        format!("{} may come to the front.", app.as_ref().map_or("This app", |app| &app.0)),
+    CardMouseAppQuestion { fonso: Option<Fonso>, app: Option<Name>, time: Duration } = "card_mouse_app_question", TITLE,
+        "Title of a scoped mouse approval card; with no fonso use 'this Fonso', and app is absent when there is no readable name.":
+        format!("Let {} use your mouse in {} for {}?", approval::who(fonso), app_name(app), minutes(time)),
+    CardMouseKeyboardAccess = "card_mouse_keyboard_access", SENTENCE,
+        "Text below the mouse and keyboard approval card's title, describing what access includes.":
+        "It can bring any app to the front, type, and move your pointer.",
+    CardMouseKeyboardQuestion { fonso: Option<Fonso> } = "card_mouse_keyboard_question", TITLE,
+        "Title of a mouse and keyboard approval card; with no fonso use 'this Fonso'.":
+        format!("Let {} use your mouse and keyboard?", approval::who(fonso)),
+    CardMouseStop = "card_mouse_stop", SENTENCE,
+        "Text below the mouse or mouse and keyboard approval card's title explaining how to stop the Fonso.":
+        "Move the mouse or press a key to stop it.",
+    CardSharedRuntime { app: Option<Name> } = "card_shared_runtime", SENTENCE,
+        "Text below an app approval card's title when the program can host other apps; app is absent when it has no readable name.":
+        format!("Different apps can run in {}. Your yes covers all of them.", app_name(app)),
+    CardSiteBrowse = "card_site_browse", SENTENCE,
+        "Text below a Browse website approval card's title, describing what Browse includes.":
+        "It can read pages and use ordinary links and buttons.",
+    CardSiteBrowseAlready = "card_site_browse_already", SENTENCE,
+        "Text below an Edit website approval card's title if the Fonso can already Browse.":
+        "So far it can only browse there.",
+    CardSiteBrowseCanSave = "card_site_browse_can_save", SENTENCE,
+        "Text below a Browse website approval card's title, warning that the website can save something when clicked.":
+        "A click can already save something on some sites.",
+    CardSiteChrome = "card_site_chrome", SENTENCE,
+        "First text below a website approval card's title when the Fonso uses the person's Chrome.":
+        "In your Chrome, signed in as you.",
+    CardSiteEdit = "card_site_edit", SENTENCE,
+        "Text below an Edit website approval card's title, describing what Edit includes and when it asks again.":
+        "It can read, click and fill in fields. It asks again before it sends a form, as far as the browser can tell.",
+    CardSiteEditCanSave = "card_site_edit_can_save", SENTENCE,
+        "Text below an Edit website approval card's title, warning that the website can save something on clicks and typing.":
+        "Clicks and typing can already save something on some sites.",
+    CardSiteFull = "card_site_full", SENTENCE,
+        "Text below a Full website approval card's title, describing what complete access includes.":
+        "Everything you can do there, including signing in, paying, sending and posting.",
+    CardSiteLocalNetwork { fonso: Option<Fonso> } = "card_site_local_network", SENTENCE,
+        "Text below a website approval card's title when the page also shows content from the person's own network; with no fonso use 'This Fonso'.":
+        format!("The page also shows content from your own network. {} would see that, too.", fonso.as_ref().map_or("This Fonso", |fonso| &fonso.name)),
+    CardSiteOwnBrowser = "card_site_own_browser", SENTENCE,
+        "First text below a website approval card's title when the Fonso uses its own browser.":
+        "In its own browser.",
+    CardSitePublicBrowseNotType = "card_site_public_browse_not_type", SENTENCE,
+        "Second line of an all-public-websites answer when the title asks for Edit but the answer covers Browse only.":
+        "There it can browse, but not type.",
+    CardSitePublicBrowseOnly = "card_site_public_browse_only", SENTENCE,
+        "Second line of an all-public-websites answer when the title asks for Full but the answer covers Browse only.":
+        "There it can only browse.",
+    CardSitePublicTypeNotSend = "card_site_public_type_not_send", SENTENCE,
+        "Second line of an all-public-websites answer when the title asks for Full but the answer covers Edit only.":
+        "There it can type, but not send.",
+    CardSiteQuestion { fonso: Option<Fonso>, access: SiteAccess, sites: Names } = "card_site_question", TITLE,
+        "Title of a website approval card with the names of all sites. With no fonso use 'this Fonso'; access is Browse, Edit or Full.":
+        approval::website_question(fonso, *access, sites),
+    CardSiteQuestionCount { fonso: Option<Fonso>, access: SiteAccess, count: u64 } = "card_site_question_count", TITLE,
+        "Title of a website approval card when the names won't fit and stand in a separate row. With no fonso use 'this Fonso'; access is Browse, Edit or Full.":
+        approval::website_question(fonso, *access, &approval::site_count(*count)),
+    CardSiteSubdomains { count: u64 } = "card_site_subdomains", SENTENCE,
+        "Second line of a lasting site answer which covers the subdomains of all sites. Use its for one, their for more than one.":
+        if *count == 1 { "Also on its subdomains." } else { "Also on their subdomains." },
+    CardSiteSubdomainsOfDomains { domains: Names } = "card_site_subdomains_of_domains", SENTENCE,
+        "Second line of a lasting site answer that includes named domains and their subdomains, not only the hosts requested. Use its for one, their for more than one.":
+        format!("Also on {domains} and {} subdomains.", if domains.0.len() == 1 { "its" } else { "their" }),
+    CardSiteSubdomainsSome { sites: Names } = "card_site_subdomains_some", SENTENCE,
+        "Second line of a lasting site answer when subdomains count only for the listed names.":
+        format!("Also on the subdomains of {sites}."),
+    CardSites = "card_sites", LABEL,
+        "Label of the row listing the sites when the title only gives their count.":
+        "Sites",
+    CardTerminalAccess = "card_terminal_access", SENTENCE,
+        "Text below a terminal card's title or second line of the timed whole-computer answer: terminal access can run commands as the person.":
+        "In a terminal it can run any command as you.",
     CalendarsItMayRead = "calendars_it_may_read", LABEL,
         "Above the list of calendars to pick from when an ability is switched on.":
         "Calendars it may read",

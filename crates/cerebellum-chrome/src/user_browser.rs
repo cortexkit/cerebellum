@@ -74,6 +74,8 @@ pub struct Services<'a> {
     pub routes: Arc<dyn BoundRoutes>,
     pub user_browser: &'a UserBrowserBridge,
     pub user_browser_cards: &'a Arc<SiteCardHolders>,
+    pub fleet_identity:
+        Option<&'a cerebellum_permissions::ability_grants::card_text::FleetIdentity>,
     pub websites: &'a cerebellum_permissions::website_grants::Websites,
 }
 
@@ -2318,6 +2320,10 @@ impl Context<'_> {
         let live = Arc::clone(&self.planes.routes)
             .live(self.facts, self.inbound)
             .map_err(|ending| consent_unavailable(&ending))?;
+        let fonso = match self.planes.fleet_identity {
+            Some(identity) => Box::pin(identity.card_fonso(&holder)).await,
+            None => None,
+        };
         let mut session = self
             .planes
             .consent
@@ -2330,7 +2336,7 @@ impl Context<'_> {
             subject,
             grant_ids,
             intent,
-        } = self.freeze_site_offer(&session, approvals, holder, &grant, peer)?;
+        } = self.freeze_site_offer(&session, approvals, holder, &grant, peer, fonso.as_ref())?;
         if self
             .planes
             .consent

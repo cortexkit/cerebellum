@@ -145,8 +145,8 @@ fn a_runtime_that_many_apps_share_gets_no_lasting_choice_of_its_own() {
         assert!(grants.grant_signed_app(&caller, &need).is_none());
         let card = question_body(&need, &offered, false, None);
         assert_eq!(
-            card["params"]["options"][0]["detail"],
-            "Different apps can run in this program. Your yes covers all of them."
+            card["params"]["prompt"],
+            "It can read this app and act in it. Different apps can run in Ghostty. Your yes covers all of them."
         );
     }
     assert!(grants.grant_signed_app(&caller, &need(EDITOR)).is_some());
@@ -492,12 +492,10 @@ async fn a_terminal_approved_for_one_run_asks_again_after_30_minutes() {
         json!({
             "id": "allow_running_app",
             "effect": "grant",
-            "label": "Allow Ghostty for 30 minutes",
-            "detail": "Other programs can change this app's files.",
+            "label": "Allow for 30 minutes",
         })
     );
-    let facts = card["facts"].as_array().unwrap();
-    assert!(facts.iter().any(|fact| fact["label"] == "Commands"));
+    assert_eq!(card["prompt"], "It can read this app and act in it. In a terminal it can run any command as you. Other programs can change this app's files, so this ends when it closes.");
 
     // Only elapsed time counts, whatever the wall clock is set to.
     session.wall.advance_ms(300 * MINUTE);
@@ -519,7 +517,7 @@ async fn a_terminal_approved_for_one_run_asks_again_after_30_minutes() {
 async fn an_ordinary_app_approved_for_one_run_stays_approved_until_it_closes() {
     let session = Session::new(EDITOR);
     let (admitted, card) = session.approve().await;
-    assert_eq!(card["options"][0]["label"], "Allow until the app closes");
+    assert_eq!(card["options"][0]["label"], "Allow until it closes");
     session.uptime.advance_ms(3 * 24 * 60 * MINUTE);
     assert!(admitted.commit() && session.allowed());
     session.code.open.store(false, Ordering::SeqCst);
@@ -536,7 +534,7 @@ async fn an_app_that_opens_a_console_window_later_asks_again_as_a_terminal() {
     assert!(!admitted.commit() && !session.allowed());
 
     let (again, card) = session.approve().await;
-    assert_eq!(card["options"][0]["label"], "Allow Ghostty for 30 minutes");
+    assert_eq!(card["options"][0]["label"], "Allow for 30 minutes");
     assert!(again.commit() && session.allowed());
     session.uptime.advance_ms(30 * MINUTE);
     assert!(!again.commit() && !session.allowed());

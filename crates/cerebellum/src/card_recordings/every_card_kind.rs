@@ -205,7 +205,8 @@ fn public_browser_site_access_cards_decode_in_core() {
 /// file, and mapped to the Cingulate request it is raised as, which must
 /// keep every option the card offers. `SHA256SUMS` beside the files pins
 /// each file's hash. Run with `CEREBELLUM_WRITE_SITE_CARD_VECTORS=1` to
-/// rewrite the files and the sums after a deliberate change to the card.
+/// rewrite the files and the sums after a deliberate change, or set it to an
+/// output directory for a read-only checkout.
 #[tokio::test]
 async fn browser_site_access_card_vectors_are_pinned() {
     use crate::website_grants::{offered_browser_grant_choices, BrowserGrantChoice};
@@ -283,7 +284,12 @@ async fn browser_site_access_card_vectors_are_pinned() {
             &["allow_30m", "allow_all_sites_30m", "deny"],
         ),
     ];
-    let write = std::env::var_os("CEREBELLUM_WRITE_SITE_CARD_VECTORS").is_some();
+    let output = std::env::var_os("CEREBELLUM_WRITE_SITE_CARD_VECTORS");
+    let write = output.is_some();
+    let dir = match output.as_deref() {
+        Some(path) if path != "1" => std::path::Path::new(path),
+        _ => std::path::Path::new(DIR),
+    };
     let mut sums = String::new();
     for (name, origins, hazards, severity, standing, expected_ids) in cases {
         let choices = if standing {
@@ -337,9 +343,9 @@ async fn browser_site_access_card_vectors_are_pinned() {
             );
         }
         let rendered = format!("{}\n", serde_json::to_string_pretty(&params).unwrap());
-        let path = std::path::Path::new(DIR).join(name);
+        let path = dir.join(name);
         if write {
-            std::fs::create_dir_all(DIR).unwrap();
+            std::fs::create_dir_all(dir).unwrap();
             std::fs::write(&path, &rendered).unwrap();
         }
         let pinned = std::fs::read_to_string(&path)
@@ -352,7 +358,7 @@ async fn browser_site_access_card_vectors_are_pinned() {
         eprintln!("{name} sha256 {digest}");
         sums.push_str(&format!("{digest}  {name}\n"));
     }
-    let sums_path = std::path::Path::new(DIR).join("SHA256SUMS");
+    let sums_path = dir.join("SHA256SUMS");
     if write {
         std::fs::write(&sums_path, &sums).unwrap();
     }
@@ -381,8 +387,12 @@ async fn login_import_card_decodes_in_core() {
         ),
         ("nothing copyable", vec![presence("unsupported")], None),
     ] {
-        let body =
-            cerebellum_browser::for_tests::import_question("https://x.com", "x.com", &presence);
+        let body = cerebellum_browser::for_tests::import_question(
+            "https://x.com",
+            "x.com",
+            &presence,
+            None,
+        );
         let request = as_sent(CardKind::LoginImport, body, LOGIN_CARD_LIFETIME);
         let params = &request.params;
         assert_card(case, params, "high", json!({"origin": "https://x.com"}));

@@ -234,6 +234,11 @@ impl Planes {
             routes: self.routes.clone(),
             user_browser: &self.user_browser,
             user_browser_cards: &self.user_browser_cards,
+            fleet_identity: self
+                .management
+                .abilities
+                .ability_fleet_identity()
+                .map(Arc::as_ref),
             websites: &self.management.websites,
         }
     }

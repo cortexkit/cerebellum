@@ -1101,6 +1101,12 @@ pub(super) async fn handle_management_request_observed(
         }
         let raised = async {
             let live = browser_consent::live(facts, &planes.routes, channel, epoch)?;
+            let fonso = if settlement == CardKind::WebsiteAccessInAdvance {
+                let holder = permission_scope::minting_holder(facts);
+                Box::pin(planes.management.card_fonso(holder.as_ref())).await
+            } else {
+                None
+            };
             let mut session = planes
                 .consent
                 .session(&live)
@@ -1112,9 +1118,13 @@ pub(super) async fn handle_management_request_observed(
                 .management
                 .decide_website_reach(&mut question, session.features());
             Box::pin(reach).await;
-            planes
-                .management
-                .freeze_browser_offer(&mut question, &session, timing, approvals)?;
+            planes.management.freeze_browser_offer(
+                &mut question,
+                &session,
+                timing,
+                approvals,
+                fonso.as_ref(),
+            )?;
             browser_consent::raise(
                 &planes.management,
                 &planes.consent,
@@ -1354,11 +1364,13 @@ pub(super) async fn complete_login_import(
         cancel.clone(),
     );
     let carrier = Arc::clone(&request.carrier);
+    let holder = permission_scope::authorizing_holder(facts);
+    let fonso = Box::pin(planes.management.card_fonso(holder.as_ref())).await;
     let consent = planes
         .management
         .apps
         .computer_grants()
-        .require_login(request, || plan.question(&facts.identity.agent_project_id));
+        .require_login(request, || plan.question_with_fonso(fonso.as_ref()));
     let consent = consent.await;
     let mut execution = None;
     let answer = match consent {

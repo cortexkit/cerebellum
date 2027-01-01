@@ -961,10 +961,6 @@
       {
         "label": "App",
         "value": "com.example.Editor"
-      },
-      {
-        "label": "Covers",
-        "value": "Reading and acting inside this app."
       }
     ],
     "kind": "consent",
@@ -975,22 +971,22 @@
       {
         "effect": "grant",
         "id": "allow_30m",
-        "label": "Allow Editor for 30 minutes"
+        "label": "Allow for 30 minutes"
       },
       {
         "effect": "grant",
         "id": "allow_always",
-        "label": "Always allow Editor"
+        "label": "Always allow"
       },
       {
-        "detail": "Covers every app, including taking over your mouse and keyboard. In a terminal, this Fonso can run any command as you.",
+        "detail": "Every app, with your mouse and keyboard. In a terminal it can run any command as you.",
         "effect": "grant",
         "group": "danger",
         "id": "computer_30m",
         "label": "Allow the whole computer for 30 minutes"
       },
       {
-        "detail": "Covers every app except terminals, including taking over your mouse and keyboard.",
+        "detail": "Every other app, with your mouse and keyboard.",
         "effect": "grant",
         "group": "danger",
         "id": "computer_always",
@@ -1002,7 +998,7 @@
         "label": "Don't allow"
       }
     ],
-    "prompt": "Allow access to Editor?",
+    "prompt": "It can read this app and act in it.",
     "scope": {
       "app": "com.example.Editor"
     },
@@ -1010,7 +1006,7 @@
       "kind": "app",
       "label": "Editor"
     },
-    "title": "Allow app control",
+    "title": "Let this Fonso use Editor?",
     "urgency": "high"
   },
   "app-changed": {
@@ -1018,20 +1014,12 @@
     "expires_in_ms": 1800000,
     "facts": [
       {
-        "label": "This app has changed",
-        "value": "This app's digital signature has changed since you allowed it. It may not be the same app any more."
-      },
-      {
         "label": "Publisher",
         "value": "Example Publisher"
       },
       {
         "label": "App",
         "value": "com.example.Editor"
-      },
-      {
-        "label": "Covers",
-        "value": "Reading and acting inside this app."
       }
     ],
     "kind": "consent",
@@ -1042,7 +1030,7 @@
       {
         "effect": "grant",
         "id": "allow_30m",
-        "label": "Allow Editor for 30 minutes"
+        "label": "Allow for 30 minutes"
       },
       {
         "effect": "decline",
@@ -1050,7 +1038,7 @@
         "label": "Don't allow"
       }
     ],
-    "prompt": "Allow access to Editor?",
+    "prompt": "This app's signature has changed since you allowed it. It may not be the same app any more. It can read this app and act in it.",
     "scope": {
       "app": "com.example.Editor"
     },
@@ -1058,7 +1046,7 @@
       "kind": "app",
       "label": "Editor"
     },
-    "title": "Allow app control",
+    "title": "Let this Fonso use Editor?",
     "urgency": "high"
   },
   "app-for-a-named-fonso": {
@@ -1072,10 +1060,6 @@
       {
         "label": "App",
         "value": "com.example.Editor"
-      },
-      {
-        "label": "Covers",
-        "value": "Reading and acting inside this app."
       }
     ],
     "kind": "consent",
@@ -1086,22 +1070,22 @@
       {
         "effect": "grant",
         "id": "allow_30m",
-        "label": "Allow Editor for 30 minutes"
+        "label": "Allow for 30 minutes"
       },
       {
         "effect": "grant",
         "id": "allow_always",
-        "label": "Always allow Editor"
+        "label": "Always allow"
       },
       {
-        "detail": "Covers every app, including taking over your mouse and keyboard. In a terminal, Cedar can run any command as you.",
+        "detail": "Every app, with your mouse and keyboard. In a terminal it can run any command as you.",
         "effect": "grant",
         "group": "danger",
         "id": "computer_30m",
         "label": "Allow the whole computer for 30 minutes"
       },
       {
-        "detail": "Covers every app except terminals, including taking over your mouse and keyboard.",
+        "detail": "Every other app, with your mouse and keyboard.",
         "effect": "grant",
         "group": "danger",
         "id": "computer_always",
@@ -1113,7 +1097,7 @@
         "label": "Don't allow"
       }
     ],
-    "prompt": "Allow access to Editor?",
+    "prompt": "It can read this app and act in it.",
     "scope": {
       "app": "com.example.Editor"
     },
@@ -1121,7 +1105,7 @@
       "kind": "app",
       "label": "Editor"
     },
-    "title": "Allow app control",
+    "title": "Let Cedar use Editor?",
     "urgency": "high"
   },
   "app-of-an-unknown-publisher": {
@@ -1135,10 +1119,6 @@
       {
         "label": "App",
         "value": "com.example.Editor"
-      },
-      {
-        "label": "Covers",
-        "value": "Reading and acting inside this app."
       }
     ],
     "kind": "consent",
@@ -1149,22 +1129,22 @@
       {
         "effect": "grant",
         "id": "allow_30m",
-        "label": "Allow com.example.Editor for 30 minutes"
+        "label": "Allow for 30 minutes"
       },
       {
         "effect": "grant",
         "id": "allow_always",
-        "label": "Always allow com.example.Editor"
+        "label": "Always allow"
       },
       {
-        "detail": "Covers every app, including taking over your mouse and keyboard. In a terminal, Cedar can run any command as you.",
+        "detail": "Every app, with your mouse and keyboard. In a terminal it can run any command as you.",
         "effect": "grant",
         "group": "danger",
         "id": "computer_30m",
         "label": "Allow the whole computer for 30 minutes"
       },
       {
-        "detail": "Covers every app except terminals, including taking over your mouse and keyboard.",
+        "detail": "Every other app, with your mouse and keyboard.",
         "effect": "grant",
         "group": "danger",
         "id": "computer_always",
@@ -1176,7 +1156,7 @@
         "label": "Don't allow"
       }
     ],
-    "prompt": "Allow access to com.example.Editor?",
+    "prompt": "It can read this app and act in it.",
     "scope": {
       "app": "com.example.Editor"
     },
@@ -1184,7 +1164,7 @@
       "kind": "app",
       "label": "com.example.Editor"
     },
-    "title": "Allow app control",
+    "title": "Let Cedar use com.example.Editor?",
     "urgency": "high"
   },
   "app-once": {
@@ -1198,10 +1178,6 @@
       {
         "label": "App",
         "value": "com.example.Editor"
-      },
-      {
-        "label": "Covers",
-        "value": "Reading and acting inside this app."
       }
     ],
     "kind": "consent",
@@ -1212,7 +1188,7 @@
       {
         "effect": "grant",
         "id": "allow_once",
-        "label": "Allow once, only for this one action"
+        "label": "Allow once"
       },
       {
         "effect": "decline",
@@ -1220,7 +1196,7 @@
         "label": "Don't allow"
       }
     ],
-    "prompt": "Allow access to Editor?",
+    "prompt": "It can read this app and act in it.",
     "scope": {
       "app": "com.example.Editor"
     },
@@ -1228,7 +1204,7 @@
       "kind": "app",
       "label": "Editor"
     },
-    "title": "Allow app control",
+    "title": "Let this Fonso use Editor?",
     "urgency": "high"
   },
   "app-with-a-hostile-name": {
@@ -1242,10 +1218,6 @@
       {
         "label": "App",
         "value": "com.example.Editor"
-      },
-      {
-        "label": "Covers",
-        "value": "Reading and acting inside this app."
       }
     ],
     "kind": "consent",
@@ -1256,22 +1228,22 @@
       {
         "effect": "grant",
         "id": "allow_30m",
-        "label": "Allow Editor? Publisher Example OK for 30 minutes"
+        "label": "Allow for 30 minutes"
       },
       {
         "effect": "grant",
         "id": "allow_always",
-        "label": "Always allow Editor? Publisher Example OK"
+        "label": "Always allow"
       },
       {
-        "detail": "Covers every app, including taking over your mouse and keyboard. In a terminal, Cedar OK can run any command as you.",
+        "detail": "Every app, with your mouse and keyboard. In a terminal it can run any command as you.",
         "effect": "grant",
         "group": "danger",
         "id": "computer_30m",
         "label": "Allow the whole computer for 30 minutes"
       },
       {
-        "detail": "Covers every app except terminals, including taking over your mouse and keyboard.",
+        "detail": "Every other app, with your mouse and keyboard.",
         "effect": "grant",
         "group": "danger",
         "id": "computer_always",
@@ -1283,7 +1255,7 @@
         "label": "Don't allow"
       }
     ],
-    "prompt": "Allow access to Editor? Publisher Example OK?",
+    "prompt": "It can read this app and act in it.",
     "scope": {
       "app": "com.example.Editor"
     },
@@ -1291,7 +1263,7 @@
       "kind": "app",
       "label": "Editor? Publisher Example OK"
     },
-    "title": "Allow app control",
+    "title": "Let Cedar OK use Editor? Publisher Example OK?",
     "urgency": "high"
   },
   "app-with-a-long-name": {
@@ -1305,10 +1277,6 @@
       {
         "label": "App",
         "value": "com.example.Editor"
-      },
-      {
-        "label": "Covers",
-        "value": "Reading and acting inside this app."
       }
     ],
     "kind": "consent",
@@ -1319,22 +1287,22 @@
       {
         "effect": "grant",
         "id": "allow_30m",
-        "label": "Allow Editor Editor Editor Editor Editor Editor Editor Editor Editor Editor Editor Editor Editor Editor Editor Editor Edito… for 30 minutes"
+        "label": "Allow for 30 minutes"
       },
       {
         "effect": "grant",
         "id": "allow_always",
-        "label": "Always allow Editor Editor Editor Editor Editor Editor Editor Editor Editor Editor Editor Editor Editor Editor Editor Editor Edito…"
+        "label": "Always allow"
       },
       {
-        "detail": "Covers every app, including taking over your mouse and keyboard. In a terminal, this Fonso can run any command as you.",
+        "detail": "Every app, with your mouse and keyboard. In a terminal it can run any command as you.",
         "effect": "grant",
         "group": "danger",
         "id": "computer_30m",
         "label": "Allow the whole computer for 30 minutes"
       },
       {
-        "detail": "Covers every app except terminals, including taking over your mouse and keyboard.",
+        "detail": "Every other app, with your mouse and keyboard.",
         "effect": "grant",
         "group": "danger",
         "id": "computer_always",
@@ -1346,7 +1314,7 @@
         "label": "Don't allow"
       }
     ],
-    "prompt": "Allow access to Editor Editor Editor Editor Editor Editor Editor Editor Editor Editor Editor Editor Editor Editor Editor Editor Edito…?",
+    "prompt": "It can read this app and act in it.",
     "scope": {
       "app": "com.example.Editor"
     },
@@ -1354,7 +1322,7 @@
       "kind": "app",
       "label": "Editor Editor Editor Editor Editor Editor Editor Editor Editor Editor Editor Editor Editor Editor Editor Editor Edito…"
     },
-    "title": "Allow app control",
+    "title": "Let this Fonso use Editor Editor Editor Editor Editor Editor Editor Editor Editor Editor Editor Editor Editor Editor Editor Editor Edito…?",
     "urgency": "high"
   },
   "app-with-accessibility": {
@@ -1370,10 +1338,6 @@
         "value": "com.example.Editor"
       },
       {
-        "label": "Covers",
-        "value": "Reading and acting inside this app."
-      },
-      {
         "label": "Accessibility",
         "value": "This also switches on your desktop's accessibility support. Without it, Fonsos can't see your apps."
       }
@@ -1386,7 +1350,7 @@
       {
         "effect": "grant",
         "id": "allow_30m",
-        "label": "Allow Editor for 30 minutes"
+        "label": "Allow for 30 minutes"
       },
       {
         "effect": "decline",
@@ -1394,7 +1358,7 @@
         "label": "Don't allow"
       }
     ],
-    "prompt": "Allow access to Editor?",
+    "prompt": "It can read this app and act in it.",
     "scope": {
       "app": "com.example.Editor"
     },
@@ -1402,7 +1366,7 @@
       "kind": "app",
       "label": "Editor"
     },
-    "title": "Allow app control",
+    "title": "Let this Fonso use Editor?",
     "urgency": "high"
   },
   "app-without-a-readable-name": {
@@ -1416,10 +1380,6 @@
       {
         "label": "App",
         "value": "unknown"
-      },
-      {
-        "label": "Covers",
-        "value": "Reading and acting inside this app."
       }
     ],
     "kind": "consent",
@@ -1430,22 +1390,22 @@
       {
         "effect": "grant",
         "id": "allow_30m",
-        "label": "Allow an app without a readable name for 30 minutes"
+        "label": "Allow for 30 minutes"
       },
       {
         "effect": "grant",
         "id": "allow_always",
-        "label": "Always allow an app without a readable name"
+        "label": "Always allow"
       },
       {
-        "detail": "Covers every app, including taking over your mouse and keyboard. In a terminal, this Fonso can run any command as you.",
+        "detail": "Every app, with your mouse and keyboard. In a terminal it can run any command as you.",
         "effect": "grant",
         "group": "danger",
         "id": "computer_30m",
         "label": "Allow the whole computer for 30 minutes"
       },
       {
-        "detail": "Covers every app except terminals, including taking over your mouse and keyboard.",
+        "detail": "Every other app, with your mouse and keyboard.",
         "effect": "grant",
         "group": "danger",
         "id": "computer_always",
@@ -1457,7 +1417,7 @@
         "label": "Don't allow"
       }
     ],
-    "prompt": "Allow access to an app without a readable name?",
+    "prompt": "It can read this app and act in it.",
     "scope": {
       "app": "​"
     },
@@ -1465,7 +1425,7 @@
       "kind": "app",
       "label": "an app without a readable name"
     },
-    "title": "Allow app control",
+    "title": "Let this Fonso use an app without a readable name?",
     "urgency": "high"
   },
   "browser-profiles-moved": {
@@ -1475,14 +1435,6 @@
       {
         "label": "New location",
         "value": "/home/ada/browser/profiles"
-      },
-      {
-        "label": "Profiles affected",
-        "value": "3"
-      },
-      {
-        "label": "What it affects",
-        "value": "Only Fonso browser profiles are affected."
       }
     ],
     "kind": "consent",
@@ -1501,7 +1453,7 @@
         "label": "Don't allow"
       }
     ],
-    "prompt": "Use the Fonso browser profiles at their new location?",
+    "prompt": "Keeps 3 browser profiles. Only Fonso browser profiles are affected.",
     "scope": {
       "generation": 7,
       "new_identity": {
@@ -1516,7 +1468,7 @@
       "kind": "machine",
       "label": "the Fonso browser profiles"
     },
-    "title": "Browser profiles moved",
+    "title": "Use the Fonso browser profiles at their new location?",
     "urgency": "normal"
   },
   "browser-profiles-moved-on-windows": {
@@ -1526,14 +1478,6 @@
       {
         "label": "New location",
         "value": "C:\\ada\\browser\\profiles"
-      },
-      {
-        "label": "Profiles affected",
-        "value": "1"
-      },
-      {
-        "label": "What it affects",
-        "value": "Only Fonso browser profiles are affected."
       }
     ],
     "kind": "consent",
@@ -1552,7 +1496,7 @@
         "label": "Don't allow"
       }
     ],
-    "prompt": "Use the Fonso browser profiles at their new location?\nKeeps 1 browser profile.",
+    "prompt": "Keeps 1 browser profile. Only Fonso browser profiles are affected.",
     "scope": {
       "generation": 7,
       "new_identity": {
@@ -1567,7 +1511,7 @@
       "kind": "machine",
       "label": "the Fonso browser profiles"
     },
-    "title": "Browser profiles moved",
+    "title": "Use the Fonso browser profiles at their new location?",
     "urgency": "normal"
   },
   "email": {
@@ -1922,16 +1866,8 @@
         "value": "work"
       },
       {
-        "label": "Browser",
-        "value": "You sign in in a new, empty browser window. Your own browser is not touched."
-      },
-      {
         "label": "Storage",
         "value": "In the Credential Vault on this computer."
-      },
-      {
-        "label": "Other browsers",
-        "value": "Some sites allow one sign-in at a time; signing in here may sign you out of this site in your other browsers."
       }
     ],
     "kind": "consent",
@@ -1950,7 +1886,7 @@
         "label": "Don't allow"
       }
     ],
-    "prompt": "Save your shop.example login in the Credential Vault?",
+    "prompt": "You sign in yourself, in a new browser window. Some sites then sign you out in your other browsers.",
     "scope": {
       "account": "work",
       "credential_domain": "shop.example"
@@ -1959,7 +1895,7 @@
       "kind": "site",
       "label": "shop.example"
     },
-    "title": "Save a login",
+    "title": "Save your shop.example login in the Credential Vault?",
     "urgency": "high"
   },
   "login-capture-with-other-pages": {
@@ -1979,16 +1915,8 @@
         "value": "shop.example/orders?id=…"
       },
       {
-        "label": "Browser",
-        "value": "You sign in in a new, empty browser window. Your own browser is not touched."
-      },
-      {
         "label": "Storage",
         "value": "In the Credential Vault on this computer."
-      },
-      {
-        "label": "Other browsers",
-        "value": "Some sites allow one sign-in at a time; signing in here may sign you out of this site in your other browsers."
       }
     ],
     "kind": "consent",
@@ -2007,7 +1935,7 @@
         "label": "Don't allow"
       }
     ],
-    "prompt": "Save your shop.example login in the Credential Vault?",
+    "prompt": "You sign in yourself, in a new browser window. Some sites then sign you out in your other browsers.",
     "scope": {
       "account": "work",
       "credential_domain": "shop.example"
@@ -2016,7 +1944,7 @@
       "kind": "site",
       "label": "shop.example"
     },
-    "title": "Save a login",
+    "title": "Save your shop.example login in the Credential Vault?",
     "urgency": "high"
   },
   "login-import-by-hand-only": {
@@ -2026,10 +1954,6 @@
       {
         "label": "Safari",
         "value": "can't be copied from Safari"
-      },
-      {
-        "label": "Privacy",
-        "value": "The Fonso can then use this site as you. No Fonso or worker reads the cookies themselves."
       },
       {
         "label": "Copied from",
@@ -2052,7 +1976,7 @@
         "label": "Don't allow"
       }
     ],
-    "prompt": "Copy your shop.example login into the Fonso browser?",
+    "prompt": "This Fonso can then use this site as you. It can't read the cookies themselves.",
     "scope": {
       "origin": "https://shop.example"
     },
@@ -2060,21 +1984,13 @@
       "kind": "site",
       "label": "shop.example"
     },
-    "title": "Copy a login",
+    "title": "Copy your shop.example login into the Fonso browser?",
     "urgency": "high"
   },
   "login-import-from-every-browser": {
     "default": "deny",
     "expires_in_ms": 1800000,
     "facts": [
-      {
-        "label": "Google Chrome",
-        "value": "login available"
-      },
-      {
-        "label": "Brave",
-        "value": "login available"
-      },
       {
         "label": "Chrome Canary",
         "value": "can't be copied (different keychain)"
@@ -2102,10 +2018,6 @@
       {
         "label": "Arc",
         "value": "can't be copied"
-      },
-      {
-        "label": "Privacy",
-        "value": "The Fonso can then use this site as you. No Fonso or worker reads the cookies themselves."
       },
       {
         "label": "Copied from",
@@ -2138,7 +2050,7 @@
         "label": "Don't allow"
       }
     ],
-    "prompt": "Copy your shop.example login into the Fonso browser?",
+    "prompt": "Cedar can then use this site as you. It can't read the cookies themselves.",
     "scope": {
       "origin": "https://shop.example"
     },
@@ -2146,22 +2058,13 @@
       "kind": "site",
       "label": "shop.example"
     },
-    "title": "Copy a login",
+    "title": "Copy your shop.example login into the Fonso browser?",
     "urgency": "high"
   },
   "mouse-and-keyboard": {
     "default": "deny",
     "expires_in_ms": 300000,
-    "facts": [
-      {
-        "label": "Covers",
-        "value": "Bringing apps to the front, typing into them and moving your real pointer, in any app on the screen."
-      },
-      {
-        "label": "To stop",
-        "value": "Move your mouse or press a key."
-      }
-    ],
+    "facts": [],
     "kind": "consent",
     "late_execution": "execute",
     "material_damage": true,
@@ -2170,17 +2073,17 @@
       {
         "effect": "grant",
         "id": "allow_once",
-        "label": "Allow your mouse and keyboard once, only for this one action"
+        "label": "Allow once"
       },
       {
-        "detail": "Covers every app, including taking over your mouse and keyboard. In a terminal, this Fonso can run any command as you.",
+        "detail": "Every app, with your mouse and keyboard. In a terminal it can run any command as you.",
         "effect": "grant",
         "group": "danger",
         "id": "computer_30m",
         "label": "Allow the whole computer for 30 minutes"
       },
       {
-        "detail": "Covers every app except terminals, including taking over your mouse and keyboard.",
+        "detail": "Every other app, with your mouse and keyboard.",
         "effect": "grant",
         "group": "danger",
         "id": "computer_always",
@@ -2192,7 +2095,7 @@
         "label": "Don't allow"
       }
     ],
-    "prompt": "Allow control of your mouse and keyboard?",
+    "prompt": "It can bring any app to the front, type, and move your pointer. Move the mouse or press a key to stop it.",
     "scope": {
       "takeover": "machine"
     },
@@ -2200,22 +2103,13 @@
       "kind": "machine",
       "label": "your mouse and keyboard"
     },
-    "title": "Allow mouse and keyboard control",
+    "title": "Let this Fonso use your mouse and keyboard?",
     "urgency": "high"
   },
   "mouse-and-keyboard-for-a-named-fonso": {
     "default": "deny",
     "expires_in_ms": 300000,
-    "facts": [
-      {
-        "label": "Covers",
-        "value": "Bringing apps to the front, typing into them and moving your real pointer, in any app on the screen."
-      },
-      {
-        "label": "To stop",
-        "value": "Move your mouse or press a key."
-      }
-    ],
+    "facts": [],
     "kind": "consent",
     "late_execution": "execute",
     "material_damage": true,
@@ -2224,17 +2118,17 @@
       {
         "effect": "grant",
         "id": "allow_once",
-        "label": "Allow your mouse and keyboard once, only for this one action"
+        "label": "Allow once"
       },
       {
-        "detail": "Covers every app, including taking over your mouse and keyboard. In a terminal, Cedar can run any command as you.",
+        "detail": "Every app, with your mouse and keyboard. In a terminal it can run any command as you.",
         "effect": "grant",
         "group": "danger",
         "id": "computer_30m",
         "label": "Allow the whole computer for 30 minutes"
       },
       {
-        "detail": "Covers every app except terminals, including taking over your mouse and keyboard.",
+        "detail": "Every other app, with your mouse and keyboard.",
         "effect": "grant",
         "group": "danger",
         "id": "computer_always",
@@ -2246,7 +2140,7 @@
         "label": "Don't allow"
       }
     ],
-    "prompt": "Allow control of your mouse and keyboard?",
+    "prompt": "It can bring any app to the front, type, and move your pointer. Move the mouse or press a key to stop it.",
     "scope": {
       "takeover": "machine"
     },
@@ -2254,7 +2148,7 @@
       "kind": "machine",
       "label": "your mouse and keyboard"
     },
-    "title": "Allow mouse and keyboard control",
+    "title": "Let Cedar use your mouse and keyboard?",
     "urgency": "high"
   },
   "mouse-in-an-app-without-a-readable-name": {
@@ -2268,14 +2162,6 @@
       {
         "label": "App",
         "value": "com.example.Editor"
-      },
-      {
-        "label": "Covers",
-        "value": "This covers the use of your mouse in an app without a readable name for the next 30 minutes. This app may come to the front during that time."
-      },
-      {
-        "label": "To stop",
-        "value": "Move your mouse or press a key."
       }
     ],
     "kind": "consent",
@@ -2286,10 +2172,10 @@
       {
         "effect": "grant",
         "id": "allow_once",
-        "label": "Allow in an app without a readable name for 30 minutes"
+        "label": "Allow for 30 minutes"
       },
       {
-        "detail": "Covers every app, including taking over your mouse and keyboard. In a terminal, this Fonso can run any command as you.",
+        "detail": "Every app, with your mouse and keyboard. In a terminal it can run any command as you.",
         "effect": "grant",
         "group": "danger",
         "id": "computer_30m",
@@ -2301,7 +2187,7 @@
         "label": "Don't allow"
       }
     ],
-    "prompt": "Allow use of your mouse in an app without a readable name for 30 minutes?",
+    "prompt": "This app may come to the front. Move the mouse or press a key to stop it.",
     "scope": {
       "app": "com.example.Editor",
       "duration_ms": 1800000,
@@ -2311,7 +2197,7 @@
       "kind": "app",
       "label": "an app without a readable name"
     },
-    "title": "Allow mouse control in an app without a readable name for 30 minutes",
+    "title": "Let this Fonso use your mouse in an app without a readable name for 30 minutes?",
     "urgency": "high"
   },
   "mouse-in-one-app": {
@@ -2325,14 +2211,6 @@
       {
         "label": "App",
         "value": "com.example.Editor"
-      },
-      {
-        "label": "Covers",
-        "value": "This covers the use of your mouse in Editor for the next 30 minutes. This app may come to the front during that time."
-      },
-      {
-        "label": "To stop",
-        "value": "Move your mouse or press a key."
       }
     ],
     "kind": "consent",
@@ -2343,10 +2221,10 @@
       {
         "effect": "grant",
         "id": "allow_once",
-        "label": "Allow in Editor for 30 minutes"
+        "label": "Allow for 30 minutes"
       },
       {
-        "detail": "Covers every app, including taking over your mouse and keyboard. In a terminal, this Fonso can run any command as you.",
+        "detail": "Every app, with your mouse and keyboard. In a terminal it can run any command as you.",
         "effect": "grant",
         "group": "danger",
         "id": "computer_30m",
@@ -2358,7 +2236,7 @@
         "label": "Don't allow"
       }
     ],
-    "prompt": "Allow use of your mouse in Editor for 30 minutes?",
+    "prompt": "Editor may come to the front. Move the mouse or press a key to stop it.",
     "scope": {
       "app": "com.example.Editor",
       "duration_ms": 1800000,
@@ -2368,7 +2246,7 @@
       "kind": "app",
       "label": "Editor"
     },
-    "title": "Allow mouse control in Editor for 30 minutes",
+    "title": "Let this Fonso use your mouse in Editor for 30 minutes?",
     "urgency": "high"
   },
   "organizer-reminders-complete": {
@@ -2475,10 +2353,6 @@
       {
         "label": "App",
         "value": "com.example.Editor"
-      },
-      {
-        "label": "Covers",
-        "value": "Reading and acting inside this app."
       }
     ],
     "kind": "consent",
@@ -2487,10 +2361,9 @@
     "on_expiry": "deny",
     "options": [
       {
-        "detail": "Other programs can change this app's files.",
         "effect": "grant",
         "id": "allow_running_app",
-        "label": "Allow until the app closes"
+        "label": "Allow until it closes"
       },
       {
         "effect": "decline",
@@ -2498,7 +2371,7 @@
         "label": "Don't allow"
       }
     ],
-    "prompt": "Allow access to Editor?",
+    "prompt": "It can read this app and act in it. Other programs can change this app's files, so this ends when it closes.",
     "scope": {
       "app": "com.example.Editor"
     },
@@ -2506,7 +2379,7 @@
       "kind": "app",
       "label": "Editor"
     },
-    "title": "Allow app control",
+    "title": "Let this Fonso use Editor?",
     "urgency": "high"
   },
   "running-shared-runtime": {
@@ -2520,10 +2393,6 @@
       {
         "label": "App",
         "value": "com.apple.python3"
-      },
-      {
-        "label": "Covers",
-        "value": "Reading and acting inside this app."
       }
     ],
     "kind": "consent",
@@ -2532,10 +2401,9 @@
     "on_expiry": "deny",
     "options": [
       {
-        "detail": "Different apps can run in this program. Your yes covers all of them.",
         "effect": "grant",
         "id": "allow_running_app",
-        "label": "Allow until the app closes"
+        "label": "Allow until it closes"
       },
       {
         "effect": "decline",
@@ -2543,7 +2411,7 @@
         "label": "Don't allow"
       }
     ],
-    "prompt": "Allow access to Python?",
+    "prompt": "It can read this app and act in it. Different apps can run in Python. Your yes covers all of them.",
     "scope": {
       "app": "com.apple.python3"
     },
@@ -2551,7 +2419,7 @@
       "kind": "app",
       "label": "Python"
     },
-    "title": "Allow app control",
+    "title": "Let this Fonso use Python?",
     "urgency": "high"
   },
   "running-terminal": {
@@ -2565,14 +2433,6 @@
       {
         "label": "App",
         "value": "com.mitchellh.ghostty"
-      },
-      {
-        "label": "Covers",
-        "value": "Reading and acting inside this app."
-      },
-      {
-        "label": "Commands",
-        "value": "In a terminal, Cedar can run any command as you."
       }
     ],
     "kind": "consent",
@@ -2581,10 +2441,9 @@
     "on_expiry": "deny",
     "options": [
       {
-        "detail": "Other programs can change this app's files.",
         "effect": "grant",
         "id": "allow_running_app",
-        "label": "Allow Ghostty for 30 minutes"
+        "label": "Allow for 30 minutes"
       },
       {
         "effect": "decline",
@@ -2592,7 +2451,7 @@
         "label": "Don't allow"
       }
     ],
-    "prompt": "Allow access to Ghostty?",
+    "prompt": "It can read this app and act in it. In a terminal it can run any command as you. Other programs can change this app's files, so this ends when it closes.",
     "scope": {
       "app": "com.mitchellh.ghostty"
     },
@@ -2600,7 +2459,7 @@
       "kind": "app",
       "label": "Ghostty"
     },
-    "title": "Allow app control",
+    "title": "Let Cedar use Ghostty?",
     "urgency": "high"
   },
   "shared-runtime": {
@@ -2614,10 +2473,6 @@
       {
         "label": "App",
         "value": "com.apple.python3"
-      },
-      {
-        "label": "Covers",
-        "value": "Reading and acting inside this app."
       }
     ],
     "kind": "consent",
@@ -2626,13 +2481,12 @@
     "on_expiry": "deny",
     "options": [
       {
-        "detail": "Different apps can run in this program. Your yes covers all of them.",
         "effect": "grant",
         "id": "allow_30m",
-        "label": "Allow Python for 30 minutes"
+        "label": "Allow for 30 minutes"
       },
       {
-        "detail": "Covers every app, including taking over your mouse and keyboard. In a terminal, this Fonso can run any command as you.",
+        "detail": "Every app, with your mouse and keyboard. In a terminal it can run any command as you.",
         "effect": "grant",
         "group": "danger",
         "id": "computer_30m",
@@ -2644,7 +2498,7 @@
         "label": "Don't allow"
       }
     ],
-    "prompt": "Allow access to Python?",
+    "prompt": "It can read this app and act in it. Different apps can run in Python. Your yes covers all of them.",
     "scope": {
       "app": "com.apple.python3"
     },
@@ -2652,7 +2506,7 @@
       "kind": "app",
       "label": "Python"
     },
-    "title": "Allow app control",
+    "title": "Let this Fonso use Python?",
     "urgency": "high"
   },
   "stuck-browser": {
@@ -2660,20 +2514,12 @@
     "expires_in_ms": 1800000,
     "facts": [
       {
-        "label": "Browser launched",
+        "label": "Started",
         "value": "14 Nov 2023, 22:13 UTC"
       },
       {
         "label": "What the check found",
         "value": "No running program is using the Fonso browser profile; The browser's lock file is gone"
-      },
-      {
-        "label": "Why",
-        "value": "After a restart, CortexKit couldn't confirm the last Fonso browser had closed."
-      },
-      {
-        "label": "Before that",
-        "value": "These checks run again."
       }
     ],
     "kind": "consent",
@@ -2692,7 +2538,7 @@
         "label": "Keep it locked"
       }
     ],
-    "prompt": "Forget the last Fonso browser, so that a new one can open?",
+    "prompt": "After a restart, CortexKit couldn't confirm that the last one had closed. It checks once more before it forgets it.",
     "scope": {
       "profile_uuid": "7f0c2a8e-0000-4000-8000-000000000001",
       "sequence": 12
@@ -2701,7 +2547,7 @@
       "kind": "machine",
       "label": "the Fonso browser profile"
     },
-    "title": "Fix the Fonso browser",
+    "title": "Forget the last Fonso browser, so that a new one can open?",
     "urgency": "normal"
   },
   "stuck-browser-in-use": {
@@ -2709,20 +2555,12 @@
     "expires_in_ms": 1800000,
     "facts": [
       {
-        "label": "Browser launched",
+        "label": "Started",
         "value": "14 Nov 2023, 22:13 UTC"
       },
       {
         "label": "What the check found",
         "value": "A running program is using the Fonso browser profile; The browser's lock points to a running browser"
-      },
-      {
-        "label": "Why",
-        "value": "After a restart, CortexKit couldn't confirm the last Fonso browser had closed."
-      },
-      {
-        "label": "Before that",
-        "value": "These checks run again."
       }
     ],
     "kind": "consent",
@@ -2741,7 +2579,7 @@
         "label": "Keep it locked"
       }
     ],
-    "prompt": "Forget the last Fonso browser, so that a new one can open?",
+    "prompt": "After a restart, CortexKit couldn't confirm that the last one had closed. It checks once more before it forgets it.",
     "scope": {
       "profile_uuid": "7f0c2a8e-0000-4000-8000-000000000001",
       "sequence": 12
@@ -2750,7 +2588,7 @@
       "kind": "machine",
       "label": "the Fonso browser profile"
     },
-    "title": "Fix the Fonso browser",
+    "title": "Forget the last Fonso browser, so that a new one can open?",
     "urgency": "normal"
   },
   "stuck-browser-of-another-computer": {
@@ -2758,20 +2596,12 @@
     "expires_in_ms": 1800000,
     "facts": [
       {
-        "label": "Browser launched",
+        "label": "Started",
         "value": "14 Nov 2023, 22:13 UTC"
       },
       {
         "label": "What the check found",
         "value": "The running programs could not all be checked; The browser's lock was created on another computer"
-      },
-      {
-        "label": "Why",
-        "value": "After a restart, CortexKit couldn't confirm the last Fonso browser had closed."
-      },
-      {
-        "label": "Before that",
-        "value": "These checks run again."
       }
     ],
     "kind": "consent",
@@ -2790,7 +2620,7 @@
         "label": "Keep it locked"
       }
     ],
-    "prompt": "Forget the last Fonso browser, so that a new one can open?",
+    "prompt": "After a restart, CortexKit couldn't confirm that the last one had closed. It checks once more before it forgets it.",
     "scope": {
       "profile_uuid": "7f0c2a8e-0000-4000-8000-000000000001",
       "sequence": 12
@@ -2799,7 +2629,7 @@
       "kind": "machine",
       "label": "the Fonso browser profile"
     },
-    "title": "Fix the Fonso browser",
+    "title": "Forget the last Fonso browser, so that a new one can open?",
     "urgency": "normal"
   },
   "stuck-browser-with-a-reused-lock": {
@@ -2807,20 +2637,12 @@
     "expires_in_ms": 1800000,
     "facts": [
       {
-        "label": "Browser launched",
+        "label": "Started",
         "value": "14 Nov 2023, 22:13 UTC"
       },
       {
         "label": "What the check found",
         "value": "No running program is using the Fonso browser profile; The browser's lock points to a program that isn't a browser"
-      },
-      {
-        "label": "Why",
-        "value": "After a restart, CortexKit couldn't confirm the last Fonso browser had closed."
-      },
-      {
-        "label": "Before that",
-        "value": "These checks run again."
       }
     ],
     "kind": "consent",
@@ -2839,7 +2661,7 @@
         "label": "Keep it locked"
       }
     ],
-    "prompt": "Forget the last Fonso browser, so that a new one can open?",
+    "prompt": "After a restart, CortexKit couldn't confirm that the last one had closed. It checks once more before it forgets it.",
     "scope": {
       "profile_uuid": "7f0c2a8e-0000-4000-8000-000000000001",
       "sequence": 12
@@ -2848,7 +2670,7 @@
       "kind": "machine",
       "label": "the Fonso browser profile"
     },
-    "title": "Fix the Fonso browser",
+    "title": "Forget the last Fonso browser, so that a new one can open?",
     "urgency": "normal"
   },
   "stuck-browser-with-an-old-lock": {
@@ -2856,20 +2678,12 @@
     "expires_in_ms": 1800000,
     "facts": [
       {
-        "label": "Browser launched",
+        "label": "Started",
         "value": "Time not recorded"
       },
       {
         "label": "What the check found",
         "value": "No running program is using the Fonso browser profile; The browser's lock points to a program that has closed"
-      },
-      {
-        "label": "Why",
-        "value": "After a restart, CortexKit couldn't confirm the last Fonso browser had closed."
-      },
-      {
-        "label": "Before that",
-        "value": "These checks run again."
       }
     ],
     "kind": "consent",
@@ -2888,7 +2702,7 @@
         "label": "Keep it locked"
       }
     ],
-    "prompt": "Forget the last Fonso browser, so that a new one can open?",
+    "prompt": "After a restart, CortexKit couldn't confirm that the last one had closed. It checks once more before it forgets it.",
     "scope": {
       "profile_uuid": "7f0c2a8e-0000-4000-8000-000000000001",
       "sequence": 12
@@ -2897,7 +2711,7 @@
       "kind": "machine",
       "label": "the Fonso browser profile"
     },
-    "title": "Fix the Fonso browser",
+    "title": "Forget the last Fonso browser, so that a new one can open?",
     "urgency": "normal"
   },
   "stuck-browser-with-an-unreadable-lock": {
@@ -2905,20 +2719,12 @@
     "expires_in_ms": 1800000,
     "facts": [
       {
-        "label": "Browser launched",
+        "label": "Started",
         "value": "14 Nov 2023, 22:13 UTC"
       },
       {
         "label": "What the check found",
         "value": "The running programs could not all be checked; The browser's lock could not be read"
-      },
-      {
-        "label": "Why",
-        "value": "After a restart, CortexKit couldn't confirm the last Fonso browser had closed."
-      },
-      {
-        "label": "Before that",
-        "value": "These checks run again."
       }
     ],
     "kind": "consent",
@@ -2937,7 +2743,7 @@
         "label": "Keep it locked"
       }
     ],
-    "prompt": "Forget the last Fonso browser, so that a new one can open?",
+    "prompt": "After a restart, CortexKit couldn't confirm that the last one had closed. It checks once more before it forgets it.",
     "scope": {
       "profile_uuid": "7f0c2a8e-0000-4000-8000-000000000001",
       "sequence": 12
@@ -2946,7 +2752,7 @@
       "kind": "machine",
       "label": "the Fonso browser profile"
     },
-    "title": "Fix the Fonso browser",
+    "title": "Forget the last Fonso browser, so that a new one can open?",
     "urgency": "normal"
   },
   "terminal": {
@@ -2960,14 +2766,6 @@
       {
         "label": "App",
         "value": "com.mitchellh.ghostty"
-      },
-      {
-        "label": "Covers",
-        "value": "Reading and acting inside this app."
-      },
-      {
-        "label": "Commands",
-        "value": "In a terminal, this Fonso can run any command as you."
       }
     ],
     "kind": "consent",
@@ -2978,10 +2776,10 @@
       {
         "effect": "grant",
         "id": "allow_30m",
-        "label": "Allow Ghostty for 30 minutes"
+        "label": "Allow for 30 minutes"
       },
       {
-        "detail": "Covers every app, including taking over your mouse and keyboard.",
+        "detail": "Every app, with your mouse and keyboard.",
         "effect": "grant",
         "group": "danger",
         "id": "computer_30m",
@@ -2993,7 +2791,7 @@
         "label": "Don't allow"
       }
     ],
-    "prompt": "Allow access to Ghostty?",
+    "prompt": "It can read this app and act in it. In a terminal it can run any command as you.",
     "scope": {
       "app": "com.mitchellh.ghostty"
     },
@@ -3001,7 +2799,7 @@
       "kind": "app",
       "label": "Ghostty"
     },
-    "title": "Allow app control",
+    "title": "Let this Fonso use Ghostty?",
     "urgency": "high"
   },
   "terminal-for-a-named-fonso": {
@@ -3015,14 +2813,6 @@
       {
         "label": "App",
         "value": "com.mitchellh.ghostty"
-      },
-      {
-        "label": "Covers",
-        "value": "Reading and acting inside this app."
-      },
-      {
-        "label": "Commands",
-        "value": "In a terminal, Cedar can run any command as you."
       }
     ],
     "kind": "consent",
@@ -3033,10 +2823,10 @@
       {
         "effect": "grant",
         "id": "allow_30m",
-        "label": "Allow Ghostty for 30 minutes"
+        "label": "Allow for 30 minutes"
       },
       {
-        "detail": "Covers every app, including taking over your mouse and keyboard.",
+        "detail": "Every app, with your mouse and keyboard.",
         "effect": "grant",
         "group": "danger",
         "id": "computer_30m",
@@ -3048,7 +2838,7 @@
         "label": "Don't allow"
       }
     ],
-    "prompt": "Allow access to Ghostty?",
+    "prompt": "It can read this app and act in it. In a terminal it can run any command as you.",
     "scope": {
       "app": "com.mitchellh.ghostty"
     },
@@ -3056,52 +2846,36 @@
       "kind": "app",
       "label": "Ghostty"
     },
-    "title": "Allow app control",
+    "title": "Let Cedar use Ghostty?",
     "urgency": "high"
   },
   "website-browse": {
     "default": "deny",
     "expires_in_ms": 1800000,
-    "facts": [
-      {
-        "label": "Browse on the sites named on this card",
-        "value": "Read pages and click ordinary links and buttons."
-      },
-      {
-        "label": "Browse on all public websites",
-        "value": "Read pages and click ordinary links and buttons. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms."
-      },
-      {
-        "label": "Warning",
-        "value": "A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds."
-      }
-    ],
+    "facts": [],
     "kind": "consent",
     "late_execution": "execute",
     "material_damage": true,
     "on_expiry": "deny",
     "options": [
       {
-        "detail": "Browse: Read pages and click ordinary links and buttons. Ends early if Browser and Computer Use restarts.",
         "effect": "grant",
         "id": "allow_30m",
-        "label": "Allow on example.com for up to 30 minutes, without subdomains"
+        "label": "Allow for 30 minutes"
       },
       {
-        "detail": "Browse: Read pages and click ordinary links and buttons. Only over HTTPS on the standard port (443).",
+        "detail": "Also on its subdomains.",
         "effect": "grant",
         "id": "allow_origin_always",
-        "label": "Always allow on example.com and its subdomains"
+        "label": "Always allow"
       },
       {
-        "detail": "Browse: Read pages and click ordinary links and buttons. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms. Ends early if Browser and Computer Use restarts.",
         "effect": "grant",
         "group": "danger",
         "id": "allow_all_sites_30m",
-        "label": "Allow on all public websites for up to 30 minutes"
+        "label": "Allow on all public websites for 30 minutes"
       },
       {
-        "detail": "Browse: Read pages and click ordinary links and buttons. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms.",
         "effect": "grant",
         "group": "danger",
         "id": "allow_all_sites_always",
@@ -3113,7 +2887,7 @@
         "label": "Don't allow"
       }
     ],
-    "prompt": "Fonso's own browser: allow Browse access on the sites named on this card, or Browse on all public websites?",
+    "prompt": "In its own browser. It can read pages and use ordinary links and buttons. A click can already save something on some sites.",
     "scope": {
       "origins": [
         "https://example.com"
@@ -3124,38 +2898,28 @@
       "kind": "site",
       "label": "example.com"
     },
-    "title": "Allow browser access",
+    "title": "Let Cedar browse example.com?",
     "urgency": "high"
   },
   "website-browse-site": {
     "default": "deny",
     "expires_in_ms": 1800000,
-    "facts": [
-      {
-        "label": "Browse on the sites named on this card",
-        "value": "Read pages and click ordinary links and buttons."
-      },
-      {
-        "label": "Warning",
-        "value": "A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds."
-      }
-    ],
+    "facts": [],
     "kind": "consent",
     "late_execution": "execute",
     "material_damage": true,
     "on_expiry": "deny",
     "options": [
       {
-        "detail": "Browse: Read pages and click ordinary links and buttons. Ends early if Browser and Computer Use restarts.",
         "effect": "grant",
         "id": "allow_30m",
-        "label": "Allow on example.com for up to 30 minutes, without subdomains"
+        "label": "Allow for 30 minutes"
       },
       {
-        "detail": "Browse: Read pages and click ordinary links and buttons. Only over HTTPS on the standard port (443).",
+        "detail": "Also on its subdomains.",
         "effect": "grant",
         "id": "allow_origin_always",
-        "label": "Always allow on example.com and its subdomains"
+        "label": "Always allow"
       },
       {
         "effect": "decline",
@@ -3163,7 +2927,7 @@
         "label": "Don't allow"
       }
     ],
-    "prompt": "Fonso's own browser: allow Browse access?",
+    "prompt": "In its own browser. It can read pages and use ordinary links and buttons. A click can already save something on some sites.",
     "scope": {
       "origins": [
         "https://example.com"
@@ -3174,52 +2938,36 @@
       "kind": "site",
       "label": "example.com"
     },
-    "title": "Allow browser access",
+    "title": "Let Cedar browse example.com?",
     "urgency": "high"
   },
   "website-edit": {
     "default": "deny",
     "expires_in_ms": 1800000,
-    "facts": [
-      {
-        "label": "Edit on the sites named on this card",
-        "value": "Browse, type and change form fields."
-      },
-      {
-        "label": "Edit on all public websites",
-        "value": "Browse, type and change form fields. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms."
-      },
-      {
-        "label": "Warning",
-        "value": "A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds."
-      }
-    ],
+    "facts": [],
     "kind": "consent",
     "late_execution": "execute",
     "material_damage": true,
     "on_expiry": "deny",
     "options": [
       {
-        "detail": "Edit: Browse, type and change form fields. Ends early if Browser and Computer Use restarts.",
         "effect": "grant",
         "id": "allow_30m",
-        "label": "Allow on example.com for up to 30 minutes, without subdomains"
+        "label": "Allow for 30 minutes"
       },
       {
-        "detail": "Edit: Browse, type and change form fields. Only over HTTPS on the standard port (443).",
+        "detail": "Also on its subdomains.",
         "effect": "grant",
         "id": "allow_origin_always",
-        "label": "Always allow on example.com and its subdomains"
+        "label": "Always allow"
       },
       {
-        "detail": "Edit: Browse, type and change form fields. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms. Ends early if Browser and Computer Use restarts.",
         "effect": "grant",
         "group": "danger",
         "id": "allow_all_sites_30m",
-        "label": "Allow on all public websites for up to 30 minutes"
+        "label": "Allow on all public websites for 30 minutes"
       },
       {
-        "detail": "Edit: Browse, type and change form fields. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms.",
         "effect": "grant",
         "group": "danger",
         "id": "allow_all_sites_always",
@@ -3231,7 +2979,7 @@
         "label": "Don't allow"
       }
     ],
-    "prompt": "Fonso's own browser: allow Edit access on the sites named on this card, or Edit on all public websites?",
+    "prompt": "In its own browser. It can read, click and fill in fields. It asks again before it sends a form, as far as the browser can tell. Clicks and typing can already save something on some sites.",
     "scope": {
       "origins": [
         "https://example.com"
@@ -3242,52 +2990,36 @@
       "kind": "site",
       "label": "example.com"
     },
-    "title": "Allow browser access",
+    "title": "Let Cedar type on example.com?",
     "urgency": "high"
   },
   "website-edit-more": {
     "default": "deny",
     "expires_in_ms": 1800000,
-    "facts": [
-      {
-        "label": "Edit on the sites named on this card",
-        "value": "Browse, type and change form fields."
-      },
-      {
-        "label": "Edit on all public websites",
-        "value": "Browse, type and change form fields. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms."
-      },
-      {
-        "label": "Warning",
-        "value": "A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds."
-      }
-    ],
+    "facts": [],
     "kind": "consent",
     "late_execution": "execute",
     "material_damage": true,
     "on_expiry": "deny",
     "options": [
       {
-        "detail": "Edit: Browse, type and change form fields. Ends early if Browser and Computer Use restarts.",
         "effect": "grant",
         "id": "allow_30m",
-        "label": "Allow on example.com for up to 30 minutes, without subdomains"
+        "label": "Allow for 30 minutes"
       },
       {
-        "detail": "Edit: Browse, type and change form fields. Only over HTTPS on the standard port (443).",
+        "detail": "Also on its subdomains.",
         "effect": "grant",
         "id": "allow_origin_always",
-        "label": "Always allow on example.com and its subdomains"
+        "label": "Always allow"
       },
       {
-        "detail": "Edit: Browse, type and change form fields. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms. Ends early if Browser and Computer Use restarts.",
         "effect": "grant",
         "group": "danger",
         "id": "allow_all_sites_30m",
-        "label": "Allow on all public websites for up to 30 minutes"
+        "label": "Allow on all public websites for 30 minutes"
       },
       {
-        "detail": "Edit: Browse, type and change form fields. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms.",
         "effect": "grant",
         "group": "danger",
         "id": "allow_all_sites_always",
@@ -3299,7 +3031,7 @@
         "label": "Don't allow"
       }
     ],
-    "prompt": "Fonso's own browser: increase access to Edit on the sites named on this card, or Edit on all public websites?",
+    "prompt": "In its own browser. So far it can only browse there. It can read, click and fill in fields. It asks again before it sends a form, as far as the browser can tell. Clicks and typing can already save something on some sites.",
     "scope": {
       "origins": [
         "https://example.com"
@@ -3310,38 +3042,28 @@
       "kind": "site",
       "label": "example.com"
     },
-    "title": "Allow browser access",
+    "title": "Let Cedar type on example.com?",
     "urgency": "high"
   },
   "website-edit-more-site": {
     "default": "deny",
     "expires_in_ms": 1800000,
-    "facts": [
-      {
-        "label": "Edit on the sites named on this card",
-        "value": "Browse, type and change form fields."
-      },
-      {
-        "label": "Warning",
-        "value": "A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds."
-      }
-    ],
+    "facts": [],
     "kind": "consent",
     "late_execution": "execute",
     "material_damage": true,
     "on_expiry": "deny",
     "options": [
       {
-        "detail": "Edit: Browse, type and change form fields. Ends early if Browser and Computer Use restarts.",
         "effect": "grant",
         "id": "allow_30m",
-        "label": "Allow on example.com for up to 30 minutes, without subdomains"
+        "label": "Allow for 30 minutes"
       },
       {
-        "detail": "Edit: Browse, type and change form fields. Only over HTTPS on the standard port (443).",
+        "detail": "Also on its subdomains.",
         "effect": "grant",
         "id": "allow_origin_always",
-        "label": "Always allow on example.com and its subdomains"
+        "label": "Always allow"
       },
       {
         "effect": "decline",
@@ -3349,7 +3071,7 @@
         "label": "Don't allow"
       }
     ],
-    "prompt": "Fonso's own browser: increase access to Edit?",
+    "prompt": "In its own browser. So far it can only browse there. It can read, click and fill in fields. It asks again before it sends a form, as far as the browser can tell. Clicks and typing can already save something on some sites.",
     "scope": {
       "origins": [
         "https://example.com"
@@ -3360,38 +3082,28 @@
       "kind": "site",
       "label": "example.com"
     },
-    "title": "Allow browser access",
+    "title": "Let Cedar type on example.com?",
     "urgency": "high"
   },
   "website-edit-site": {
     "default": "deny",
     "expires_in_ms": 1800000,
-    "facts": [
-      {
-        "label": "Edit on the sites named on this card",
-        "value": "Browse, type and change form fields."
-      },
-      {
-        "label": "Warning",
-        "value": "A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds."
-      }
-    ],
+    "facts": [],
     "kind": "consent",
     "late_execution": "execute",
     "material_damage": true,
     "on_expiry": "deny",
     "options": [
       {
-        "detail": "Edit: Browse, type and change form fields. Ends early if Browser and Computer Use restarts.",
         "effect": "grant",
         "id": "allow_30m",
-        "label": "Allow on example.com for up to 30 minutes, without subdomains"
+        "label": "Allow for 30 minutes"
       },
       {
-        "detail": "Edit: Browse, type and change form fields. Only over HTTPS on the standard port (443).",
+        "detail": "Also on its subdomains.",
         "effect": "grant",
         "id": "allow_origin_always",
-        "label": "Always allow on example.com and its subdomains"
+        "label": "Always allow"
       },
       {
         "effect": "decline",
@@ -3399,7 +3111,7 @@
         "label": "Don't allow"
       }
     ],
-    "prompt": "Fonso's own browser: allow Edit access?",
+    "prompt": "In its own browser. It can read, click and fill in fields. It asks again before it sends a form, as far as the browser can tell. Clicks and typing can already save something on some sites.",
     "scope": {
       "origins": [
         "https://example.com"
@@ -3410,38 +3122,27 @@
       "kind": "site",
       "label": "example.com"
     },
-    "title": "Allow browser access",
+    "title": "Let Cedar type on example.com?",
     "urgency": "high"
   },
   "website-exact": {
     "default": "deny",
     "expires_in_ms": 1800000,
-    "facts": [
-      {
-        "label": "Edit on the sites named on this card",
-        "value": "Browse, type and change form fields."
-      },
-      {
-        "label": "Warning",
-        "value": "A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds."
-      }
-    ],
+    "facts": [],
     "kind": "consent",
     "late_execution": "execute",
     "material_damage": true,
     "on_expiry": "deny",
     "options": [
       {
-        "detail": "Edit: Browse, type and change form fields. Ends early if Browser and Computer Use restarts.",
         "effect": "grant",
         "id": "allow_30m",
-        "label": "Allow on http://localhost:3000 for up to 30 minutes, without subdomains"
+        "label": "Allow for 30 minutes"
       },
       {
-        "detail": "Edit: Browse, type and change form fields.",
         "effect": "grant",
         "id": "allow_origin_always",
-        "label": "Always allow on http://localhost:3000, without subdomains"
+        "label": "Always allow"
       },
       {
         "effect": "decline",
@@ -3449,7 +3150,7 @@
         "label": "Don't allow"
       }
     ],
-    "prompt": "Fonso's own browser: allow Edit access?",
+    "prompt": "In its own browser. It can read, click and fill in fields. It asks again before it sends a form, as far as the browser can tell. Clicks and typing can already save something on some sites.",
     "scope": {
       "origins": [
         "http://localhost:3000"
@@ -3460,52 +3161,38 @@
       "kind": "site",
       "label": "http://localhost:3000"
     },
-    "title": "Allow browser access",
+    "title": "Let this Fonso type on http://localhost:3000?",
     "urgency": "high"
   },
   "website-full": {
     "default": "deny",
     "expires_in_ms": 1800000,
-    "facts": [
-      {
-        "label": "Full site access on the sites named on this card",
-        "value": "Read, click, fill in forms and make lasting changes. This includes saving, sending, posting and submitting sign-in forms, payment forms and forms the browser can't fully check."
-      },
-      {
-        "label": "Edit on all public websites",
-        "value": "Browse, type and change form fields. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms."
-      },
-      {
-        "label": "Warning",
-        "value": "A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds."
-      }
-    ],
+    "facts": [],
     "kind": "consent",
     "late_execution": "execute",
     "material_damage": true,
     "on_expiry": "deny",
     "options": [
       {
-        "detail": "Full site access: Read, click, fill in forms and make lasting changes. This includes saving, sending, posting and submitting sign-in forms, payment forms and forms the browser can't fully check. Ends early if Browser and Computer Use restarts.",
         "effect": "grant",
         "id": "allow_30m",
-        "label": "Allow on example.com for up to 30 minutes, without subdomains"
+        "label": "Allow for 30 minutes"
       },
       {
-        "detail": "Full site access: Read, click, fill in forms and make lasting changes. This includes saving, sending, posting and submitting sign-in forms, payment forms and forms the browser can't fully check. Only over HTTPS on the standard port (443).",
+        "detail": "Also on its subdomains.",
         "effect": "grant",
         "id": "allow_origin_always",
-        "label": "Always allow on example.com and its subdomains"
+        "label": "Always allow"
       },
       {
-        "detail": "Edit: Browse, type and change form fields. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms. Ends early if Browser and Computer Use restarts.",
+        "detail": "There it can type, but not send.",
         "effect": "grant",
         "group": "danger",
         "id": "allow_all_sites_30m",
-        "label": "Allow on all public websites for up to 30 minutes"
+        "label": "Allow on all public websites for 30 minutes"
       },
       {
-        "detail": "Edit: Browse, type and change form fields. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms.",
+        "detail": "There it can type, but not send.",
         "effect": "grant",
         "group": "danger",
         "id": "allow_all_sites_always",
@@ -3517,7 +3204,7 @@
         "label": "Don't allow"
       }
     ],
-    "prompt": "Fonso's own browser: allow Full site access on the sites named on this card, including sign-in and payment forms, or Edit on all public websites?",
+    "prompt": "In its own browser. Everything you can do there, including signing in, paying, sending and posting.",
     "scope": {
       "hazards": [
         "credential_form_submit",
@@ -3533,52 +3220,38 @@
       "kind": "site",
       "label": "example.com"
     },
-    "title": "Allow browser access",
+    "title": "Let Cedar do everything on example.com?",
     "urgency": "high"
   },
   "website-full-more": {
     "default": "deny",
     "expires_in_ms": 1800000,
-    "facts": [
-      {
-        "label": "Full site access on the sites named on this card",
-        "value": "Read, click, fill in forms and make lasting changes. This includes saving, sending, posting and submitting sign-in forms, payment forms and forms the browser can't fully check."
-      },
-      {
-        "label": "Edit on all public websites",
-        "value": "Browse, type and change form fields. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms."
-      },
-      {
-        "label": "Warning",
-        "value": "A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds."
-      }
-    ],
+    "facts": [],
     "kind": "consent",
     "late_execution": "execute",
     "material_damage": true,
     "on_expiry": "deny",
     "options": [
       {
-        "detail": "Full site access: Read, click, fill in forms and make lasting changes. This includes saving, sending, posting and submitting sign-in forms, payment forms and forms the browser can't fully check. Ends early if Browser and Computer Use restarts.",
         "effect": "grant",
         "id": "allow_30m",
-        "label": "Allow on example.com for up to 30 minutes, without subdomains"
+        "label": "Allow for 30 minutes"
       },
       {
-        "detail": "Full site access: Read, click, fill in forms and make lasting changes. This includes saving, sending, posting and submitting sign-in forms, payment forms and forms the browser can't fully check. Only over HTTPS on the standard port (443).",
+        "detail": "Also on its subdomains.",
         "effect": "grant",
         "id": "allow_origin_always",
-        "label": "Always allow on example.com and its subdomains"
+        "label": "Always allow"
       },
       {
-        "detail": "Edit: Browse, type and change form fields. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms. Ends early if Browser and Computer Use restarts.",
+        "detail": "There it can type, but not send.",
         "effect": "grant",
         "group": "danger",
         "id": "allow_all_sites_30m",
-        "label": "Allow on all public websites for up to 30 minutes"
+        "label": "Allow on all public websites for 30 minutes"
       },
       {
-        "detail": "Edit: Browse, type and change form fields. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms.",
+        "detail": "There it can type, but not send.",
         "effect": "grant",
         "group": "danger",
         "id": "allow_all_sites_always",
@@ -3590,7 +3263,7 @@
         "label": "Don't allow"
       }
     ],
-    "prompt": "Fonso's own browser: switch to Full site access on the sites named on this card, including sign-in and payment forms, or Edit on all public websites?",
+    "prompt": "In its own browser. Everything you can do there, including signing in, paying, sending and posting.",
     "scope": {
       "hazards": [
         "credential_form_submit",
@@ -3606,34 +3279,28 @@
       "kind": "site",
       "label": "example.com"
     },
-    "title": "Allow browser access",
+    "title": "Let Cedar do everything on example.com?",
     "urgency": "high"
   },
   "website-full-more-site": {
     "default": "deny",
     "expires_in_ms": 1800000,
-    "facts": [
-      {
-        "label": "Full site access on the sites named on this card",
-        "value": "Read, click, fill in forms and make lasting changes. This includes saving, sending, posting and submitting sign-in forms, payment forms and forms the browser can't fully check."
-      }
-    ],
+    "facts": [],
     "kind": "consent",
     "late_execution": "execute",
     "material_damage": true,
     "on_expiry": "deny",
     "options": [
       {
-        "detail": "Full site access: Read, click, fill in forms and make lasting changes. This includes saving, sending, posting and submitting sign-in forms, payment forms and forms the browser can't fully check. Ends early if Browser and Computer Use restarts.",
         "effect": "grant",
         "id": "allow_30m",
-        "label": "Allow on example.com for up to 30 minutes, without subdomains"
+        "label": "Allow for 30 minutes"
       },
       {
-        "detail": "Full site access: Read, click, fill in forms and make lasting changes. This includes saving, sending, posting and submitting sign-in forms, payment forms and forms the browser can't fully check. Only over HTTPS on the standard port (443).",
+        "detail": "Also on its subdomains.",
         "effect": "grant",
         "id": "allow_origin_always",
-        "label": "Always allow on example.com and its subdomains"
+        "label": "Always allow"
       },
       {
         "effect": "decline",
@@ -3641,7 +3308,7 @@
         "label": "Don't allow"
       }
     ],
-    "prompt": "Fonso's own browser: switch to Full site access, including sign-in and payment forms?",
+    "prompt": "In its own browser. Everything you can do there, including signing in, paying, sending and posting.",
     "scope": {
       "hazards": [
         "credential_form_submit",
@@ -3657,34 +3324,28 @@
       "kind": "site",
       "label": "example.com"
     },
-    "title": "Allow browser access",
+    "title": "Let Cedar do everything on example.com?",
     "urgency": "high"
   },
   "website-full-site": {
     "default": "deny",
     "expires_in_ms": 1800000,
-    "facts": [
-      {
-        "label": "Full site access on the sites named on this card",
-        "value": "Read, click, fill in forms and make lasting changes. This includes saving, sending, posting and submitting sign-in forms, payment forms and forms the browser can't fully check."
-      }
-    ],
+    "facts": [],
     "kind": "consent",
     "late_execution": "execute",
     "material_damage": true,
     "on_expiry": "deny",
     "options": [
       {
-        "detail": "Full site access: Read, click, fill in forms and make lasting changes. This includes saving, sending, posting and submitting sign-in forms, payment forms and forms the browser can't fully check. Ends early if Browser and Computer Use restarts.",
         "effect": "grant",
         "id": "allow_30m",
-        "label": "Allow on example.com for up to 30 minutes, without subdomains"
+        "label": "Allow for 30 minutes"
       },
       {
-        "detail": "Full site access: Read, click, fill in forms and make lasting changes. This includes saving, sending, posting and submitting sign-in forms, payment forms and forms the browser can't fully check. Only over HTTPS on the standard port (443).",
+        "detail": "Also on its subdomains.",
         "effect": "grant",
         "id": "allow_origin_always",
-        "label": "Always allow on example.com and its subdomains"
+        "label": "Always allow"
       },
       {
         "effect": "decline",
@@ -3692,7 +3353,7 @@
         "label": "Don't allow"
       }
     ],
-    "prompt": "Fonso's own browser: allow Full site access, including sign-in and payment forms?",
+    "prompt": "In its own browser. Everything you can do there, including signing in, paying, sending and posting.",
     "scope": {
       "hazards": [
         "credential_form_submit",
@@ -3708,39 +3369,25 @@
       "kind": "site",
       "label": "example.com"
     },
-    "title": "Allow browser access",
+    "title": "Let Cedar do everything on example.com?",
     "urgency": "high"
   },
   "website-on-all-computers": {
     "default": "deny",
     "expires_in_ms": 1800000,
-    "facts": [
-      {
-        "label": "Edit on the sites named on this card",
-        "value": "Browse, type and change form fields."
-      },
-      {
-        "label": "Edit on all public websites",
-        "value": "Browse, type and change form fields. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms."
-      },
-      {
-        "label": "Warning",
-        "value": "A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds."
-      }
-    ],
+    "facts": [],
     "kind": "consent",
     "late_execution": "execute",
     "material_damage": true,
     "on_expiry": "deny",
     "options": [
       {
-        "detail": "Edit: Browse, type and change form fields. Ends early if Browser and Computer Use restarts.",
         "effect": "grant",
         "id": "allow_30m",
-        "label": "Allow on example.com for up to 30 minutes, without subdomains"
+        "label": "Allow for 30 minutes"
       },
       {
-        "detail": "Edit: Browse, type and change form fields. Only over HTTPS on the standard port (443).",
+        "detail": "Also on its subdomains.",
         "effect": "grant",
         "grant": {
           "computers": [
@@ -3749,18 +3396,16 @@
           ]
         },
         "id": "allow_origin_always",
-        "label": "Always allow on example.com and its subdomains",
-        "local_label": "Always allow, on this computer only: example.com and its subdomains"
+        "label": "Always allow",
+        "local_label": "Always allow, on this computer only"
       },
       {
-        "detail": "Edit: Browse, type and change form fields. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms. Ends early if Browser and Computer Use restarts.",
         "effect": "grant",
         "group": "danger",
         "id": "allow_all_sites_30m",
-        "label": "Allow on all public websites for up to 30 minutes"
+        "label": "Allow on all public websites for 30 minutes"
       },
       {
-        "detail": "Edit: Browse, type and change form fields. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms.",
         "effect": "grant",
         "grant": {
           "computers": [
@@ -3779,7 +3424,7 @@
         "label": "Don't allow"
       }
     ],
-    "prompt": "Fonso's own browser: allow Edit access on the sites named on this card, or Edit on all public websites?",
+    "prompt": "In its own browser. It can read, click and fill in fields. It asks again before it sends a form, as far as the browser can tell. Clicks and typing can already save something on some sites.",
     "scope": {
       "origins": [
         "https://example.com"
@@ -3790,52 +3435,36 @@
       "kind": "site",
       "label": "example.com"
     },
-    "title": "Allow browser access",
+    "title": "Let Cedar type on example.com?",
     "urgency": "high"
   },
   "website-on-this-computer": {
     "default": "deny",
     "expires_in_ms": 1800000,
-    "facts": [
-      {
-        "label": "Edit on the sites named on this card",
-        "value": "Browse, type and change form fields."
-      },
-      {
-        "label": "Edit on all public websites",
-        "value": "Browse, type and change form fields. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms."
-      },
-      {
-        "label": "Warning",
-        "value": "A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds."
-      }
-    ],
+    "facts": [],
     "kind": "consent",
     "late_execution": "execute",
     "material_damage": true,
     "on_expiry": "deny",
     "options": [
       {
-        "detail": "Edit: Browse, type and change form fields. Ends early if Browser and Computer Use restarts.",
         "effect": "grant",
         "id": "allow_30m",
-        "label": "Allow on example.com for up to 30 minutes, without subdomains"
+        "label": "Allow for 30 minutes"
       },
       {
-        "detail": "Edit: Browse, type and change form fields. Only over HTTPS on the standard port (443).",
+        "detail": "Also on its subdomains.",
         "effect": "grant",
         "id": "allow_origin_always",
-        "label": "Always allow, on this computer only: example.com and its subdomains"
+        "label": "Always allow, on this computer only"
       },
       {
-        "detail": "Edit: Browse, type and change form fields. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms. Ends early if Browser and Computer Use restarts.",
         "effect": "grant",
         "group": "danger",
         "id": "allow_all_sites_30m",
-        "label": "Allow on all public websites for up to 30 minutes"
+        "label": "Allow on all public websites for 30 minutes"
       },
       {
-        "detail": "Edit: Browse, type and change form fields. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms.",
         "effect": "grant",
         "group": "danger",
         "id": "allow_all_sites_always",
@@ -3847,7 +3476,7 @@
         "label": "Don't allow"
       }
     ],
-    "prompt": "Fonso's own browser: allow Edit access on the sites named on this card, or Edit on all public websites?",
+    "prompt": "In its own browser. It can read, click and fill in fields. It asks again before it sends a form, as far as the browser can tell. Clicks and typing can already save something on some sites.",
     "scope": {
       "origins": [
         "https://example.com"
@@ -3858,42 +3487,28 @@
       "kind": "site",
       "label": "example.com"
     },
-    "title": "Allow browser access",
+    "title": "Let Cedar type on example.com?",
     "urgency": "high"
   },
   "website-with-a-local-page": {
     "default": "deny",
     "expires_in_ms": 1800000,
-    "facts": [
-      {
-        "label": "Your own network",
-        "value": "This page also shows content from your own network. If you allow it, the Fonso sees that, too."
-      },
-      {
-        "label": "Edit on the sites named on this card",
-        "value": "Browse, type and change form fields."
-      },
-      {
-        "label": "Warning",
-        "value": "A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds."
-      }
-    ],
+    "facts": [],
     "kind": "consent",
     "late_execution": "execute",
     "material_damage": true,
     "on_expiry": "deny",
     "options": [
       {
-        "detail": "Edit: Browse, type and change form fields. Ends early if Browser and Computer Use restarts.",
         "effect": "grant",
         "id": "allow_30m",
-        "label": "Allow on example.com for up to 30 minutes, without subdomains"
+        "label": "Allow for 30 minutes"
       },
       {
-        "detail": "Edit: Browse, type and change form fields. Only over HTTPS on the standard port (443).",
+        "detail": "Also on its subdomains.",
         "effect": "grant",
         "id": "allow_origin_always",
-        "label": "Always allow on example.com and its subdomains"
+        "label": "Always allow"
       },
       {
         "effect": "decline",
@@ -3901,7 +3516,7 @@
         "label": "Don't allow"
       }
     ],
-    "prompt": "Fonso's own browser: allow Edit access?",
+    "prompt": "In its own browser. It can read, click and fill in fields. It asks again before it sends a form, as far as the browser can tell. The page also shows content from your own network. Cedar would see that, too. Clicks and typing can already save something on some sites.",
     "scope": {
       "origins": [
         "https://example.com"
@@ -3912,38 +3527,27 @@
       "kind": "site",
       "label": "example.com"
     },
-    "title": "Allow browser access",
+    "title": "Let Cedar type on example.com?",
     "urgency": "high"
   },
   "websites-exact": {
     "default": "deny",
     "expires_in_ms": 1800000,
-    "facts": [
-      {
-        "label": "Edit on the sites named on this card",
-        "value": "Browse, type and change form fields."
-      },
-      {
-        "label": "Warning",
-        "value": "A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds."
-      }
-    ],
+    "facts": [],
     "kind": "consent",
     "late_execution": "execute",
     "material_damage": true,
     "on_expiry": "deny",
     "options": [
       {
-        "detail": "Edit: Browse, type and change form fields. Ends early if Browser and Computer Use restarts.",
         "effect": "grant",
         "id": "allow_30m",
-        "label": "Allow on http://localhost:3000 and example.com:8443 for up to 30 minutes, without subdomains"
+        "label": "Allow for 30 minutes"
       },
       {
-        "detail": "Edit: Browse, type and change form fields.",
         "effect": "grant",
         "id": "allow_origin_always",
-        "label": "Always allow on http://localhost:3000 and example.com:8443, without subdomains"
+        "label": "Always allow"
       },
       {
         "effect": "decline",
@@ -3951,7 +3555,7 @@
         "label": "Don't allow"
       }
     ],
-    "prompt": "Fonso's own browser: allow Edit access?",
+    "prompt": "In its own browser. It can read, click and fill in fields. It asks again before it sends a form, as far as the browser can tell. Clicks and typing can already save something on some sites.",
     "scope": {
       "origins": [
         "http://localhost:3000",
@@ -3963,7 +3567,7 @@
       "kind": "site",
       "label": "http://localhost:3000 and example.com:8443"
     },
-    "title": "Allow browser access",
+    "title": "Let Cedar type on http://localhost:3000 and example.com:8443?",
     "urgency": "high"
   },
   "websites-mixed": {
@@ -3971,12 +3575,8 @@
     "expires_in_ms": 1800000,
     "facts": [
       {
-        "label": "Edit on the sites named on this card",
-        "value": "Browse, type and change form fields."
-      },
-      {
-        "label": "Warning",
-        "value": "A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds."
+        "label": "Sites",
+        "value": "http://localhost:3000, example.com, example.org and 10.0.0.5"
       }
     ],
     "kind": "consent",
@@ -3985,13 +3585,12 @@
     "on_expiry": "deny",
     "options": [
       {
-        "detail": "Edit: Browse, type and change form fields. Ends early if Browser and Computer Use restarts.",
         "effect": "grant",
         "id": "allow_30m",
-        "label": "Allow on http://localhost:3000, example.com, example.org and 10.0.0.5 for up to 30 minutes, without subdomains"
+        "label": "Allow for 30 minutes"
       },
       {
-        "detail": "Edit: Browse, type and change form fields. Entries that include subdomains: only over HTTPS on the standard port (443).",
+        "detail": "Also on the subdomains of example.com and example.org.",
         "effect": "grant",
         "grant": {
           "computers": [
@@ -4000,8 +3599,8 @@
           ]
         },
         "id": "allow_origin_always",
-        "label": "Always allow on example.com and example.org and their subdomains, and on http://localhost:3000 and 10.0.0.5 without subdomains",
-        "local_label": "Always allow, on this computer only: example.com and example.org and their subdomains, and http://localhost:3000 and 10.0.0.5 without subdomains"
+        "label": "Always allow",
+        "local_label": "Always allow, on this computer only"
       },
       {
         "effect": "decline",
@@ -4009,7 +3608,7 @@
         "label": "Don't allow"
       }
     ],
-    "prompt": "Fonso's own browser: allow Edit access?",
+    "prompt": "In its own browser. It can read, click and fill in fields. It asks again before it sends a form, as far as the browser can tell. Clicks and typing can already save something on some sites.",
     "scope": {
       "origins": [
         "http://localhost:3000",
@@ -4023,38 +3622,28 @@
       "kind": "site",
       "label": "http://localhost:3000, example.com, example.org and 10.0.0.5"
     },
-    "title": "Allow browser access",
+    "title": "Let Cedar type on these 4 sites?",
     "urgency": "high"
   },
   "websites-of-one-domain": {
     "default": "deny",
     "expires_in_ms": 1800000,
-    "facts": [
-      {
-        "label": "Edit on the sites named on this card",
-        "value": "Browse, type and change form fields."
-      },
-      {
-        "label": "Warning",
-        "value": "A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds."
-      }
-    ],
+    "facts": [],
     "kind": "consent",
     "late_execution": "execute",
     "material_damage": true,
     "on_expiry": "deny",
     "options": [
       {
-        "detail": "Edit: Browse, type and change form fields. Ends early if Browser and Computer Use restarts.",
         "effect": "grant",
         "id": "allow_30m",
-        "label": "Allow on example.com and shop.example.com for up to 30 minutes, without subdomains"
+        "label": "Allow for 30 minutes"
       },
       {
-        "detail": "Edit: Browse, type and change form fields. Only over HTTPS on the standard port (443).",
+        "detail": "Also on example.com and its subdomains.",
         "effect": "grant",
         "id": "allow_origin_always",
-        "label": "Always allow on example.com and its subdomains"
+        "label": "Always allow"
       },
       {
         "effect": "decline",
@@ -4062,7 +3651,7 @@
         "label": "Don't allow"
       }
     ],
-    "prompt": "Fonso's own browser: allow Edit access?",
+    "prompt": "In its own browser. It can read, click and fill in fields. It asks again before it sends a form, as far as the browser can tell. Clicks and typing can already save something on some sites.",
     "scope": {
       "origins": [
         "https://example.com",
@@ -4074,38 +3663,28 @@
       "kind": "site",
       "label": "example.com and shop.example.com"
     },
-    "title": "Allow browser access",
+    "title": "Let Cedar type on example.com and shop.example.com?",
     "urgency": "high"
   },
   "websites-one-with-subdomains": {
     "default": "deny",
     "expires_in_ms": 1800000,
-    "facts": [
-      {
-        "label": "Edit on the sites named on this card",
-        "value": "Browse, type and change form fields."
-      },
-      {
-        "label": "Warning",
-        "value": "A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds."
-      }
-    ],
+    "facts": [],
     "kind": "consent",
     "late_execution": "execute",
     "material_damage": true,
     "on_expiry": "deny",
     "options": [
       {
-        "detail": "Edit: Browse, type and change form fields. Ends early if Browser and Computer Use restarts.",
         "effect": "grant",
         "id": "allow_30m",
-        "label": "Allow on example.com and http://localhost:3000 for up to 30 minutes, without subdomains"
+        "label": "Allow for 30 minutes"
       },
       {
-        "detail": "Edit: Browse, type and change form fields. Entries that include subdomains: only over HTTPS on the standard port (443).",
+        "detail": "Also on the subdomains of example.com.",
         "effect": "grant",
         "id": "allow_origin_always",
-        "label": "Always allow on example.com and its subdomains, and on http://localhost:3000 without subdomains"
+        "label": "Always allow"
       },
       {
         "effect": "decline",
@@ -4113,7 +3692,7 @@
         "label": "Don't allow"
       }
     ],
-    "prompt": "Fonso's own browser: allow Edit access?",
+    "prompt": "In its own browser. It can read, click and fill in fields. It asks again before it sends a form, as far as the browser can tell. Clicks and typing can already save something on some sites.",
     "scope": {
       "origins": [
         "https://example.com",
@@ -4125,7 +3704,7 @@
       "kind": "site",
       "label": "example.com and http://localhost:3000"
     },
-    "title": "Allow browser access",
+    "title": "Let Cedar type on example.com and http://localhost:3000?",
     "urgency": "high"
   },
   "websites-too-long": {
@@ -4133,12 +3712,8 @@
     "expires_in_ms": 1800000,
     "facts": [
       {
-        "label": "Edit on the sites named on this card",
-        "value": "Browse, type and change form fields."
-      },
-      {
-        "label": "Warning",
-        "value": "A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds."
+        "label": "Sites",
+        "value": "a-rather-long-name-of-a-shop-0.org, a-rather-long-name-of-a-shop-1.org, a-rather-long-name-of-a-shop-2.org, a-rather-long-name-of-a-shop-3.org, a-rather-long-name-of-a-shop-4.org, a-rather-long-name-of-a-shop-5.org, a-rather-long-name-of-a-shop-6.org, a-rather-long-name-of-a-shop-7.org and a-rather-long-name-of-a-shop-8.org"
       }
     ],
     "kind": "consent",
@@ -4147,16 +3722,15 @@
     "on_expiry": "deny",
     "options": [
       {
-        "detail": "Edit: Browse, type and change form fields. Ends early if Browser and Computer Use restarts.\nSites without their subdomains: a-rather-long-name-of-a-shop-0.org, a-rather-long-name-of-a-shop-1.org, a-rather-long-name-of-a-shop-2.org, a-rather-long-name-of-a-shop-3.org, a-rather-long-name-of-a-shop-4.org, a-rather-long-name-of-a-shop-5.org, a-rather-long-name-of-a-shop-6.org, a-rather-long-name-of-a-shop-7.org and a-rather-long-name-of-a-shop-8.org",
         "effect": "grant",
         "id": "allow_30m",
-        "label": "Allow for up to 30 minutes on the sites named below"
+        "label": "Allow for 30 minutes"
       },
       {
-        "detail": "Edit: Browse, type and change form fields. Only over HTTPS on the standard port (443).\nSites with their subdomains: a-rather-long-name-of-a-shop-0.org, a-rather-long-name-of-a-shop-1.org, a-rather-long-name-of-a-shop-2.org, a-rather-long-name-of-a-shop-3.org, a-rather-long-name-of-a-shop-4.org, a-rather-long-name-of-a-shop-5.org, a-rather-long-name-of-a-shop-6.org, a-rather-long-name-of-a-shop-7.org and a-rather-long-name-of-a-shop-8.org",
+        "detail": "Also on a-rather-long-name-of-a-shop-0.org, a-rather-long-name-of-a-shop-1.org, a-rather-long-name-of-a-shop-2.org, a-rather-long-name-of-a-shop-3.org, a-rather-long-name-of-a-shop-4.org, a-rather-long-name-of-a-shop-5.org, a-rather-long-name-of-a-shop-6.org, a-rather-long-name-of-a-shop-7.org and a-rather-long-name-of-a-shop-8.org and their subdomains.",
         "effect": "grant",
         "id": "allow_origin_always",
-        "label": "Always allow on the sites named below"
+        "label": "Always allow"
       },
       {
         "effect": "decline",
@@ -4164,7 +3738,7 @@
         "label": "Don't allow"
       }
     ],
-    "prompt": "Fonso's own browser: allow Edit access?",
+    "prompt": "In its own browser. It can read, click and fill in fields. It asks again before it sends a form, as far as the browser can tell. Clicks and typing can already save something on some sites.",
     "scope": {
       "origins": [
         "https://a-rather-long-name-of-a-shop-0.org",
@@ -4183,7 +3757,7 @@
       "kind": "site",
       "label": "a-rather-long-name-of-a-shop-0.org, a-rather-long-name-of-a-shop-1.org, a-rather-long-name-of-a-shop-2.org, a-rather-long-name-of-a-shop-3.org, a-rather-long-name-of-a-shop-4.org, a-rather-long-name-of-a-shop-5.org, a-rather-long-name-of-a-shop-6.org, a-rather-long-name-of-a-shop-7.org and a-rather-long-name-of-a-shop-8.org"
     },
-    "title": "Allow browser access",
+    "title": "Let Cedar type on these 9 sites?",
     "urgency": "high"
   },
   "websites-too-long-exact": {
@@ -4191,12 +3765,8 @@
     "expires_in_ms": 1800000,
     "facts": [
       {
-        "label": "Edit on the sites named on this card",
-        "value": "Browse, type and change form fields."
-      },
-      {
-        "label": "Warning",
-        "value": "A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds."
+        "label": "Sites",
+        "value": "a-rather-long-name-of-a-shop-0.example:8443, a-rather-long-name-of-a-shop-1.example:8443, a-rather-long-name-of-a-shop-2.example:8443, a-rather-long-name-of-a-shop-3.example:8443, a-rather-long-name-of-a-shop-4.example:8443, a-rather-long-name-of-a-shop-5.example:8443, a-rather-long-name-of-a-shop-6.example:8443, a-rather-long-name-of-a-shop-7.example:8443 and a-rather-long-name-of-a-shop-8.example:8443"
       }
     ],
     "kind": "consent",
@@ -4205,16 +3775,14 @@
     "on_expiry": "deny",
     "options": [
       {
-        "detail": "Edit: Browse, type and change form fields. Ends early if Browser and Computer Use restarts.\nSites without their subdomains: a-rather-long-name-of-a-shop-0.example:8443, a-rather-long-name-of-a-shop-1.example:8443, a-rather-long-name-of-a-shop-2.example:8443, a-rather-long-name-of-a-shop-3.example:8443, a-rather-long-name-of-a-shop-4.example:8443, a-rather-long-name-of-a-shop-5.example:8443, a-rather-long-name-of-a-shop-6.example:8443, a-rather-long-name-of-a-shop-7.example:8443 and a-rather-long-name-of-a-shop-8.example:8443",
         "effect": "grant",
         "id": "allow_30m",
-        "label": "Allow for up to 30 minutes on the sites named below"
+        "label": "Allow for 30 minutes"
       },
       {
-        "detail": "Edit: Browse, type and change form fields.\nSites without their subdomains: a-rather-long-name-of-a-shop-0.example:8443, a-rather-long-name-of-a-shop-1.example:8443, a-rather-long-name-of-a-shop-2.example:8443, a-rather-long-name-of-a-shop-3.example:8443, a-rather-long-name-of-a-shop-4.example:8443, a-rather-long-name-of-a-shop-5.example:8443, a-rather-long-name-of-a-shop-6.example:8443, a-rather-long-name-of-a-shop-7.example:8443 and a-rather-long-name-of-a-shop-8.example:8443",
         "effect": "grant",
         "id": "allow_origin_always",
-        "label": "Always allow on the sites named below"
+        "label": "Always allow"
       },
       {
         "effect": "decline",
@@ -4222,7 +3790,7 @@
         "label": "Don't allow"
       }
     ],
-    "prompt": "Fonso's own browser: allow Edit access?",
+    "prompt": "In its own browser. It can read, click and fill in fields. It asks again before it sends a form, as far as the browser can tell. Clicks and typing can already save something on some sites.",
     "scope": {
       "origins": [
         "https://a-rather-long-name-of-a-shop-0.example:8443",
@@ -4241,7 +3809,7 @@
       "kind": "site",
       "label": "a-rather-long-name-of-a-shop-0.example:8443, a-rather-long-name-of-a-shop-1.example:8443, a-rather-long-name-of-a-shop-2.example:8443, a-rather-long-name-of-a-shop-3.example:8443, a-rather-long-name-of-a-shop-4.example:8443, a-rather-long-name-of-a-shop-5.example:8443, a-rather-long-name-of-a-shop-6.example:8443, a-rather-long-name-of-a-shop-7.example:8443 and a-rather-long-name-of-a-shop-8.example:8443"
     },
-    "title": "Allow browser access",
+    "title": "Let Cedar type on these 9 sites?",
     "urgency": "high"
   },
   "websites-too-long-mixed": {
@@ -4249,12 +3817,8 @@
     "expires_in_ms": 1800000,
     "facts": [
       {
-        "label": "Edit on the sites named on this card",
-        "value": "Browse, type and change form fields."
-      },
-      {
-        "label": "Warning",
-        "value": "A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds."
+        "label": "Sites",
+        "value": "a-rather-long-name-of-a-shop-0.org, a-rather-long-name-of-a-shop-1.org, a-rather-long-name-of-a-shop-2.org, a-rather-long-name-of-a-shop-3.org, http://localhost:3000, a-rather-long-name-of-a-shop-4.org, a-rather-long-name-of-a-shop-5.org, a-rather-long-name-of-a-shop-6.org, a-rather-long-name-of-a-shop-7.org and a-rather-long-name-of-a-shop-8.org"
       }
     ],
     "kind": "consent",
@@ -4263,16 +3827,15 @@
     "on_expiry": "deny",
     "options": [
       {
-        "detail": "Edit: Browse, type and change form fields. Ends early if Browser and Computer Use restarts.\nSites without their subdomains: a-rather-long-name-of-a-shop-0.org, a-rather-long-name-of-a-shop-1.org, a-rather-long-name-of-a-shop-2.org, a-rather-long-name-of-a-shop-3.org, http://localhost:3000, a-rather-long-name-of-a-shop-4.org, a-rather-long-name-of-a-shop-5.org, a-rather-long-name-of-a-shop-6.org, a-rather-long-name-of-a-shop-7.org and a-rather-long-name-of-a-shop-8.org",
         "effect": "grant",
         "id": "allow_30m",
-        "label": "Allow for up to 30 minutes on the sites named below"
+        "label": "Allow for 30 minutes"
       },
       {
-        "detail": "Edit: Browse, type and change form fields. Entries that include subdomains: only over HTTPS on the standard port (443).\nSites with their subdomains: a-rather-long-name-of-a-shop-0.org, a-rather-long-name-of-a-shop-1.org, a-rather-long-name-of-a-shop-2.org, a-rather-long-name-of-a-shop-3.org, a-rather-long-name-of-a-shop-4.org, a-rather-long-name-of-a-shop-5.org, a-rather-long-name-of-a-shop-6.org, a-rather-long-name-of-a-shop-7.org and a-rather-long-name-of-a-shop-8.org\nSites without their subdomains: http://localhost:3000",
+        "detail": "Also on the subdomains of a-rather-long-name-of-a-shop-0.org, a-rather-long-name-of-a-shop-1.org, a-rather-long-name-of-a-shop-2.org, a-rather-long-name-of-a-shop-3.org, a-rather-long-name-of-a-shop-4.org, a-rather-long-name-of-a-shop-5.org, a-rather-long-name-of-a-shop-6.org, a-rather-long-name-of-a-shop-7.org and a-rather-long-name-of-a-shop-8.org.",
         "effect": "grant",
         "id": "allow_origin_always",
-        "label": "Always allow on the sites named below, on this computer only"
+        "label": "Always allow, on this computer only"
       },
       {
         "effect": "decline",
@@ -4280,7 +3843,7 @@
         "label": "Don't allow"
       }
     ],
-    "prompt": "Fonso's own browser: allow Edit access?",
+    "prompt": "In its own browser. It can read, click and fill in fields. It asks again before it sends a form, as far as the browser can tell. Clicks and typing can already save something on some sites.",
     "scope": {
       "origins": [
         "https://a-rather-long-name-of-a-shop-0.org",
@@ -4300,7 +3863,7 @@
       "kind": "site",
       "label": "a-rather-long-name-of-a-shop-0.org, a-rather-long-name-of-a-shop-1.org, a-rather-long-name-of-a-shop-2.org, a-rather-long-name-of-a-shop-3.org, http://localhost:3000, a-rather-long-name-of-a-shop-4.org, a-rather-long-name-of-a-shop-5.org, a-rather-long-name-of-a-shop-6.org, a-rather-long-name-of-a-shop-7.org and a-rather-long-name-of-a-shop-8.org"
     },
-    "title": "Allow browser access",
+    "title": "Let Cedar type on these 10 sites?",
     "urgency": "high"
   },
   "websites-too-many": {
@@ -4308,12 +3871,8 @@
     "expires_in_ms": 1800000,
     "facts": [
       {
-        "label": "Edit on the sites named on this card",
-        "value": "Browse, type and change form fields."
-      },
-      {
-        "label": "Warning",
-        "value": "A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds."
+        "label": "Sites",
+        "value": "some-shop-0.org, some-shop-1.org, some-shop-2.org, some-shop-3.org, some-shop-4.org, some-shop-5.org, some-shop-6.org, some-shop-7.org, some-shop-8.org, some-shop-9.org, some-shop-10.org, some-shop-11.org, some-shop-12.org, some-shop-13.org, some-shop-14.org, some-shop-15.org, some-shop-16.org, some-shop-17.org, some-shop-18.org, some-shop-19.org and some-shop-20.org"
       }
     ],
     "kind": "consent",
@@ -4322,16 +3881,15 @@
     "on_expiry": "deny",
     "options": [
       {
-        "detail": "Edit: Browse, type and change form fields. Ends early if Browser and Computer Use restarts.\nSites without their subdomains: some-shop-0.org, some-shop-1.org, some-shop-2.org, some-shop-3.org, some-shop-4.org, some-shop-5.org, some-shop-6.org, some-shop-7.org, some-shop-8.org, some-shop-9.org, some-shop-10.org, some-shop-11.org, some-shop-12.org, some-shop-13.org, some-shop-14.org, some-shop-15.org, some-shop-16.org, some-shop-17.org, some-shop-18.org, some-shop-19.org and some-shop-20.org",
         "effect": "grant",
         "id": "allow_30m",
-        "label": "Allow for up to 30 minutes on the sites named below"
+        "label": "Allow for 30 minutes"
       },
       {
-        "detail": "Edit: Browse, type and change form fields. Only over HTTPS on the standard port (443).\nSites with their subdomains: some-shop-0.org, some-shop-1.org, some-shop-2.org, some-shop-3.org, some-shop-4.org, some-shop-5.org, some-shop-6.org, some-shop-7.org, some-shop-8.org, some-shop-9.org, some-shop-10.org, some-shop-11.org, some-shop-12.org, some-shop-13.org, some-shop-14.org, some-shop-15.org, some-shop-16.org, some-shop-17.org, some-shop-18.org, some-shop-19.org and some-shop-20.org",
+        "detail": "Also on some-shop-0.org, some-shop-1.org, some-shop-2.org, some-shop-3.org, some-shop-4.org, some-shop-5.org, some-shop-6.org, some-shop-7.org, some-shop-8.org, some-shop-9.org, some-shop-10.org, some-shop-11.org, some-shop-12.org, some-shop-13.org, some-shop-14.org, some-shop-15.org, some-shop-16.org, some-shop-17.org, some-shop-18.org, some-shop-19.org and some-shop-20.org and their subdomains.",
         "effect": "grant",
         "id": "allow_origin_always",
-        "label": "Always allow on the sites named below"
+        "label": "Always allow"
       },
       {
         "effect": "decline",
@@ -4339,7 +3897,7 @@
         "label": "Don't allow"
       }
     ],
-    "prompt": "Fonso's own browser: allow Edit access?",
+    "prompt": "In its own browser. It can read, click and fill in fields. It asks again before it sends a form, as far as the browser can tell. Clicks and typing can already save something on some sites.",
     "scope": {
       "origins": [
         "https://some-shop-0.org",
@@ -4370,38 +3928,28 @@
       "kind": "site",
       "label": "some-shop-0.org, some-shop-1.org, some-shop-2.org, some-shop-3.org, some-shop-4.org, some-shop-5.org, some-shop-6.org, some-shop-7.org, some-shop-8.org, some-shop-9.org, some-shop-10.org, some-shop-11.org, some-shop-12.org, some-shop-13.org, some-shop-14.org, some-shop-15.org, some-shop-16.org, some-shop-17.org, some-shop-18.org, some-shop-19.org and some-shop-20.org"
     },
-    "title": "Allow browser access",
+    "title": "Let Cedar type on these 21 sites?",
     "urgency": "high"
   },
   "websites-with-subdomains": {
     "default": "deny",
     "expires_in_ms": 1800000,
-    "facts": [
-      {
-        "label": "Edit on the sites named on this card",
-        "value": "Browse, type and change form fields."
-      },
-      {
-        "label": "Warning",
-        "value": "A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds."
-      }
-    ],
+    "facts": [],
     "kind": "consent",
     "late_execution": "execute",
     "material_damage": true,
     "on_expiry": "deny",
     "options": [
       {
-        "detail": "Edit: Browse, type and change form fields. Ends early if Browser and Computer Use restarts.",
         "effect": "grant",
         "id": "allow_30m",
-        "label": "Allow on example.com and example.org for up to 30 minutes, without subdomains"
+        "label": "Allow for 30 minutes"
       },
       {
-        "detail": "Edit: Browse, type and change form fields. Only over HTTPS on the standard port (443).",
+        "detail": "Also on their subdomains.",
         "effect": "grant",
         "id": "allow_origin_always",
-        "label": "Always allow on example.com and example.org and their subdomains"
+        "label": "Always allow"
       },
       {
         "effect": "decline",
@@ -4409,7 +3957,7 @@
         "label": "Don't allow"
       }
     ],
-    "prompt": "Fonso's own browser: allow Edit access?",
+    "prompt": "In its own browser. It can read, click and fill in fields. It asks again before it sends a form, as far as the browser can tell. Clicks and typing can already save something on some sites.",
     "scope": {
       "origins": [
         "https://example.com",
@@ -4421,60 +3969,36 @@
       "kind": "site",
       "label": "example.com and example.org"
     },
-    "title": "Allow browser access",
+    "title": "Let Cedar type on example.com and example.org?",
     "urgency": "high"
   },
   "your-chrome-browse": {
     "default": "deny",
     "expires_in_ms": 120000,
-    "facts": [
-      {
-        "label": "Browser",
-        "value": "Your own Chrome, signed in as you"
-      },
-      {
-        "label": "Site",
-        "value": "https://example.com"
-      },
-      {
-        "label": "Browse on the sites named on this card",
-        "value": "Read pages and click ordinary links and buttons."
-      },
-      {
-        "label": "Browse on all public websites",
-        "value": "Read pages and click ordinary links and buttons. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms."
-      },
-      {
-        "label": "Warning",
-        "value": "A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds."
-      }
-    ],
+    "facts": [],
     "kind": "consent",
     "late_execution": "execute",
     "material_damage": true,
     "on_expiry": "deny",
     "options": [
       {
-        "detail": "Browse: Read pages and click ordinary links and buttons. Ends early if Browser and Computer Use restarts.",
         "effect": "grant",
         "id": "allow_30m",
-        "label": "Allow on example.com for up to 30 minutes, without subdomains"
+        "label": "Allow for 30 minutes"
       },
       {
-        "detail": "Browse: Read pages and click ordinary links and buttons. Only over HTTPS on the standard port (443).",
+        "detail": "Also on its subdomains.",
         "effect": "grant",
         "id": "allow_origin_always",
-        "label": "Always allow on example.com and its subdomains"
+        "label": "Always allow"
       },
       {
-        "detail": "Browse: Read pages and click ordinary links and buttons. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms. Ends early if Browser and Computer Use restarts.",
         "effect": "grant",
         "group": "danger",
         "id": "allow_all_sites_30m",
-        "label": "Allow on all public websites for up to 30 minutes"
+        "label": "Allow on all public websites for 30 minutes"
       },
       {
-        "detail": "Browse: Read pages and click ordinary links and buttons. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms.",
         "effect": "grant",
         "group": "danger",
         "id": "allow_all_sites_always",
@@ -4486,7 +4010,7 @@
         "label": "Don't allow"
       }
     ],
-    "prompt": "Your Chrome: allow Browse access on the sites named on this card, or Browse on all public websites?",
+    "prompt": "In your Chrome, signed in as you. It can read pages and use ordinary links and buttons. A click can already save something on some sites.",
     "scope": {
       "browser": "user",
       "hazards": [],
@@ -4499,60 +4023,36 @@
       "kind": "site",
       "label": "https://example.com"
     },
-    "title": "Allow access in your Chrome",
+    "title": "Let Cedar browse example.com?",
     "urgency": "high"
   },
   "your-chrome-edit": {
     "default": "deny",
     "expires_in_ms": 120000,
-    "facts": [
-      {
-        "label": "Browser",
-        "value": "Your own Chrome, signed in as you"
-      },
-      {
-        "label": "Site",
-        "value": "https://example.com"
-      },
-      {
-        "label": "Edit on the sites named on this card",
-        "value": "Browse, type and change form fields."
-      },
-      {
-        "label": "Edit on all public websites",
-        "value": "Browse, type and change form fields. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms."
-      },
-      {
-        "label": "Warning",
-        "value": "A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds."
-      }
-    ],
+    "facts": [],
     "kind": "consent",
     "late_execution": "execute",
     "material_damage": true,
     "on_expiry": "deny",
     "options": [
       {
-        "detail": "Edit: Browse, type and change form fields. Ends early if Browser and Computer Use restarts.",
         "effect": "grant",
         "id": "allow_30m",
-        "label": "Allow on example.com for up to 30 minutes, without subdomains"
+        "label": "Allow for 30 minutes"
       },
       {
-        "detail": "Edit: Browse, type and change form fields. Only over HTTPS on the standard port (443).",
+        "detail": "Also on its subdomains.",
         "effect": "grant",
         "id": "allow_origin_always",
-        "label": "Always allow on example.com and its subdomains"
+        "label": "Always allow"
       },
       {
-        "detail": "Edit: Browse, type and change form fields. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms. Ends early if Browser and Computer Use restarts.",
         "effect": "grant",
         "group": "danger",
         "id": "allow_all_sites_30m",
-        "label": "Allow on all public websites for up to 30 minutes"
+        "label": "Allow on all public websites for 30 minutes"
       },
       {
-        "detail": "Edit: Browse, type and change form fields. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms.",
         "effect": "grant",
         "group": "danger",
         "id": "allow_all_sites_always",
@@ -4564,7 +4064,7 @@
         "label": "Don't allow"
       }
     ],
-    "prompt": "Your Chrome: allow Edit access on the sites named on this card, or Edit on all public websites?",
+    "prompt": "In your Chrome, signed in as you. It can read, click and fill in fields. It asks again before it sends a form, as far as the browser can tell. Clicks and typing can already save something on some sites.",
     "scope": {
       "browser": "user",
       "hazards": [],
@@ -4577,46 +4077,28 @@
       "kind": "site",
       "label": "https://example.com"
     },
-    "title": "Allow access in your Chrome",
+    "title": "Let Cedar type on example.com?",
     "urgency": "high"
   },
   "your-chrome-edit-more": {
     "default": "deny",
     "expires_in_ms": 120000,
-    "facts": [
-      {
-        "label": "Browser",
-        "value": "Your own Chrome, signed in as you"
-      },
-      {
-        "label": "Site",
-        "value": "https://example.com"
-      },
-      {
-        "label": "Edit on the sites named on this card",
-        "value": "Browse, type and change form fields."
-      },
-      {
-        "label": "Warning",
-        "value": "A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds."
-      }
-    ],
+    "facts": [],
     "kind": "consent",
     "late_execution": "execute",
     "material_damage": true,
     "on_expiry": "deny",
     "options": [
       {
-        "detail": "Edit: Browse, type and change form fields. Ends early if Browser and Computer Use restarts.",
         "effect": "grant",
         "id": "allow_30m",
-        "label": "Allow on example.com for up to 30 minutes, without subdomains"
+        "label": "Allow for 30 minutes"
       },
       {
-        "detail": "Edit: Browse, type and change form fields. Only over HTTPS on the standard port (443).",
+        "detail": "Also on its subdomains.",
         "effect": "grant",
         "id": "allow_origin_always",
-        "label": "Always allow on example.com and its subdomains"
+        "label": "Always allow"
       },
       {
         "effect": "decline",
@@ -4624,7 +4106,7 @@
         "label": "Don't allow"
       }
     ],
-    "prompt": "Your Chrome: increase access to Edit?",
+    "prompt": "In your Chrome, signed in as you. So far it can only browse there. It can read, click and fill in fields. It asks again before it sends a form, as far as the browser can tell. Clicks and typing can already save something on some sites.",
     "scope": {
       "browser": "user",
       "hazards": [],
@@ -4637,46 +4119,27 @@
       "kind": "site",
       "label": "https://example.com"
     },
-    "title": "Allow access in your Chrome",
+    "title": "Let Cedar type on example.com?",
     "urgency": "high"
   },
   "your-chrome-exact": {
     "default": "deny",
     "expires_in_ms": 120000,
-    "facts": [
-      {
-        "label": "Browser",
-        "value": "Your own Chrome, signed in as you"
-      },
-      {
-        "label": "Site",
-        "value": "http://localhost:3000"
-      },
-      {
-        "label": "Browse on the sites named on this card",
-        "value": "Read pages and click ordinary links and buttons."
-      },
-      {
-        "label": "Warning",
-        "value": "A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds."
-      }
-    ],
+    "facts": [],
     "kind": "consent",
     "late_execution": "execute",
     "material_damage": true,
     "on_expiry": "deny",
     "options": [
       {
-        "detail": "Browse: Read pages and click ordinary links and buttons. Ends early if Browser and Computer Use restarts.",
         "effect": "grant",
         "id": "allow_30m",
-        "label": "Allow on http://localhost:3000 for up to 30 minutes, without subdomains"
+        "label": "Allow for 30 minutes"
       },
       {
-        "detail": "Browse: Read pages and click ordinary links and buttons.",
         "effect": "grant",
         "id": "allow_origin_always",
-        "label": "Always allow on http://localhost:3000, without subdomains"
+        "label": "Always allow"
       },
       {
         "effect": "decline",
@@ -4684,7 +4147,7 @@
         "label": "Don't allow"
       }
     ],
-    "prompt": "Your Chrome: allow Browse access?",
+    "prompt": "In your Chrome, signed in as you. It can read pages and use ordinary links and buttons. A click can already save something on some sites.",
     "scope": {
       "browser": "user",
       "hazards": [],
@@ -4697,42 +4160,28 @@
       "kind": "site",
       "label": "http://localhost:3000"
     },
-    "title": "Allow access in your Chrome",
+    "title": "Let Cedar browse http://localhost:3000?",
     "urgency": "high"
   },
   "your-chrome-full": {
     "default": "deny",
     "expires_in_ms": 120000,
-    "facts": [
-      {
-        "label": "Browser",
-        "value": "Your own Chrome, signed in as you"
-      },
-      {
-        "label": "Site",
-        "value": "https://example.com"
-      },
-      {
-        "label": "Full site access on the sites named on this card",
-        "value": "Read, click, fill in forms and make lasting changes. This includes saving, sending, posting and submitting sign-in forms, payment forms and forms the browser can't fully check."
-      }
-    ],
+    "facts": [],
     "kind": "consent",
     "late_execution": "execute",
     "material_damage": true,
     "on_expiry": "deny",
     "options": [
       {
-        "detail": "Full site access: Read, click, fill in forms and make lasting changes. This includes saving, sending, posting and submitting sign-in forms, payment forms and forms the browser can't fully check. Ends early if Browser and Computer Use restarts.",
         "effect": "grant",
         "id": "allow_30m",
-        "label": "Allow on example.com for up to 30 minutes, without subdomains"
+        "label": "Allow for 30 minutes"
       },
       {
-        "detail": "Full site access: Read, click, fill in forms and make lasting changes. This includes saving, sending, posting and submitting sign-in forms, payment forms and forms the browser can't fully check. Only over HTTPS on the standard port (443).",
+        "detail": "Also on its subdomains.",
         "effect": "grant",
         "id": "allow_origin_always",
-        "label": "Always allow on example.com and its subdomains"
+        "label": "Always allow"
       },
       {
         "effect": "decline",
@@ -4740,7 +4189,7 @@
         "label": "Don't allow"
       }
     ],
-    "prompt": "Your Chrome: allow Full site access, including sign-in and payment forms?",
+    "prompt": "In your Chrome, signed in as you. Everything you can do there, including signing in, paying, sending and posting.",
     "scope": {
       "browser": "user",
       "hazards": [
@@ -4757,60 +4206,38 @@
       "kind": "site",
       "label": "https://example.com"
     },
-    "title": "Allow access in your Chrome",
+    "title": "Let Cedar do everything on example.com?",
     "urgency": "high"
   },
   "your-chrome-full-more": {
     "default": "deny",
     "expires_in_ms": 120000,
-    "facts": [
-      {
-        "label": "Browser",
-        "value": "Your own Chrome, signed in as you"
-      },
-      {
-        "label": "Site",
-        "value": "https://example.com"
-      },
-      {
-        "label": "Full site access on the sites named on this card",
-        "value": "Read, click, fill in forms and make lasting changes. This includes saving, sending, posting and submitting sign-in forms, payment forms and forms the browser can't fully check."
-      },
-      {
-        "label": "Edit on all public websites",
-        "value": "Browse, type and change form fields. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms."
-      },
-      {
-        "label": "Warning",
-        "value": "A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds."
-      }
-    ],
+    "facts": [],
     "kind": "consent",
     "late_execution": "execute",
     "material_damage": true,
     "on_expiry": "deny",
     "options": [
       {
-        "detail": "Full site access: Read, click, fill in forms and make lasting changes. This includes saving, sending, posting and submitting sign-in forms, payment forms and forms the browser can't fully check. Ends early if Browser and Computer Use restarts.",
         "effect": "grant",
         "id": "allow_30m",
-        "label": "Allow on example.com for up to 30 minutes, without subdomains"
+        "label": "Allow for 30 minutes"
       },
       {
-        "detail": "Full site access: Read, click, fill in forms and make lasting changes. This includes saving, sending, posting and submitting sign-in forms, payment forms and forms the browser can't fully check. Only over HTTPS on the standard port (443).",
+        "detail": "Also on its subdomains.",
         "effect": "grant",
         "id": "allow_origin_always",
-        "label": "Always allow on example.com and its subdomains"
+        "label": "Always allow"
       },
       {
-        "detail": "Edit: Browse, type and change form fields. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms. Ends early if Browser and Computer Use restarts.",
+        "detail": "There it can type, but not send.",
         "effect": "grant",
         "group": "danger",
         "id": "allow_all_sites_30m",
-        "label": "Allow on all public websites for up to 30 minutes"
+        "label": "Allow on all public websites for 30 minutes"
       },
       {
-        "detail": "Edit: Browse, type and change form fields. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms.",
+        "detail": "There it can type, but not send.",
         "effect": "grant",
         "group": "danger",
         "id": "allow_all_sites_always",
@@ -4822,7 +4249,7 @@
         "label": "Don't allow"
       }
     ],
-    "prompt": "Your Chrome: switch to Full site access on the sites named on this card, including sign-in and payment forms, or Edit on all public websites?",
+    "prompt": "In your Chrome, signed in as you. Everything you can do there, including signing in, paying, sending and posting.",
     "scope": {
       "browser": "user",
       "hazards": [
@@ -4839,7 +4266,7 @@
       "kind": "site",
       "label": "https://example.com"
     },
-    "title": "Allow access in your Chrome",
+    "title": "Let Cedar do everything on example.com?",
     "urgency": "high"
   }
 }

@@ -140,7 +140,7 @@ async fn a_programs_card_starts_thirty_minutes_for_the_program_and_the_chat() {
     ));
     assert_eq!(
         consent.cards()[0]["title"],
-        "Allow mouse control in Example Editor for 30 minutes"
+        "Let this Fonso use your mouse in Example Editor for 30 minutes?"
     );
     assert_eq!(
         approvals(&planes),

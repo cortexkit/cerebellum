@@ -482,70 +482,48 @@ fn option<'a>(card: &'a Value, choice: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("{choice} not in {card}"))
 }
 
+fn browser_context(target: BrowserTarget) -> &'static str {
+    match target {
+        BrowserTarget::AgentProfile => "In its own browser.",
+        BrowserTarget::UserBrowser => "In your Chrome, signed in as you.",
+    }
+}
+
 fn assert_site_card(card: &Value, target: BrowserTarget, level: u8, added: bool) {
-    let browser = match target {
-        BrowserTarget::AgentProfile => "Fonso's own browser",
-        BrowserTarget::UserBrowser => "Your Chrome",
-    };
-    let (name, facts, first_line) = match (level, added) {
-        (2, false) => (
-            "Browse",
-            "Read pages and click ordinary links and buttons.",
-            "allow Browse access?",
-        ),
-        (3, false) => (
-            "Edit",
-            "Browse, type and change form fields.",
-            "allow Edit access?",
-        ),
-        (3, true) => (
-            "Edit",
-            "Browse, type and change form fields.",
-            "increase access to Edit?",
-        ),
-        (4, _) => (
-            "Full site access",
-            "Read, click, fill in forms and make lasting changes. This includes saving, sending, posting and submitting sign-in forms, payment forms and forms the browser can't fully check.",
-            if added {
-                "switch to Full site access, including sign-in and payment forms?"
-            } else {
-                "allow Full site access, including sign-in and payment forms?"
-            },
-        ),
+    let (action, text) = match level {
+        2 => ("browse", "It can read pages and use ordinary links and buttons. A click can already save something on some sites."),
+        3 => ("type on", "It can read, click and fill in fields. It asks again before it sends a form, as far as the browser can tell. Clicks and typing can already save something on some sites."),
+        4 => ("do everything on", "Everything you can do there, including signing in, paying, sending and posting."),
         _ => unreachable!(),
     };
-    assert_eq!(card["prompt"], format!("{browser}: {first_line}"), "{card}");
-    let card_facts = card["facts"].as_array().unwrap();
-    assert!(
-        card_facts.contains(
-            &json!({"label":format!("{name} on the sites named on this card"),"value":facts})
-        ),
+    let context = browser_context(target);
+    let already = if added && level == 3 {
+        "So far it can only browse there. "
+    } else {
+        ""
+    };
+    assert_eq!(
+        card["title"],
+        format!("Let this Fonso {action} app.example.com:8443?")
+    );
+    assert_eq!(
+        card["prompt"],
+        format!("{context} {already}{text}"),
         "{card}"
     );
-    // Browse and Edit cards warn that a site can still save changes; a card
-    // that offers only Full site access does not.
-    let warning = json!({"label":"Warning","value":"A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds."});
-    assert_eq!(card_facts.contains(&warning), level < 4, "{card}");
-    assert_eq!(
-        option(card, SITE)["label"],
-        "Allow on app.example.com:8443 for up to 30 minutes, without subdomains"
-    );
-    assert_eq!(
-        option(card, SITE)["detail"],
-        format!("{name}: {facts} Ends early if Browser and Computer Use restarts.")
-    );
-    // An exact site on an unusual port is never described as HTTPS on 443.
+    assert_eq!(card["facts"], json!([]));
+    let timed = option(card, SITE);
+    assert_eq!(timed["label"], "Allow for 30 minutes");
+    assert!(timed.get("detail").is_none());
+    // An exact site on an unusual port does not include subdomains.
     if let Some(always) = card["options"]
         .as_array()
         .unwrap()
         .iter()
         .find(|option| option["id"] == ALWAYS)
     {
-        assert_eq!(
-            always["label"],
-            "Always allow on app.example.com:8443, without subdomains"
-        );
-        assert_eq!(always["detail"], format!("{name}: {facts}"));
+        assert_eq!(always["label"], "Always allow");
+        assert!(always.get("detail").is_none());
     }
 }
 
@@ -1264,45 +1242,31 @@ async fn all_public_and_always_answers_grant_only_the_disclosed_scope() {
             );
         }
         let card = &rig.cards()[0];
-        let browser = match target {
-            BrowserTarget::AgentProfile => "Fonso's own browser",
-            BrowserTarget::UserBrowser => "Your Chrome",
-        };
+        assert_eq!(
+            card["title"],
+            "Let this Fonso do everything on app.example.com?"
+        );
         assert_eq!(
             card["prompt"],
-            format!("{browser}: allow Full site access on the sites named on this card, including sign-in and payment forms, or Edit on all public websites?")
+            format!("{} Everything you can do there, including signing in, paying, sending and posting.", browser_context(target))
         );
         assert_eq!(
             option(card, ALL_PUBLIC)["label"],
-            "Allow on all public websites for up to 30 minutes"
+            "Allow on all public websites for 30 minutes"
         );
         assert_eq!(
             option(card, ALL_PUBLIC)["detail"],
-            "Edit: Browse, type and change form fields. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms. Ends early if Browser and Computer Use restarts."
+            "There it can type, but not send."
         );
         assert_eq!(option(card, ALL_PUBLIC)["group"], "danger");
-        let full = "Full site access: Read, click, fill in forms and make lasting changes. This includes saving, sending, posting and submitting sign-in forms, payment forms and forms the browser can't fully check.";
-        assert_eq!(
-            option(card, SITE)["label"],
-            "Allow on app.example.com for up to 30 minutes, without subdomains"
-        );
-        assert_eq!(
-            option(card, SITE)["detail"],
-            format!("{full} Ends early if Browser and Computer Use restarts.")
-        );
-        assert_eq!(
-            option(card, ALWAYS)["label"],
-            "Always allow on example.com and its subdomains"
-        );
+        assert_eq!(option(card, SITE)["label"], "Allow for 30 minutes");
+        assert!(option(card, SITE).get("detail").is_none());
+        assert_eq!(option(card, ALWAYS)["label"], "Always allow");
         assert_eq!(
             option(card, ALWAYS)["detail"],
-            format!("{full} Only over HTTPS on the standard port (443).")
+            "Also on example.com and its subdomains."
         );
-        let warning = json!({"label":"Warning","value":"A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds."});
-        assert!(
-            card["facts"].as_array().unwrap().contains(&warning),
-            "{card}"
-        );
+        assert_eq!(card["facts"], json!([]));
         let [public] = rig.rows().try_into().unwrap();
         assert_eq!(public.subject, GrantSubject::AllSites);
         assert_eq!(public.max_level, 3);
@@ -1324,11 +1288,7 @@ async fn all_public_and_always_answers_grant_only_the_disclosed_scope() {
             // A card that offers only Full site access has no Browse or
             // Edit choice, so it carries no warning about how sites respond.
             assert!(
-                !last["facts"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|fact| fact["label"] == "Warning"),
+                !last["prompt"].as_str().unwrap().contains("already save"),
                 "{last}"
             );
         }

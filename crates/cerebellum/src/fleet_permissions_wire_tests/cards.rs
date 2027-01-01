@@ -174,17 +174,7 @@ fn said_to_stay_here(card: &Value) -> Value {
     for option in card["options"].as_array_mut().unwrap() {
         if [ALWAYS, PUBLIC].contains(&option["id"].as_str().unwrap()) {
             let label = option["label"].as_str().unwrap();
-            let local = if option["id"] == ALWAYS && !label.contains("sites named below") {
-                label
-                    .replacen(
-                        "Always allow on ",
-                        "Always allow, on this computer only: ",
-                        1,
-                    )
-                    .replace(", and on ", ", and ")
-            } else {
-                format!("{label}{HERE_ONLY}")
-            };
+            let local = format!("{label}{HERE_ONLY}");
             option["label"] = json!(local);
         }
     }
@@ -205,24 +195,17 @@ async fn without_a_group_the_card_is_todays() {
     let mut card = module.card_for(&[SITE], 3).await;
     // Each call has a number of its own.
     card.as_object_mut().unwrap().remove("requester_ref");
-    let edit = "Browse, type and change form fields.";
-    let limits = "The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms.";
-    let ends = "Ends early if Browser and Computer Use restarts.";
     let expected = json!({
         "kind": "consent",
-        "title": "Allow browser access",
-        "prompt": "Fonso's own browser: allow Edit access on the sites named on this card, or Edit on all public websites?",
+        "title": "Let this Fonso type on www.example.com?",
+        "prompt": "In its own browser. It can read, click and fill in fields. It asks again before it sends a form, as far as the browser can tell. Clicks and typing can already save something on some sites.",
         "target": {"kind": "site", "label": "www.example.com"},
-        "facts": [
-            {"label": "Edit on the sites named on this card", "value": edit},
-            {"label": "Edit on all public websites", "value": format!("{edit} {limits}")},
-            {"label": "Warning", "value": "A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds."},
-        ],
+        "facts": [],
         "options": [
-            {"id": "allow_30m", "label": "Allow on www.example.com for up to 30 minutes, without subdomains", "effect": "grant", "detail": format!("Edit: {edit} {ends}")},
-            {"id": ALWAYS, "label": "Always allow on example.com and its subdomains", "effect": "grant", "detail": format!("Edit: {edit} Only over HTTPS on the standard port (443).")},
-            {"id": "allow_all_sites_30m", "label": "Allow on all public websites for up to 30 minutes", "effect": "grant", "detail": format!("Edit: {edit} {limits} {ends}"), "group": "danger"},
-            {"id": PUBLIC, "label": "Always allow on all public websites", "effect": "grant", "detail": format!("Edit: {edit} {limits}"), "group": "danger"},
+            {"id": "allow_30m", "label": "Allow for 30 minutes", "effect": "grant"},
+            {"id": ALWAYS, "label": "Always allow", "effect": "grant", "detail": "Also on example.com and its subdomains."},
+            {"id": "allow_all_sites_30m", "label": "Allow on all public websites for 30 minutes", "effect": "grant", "group": "danger"},
+            {"id": PUBLIC, "label": "Always allow on all public websites", "effect": "grant", "group": "danger"},
             {"id": "deny", "label": "Don't allow", "effect": "decline"},
         ],
         "default": "deny",
@@ -258,15 +241,7 @@ async fn a_card_offers_each_lasting_choice_for_every_computer() {
     for (choice, row) in [(ALWAYS, key(EXAMPLE)), (PUBLIC, key("public"))] {
         let option = option(&card, choice);
         let label = option["label"].as_str().unwrap();
-        let local = if choice == ALWAYS {
-            label.replacen(
-                "Always allow on ",
-                "Always allow, on this computer only: ",
-                1,
-            )
-        } else {
-            format!("{label}{HERE_ONLY}")
-        };
+        let local = format!("{label}{HERE_ONLY}");
         assert_eq!(option["local_label"], local);
         let grant = &option["grant"];
         let names = json!({"browser": "the Fonso's own browser"});
@@ -416,22 +391,23 @@ async fn where_a_condition_is_missing_the_choices_stay_here_and_say_so() {
     }
 }
 
-/// A long list leaves the label of the signed choice and of the local one together.
+/// A long list belongs in a row shared by the signed and local answers.
 #[tokio::test]
-async fn both_labels_of_a_signed_choice_fit_where_only_one_would() {
+async fn both_labels_of_a_signed_choice_fit_when_the_site_names_do_not() {
     let desk = Desk::ready().await;
     let long = |fill: usize| format!("http://{}.example.com", "a".repeat(fill));
-    let sites = [long(60), long(30), long(20)];
+    let sites = [long(60), long(59), long(58)];
     let sites: Vec<_> = sites.iter().map(String::as_str).collect();
     let card = module(&desk).await.card_for(&sites, 3).await;
     let option = option(&card, ALWAYS);
-    let label = "Always allow on the sites named below";
+    let label = "Always allow";
     assert_eq!(option["label"], label);
     assert_eq!(option["local_label"], format!("{label}{HERE_ONLY}"));
-    let detail = option["detail"].as_str().unwrap();
-    assert!(
-        detail.contains("\nSites without their subdomains: http://aaa"),
-        "{detail}"
+    assert!(option.get("detail").is_none());
+    assert_eq!(card["title"], "Let this Fonso type on these 3 sites?");
+    assert_eq!(
+        card["facts"],
+        json!([{"label":"Sites","value":format!("{}, {} and {}", sites[0], sites[1], sites[2])}])
     );
 }
 
@@ -816,10 +792,7 @@ async fn a_site_at_a_private_address_here_is_asked_about_for_this_computer() {
     let card = module.card_for_as("local-card", &[SITE], 3).await;
     let always = option(&card, ALWAYS);
     assert!(always.get("grant").is_none(), "{always}");
-    assert!(always["label"]
-        .as_str()
-        .unwrap()
-        .starts_with("Always allow, on this computer only: "));
+    assert_eq!(always["label"], "Always allow, on this computer only");
     desk.pass(2);
     let mut answer = desk.chosen(ALWAYS, None);
     answer["elicitation_id"] = json!("local-card");
