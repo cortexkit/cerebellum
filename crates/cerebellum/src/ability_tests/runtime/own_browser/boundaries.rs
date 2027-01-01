@@ -1,5 +1,5 @@
 use super::*;
-use crate::ability_runtime::{bridge::AFTER_BLOCK_REPLY, test_guest::scripted};
+use crate::ability_runtime::{for_tests::bridge::AFTER_BLOCK_REPLY, test_guest::scripted};
 use crate::{ability_grants::GuardRefusal, terminal_arbiter::TerminalCause};
 use cortexkit_test_support::ScratchDir;
 use tokio::sync::oneshot;

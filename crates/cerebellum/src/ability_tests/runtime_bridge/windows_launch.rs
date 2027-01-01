@@ -1,20 +1,17 @@
 use super::*;
-use crate::ability_runtime::{test_guest::scripted, tests::guard};
+use crate::ability_runtime::{
+    for_tests::{
+        bridge::{FakeBlock, AFTER_BLOCK_REPLY, FAKE_WINDOWS_LAUNCH},
+        guard,
+    },
+    test_guest::scripted,
+    Failure,
+};
 use crate::cingulate_client::wire::Execution;
 use crate::computer_capability::app_launch::{image_refusal_reply, resume_failure_reply};
 use crate::terminal_arbiter::{approved_app_cards, TerminalCause};
-use crate::RouteIdentity;
-use std::future::Future;
-use std::pin::Pin;
+use std::future;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
-type FakeBlock = Arc<
-    dyn Fn(Value, RouteIdentity) -> Pin<Box<dyn Future<Output = BlockReply> + Send>> + Send + Sync,
->;
-
-tokio::task_local! {
-    pub(in crate::ability_runtime::bridge) static FAKE_WINDOWS_LAUNCH: FakeBlock;
-}
 
 async fn run_two_blocks(first: &'static str, second: &'static str, stop_after: usize) {
     let request = (7, 1, 25);
@@ -109,26 +106,7 @@ async fn run_two_blocks(first: &'static str, second: &'static str, stop_after: u
                         }
                     }
                 };
-                BlockReply {
-                    dispatched: witness.committed(),
-                    answer: packaged::seam(
-                        SeamOutcome::Reply {
-                            value: value.clone(),
-                            plane: None,
-                        },
-                        Vocabulary::Computer(if args["action"] == "keys" {
-                            "computer.keys"
-                        } else {
-                            "computer.open_app"
-                        }),
-                        "app",
-                    ),
-                    delivered: Some((
-                        identity,
-                        crate::private_content::ReplyPlane::DesktopApp,
-                        value,
-                    )),
-                }
+                value
             })
         });
         let args = |app| {

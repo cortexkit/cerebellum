@@ -71,7 +71,7 @@ impl Kind {
 }
 
 #[derive(Debug)]
-pub(super) enum AdmissionRefusal {
+pub(crate) enum AdmissionRefusal {
     Invalid(InvalidFlatRequest),
     ActionNotAllowed,
     Seam(SeamOutcome),
@@ -133,23 +133,6 @@ impl AdmittedBlock {
         }
         InnerReply { result, identity }
     }
-
-    #[cfg(test)]
-    pub(super) async fn dispatch_for_test(
-        &self,
-        call: super::PlaneCall<'_>,
-        guard: &Arc<InvocationGuard>,
-        expected_app: Option<ExpectedApp>,
-    ) -> InnerReply {
-        let host = crate::tool_dispatch::inner::host(call.planes);
-        let request = Request {
-            facts: call.facts,
-            address: call.request,
-            conversation_key: call.conversation_key,
-            observation: call.observation,
-        };
-        self.dispatch(&host, request, guard, expected_app).await
-    }
 }
 
 pub(super) struct InnerReply {
@@ -171,7 +154,7 @@ pub(super) fn strip_host_fields(value: &mut Value) {
 }
 
 #[derive(Default)]
-pub(super) struct InvocationMarks(BTreeSet<Source>);
+pub(crate) struct InvocationMarks(BTreeSet<Source>);
 
 impl InvocationMarks {
     /// Call only after a reply has been delivered. A reply withheld for reach
@@ -197,5 +180,32 @@ impl InvocationMarks {
     ) -> T {
         (host.write_marks)(outer_facts, self.0.into_iter().collect()).await;
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_host_fields;
+    use serde_json::json;
+
+    #[test]
+    fn inner_replies_strip_host_fields_at_every_level() {
+        let mut reply = json!({
+            "outcome": "ok",
+            "image": {"data_b64": "inline"},
+            "image_handle": "handle",
+            "browser_session_id": "host-only",
+            "read_page": {"state_text": "page", "image": "nested"},
+            "steps": [{"image_handle": "nested", "browser_session_id": "host-only", "value": "text"}],
+        });
+        strip_host_fields(&mut reply);
+        assert_eq!(
+            reply,
+            json!({
+                "outcome": "ok",
+                "read_page": {"state_text": "page"},
+                "steps": [{"value": "text"}],
+            })
+        );
     }
 }

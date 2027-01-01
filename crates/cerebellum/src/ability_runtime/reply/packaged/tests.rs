@@ -1,5 +1,5 @@
 use super::*;
-use crate::ability_runtime::tests::{guard, guard_with_store};
+use crate::ability_runtime::for_tests::{guard, guard_with_store};
 
 fn reply(value: Value) -> SeamOutcome {
     SeamOutcome::Reply { value, plane: None }

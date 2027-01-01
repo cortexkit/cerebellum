@@ -17,8 +17,6 @@ pub(crate) mod test_guest;
 #[cfg(any(test, ability_package_host_reviewed))]
 pub(crate) mod inner;
 
-#[cfg(test)]
-use crate::tool_dispatch::plane::PlaneCall;
 pub(crate) use dispatch_reply::{SeamOutcome, SeamResult};
 pub(crate) use reply::guest_text;
 pub(super) use reply::{grant_required, refusal, Failure, Progress};
@@ -35,9 +33,9 @@ pub(crate) use own_browser::BrowserServices;
 pub(super) use reply::guest_failed;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod for_tests;
 #[cfg(test)]
-pub(crate) use tests::guard as invocation_guard_for_test;
+pub(crate) use for_tests::guard as invocation_guard_for_test;
 
 const MODULE_INVALID: &str = "ability_module_invalid";
 static MODULE_INVALIDS: AtomicU64 = AtomicU64::new(0);

@@ -1,9 +1,7 @@
 use super::*;
 use crate::ability_runtime::{
-    bridge::browser_block_for_test,
-    own_browser::BrowserRun,
-    reply::packaged::{Answer, Ending},
-    PlaneCall,
+    for_tests::bridge::{BrowserFixture, TestAnswer as Answer, TestEnding as Ending},
+    inner::Request,
 };
 use crate::browser_session::{
     BrowserClickOutcome, BrowserClickPosition, BrowserInputEvent, ClickDriveError, ClickNavigation,
@@ -156,7 +154,7 @@ fn assert_site_failure(failure: Failure) {
 struct Blocks {
     planes: Planes,
     facts: AcceptedBindFacts,
-    browser: BrowserRun,
+    browser: BrowserFixture,
     guard: Arc<InvocationGuard>,
     terminal: TerminalArbiter,
 }
@@ -166,8 +164,10 @@ impl Blocks {
         let facts = attended_facts();
         planes.routes.insert(REQUEST.0, REQUEST.1, facts.clone());
         Self {
-            browser: BrowserRun::new(planes.ability_invocation().browser, facts.identity.clone())
-                .unwrap(),
+            browser: BrowserFixture::new(
+                planes.ability_invocation().browser,
+                facts.identity.clone(),
+            ),
             planes,
             facts,
             guard: guard(),
@@ -178,19 +178,22 @@ impl Blocks {
     async fn call(&self, args: Value) -> (Answer, bool, bool) {
         let cancel = self.planes.cancellations.register(REQUEST);
         let mut derived = self.facts.clone();
-        derived.identity = self.browser.0.identity.clone();
+        derived.identity = self.browser.identity().clone();
         derived.identity.witness = self.facts.identity.witness.linked();
         let observation = CallObservation::new();
-        let call = PlaneCall {
+        let services = self.planes.ability_invocation();
+        let call = Request {
             conversation_key: OUTER,
-            ..PlaneCall::direct(&self.planes, &derived, REQUEST, &observation.request)
+            facts: &derived,
+            address: REQUEST,
+            observation: &observation.request,
         };
         crate::call_context::ROUTE_GUARD
             .scope(
                 Arc::new(self.planes.health.enter_request()),
                 crate::grant_enforcement::scope(
                     cancel.handle().clone(),
-                    browser_block_for_test(call, &self.guard, &args, &self.browser.0),
+                    self.browser.block(&services, call, &self.guard, &args),
                 ),
             )
             .await
@@ -202,7 +205,7 @@ impl Blocks {
     }
 
     async fn close(self) {
-        self.browser.finish(&self.terminal, false).await;
+        self.browser.finish(&self.terminal).await;
     }
 }
 
@@ -340,7 +343,7 @@ fn navigate_waiting_for_a_launch_worker_cannot_launch_after_its_deadline() {
             })
             .await;
             let status = blocks.planes.sessions.status(
-                &blocks.browser.0.identity.conversation_key,
+                &blocks.browser.identity().conversation_key,
                 blocks.planes.lease_clock.as_ref(),
                 std::time::SystemTime::now(),
             );
@@ -499,7 +502,7 @@ async fn retain_target(blocks: &Blocks, site: &SiteFixture, origin: &str) -> Val
         .planes
         .browser
         .retain_text_snapshot(
-            &blocks.browser.0.identity,
+            blocks.browser.identity(),
             SnapshotKind::Actionable,
             &[AxRecord {
                 depth: 0,

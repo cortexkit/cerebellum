@@ -5,14 +5,17 @@ use serde_json::json;
 use subc_protocol::scope::{ScopeAttributes, ScopeKind, ScopeParent, ScopeStamp};
 use subc_protocol::{BindIdentity, Principal, RouteTarget};
 
-use super::inner::{AdmissionRefusal, AdmittedBlock, InvocationMarks, Kind};
-use super::{PlaneCall, SeamOutcome, SeamResult};
-use crate::ability_grants::{
-    turn_on::AbilityVersion, AbilityGrants, GrantRow, GuardRefusal, InvocationGuard, Picks, Reach,
+use crate::ability_grants::GuardRefusal;
+#[cfg(ability_package_host_reviewed)]
+use crate::ability_grants::{AbilityGrants, InvocationGuard};
+use crate::ability_runtime::{
+    for_tests::inner::{AdmissionRefusal, AdmittedBlock, InvocationMarks},
+    inner::{Kind, Request},
+    SeamOutcome, SeamResult,
 };
 use crate::computer_grants::ExpectedApp;
 use crate::private_content::{PrivateContent, ReplyPlane};
-use crate::tool_dispatch::plane::InnerChecks;
+use crate::tool_dispatch::plane::{InnerChecks, PlaneCall};
 use crate::{AcceptedBindFacts, CallObservation, HealthState, Planes};
 
 #[cfg(all(ability_package_host_reviewed, target_os = "macos"))]
@@ -25,8 +28,9 @@ const OUTER: &str = "fixture-conversation";
 const DERIVED: &str = "fixture-conversation/ability/example";
 const TARGET: &str = "fixture-ability-scope";
 const PARENT: &str = "fixture-head";
-const ORIGIN: &str = "https://example.com";
-const UNPICKED_SITE: &str = "https://example.net";
+#[cfg(ability_package_host_reviewed)]
+use crate::ability_runtime::for_tests::{bind_site_guard, guard_with_store, UNPICKED_SITE};
+use crate::ability_runtime::for_tests::{guard, ORIGIN};
 
 fn facts(observation: &CallObservation) -> AcceptedBindFacts {
     let principal = Principal::Reserved {
@@ -54,52 +58,6 @@ fn facts(observation: &CallObservation) -> AcceptedBindFacts {
     facts.identity.witness = observation.dispatch.clone();
     facts.effective_capability_scope = Some(vec![crate::flat_tools::ABILITY_USE_CAPABILITY.into()]);
     facts
-}
-
-pub(crate) fn guard() -> Arc<InvocationGuard> {
-    guard_with_store().0
-}
-
-pub(super) fn guard_with_store() -> (Arc<InvocationGuard>, Arc<AbilityGrants>) {
-    let store = Arc::new(AbilityGrants::in_memory());
-    (bind_site_guard(&store, None), store)
-}
-
-fn bind_site_guard(
-    store: &Arc<AbilityGrants>,
-    deadline: Option<tokio::time::Instant>,
-) -> Arc<InvocationGuard> {
-    let row = GrantRow {
-        agent_id: "fixture-ability-agent".into(),
-        ability: "@fixture/read-test".into(),
-        reach: Reach {
-            app_commands: vec![],
-            apps: vec![],
-            sites: vec![ORIGIN.into(), UNPICKED_SITE.into()],
-            stores: vec![],
-        },
-        reach_digest: "sha256:test".into(),
-        acts_allowed: true,
-        picks: Picks {
-            apps: vec![],
-            sites: vec![ORIGIN.into()],
-            stores: Default::default(),
-        },
-        granted_at_ms: 1,
-        machine_uuid: None,
-    };
-    let snapshot = || store.snapshot(&row.agent_id, &row.ability).unwrap();
-    store
-        .compare_and_write(row.clone(), snapshot().stamp)
-        .unwrap()
-        .unwrap();
-    let version = AbilityVersion {
-        ability: row.ability.clone(),
-        reach: row.reach.clone(),
-        reach_digest: row.reach_digest.clone(),
-        acts: row.acts_allowed,
-    };
-    InvocationGuard::bind(store, &row, snapshot().stamp, version, deadline, None).unwrap()
 }
 
 fn planes() -> Planes {
@@ -222,23 +180,26 @@ async fn inner_dispatch_uses_outer_route_liveness_and_distinguishes_guard_refusa
     .unwrap();
     let mut derived = facts.clone();
     derived.identity.conversation_key = DERIVED.into();
-    let call = || PlaneCall {
+    let host = crate::tool_dispatch::inner::host(&planes);
+    let call = || Request {
         conversation_key: OUTER,
-        ..PlaneCall::direct(&planes, &derived, REQUEST, &observation.request)
+        facts: &derived,
+        address: REQUEST,
+        observation: &observation.request,
     };
     let guard = guard();
-    let unbound = block.dispatch_for_test(call(), &guard, None).await;
+    let unbound = block.dispatch_for_test(&host, call(), &guard, None).await;
     assert!(!unbound.result.dispatched);
     assert!(matches!(unbound.result.outcome, SeamOutcome::Suppressed));
 
     planes.routes.insert(REQUEST.0, REQUEST.1, facts.clone());
-    let refused = block.dispatch_for_test(call(), &guard, None).await;
+    let refused = block.dispatch_for_test(&host, call(), &guard, None).await;
     assert!(!refused.result.dispatched);
     assert!(matches!(refused.result.outcome, SeamOutcome::Reply { .. }));
     assert_eq!(refused.identity.conversation_key, DERIVED);
 
     guard.end("fixture-ended");
-    let ended = block.dispatch_for_test(call(), &guard, None).await;
+    let ended = block.dispatch_for_test(&host, call(), &guard, None).await;
     assert!(!ended.result.dispatched);
     assert!(matches!(
         ended.result.outcome,
@@ -524,13 +485,16 @@ async fn browser_read_then_refusal_reports_dispatch_per_block() {
     .unwrap();
     let cancel = crate::CancelHandle::pending();
     crate::grant_enforcement::scope(cancel, async {
-        let call = |facts| PlaneCall {
+        let host = crate::tool_dispatch::inner::host(&planes);
+        let call = |facts| Request {
             conversation_key: OUTER,
-            ..PlaneCall::direct(&planes, facts, REQUEST, &observation.request)
+            facts,
+            address: REQUEST,
+            observation: &observation.request,
         };
         let mut read_facts = derived.clone();
         read_facts.identity.witness = derived.identity.witness.linked();
-        let read = snapshot.dispatch_for_test(call(&read_facts), &guard, None).await;
+        let read = snapshot.dispatch_for_test(&host, call(&read_facts), &guard, None).await;
         assert!(read.result.dispatched);
         let SeamOutcome::Reply { value, plane: Some(ReplyPlane::OwnBrowser) } = read.result.outcome else {
             panic!("expected a browser reply, got {:?}", read.result.outcome);
@@ -539,7 +503,7 @@ async fn browser_read_then_refusal_reports_dispatch_per_block() {
         assert!(value["state_text"].as_str().unwrap().contains("Fixture page"));
 
         derived.identity.witness = derived.identity.witness.linked();
-        let action = click.dispatch_for_test(call(&derived), &guard, None).await;
+        let action = click.dispatch_for_test(&host, call(&derived), &guard, None).await;
         assert!(!action.result.dispatched);
         assert!(matches!(action.result.outcome, SeamOutcome::Reply { value, .. } if value["outcome"] == "invalid_request"));
         assert!(observation.dispatch.committed());
@@ -781,25 +745,4 @@ impl crate::browser_session::OwnedBrowserProcess for ReadOnlyBrowser {
             facts: Default::default(),
         })
     }
-}
-
-#[test]
-fn inner_replies_strip_host_fields_at_every_level() {
-    let mut reply = json!({
-        "outcome": "ok",
-        "image": {"data_b64": "inline"},
-        "image_handle": "handle",
-        "browser_session_id": "host-only",
-        "read_page": {"state_text": "page", "image": "nested"},
-        "steps": [{"image_handle": "nested", "browser_session_id": "host-only", "value": "text"}],
-    });
-    super::inner::strip_host_fields(&mut reply);
-    assert_eq!(
-        reply,
-        json!({
-            "outcome": "ok",
-            "read_page": {"state_text": "page"},
-            "steps": [{"value": "text"}],
-        })
-    );
 }

@@ -7,6 +7,8 @@ use serde_json::Value;
 use tokio::{sync::mpsc, task::JoinHandle, time::Instant};
 
 #[cfg(test)]
+pub(super) mod for_tests;
+#[cfg(test)]
 mod tests;
 
 #[cfg(test)]
@@ -14,8 +16,6 @@ tokio::task_local! {
     pub(crate) static AFTER_BLOCK_REPLY: Box<dyn Fn() + Send>;
 }
 
-#[cfg(test)]
-use super::PlaneCall;
 use super::{
     inner::{
         AdmissionRefusal, AdmittedBlock, Host, InvocationMarks, Kind, Request as InnerRequest,
@@ -334,7 +334,7 @@ impl Invocation<'_> {
             .try_with(|limit| *limit)
             .ok();
         #[cfg(test)]
-        let fake_windows_launch = tests::FAKE_WINDOWS_LAUNCH.try_with(Arc::clone).ok();
+        let fake_windows_launch = for_tests::FAKE_WINDOWS_LAUNCH.try_with(Arc::clone).ok();
         let job = terminal.clone().scope_block(Box::pin(BLOCK_COMMIT.scope(
             Arc::clone(&commit),
             crate::call_context::CALL_DEADLINE.scope(self.deadline, async move {
@@ -345,7 +345,7 @@ impl Invocation<'_> {
                     CallKind::Computer | CallKind::Browser => {
                         #[cfg(test)]
                         if let Some(fake) = fake_windows_launch {
-                            return fake(args, facts.identity).await;
+                            return for_tests::fake_windows_reply(fake, args, facts.identity).await;
                         }
                         let kind = if matches!(kind, CallKind::Computer) {
                             Kind::Computer
@@ -390,7 +390,7 @@ impl Invocation<'_> {
             }),
         )));
         #[cfg(test)]
-        let job = tests::inherit_job_observer(job);
+        let job = for_tests::inherit_job_observer(job);
         Ok(Pending {
             slot: Some(slot),
             task: match route_guard {
@@ -538,7 +538,7 @@ async fn plane(
     browser: &Arc<OwnBrowser>,
 ) -> BlockReply {
     #[cfg(test)]
-    tests::observe_job(match kind {
+    for_tests::observe_job(match kind {
         Kind::Computer => CallKind::Computer,
         Kind::OwnBrowser => CallKind::Browser,
     });
@@ -651,32 +651,6 @@ async fn plane(
     BlockReply::answer(answer)
 }
 
-#[cfg(test)]
-pub(super) async fn browser_block_for_test(
-    call: PlaneCall<'_>,
-    guard: &Arc<InvocationGuard>,
-    args: &Value,
-    browser: &Arc<OwnBrowser>,
-) -> (Answer, bool, bool) {
-    let services = call.planes.ability_invocation();
-    let call = InnerRequest {
-        facts: call.facts,
-        address: call.request,
-        conversation_key: call.conversation_key,
-        observation: call.observation,
-    };
-    let reply = Box::pin(plane(
-        &services,
-        call,
-        guard,
-        Kind::OwnBrowser,
-        args,
-        browser,
-    ))
-    .await;
-    (reply.answer, reply.dispatched, reply.delivered.is_some())
-}
-
 fn plane_reply(
     reply: super::inner::InnerReply,
     vocabulary: Vocabulary<'_>,
@@ -703,7 +677,7 @@ async fn store(
     args: &Value,
 ) -> Answer {
     #[cfg(test)]
-    tests::observe_job(CallKind::Store);
+    for_tests::observe_job(CallKind::Store);
     let call = match request::store(args) {
         Ok(call) => call,
         Err(reason) => return Answer::Abort(reason),

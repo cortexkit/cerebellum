@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    ability_grants::{AppReach, MacosIdentity},
+    ability_grants::{turn_on::AbilityVersion, AppReach, GrantRow, MacosIdentity, Picks, Reach},
     ability_runtime::{test_guest::scripted, Failure, Invocation, Progress},
     computer_capability,
     computer_grants::{GrantNeed, SignedByFixtureTeam},
