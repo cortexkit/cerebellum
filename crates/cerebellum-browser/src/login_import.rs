@@ -554,7 +554,7 @@ pub fn import_question(
         })
         .collect();
     grants.push(ConsentOption::grant("hand_off", Phrase::ISignInMyself));
-    let mut facts: Vec<_> = presence
+    let facts: Vec<_> = presence
         .iter()
         .filter(|b| b.transfer != "available")
         .map(|b| {
@@ -574,7 +574,6 @@ pub fn import_question(
             )
         })
         .collect();
-    facts.push(Fact::new(Phrase::From, Phrase::ABrowserOnThisComputer));
     ConsentCard {
         title: Phrase::CardLoginCopyQuestion {
             site: Name::new(host),
@@ -2244,7 +2243,7 @@ mod tests {
             assert_eq!(facts[2]["value"], "only a temporary login is saved");
             assert_eq!(facts[3]["value"], "can't read saved logins");
             assert_eq!(facts[4]["value"], "can't be copied from Safari");
-            assert_eq!(facts[5]["value"], "A browser on this computer.");
+            assert_eq!(facts.as_array().unwrap().len(), 5, "{facts}");
             assert_eq!(
                 card["params"]["options"][0]["label"],
                 "Copy my login from Google Chrome"

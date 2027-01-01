@@ -180,7 +180,7 @@ mod tests {
             .for_features(Default::default());
         assert_eq!(wire.grant_ids, [ALLOW_ONCE]);
         assert_eq!(
-            wire.params["facts"][2],
+            wire.params["facts"][0],
             json!({
                 "label": "Accessibility",
                 "value": "This also switches on your desktop's accessibility support. Without it, Fonsos can't see your apps."

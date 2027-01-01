@@ -1186,6 +1186,15 @@ phrases! {
             BrowserLogin::Safari => "can't be copied from Safari",
             BrowserLogin::NotCopyable => "can't be copied",
         },
+    CalendarsItMayRead = "calendars_it_may_read", LABEL,
+        "Above the list of calendars to pick from when an ability is switched on.":
+        "Calendars it may read",
+    CanRead = "can_read", SENTENCE,
+        "What an ability can do in the apps and websites that it may use: only read them.":
+        "It can read.",
+    CanReadAndAct = "can_read_and_act", SENTENCE,
+        "What an ability can do in the apps and websites that it may use: read them and also operate them.":
+        "It can read, and press, fill and type.",
     CardAllowAlways { r#where: Where } = "card_allow_always", BUTTON,
         "Answer on a website or app approval card. The optional wording for this_computer says it is only for the current computer.":
         format!("Always allow{}", r#where.suffix()),
@@ -1333,15 +1342,6 @@ phrases! {
     CardTerminalAccess = "card_terminal_access", SENTENCE,
         "Text below a terminal card's title or second line of the timed whole-computer answer: terminal access can run commands as the person.":
         "In a terminal it can run any command as you.",
-    CalendarsItMayRead = "calendars_it_may_read", LABEL,
-        "Above the list of calendars to pick from when an ability is switched on.":
-        "Calendars it may read",
-    CanRead = "can_read", SENTENCE,
-        "What an ability can do in the apps and websites that it may use: only read them.":
-        "It can read.",
-    CanReadAndAct = "can_read_and_act", SENTENCE,
-        "What an ability can do in the apps and websites that it may use: read them and also operate them.":
-        "It can read, and press, fill and type.",
     Change = "change", LABEL,
         "The label of the preview that shows the proposed change to an event, reminder, contact or note.":
         "Change",

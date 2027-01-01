@@ -172,21 +172,21 @@ fn the_approved_examples_show_the_whole_question_and_short_answers() {
         "login-import-by-hand-only",
         "Copy your shop.example login into the Fonso browser?",
         "This Fonso can then use this site as you. It can't read the cookies themselves.",
-        json!([{"label":"Safari", "value":"can't be copied from Safari"}, {"label":"From", "value":"A browser on this computer."}]),
+        json!([{"label":"Safari", "value":"can't be copied from Safari"}]),
         &[("I'll sign in myself", None), deny],
     );
     check(
         "login-capture",
         "Save your shop.example login in the Credential Vault?",
         "You sign in yourself, in a new browser window. Some sites then sign you out in your other browsers.",
-        json!([{"label":"Account", "value":"work"}, {"label":"Storage", "value":"In the Credential Vault on this computer."}]),
+        json!([{"label":"Account", "value":"work"}]),
         &[("Allow", None), deny],
     );
 
     check(
         "browser-profiles-moved",
         "Use the Fonso browser profiles at their new location?",
-        "Keeps 3 browser profiles. Only Fonso browser profiles are affected.",
+        "Keeps 3 browser profiles.",
         json!([{"label":"New location", "value":"/home/ada/browser/profiles"}]),
         &[("Use them here", None), deny],
     );

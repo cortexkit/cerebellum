@@ -2726,7 +2726,6 @@ fn capture_card(request: &CaptureRequest, windows_backup: bool) -> Value {
     if let Some(page) = addresses::opened_page(request) {
         facts.push(Fact::new(Phrase::OpenedAfterSignIn, Said::as_written(page)));
     }
-    facts.push(Fact::new(Phrase::Storage, Phrase::InYourLoginStore));
     let mut prompt = vec![Phrase::CardLoginNewWindow, Phrase::CardLoginMaySignOut];
     if windows_backup {
         prompt.push(Phrase::CardLoginWindowsBackup);

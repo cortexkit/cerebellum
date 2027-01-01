@@ -236,7 +236,10 @@ async fn no_other_program_gets_the_chats_thirty_minutes() {
         assert!(moved.is_err(), "{who} may not move the mouse unasked");
     }
     for card in &consent.cards()[1..] {
-        assert_eq!(card["title"], "Allow mouse and keyboard control", "{card}");
+        assert_eq!(
+            card["title"], "Let this Fonso use your mouse and keyboard?",
+            "{card}"
+        );
     }
     assert_eq!(approvals(&planes), 1);
 }

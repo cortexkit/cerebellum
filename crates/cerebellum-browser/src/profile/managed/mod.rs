@@ -718,13 +718,10 @@ fn profile_root_rebind_card(
     use cerebellum_permissions::consent_card::*;
     ConsentCard {
         title: Phrase::CardBrowserProfilesQuestion.into(),
-        prompt: Said::sentences([
-            Phrase::CardBrowserProfilesKept {
-                count: record_count as u64,
-            }
-            .into(),
-            Phrase::OnlyFonsoProfiles.into(),
-        ]),
+        prompt: Phrase::CardBrowserProfilesKept {
+            count: record_count as u64,
+        }
+        .into(),
         target: Target {
             kind: TargetKind::Machine,
             label: Phrase::TheFonsoBrowserProfiles.into(),

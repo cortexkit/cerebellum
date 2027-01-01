@@ -557,10 +557,7 @@ fn the_question_names_the_site_account_and_login_store() {
     let facts = &question["params"]["facts"];
     assert_eq!(facts[0], json!({"label": "Account", "value": "work"}));
     let text = facts.to_string();
-    assert_eq!(
-        facts[2],
-        json!({"label": "Storage", "value": "In the Credential Vault on this computer."})
-    );
+    assert_eq!(facts.as_array().unwrap().len(), 2, "{text}");
     let prompt = question["params"]["prompt"].as_str().unwrap();
     let expected = "You sign in yourself, in a new browser window. Some sites then sign you out in your other browsers.";
     if cfg!(all(windows, windows_agent_browser_reviewed)) {
@@ -619,7 +616,6 @@ fn capture_card_bytes_only_add_the_backup_limit_on_key_bound_windows() {
         "facts": [
             {"label": "Account", "value": "work"},
             {"label": "Opened after sign-in", "value": "ollama.com/settings"},
-            {"label": "Storage", "value": "In the Credential Vault on this computer."},
         ],
         "options": [
             {"id": "allow", "label": "Allow", "effect": "grant"},

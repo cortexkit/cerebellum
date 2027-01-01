@@ -598,7 +598,8 @@ async fn public_browse_and_named_site_edit_remain_independent() {
     assert_eq!(edited["outcome"], "ok", "{edited}");
     assert_eq!(edited["input_dispatched"], true, "{edited}");
     assert_eq!(cards.len(), 1);
-    assert_eq!(cards[0]["facts"][1], json!({"label":"Site","value":ORIGIN}));
+    assert_eq!(cards[0]["title"], "Let this Fonso type on example.com?");
+    assert_eq!(cards[0]["target"]["label"], ORIGIN);
     {
         let mut state = fixture.state.lock().unwrap();
         assert_eq!(state.inputs, CHECKED_TYPING);
