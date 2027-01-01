@@ -39,14 +39,6 @@ pub(crate) enum Queue {
 }
 
 impl NoticeResponse {
-    pub(crate) fn plain(body: Vec<u8>) -> Self {
-        Self {
-            body,
-            proof: None,
-            _serial: None,
-        }
-    }
-
     /// The caller reserves a queue slot first. `send` must enqueue without
     /// waiting, and must verify the route under its own binding lock.
     pub(crate) async fn enqueue(

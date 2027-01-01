@@ -354,23 +354,29 @@ async fn serve(
                 && route.when_current(|| ()).is_some()
         })
     };
+    enum Answer {
+        Plain(Vec<u8>),
+        Checked(NoticeResponse),
+    }
     let unavailable = || {
-        NoticeResponse::plain(if operation == Operation::Batch {
+        if operation == Operation::Batch {
             service::avoided()
         } else {
             service::source_unavailable(State::Unknown)
-        })
+        }
     };
     let run = async {
         if !permit_open() {
-            return unavailable();
+            return Answer::Plain(unavailable());
         }
-        NoticeResponse::plain(match request {
+        Answer::Plain(match request {
             Request::Addresses => source.addresses(end).await,
             Request::State(args) => source.state(args).await,
             Request::Gap(args) => source.gap_seen(args, end, permit_open.clone()).await,
             Request::Batch(notice) => {
-                return Box::pin(source.next_batch(notice, end, permit_open.clone())).await
+                return Answer::Checked(
+                    Box::pin(source.next_batch(notice, end, permit_open.clone())).await,
+                )
             }
             Request::Watch => unreachable!("watch routed separately"),
         })
@@ -380,8 +386,8 @@ async fn serve(
         _ = connection.closed() => return Ok(()),
         _ = planes.routes.closed(channel, epoch) => return Ok(()),
         _ = writer.closed() => return Ok(()),
-        _ = cancel.cancelled() => unavailable(),
-        result = tokio::time::timeout_at(end, run) => result.unwrap_or_else(|_| unavailable()),
+        _ = cancel.cancelled() => Answer::Plain(unavailable()),
+        result = tokio::time::timeout_at(end, run) => result.unwrap_or_else(|_| Answer::Plain(unavailable())),
     };
 
     let permit = tokio::select! {
@@ -396,38 +402,40 @@ async fn serve(
     #[cfg(test)]
     connection.before_queue.arrive().await;
     let mut permit = Some(permit);
-    let cancelled = if operation == Operation::Batch {
-        service::avoided()
-    } else {
-        service::source_unavailable(State::Unknown)
-    };
-    answer
-        .enqueue(&source, end, |body| {
-            let Ok(live) = connection.source.try_lock() else {
-                return Queue::Busy;
-            };
-            if !live.as_ref().is_some_and(|live| Arc::ptr_eq(live, &source)) {
-                return Queue::SentOrClosed;
-            }
-            match route
-                .bindings
-                .try_at_bind((channel, epoch), sequence, |facts| {
-                    if operation.admits(facts) {
-                        let stopped = Instant::now() >= end
-                            || cancel.is_cancelled()
-                            || !source.open()
-                            || planes.draining.load(std::sync::atomic::Ordering::Acquire);
-                        let body = if stopped { &cancelled } else { body };
-                        if let Some(permit) = permit.take() {
-                            permit.send(mail_frame(frame, FrameType::Response, body.to_vec()));
-                        }
+    let cancelled = unavailable();
+    let mut enqueue = |body: &[u8]| {
+        let Ok(live) = connection.source.try_lock() else {
+            return Queue::Busy;
+        };
+        if !live.as_ref().is_some_and(|live| Arc::ptr_eq(live, &source)) {
+            return Queue::SentOrClosed;
+        }
+        match route
+            .bindings
+            .try_at_bind((channel, epoch), sequence, |facts| {
+                if operation.admits(facts) {
+                    let stopped = Instant::now() >= end
+                        || cancel.is_cancelled()
+                        || !source.open()
+                        || planes.draining.load(std::sync::atomic::Ordering::Acquire);
+                    let body = if stopped { cancelled.as_slice() } else { body };
+                    if let Some(permit) = permit.take() {
+                        permit.send(mail_frame(frame, FrameType::Response, body.to_vec()));
                     }
-                }) {
-                Err(()) => Queue::Busy,
-                Ok(_) => Queue::SentOrClosed,
+                }
+            }) {
+            Err(()) => Queue::Busy,
+            Ok(_) => Queue::SentOrClosed,
+        }
+    };
+    match answer {
+        Answer::Plain(body) => {
+            while matches!(enqueue(&body), Queue::Busy) && Instant::now() < end {
+                tokio::task::yield_now().await;
             }
-        })
-        .await;
+        }
+        Answer::Checked(response) => response.enqueue(&source, end, enqueue).await,
+    }
     Ok(())
 }
 
