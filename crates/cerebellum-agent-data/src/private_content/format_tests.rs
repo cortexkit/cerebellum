@@ -427,7 +427,7 @@ async fn imports_alone_keep_empty_and_v2_stores_at_v3_until_an_exact_write() {
         assert_eq!(saved(), expected);
         assert_eq!(floor(), 3);
 
-        let mut stamp = crate::private_content_marks_tests::head_stamp("first-exact", "a");
+        let mut stamp = crate::for_tests::head_stamp("first-exact", "a");
         stamp.scope_epoch = 0;
         store
             .mark_exact_at(&stamp, Retention::Head, Source::DesktopApp, NOW)
@@ -587,7 +587,7 @@ async fn a_failed_floor_raise_blocks_the_first_v4_replacement_of_a_legacy_file()
     let lock = scratch.0.join(".format-floor.json.lock");
     fs::remove_file(&lock).unwrap();
     fs::create_dir(&lock).unwrap();
-    let stamp = crate::private_content_marks_tests::head_stamp("first-exact", "a");
+    let stamp = crate::for_tests::head_stamp("first-exact", "a");
     store
         .mark_exact_at(&stamp, Retention::Head, Source::DesktopApp, NOW)
         .await;
@@ -630,7 +630,7 @@ async fn first_exact_save(legacy: bool, interrupt: bool) -> Value {
             });
         }));
     }
-    let stamp = crate::private_content_marks_tests::head_stamp("new-head", "b");
+    let stamp = crate::for_tests::head_stamp("new-head", "b");
     store
         .mark_exact_at(&stamp, Retention::Head, Source::DesktopApp, NOW)
         .await;

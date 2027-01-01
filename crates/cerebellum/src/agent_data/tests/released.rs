@@ -7,7 +7,7 @@
 
 use super::*;
 use crate::private_content_marks_tests::{bind_tool_scope, head_stamp};
-use checkpoint::replacement::faults::{self, Point};
+use cerebellum_agent_data::for_tests::checkpoint_faults::{self, Point};
 use std::io;
 
 mod storage;
@@ -146,13 +146,20 @@ async fn activation_write_failure_keeps_a_released_agent_refused_after_restart()
     let door = Arc::new(FakeDoor::default());
     let (planes, back) = pending_return(&scratch, &door).await;
 
-    let fault = faults::install(planes.agent_data.path.as_ref().unwrap(), |point| {
-        if point == Point::BeforeReplace {
-            Err(io::Error::other("activation checkpoint was not replaced"))
-        } else {
-            Ok(())
-        }
-    });
+    let fault = faults::install(
+        planes
+            .agent_data
+            .checkpoint_path_for_test()
+            .as_ref()
+            .unwrap(),
+        |point| {
+            if point == Point::BeforeReplace {
+                Err(io::Error::other("activation checkpoint was not replaced"))
+            } else {
+                Ok(())
+            }
+        },
+    );
     let (ty, reply) = wire(
         &planes,
         facts("entorhinal"),
@@ -191,7 +198,11 @@ async fn failure_before_final_authorization_refuses_tools_and_abort_clears_the_m
     call(&planes, "agent_data.release", to_computer()).await;
     door.sealed.lock().unwrap().insert(BACK.into(), json!([]));
     let back = cut(BACK);
-    let path = planes.agent_data.path.as_ref().unwrap();
+    let path = planes
+        .agent_data
+        .checkpoint_path_for_test()
+        .as_ref()
+        .unwrap();
     let before = std::fs::read(path).unwrap();
     let record = released_file(&scratch);
     let arm_fault = faults::install(&record, |point| {
@@ -291,18 +302,25 @@ async fn only_the_released_agents_named_by_the_import_get_armed() {
     let moving = bind(&planes, 2, AGENT);
     let record = released_file(&scratch);
     let observed = record.clone();
-    let fault = faults::install(planes.agent_data.path.as_ref().unwrap(), move |point| {
-        if point == Point::BeforeReplace {
-            assert_eq!(
-                stored(&observed)["agents"],
-                json!({
-                    (AGENT):armed(CUT, BACK),
-                    (OTHER):tombstone(CUT),
-                })
-            );
-        }
-        Ok(())
-    });
+    let fault = faults::install(
+        planes
+            .agent_data
+            .checkpoint_path_for_test()
+            .as_ref()
+            .unwrap(),
+        move |point| {
+            if point == Point::BeforeReplace {
+                assert_eq!(
+                    stored(&observed)["agents"],
+                    json!({
+                        (AGENT):armed(CUT, BACK),
+                        (OTHER):tombstone(CUT),
+                    })
+                );
+            }
+            Ok(())
+        },
+    );
     call(&planes, "agent_data.import", back.clone()).await;
     drop(fault);
     assert_moved(&planes, 2).await;
@@ -365,13 +383,20 @@ async fn a_failed_activation_cannot_return_after_another_return_and_release() {
     let scratch = Scratch::new();
     let door = Arc::new(FakeDoor::default());
     let (planes, back) = pending_return(&scratch, &door).await;
-    let fault = faults::install(planes.agent_data.path.as_ref().unwrap(), |point| {
-        if point == Point::BeforeReplace {
-            Err(io::Error::other("activation checkpoint was not replaced"))
-        } else {
-            Ok(())
-        }
-    });
+    let fault = faults::install(
+        planes
+            .agent_data
+            .checkpoint_path_for_test()
+            .as_ref()
+            .unwrap(),
+        |point| {
+            if point == Point::BeforeReplace {
+                Err(io::Error::other("activation checkpoint was not replaced"))
+            } else {
+                Ok(())
+            }
+        },
+    );
     assert_unavailable(&planes, "agent_data.activate", back.clone()).await;
     drop(fault);
 
@@ -479,7 +504,11 @@ async fn a_failed_import_has_no_proof_and_a_fresh_retry_binds_to_the_current_rel
     call(&planes, "agent_data.release", to_computer()).await;
     door.sealed.lock().unwrap().insert(BACK.into(), json!([]));
     let back = cut(BACK);
-    let path = planes.agent_data.path.as_ref().unwrap();
+    let path = planes
+        .agent_data
+        .checkpoint_path_for_test()
+        .as_ref()
+        .unwrap();
     let before = std::fs::read(path).unwrap();
     let record = released_file(&scratch);
     let observed = record.clone();
@@ -531,7 +560,11 @@ async fn an_unconfirmed_save_refuses_tools_until_status_can_sync_and_read_the_ch
     let scratch = Scratch::new();
     let door = Arc::new(FakeDoor::default());
     let (planes, back) = pending_return(&scratch, &door).await;
-    let path = planes.agent_data.path.as_ref().unwrap();
+    let path = planes
+        .agent_data
+        .checkpoint_path_for_test()
+        .as_ref()
+        .unwrap();
     let fault = faults::install(path, |point| match point {
         Point::AfterRename | Point::Sync => Err(io::Error::other("checkpoint sync failed")),
         _ => Ok(()),
@@ -540,7 +573,7 @@ async fn an_unconfirmed_save_refuses_tools_until_status_can_sync_and_read_the_ch
     assert!(matches!(
         planes
             .agent_data
-            .execute(
+            .handle(
                 &planes.private_content,
                 request,
                 WriteContext::capture(None)
@@ -716,7 +749,7 @@ async fn release_interrupted_at_drain_keeps_the_block_but_not_the_receipt_after_
         prepare_and_export(&planes).await;
         let running = planes.agent_data.admit_call(&moving).unwrap();
         let (entered, draining) = tokio::sync::oneshot::channel();
-        *planes.agent_data.released.before_drain_wait.lock().unwrap() = Some(entered);
+        *planes.agent_data.drain_hook_for_test().lock().unwrap() = Some(entered);
         let releasing = planes.clone();
         let params = release.clone();
         let task =
@@ -750,7 +783,11 @@ async fn release_interrupted_at_drain_keeps_the_block_but_not_the_receipt_after_
             call(&restarted, "agent_data.status", cut(CUT)).await,
             json!({"step":"exported"})
         );
-        let checkpoint = restarted.agent_data.path.as_ref().unwrap();
+        let checkpoint = restarted
+            .agent_data
+            .checkpoint_path_for_test()
+            .as_ref()
+            .unwrap();
         assert!(stored(checkpoint)["cuts"][CUT]["replies"]
             .get("agent_data.release")
             .is_none());

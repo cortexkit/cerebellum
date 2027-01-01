@@ -6,9 +6,9 @@ use cerebellum_core::peer_route::BoxFuture;
 use serde_json::Value;
 use std::time::Duration;
 
-pub(crate) const REQUEST_LIMIT: Duration = Duration::from_secs(15);
+pub const REQUEST_LIMIT: Duration = Duration::from_secs(15);
 
-pub(crate) trait Door: Send + Sync {
+pub trait Door: Send + Sync {
     fn call<'a>(
         &'a self,
         method: &'a str,
@@ -16,7 +16,7 @@ pub(crate) trait Door: Send + Sync {
     ) -> BoxFuture<'a, Result<Value, ErrorBody>>;
 }
 
-pub(crate) fn decode_result(method: &str, params: &Value, body: &[u8]) -> Result<Value, ErrorBody> {
+pub fn decode_result(method: &str, params: &Value, body: &[u8]) -> Result<Value, ErrorBody> {
     // A duplicated member can conceal a conflicting offset or digest if
     // decoded directly into a JSON value, which keeps only the last value.
     let plain = matches!(
@@ -35,11 +35,11 @@ pub(crate) fn decode_result(method: &str, params: &Value, body: &[u8]) -> Result
         .ok_or_else(|| unavailable("door reply has no valid result"))
 }
 
-pub(super) fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-pub(super) fn is_lower_hex(text: &str) -> bool {
+pub(crate) fn is_lower_hex(text: &str) -> bool {
     text.bytes()
         .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }

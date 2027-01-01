@@ -62,8 +62,8 @@ pub fn readable_formats() -> Vec<DurableFormat> {
         crate::ability_catalog::reconcile::USE_LEDGER_FORMAT,
         // A separate tree keeps rollback to builds predating this optional
         // store a plain swap: their staging gate ignores this tree's floor.
-        crate::private_content::PRIVATE_CONTENT_FORMAT,
-        crate::agent_data::CHECKPOINT_READ_FORMAT,
+        cerebellum_agent_data::private_content::PRIVATE_CONTENT_FORMAT,
+        cerebellum_agent_data::agent_data::CHECKPOINT_READ_FORMAT,
         cerebellum_computer::dispatch::RESTORE_LATENCY_FORMAT,
         // Under `calls/`, outside the backup.
         crate::journal::call_records::CALL_RECORD_FORMAT,
@@ -224,6 +224,13 @@ mod tests {
         let reader_formats = readable_formats();
         assert!(reader_formats.contains(&crate::agent_grants::AGENT_GRANT_STORE_FORMAT));
         assert!(reader_formats.contains(&crate::ability_grants::ABILITY_GRANTS_FORMAT));
+    }
+
+    #[test]
+    fn agent_data_staging_advertises_the_reader_ceiling_not_the_default_writer() {
+        let formats = readable_formats();
+        assert!(formats.contains(&DurableFormat::new("agent-data-cuts", 3)));
+        assert!(!formats.contains(&DurableFormat::new("agent-data-cuts", 2)));
     }
 
     #[test]

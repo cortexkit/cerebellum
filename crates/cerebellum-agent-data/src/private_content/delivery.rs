@@ -4,10 +4,10 @@ use super::*;
 use cerebellum_core::scope_key::ScopeKey;
 use subc_protocol::scope::{ParentState, ScopeKind, ScopeStamp};
 
-pub(crate) type VisitRoutes<'a> =
+pub type VisitRoutes<'a> =
     dyn for<'route> FnMut(&mut dyn Iterator<Item = &'route AcceptedBindFacts>) + 'a;
 
-pub(crate) trait LiveSessions: Sync {
+pub trait LiveSessions: Sync {
     /// Visit the routes while both the named epoch and the route set stay current.
     /// If that epoch has already ended, don't call the visitor.
     fn while_current(&self, key: &ScopeKey, visit: &mut VisitRoutes<'_>);
@@ -141,7 +141,7 @@ pub(super) fn record(
     let Some((parent, fence_key)) = candidate(stamp, &child) else {
         return pending;
     };
-    #[cfg(test)]
+    #[cfg(any(test, agent_data_fixtures))]
     {
         let hook = store.before_parent_fence.lock().unwrap().clone();
         if let Some(hook) = hook {

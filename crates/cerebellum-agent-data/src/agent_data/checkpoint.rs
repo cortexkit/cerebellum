@@ -11,7 +11,7 @@
 //! can't read).
 
 pub(super) mod admission;
-pub(super) mod replacement;
+pub(crate) mod replacement;
 pub(super) mod schema;
 mod writer;
 pub(super) use writer::Save;
@@ -250,7 +250,7 @@ pub(super) async fn admit_source(
 }
 
 impl Participant {
-    pub(crate) fn image_disclosure_allowed(&self, agent: &str) -> bool {
+    pub fn image_disclosure_allowed(&self, agent: &str) -> bool {
         self.image_imports
             .0
             .lock()
@@ -266,7 +266,7 @@ impl Participant {
     /// Load activated labels and staged import owners before serving requests.
     /// If the checkpoint can't be read, queries report content as private and
     /// agent-owned screenshots stay unavailable until a later read succeeds.
-    pub(crate) fn publish_view_at_start(&self, marks: &PrivateContent) {
+    pub fn publish_view_at_start(&self, marks: &PrivateContent) {
         match self.state.try_lock() {
             Ok(guard) => {
                 let document = self.read_now(&guard.document).ok();
@@ -281,7 +281,7 @@ impl Participant {
 
     /// A privacy query can recover a missing view without waiting for an
     /// agent-data request. Never wait behind a move that holds the lock.
-    pub(crate) async fn retry_view(self: &Arc<Self>, marks: &Arc<PrivateContent>) {
+    pub async fn retry_view(self: &Arc<Self>, marks: &Arc<PrivateContent>) {
         let Ok(guard) = self.state.try_lock() else {
             return;
         };
@@ -316,7 +316,7 @@ impl Participant {
         let marks = marks.clone();
         let _ = tokio::task::spawn_blocking(move || {
             let participant = &finish.0;
-            #[cfg(test)]
+            #[cfg(any(test, agent_data_fixtures))]
             {
                 let hook = participant.before_retry_read.lock().unwrap().take();
                 if let Some(hook) = hook {
@@ -324,7 +324,7 @@ impl Participant {
                 }
             }
             let loaded = read_synced(&path, &participant.directory_synced);
-            #[cfg(test)]
+            #[cfg(any(test, agent_data_fixtures))]
             {
                 let hook = participant.after_retry_read.lock().unwrap().take();
                 if let Some(hook) = hook {

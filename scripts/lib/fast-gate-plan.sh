@@ -319,12 +319,29 @@ desktop_root = "crates/cerebellum-desktop/"
 browser_root = "crates/cerebellum-browser/"
 chrome_root = "crates/cerebellum-chrome/"
 ability_root = "crates/cerebellum-ability-service/"
+agent_data_root = "crates/cerebellum-agent-data/"
 
 
 def select_module():
     selected_packages.add("cerebellum")
     if "cerebellum-permissions" in test_targets:
         selected_packages.add("cerebellum-permissions")
+
+
+# Both test packages replay the same vectors. The module tests also exercise
+# the live route locks and the decision that stops a checkpoint write.
+if any(path.startswith((agent_data_root, "crates/cerebellum/src/agent_data",
+                        "crates/cerebellum/src/private_content",
+                        "crates/cerebellum/tests/vectors/agent-data-",
+                        "crates/cerebellum/tests/vectors/private-content-")) or path in (
+           "crates/fixture-build.rs", "crates/cerebellum-permissions/fixture_request.rs",
+           "crates/release-cargo-config.rs", "crates/cerebellum-core/src/scope_key.rs",
+           "crates/cerebellum-core/src/restore_note.rs", "crates/cerebellum-core/src/file_replace.rs",
+       ) for path in files):
+    if "cerebellum-agent-data" in test_targets:
+        selected_packages.add("cerebellum-agent-data")
+    if cerebellum_tests:
+        select_module()
 
 
 # Its build script compiles cerebellum's validators of the review keys, and its
@@ -399,13 +416,13 @@ if core_sources & core_lifecycle:
 all_cerebellum_suites = workspace_wide or any(
     path in files for path in ("crates/cerebellum/Cargo.toml", permission_root + "Cargo.toml",
                                desktop_root + "Cargo.toml", browser_root + "Cargo.toml",
-                               chrome_root + "Cargo.toml", ability_root + "Cargo.toml")
+                               chrome_root + "Cargo.toml", ability_root + "Cargo.toml", agent_data_root + "Cargo.toml")
 )
 # Extracted sources kept their paths below src/ and their suites.
 module_sources = {
     path.removeprefix(prefix) for path in files
     for prefix in ("crates/cerebellum/src/", permission_root + "src/", desktop_root + "src/",
-                   browser_root + "src/", chrome_root + "src/", ability_root + "src/")
+                   browser_root + "src/", chrome_root + "src/", ability_root + "src/", agent_data_root + "src/")
     if path.startswith(prefix)
 }
 module_sources.update({

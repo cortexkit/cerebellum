@@ -7,7 +7,7 @@ use checkpoint::schema::{decode, stage_proof};
 const OTHER: &str = "agent-y";
 const PROOF: &str = "abababababababababababababababababababababababababababababababab";
 
-fn durable(door: &Arc<FakeDoor>, path: &Path) -> Planes {
+fn durable(door: &Arc<FakeDoor>, path: &Path) -> Stores {
     let mut planes = planes(door);
     planes.agent_data = Arc::new(Participant {
         path: Some(path.to_owned()),
@@ -234,9 +234,8 @@ async fn readable_records_of_every_version_serve_untouched() {
         std::fs::write(&floor, br#"{"version":1,"floors":{"agent-data-cuts":3}}"#).unwrap();
         let door = Arc::new(FakeDoor::default());
         let planes = durable(&door, &path);
-        let (ty, reply) = wire(
+        let (ty, reply) = invoke(
             &planes,
-            facts("entorhinal"),
             json!({"method":"agent_data.status","params":params()}),
         )
         .await;
@@ -803,12 +802,7 @@ async fn damaged_records_answer_unavailable_untouched_with_no_door_call() {
             } else {
                 params()
             };
-            let (ty, e) = wire(
-                &planes,
-                facts("entorhinal"),
-                json!({"method":method,"params":params}),
-            )
-            .await;
+            let (ty, e) = invoke(&planes, json!({"method":method,"params":params})).await;
             assert_eq!(ty, FrameType::Error, "{name}: {method}");
             assert_eq!(e["code"], "unavailable", "{name}: {method}");
             assert_eq!(e["message"].as_str(), why.as_deref(), "{name}: {method}");
@@ -959,17 +953,15 @@ async fn a_whitespace_only_owner_round_trips_and_authorizes_no_other_owner() {
     );
     // Owners are compared exactly: neither a longer blank nor another agent
     // is the prepared owner.
-    let (_, e) = wire(
+    let (_, e) = invoke(
         &planes,
-        facts("entorhinal"),
         json!({"method":"agent_data.prepare","params":cut_params(&["  "])}),
     )
     .await;
     assert_eq!(e["code"], "id_reused");
     for owner in ["  ", AGENT] {
-        let (_, e) = wire(
+        let (_, e) = invoke(
             &planes,
-            facts("entorhinal"),
             json!({"method":"agent_data.export","params":cut_params(&[owner])}),
         )
         .await;

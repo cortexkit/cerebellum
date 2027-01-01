@@ -3,8 +3,8 @@ use crate::{
     egress::request_id,
     terminal_arbiter::{run_arbitrated_route, TerminalArbiter},
 };
+use cerebellum_agent_data::for_tests::checkpoint_faults::{self, Point};
 use cerebellum_core::format_floor::{read_floors, FORMAT_FLOOR_FILE};
-use checkpoint::replacement::faults::{self, Point};
 use std::{fs, io, time::Duration};
 use tokio::{sync::mpsc, time::Instant};
 
@@ -81,7 +81,11 @@ async fn empty_import_bootstraps_v2_then_stages_and_only_activation_sets_last() 
     let door = Arc::new(FakeDoor::default());
     empty_cut(&door, CUT);
     let planes = durable_planes(&home, &door);
-    let path = planes.agent_data.path.as_ref().unwrap();
+    let path = planes
+        .agent_data
+        .checkpoint_path_for_test()
+        .as_ref()
+        .unwrap();
     let checked = path.clone();
     let observed = Arc::new(Mutex::new(Vec::new()));
     let points = Arc::clone(&observed);
@@ -127,13 +131,24 @@ async fn empty_import_bootstraps_v2_then_stages_and_only_activation_sets_last() 
     drop(planes);
     let reopened = durable_planes(&home, &door);
     call(&reopened, "agent_data.activate", params()).await;
-    let saved = image(reopened.agent_data.path.as_ref().unwrap());
+    let saved = image(
+        reopened
+            .agent_data
+            .checkpoint_path_for_test()
+            .as_ref()
+            .unwrap(),
+    );
     assert_eq!(saved["activated"], json!({}));
     assert_eq!(saved["last"], json!({(AGENT):[]}));
     assert_eq!(saved["cuts"][CUT]["step"], "activated");
     assert!(saved["cuts"][CUT].get("stage").is_none());
     assert_eq!(saved["cuts"][CUT]["payloads"], json!({}));
-    let path = reopened.agent_data.path.as_ref().unwrap().clone();
+    let path = reopened
+        .agent_data
+        .checkpoint_path_for_test()
+        .as_ref()
+        .unwrap()
+        .clone();
     let expected = include_bytes!("fixtures/v3/empty-activation.json");
     assert_eq!(fs::read(&path).unwrap(), expected);
     drop(reopened);
@@ -153,7 +168,12 @@ async fn migration_retries_parent_sync_and_syncs_a_surviving_bootstrap_before_fl
     empty_cut(&door, CUT);
     let home = Scratch::new();
     let planes = durable_planes(&home, &door);
-    let path = planes.agent_data.path.as_ref().unwrap().clone();
+    let path = planes
+        .agent_data
+        .checkpoint_path_for_test()
+        .as_ref()
+        .unwrap()
+        .clone();
     let parent = home.0.join("cortexkit");
     directory_faults::fail(&parent, io::ErrorKind::Other);
     assert_eq!(
@@ -234,7 +254,11 @@ async fn legacy_abort_stays_v2_and_otherwise_first_legacy_activation_checks_perm
         let door = Arc::new(FakeDoor::default());
         let home = Scratch::new();
         let planes = durable_planes(&home, &door);
-        let path = planes.agent_data.path.as_ref().unwrap();
+        let path = planes
+            .agent_data
+            .checkpoint_path_for_test()
+            .as_ref()
+            .unwrap();
         let old = serde_json::to_vec(&json!({"format_version":2,"cuts":{
             (CUT):{"step":"imported","refs":params()["refs"],
                 "payloads":{(AGENT):{"v":1,"agent_id":AGENT,"sources":["desktop_app"]}},
@@ -284,7 +308,11 @@ async fn uncertain_final_save_and_its_replay_are_silent_without_closing_the_conn
     let door = Arc::new(FakeDoor::default());
     let home = Scratch::new();
     let planes = durable_planes(&home, &door);
-    let path = planes.agent_data.path.as_ref().unwrap();
+    let path = planes
+        .agent_data
+        .checkpoint_path_for_test()
+        .as_ref()
+        .unwrap();
     let (writer, mut frames) = mpsc::channel(8);
     let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let observed = Arc::clone(&attempts);
@@ -406,7 +434,12 @@ async fn activation_is_atomic_for_two_agents_and_before_rename_failure_reopens_t
             .await
     );
     let private = fs::read(&marks).unwrap();
-    let path = receiver.agent_data.path.as_ref().unwrap().clone();
+    let path = receiver
+        .agent_data
+        .checkpoint_path_for_test()
+        .as_ref()
+        .unwrap()
+        .clone();
     let imported = call(&receiver, "agent_data.import", request.clone()).await;
     assert_eq!(imported["items"].as_array().unwrap().len(), 2);
     assert_eq!(
@@ -541,7 +574,11 @@ async fn exact_uncertain_replay_can_restart_if_the_prior_image_survived() {
     let door = Arc::new(FakeDoor::default());
     let home = Scratch::new();
     let planes = durable_planes(&home, &door);
-    let path = planes.agent_data.path.as_ref().unwrap();
+    let path = planes
+        .agent_data
+        .checkpoint_path_for_test()
+        .as_ref()
+        .unwrap();
     let mut other = params();
     other["cutId"] = json!(OTHER_CUT);
     call(&planes, "agent_data.abort", other).await;
@@ -599,7 +636,11 @@ async fn restart_after_lost_activation_reply_replays_new_image_or_finishes_prior
 
     let home = Scratch::new();
     let receiver = durable_planes(&home, &door);
-    let path = receiver.agent_data.path.as_ref().unwrap();
+    let path = receiver
+        .agent_data
+        .checkpoint_path_for_test()
+        .as_ref()
+        .unwrap();
     call(&receiver, "agent_data.import", params()).await;
     let prior = fs::read(path).unwrap();
     let installed = faults::install(path, |point| {
@@ -632,8 +673,12 @@ async fn restart_after_lost_activation_reply_replays_new_image_or_finishes_prior
     // old participant or pending-write state left to influence the retry.
     for (bytes, committed) in [(&new, true), (&prior, false)] {
         let home = Scratch::new();
-        let participant = Participant::with_data_home(Some(&home.0));
-        let path = participant.path.as_ref().unwrap().clone();
+        let participant = Participant::at(&home.0);
+        let path = participant
+            .checkpoint_path_for_test()
+            .as_ref()
+            .unwrap()
+            .clone();
         drop(participant);
         fs::write(&path, bytes).unwrap();
         fs::write(floor(&path), &saved_floor).unwrap();
@@ -679,7 +724,11 @@ async fn deadline_during_final_sync_does_not_send_a_failure_and_leaves_the_resul
     let planes = durable_planes(&home, &door);
     call(&planes, "agent_data.import", params()).await;
     assert_eq!(answer_for(&planes, AGENT)["private_content"], false);
-    let path = planes.agent_data.path.as_ref().unwrap();
+    let path = planes
+        .agent_data
+        .checkpoint_path_for_test()
+        .as_ref()
+        .unwrap();
     let (notify, entered) = tokio::sync::oneshot::channel();
     let (finish, held) = std::sync::mpsc::channel();
     let pause = Mutex::new(Some((notify, held)));
@@ -742,7 +791,11 @@ async fn draining_during_the_floor_raise_leaves_only_the_retryable_pre_migration
     empty_cut(&door, CUT);
     let home = Scratch::new();
     let planes = durable_planes(&home, &door);
-    let path = planes.agent_data.path.as_ref().unwrap();
+    let path = planes
+        .agent_data
+        .checkpoint_path_for_test()
+        .as_ref()
+        .unwrap();
     let (notify, entered) = tokio::sync::oneshot::channel();
     let (finish, held) = std::sync::mpsc::channel();
     let pause = Mutex::new(Some((notify, held)));
@@ -795,7 +848,13 @@ async fn draining_during_the_floor_raise_leaves_only_the_retryable_pre_migration
     let reopened = durable_planes(&home, &door);
     call(&reopened, "agent_data.import", params()).await;
     assert_eq!(
-        image(reopened.agent_data.path.as_ref().unwrap())["format_version"],
+        image(
+            reopened
+                .agent_data
+                .checkpoint_path_for_test()
+                .as_ref()
+                .unwrap()
+        )["format_version"],
         3
     );
 }

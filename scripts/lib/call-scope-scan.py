@@ -22,6 +22,7 @@ CHROME_ROOT = Path("crates/cerebellum-chrome/src")
 CHROME_OWNER = CHROME_ROOT / "user_browser/call.rs"
 ABILITY_ROOT = Path("crates/cerebellum-ability-service/src")
 ABILITY_OWNER = ABILITY_ROOT / "ability/call.rs"
+AGENT_DATA_ROOT = Path("crates/cerebellum-agent-data/src")
 RELEASE = Path("scripts/release-build.sh")
 ABILITY_FIXTURE_PATH = ["cerebellum_ability_service", ":", ":", "for_tests"]
 MODULE_FIXTURE_CFGS = ("test", "module_fixtures")
@@ -235,6 +236,18 @@ def fixture_uses(root, paths):
                        "for_tests requires cfg(test) or cfg(module_fixtures)")
 
 
+def agent_data_fixture_uses(root, paths):
+    # The shared build script refuses agent_data_fixtures in shipping builds.
+    files = [path for path in paths if path.relative_to(root).is_relative_to(AGENT_DATA_ROOT)]
+    scans, production = production_paths(files, ("test", "agent_data_fixtures"))
+    for path in sorted(production):
+        scan = scans[path]
+        for i, (kind, word, line) in enumerate(scan.tokens):
+            if kind == "ident" and word == "for_tests" and not RUST.scan_in_regions(scan, i):
+                yield (f"{scan.path.relative_to(root)}:{line}: "
+                       "for_tests requires cfg(test) or cfg(agent_data_fixtures)")
+
+
 def browser_test_use(root, paths, tokens, words):
     # Browser unit tests supply a fake current call without the dispatcher's
     # call-lifetime checks. A build linked by another crate's tests must still
@@ -259,6 +272,7 @@ def scan(root):
     declarations = {name: [] for name in SLOTS}
     mode_scopes = {path: 0 for path in MODE_INSTALLERS}
     errors = list(fixture_uses(root, paths))
+    errors.extend(agent_data_fixture_uses(root, paths))
     for path in paths:
         relative = path.relative_to(root)
         try:

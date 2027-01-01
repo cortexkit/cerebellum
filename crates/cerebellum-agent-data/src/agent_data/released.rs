@@ -23,8 +23,9 @@ use super::{
 use crate::{
     agent_data::write_context::AgentDataWrite,
     private_content::{self, ReplaceError},
-    AcceptedBindFacts,
 };
+use cerebellum_core::identity::AcceptedBindFacts;
+use cerebellum_permissions::{agent_grants::GrantHolder, permission_scope::authorizing_holder};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -36,7 +37,7 @@ use std::{
 use tokio::time::Instant;
 
 /// The file beside the move checkpoint (`cuts.json`) that lists released agents.
-pub(crate) const FILE_NAME: &str = "released.json";
+pub const FILE_NAME: &str = "released.json";
 const VERSION: u64 = 1;
 /// One entry per released agent is tiny; anything this large is not ours.
 const SIZE_LIMIT: u64 = 4 * 1024 * 1024;
@@ -48,7 +49,7 @@ pub(crate) const REFUSAL_CODE: &str = "agent_moved";
 /// Where `release` said the agent's data went.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum Destination {
+pub enum Destination {
     /// Another computer now holds the agent.
     Computer,
     /// The agent was saved to an archive file that no computer holds.
@@ -109,7 +110,7 @@ struct UncertainRelease {
 
 /// Why a tool call is refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Refusal {
+pub enum Refusal {
     Moved(Destination),
     /// The tombstone file could not be read, so no agent's calls can be
     /// shown to be safe.
@@ -117,11 +118,11 @@ pub(crate) enum Refusal {
 }
 
 impl Refusal {
-    pub(crate) fn code(self) -> &'static str {
+    pub fn code(self) -> &'static str {
         REFUSAL_CODE
     }
 
-    pub(crate) fn message(self) -> &'static str {
+    pub fn message(self) -> &'static str {
         match self {
             Self::Moved(Destination::Computer) => {
                 "This Fonso now lives on another computer, so Browser and Computer Use here \
@@ -144,7 +145,7 @@ pub(crate) struct Released {
     /// Bumped each time an admitted call finishes, so `release` can wait
     /// for the calls that started before its tombstone.
     finished: tokio::sync::watch::Sender<()>,
-    #[cfg(test)]
+    #[cfg(any(test, agent_data_fixtures))]
     pub(super) before_drain_wait: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
 }
 
@@ -159,14 +160,14 @@ impl Default for Released {
                 running: BTreeMap::new(),
             }),
             finished: tokio::sync::watch::Sender::new(()),
-            #[cfg(test)]
+            #[cfg(any(test, agent_data_fixtures))]
             before_drain_wait: Mutex::default(),
         }
     }
 }
 
 /// Keeps an admitted tool call counted until it ends, flag writes included.
-pub(crate) struct Hold {
+pub struct Hold {
     released: Arc<Released>,
     agents: Vec<String>,
 }
@@ -212,9 +213,7 @@ pub(crate) fn call_agents(facts: &AcceptedBindFacts) -> Vec<String> {
         .filter(|id| !id.is_empty())
         .map(str::to_owned)
         .collect();
-    if let Some(crate::agent_grants::GrantHolder::Worker { agent_id, .. }) =
-        crate::permission_scope::authorizing_holder(facts)
-    {
+    if let Some(GrantHolder::Worker { agent_id, .. }) = authorizing_holder(facts) {
         agents.push(agent_id);
     }
     agents.sort();
@@ -267,14 +266,14 @@ fn write_file(path: &Path, agents: &Tombstones) -> Result<(), ReplaceError> {
             "tombstone file too large",
         )));
     }
-    #[cfg(test)]
+    #[cfg(any(test, agent_data_fixtures))]
     checkpoint::replacement::faults::run(
         path,
         checkpoint::replacement::faults::Point::BeforeReplace,
     )
     .map_err(ReplaceError::BeforeRename)?;
     private_content::replace_atomically(path, &bytes, |directory| {
-        #[cfg(test)]
+        #[cfg(any(test, agent_data_fixtures))]
         checkpoint::replacement::faults::run(
             path,
             checkpoint::replacement::faults::Point::AfterRename,
@@ -370,7 +369,6 @@ impl Released {
     }
 
     /// Another hold for work started by a call that is still counted.
-    #[cfg(any(mail_command_worker, test, organizer_changes_reviewed))]
     pub(super) fn extend(self: &Arc<Self>, agents: Vec<String>) -> Hold {
         self.count(&mut self.inner.lock().unwrap(), agents)
     }
@@ -549,7 +547,7 @@ impl Released {
                     return;
                 }
             }
-            #[cfg(test)]
+            #[cfg(any(test, agent_data_fixtures))]
             if let Some(entered) = self.before_drain_wait.lock().unwrap().take() {
                 let _ = entered.send(());
             }

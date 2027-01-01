@@ -10,7 +10,7 @@ require_part_host() {
 
 mac_package() {
   case "$1" in
-    cerebellum|cerebellum-ability|cerebellum-ability-service|cerebellum-chrome|cerebellum-computer|cerebellum-desktop|cerebellum-macos|cerebellum-native-host|cerebellum-permissions) return 0 ;;
+    cerebellum|cerebellum-ability|cerebellum-ability-service|cerebellum-agent-data|cerebellum-chrome|cerebellum-computer|cerebellum-desktop|cerebellum-macos|cerebellum-native-host|cerebellum-permissions) return 0 ;;
     *) return 1 ;;
   esac
 }

@@ -10,7 +10,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::{
     agent_data::{
-        error, unavailable,
+        error,
         write_context::{AgentDataWrite, Failure, WriteContext, WriteTurn},
     },
     terminal_arbiter::TerminalArbiter,
@@ -77,26 +77,17 @@ pub(crate) async fn handle(
             Ok(body) => match Request::decode(&body.method, &body.params) {
                 Err(e) => Err(e),
                 Ok(request) => {
-                    let op = request.op();
                     let turn =
                         TerminalArbiter::current().map(|turn| -> Arc<dyn WriteTurn> { turn });
                     let writes = WriteContext::capture(turn);
                     match planes
                         .agent_data
-                        .execute(&planes.private_content, request, writes)
+                        .handle(&planes.private_content, request, writes)
                         .await
                     {
                         Ok(reply) => Ok(reply),
                         Err(Failure::Silent) => return Ok(()),
-                        Err(Failure::Refusal(e)) => Err({
-                            if cortexkit_role_agent_data::errors::allowed_refusals(op)
-                                .contains(&e.code)
-                            {
-                                e
-                            } else {
-                                unavailable(e)
-                            }
-                        }),
+                        Err(Failure::Refusal(e)) => Err(e),
                     }
                 }
             },

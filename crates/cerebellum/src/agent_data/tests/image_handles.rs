@@ -171,7 +171,15 @@ async fn unreadable_move_checkpoint_refuses_only_agent_owned_images() {
     let unknown = capture.unknown_handle(&receiver).await;
     assert_image(capture.resolve(&receiver, &mut requests).await);
 
-    std::fs::write(receiver.agent_data.path.as_ref().unwrap(), b"not JSON").unwrap();
+    std::fs::write(
+        receiver
+            .agent_data
+            .checkpoint_path_for_test()
+            .as_ref()
+            .unwrap(),
+        b"not JSON",
+    )
+    .unwrap();
     assert_eq!(
         op_refusal(&receiver, Op::Status).await.code,
         RefusalCode::Unavailable

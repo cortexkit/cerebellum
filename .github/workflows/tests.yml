@@ -144,6 +144,12 @@ jobs:
         if: ${{ !cancelled() }}
         run: cargo test -p cerebellum --features test-observer --test conformance
 
+      - name: Check selection of the agent-data and private-content store tests
+        run: |
+          listed=$(cargo test --locked -p cerebellum-agent-data --lib -- --list)
+          grep -Fxq 'agent_data::tests::production_startup_creates_private_backup_directory_without_touching_existing_one: test' <<< "$listed"
+          grep -Fxq 'private_content::agent_marks::tests::format_floor_stays_two_for_bare_refs_and_raises_on_the_first_exact_write: test' <<< "$listed"
+
   # Code that a build has only with its review key. Each key compiles the big crate anew.
   test-review-keys:
     name: Test (ubuntu, review keys)

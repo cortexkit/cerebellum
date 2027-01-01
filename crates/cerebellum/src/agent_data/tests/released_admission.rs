@@ -163,7 +163,7 @@ async fn release_waits_for_a_worker_already_in_its_consent_drain() {
         .unwrap();
 
     let (entered, draining) = tokio::sync::oneshot::channel();
-    *planes.agent_data.released.before_drain_wait.lock().unwrap() = Some(entered);
+    *planes.agent_data.drain_hook_for_test().lock().unwrap() = Some(entered);
     let mut releasing = Box::pin(release(&planes));
     tokio::time::timeout(HANG_GUARD, async {
         tokio::select! {

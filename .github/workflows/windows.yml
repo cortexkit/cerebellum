@@ -157,7 +157,7 @@ jobs:
           ./scripts/windows-cargo-test.ps1 -CargoArgs @('--locked', '--workspace', '--features', 'cerebellum-windows/spawn-test-fixtures') | Tee-Object (Join-Path $env:RUNNER_TEMP 'bound.log')
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Check executed Windows browser, ability and native launch cases
+      - name: Check executed Windows browser, ability, agent-data and native launch cases
         env:
           CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION: windows-browser-ci
           CEREBELLUM_WINDOWS_APP_IDENTITY_REVIEW_REVISION: desk-check-only/ci

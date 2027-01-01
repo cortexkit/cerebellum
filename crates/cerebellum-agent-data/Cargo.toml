@@ -1,0 +1,30 @@
+[package]
+name = "cerebellum-agent-data"
+version = "0.4.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/cortexkit/cerebellum"
+publish = false
+description = "Agent move checkpoints and private-content marks for ck-cerebellum."
+
+[features]
+test-support = ["cerebellum-core/test-support", "cerebellum-permissions/test-support", "dep:cortexkit-test-support"]
+
+[dependencies]
+cerebellum-ability = { path = "../cerebellum-ability" }
+cerebellum-core = { path = "../cerebellum-core" }
+cerebellum-permissions = { path = "../cerebellum-permissions" }
+cortexkit-role-agent-data = { workspace = true }
+cortexkit-test-support = { version = "=0.1.20", optional = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+subc-protocol = { workspace = true }
+tokio = { workspace = true }
+
+[dev-dependencies]
+cerebellum-core = { path = "../cerebellum-core", features = ["test-support"] }
+cerebellum-permissions = { path = "../cerebellum-permissions", features = ["test-support"] }
+cortexkit-role-agent-data = { workspace = true, features = ["test-vectors"] }
+cortexkit-test-support = "=0.1.20"
+tokio = { workspace = true, features = ["test-util"] }

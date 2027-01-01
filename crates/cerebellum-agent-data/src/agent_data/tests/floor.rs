@@ -11,7 +11,7 @@ const V1: &[u8] = br#"{"format_version":1,"cuts":{}}"#;
 const V2: &[u8] = br#"{"format_version":2,"cuts":{},"last":{"agent-x":["desktop_app"]}}"#;
 const V3: &[u8] = br#"{"format_version":3,"cuts":{},"activated":{"agent-x":["desktop_app"]}}"#;
 
-fn durable(door: &Arc<FakeDoor>, path: &Path) -> Planes {
+fn durable(door: &Arc<FakeDoor>, path: &Path) -> Stores {
     let mut planes = planes(door);
     planes.agent_data = Arc::new(Participant {
         path: Some(path.to_owned()),
@@ -259,12 +259,7 @@ async fn an_untrusted_floor_answers_unavailable_to_every_op_and_changes_nothing(
                 "agent_data.busy" => json!({"refs":params()["refs"]}),
                 _ => params(),
             };
-            let (ty, e) = wire(
-                &planes,
-                facts("entorhinal"),
-                json!({"method":method,"params":params}),
-            )
-            .await;
+            let (ty, e) = invoke(&planes, json!({"method":method,"params":params})).await;
             assert_eq!(ty, FrameType::Error, "{}: {method}", case.0);
             assert_eq!(e["code"], "unavailable", "{}: {method}", case.0);
             assert_eq!(e["message"], reason, "{}: {method}", case.0);
@@ -295,12 +290,7 @@ async fn a_checkpoint_or_floor_directory_is_not_treated_as_missing() {
             std::fs::write(&path, V2).unwrap();
         }
         let planes = durable(&door, &path);
-        let (ty, e) = wire(
-            &planes,
-            facts("entorhinal"),
-            json!({"method":"agent_data.describe","params":{}}),
-        )
-        .await;
+        let (ty, e) = invoke(&planes, json!({"method":"agent_data.describe","params":{}})).await;
         assert_eq!(ty, FrameType::Error, "{leaf}: {e}");
         assert_eq!(e["code"], "unavailable", "{leaf}");
         let message = e["message"].as_str().unwrap();
@@ -336,12 +326,7 @@ async fn an_oversize_checkpoint_is_refused_even_when_its_json_is_valid() {
     std::fs::write(&path, &bytes).unwrap();
     let door = Arc::new(FakeDoor::default());
     let planes = durable(&door, &path);
-    let (ty, e) = wire(
-        &planes,
-        facts("entorhinal"),
-        json!({"method":"agent_data.describe","params":{}}),
-    )
-    .await;
+    let (ty, e) = invoke(&planes, json!({"method":"agent_data.describe","params":{}})).await;
     assert_eq!(ty, FrameType::Error, "{e}");
     assert_eq!(e["code"], "unavailable");
     assert_eq!(
@@ -355,11 +340,6 @@ async fn an_oversize_checkpoint_is_refused_even_when_its_json_is_valid() {
 
 #[tokio::test]
 async fn writes_stay_version_2_and_never_raise_the_floor_past_2() {
-    // The staging report lists version 3 as readable.
-    let formats = crate::durable_formats::readable_formats();
-    assert!(formats.contains(&DurableFormat::new("agent-data-cuts", 3)));
-    assert!(!formats.contains(&DurableFormat::new("agent-data-cuts", 2)));
-
     // A fresh checkpoint: the first save writes version 2 and floor 2.
     let scratch = Scratch::new();
     let path = scratch.0.join("cuts.json");
@@ -484,12 +464,7 @@ async fn startup_reads_nothing_until_the_checkpoint_directory_syncs() {
                 } else {
                     other_cut()
                 };
-                let (ty, e) = wire(
-                    &planes,
-                    facts("entorhinal"),
-                    json!({"method":method,"params":params}),
-                )
-                .await;
+                let (ty, e) = invoke(&planes, json!({"method":method,"params":params})).await;
                 assert_eq!(ty, FrameType::Error, "{kind:?}: {method}");
                 assert_eq!(e["code"], "unavailable", "{kind:?}: {method}");
                 assert_eq!(

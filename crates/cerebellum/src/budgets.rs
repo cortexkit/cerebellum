@@ -76,7 +76,7 @@ pub const EGRESS_SEND_MS: u64 = (2 * EGRESS_BUFFER as u64 * MAX_WIRE_FRAME_BYTES
     .div_ceil(EGRESS_MIN_BYTES_PER_S)
     + 2 * EGRESS_FLUSH_MS;
 
-pub use crate::private_content::PRIVATE_CONTENT_WRITE;
+pub use cerebellum_agent_data::private_content::PRIVATE_CONTENT_WRITE;
 
 pub const BROWSER_ACTIONS: [ActionBudget; 13] = [
     BROWSER_LAUNCH,

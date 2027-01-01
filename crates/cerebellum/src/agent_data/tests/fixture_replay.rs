@@ -119,10 +119,10 @@ async fn replay(directory: &Path, stem: &str) {
     fs::write(&floor, floor_bytes).unwrap();
 
     let mut planes = Planes::new(Arc::new(HealthState::new()));
-    let participant = Participant::with_data_home(Some(&home.0));
+    let participant = Participant::at(&home.0);
     // Nothing is arriving in this harness. Leaving waiting unwired would
     // close every query regardless of what the checkpoint contains.
-    *participant.waiting.lock().unwrap() = waiting::Source::Isolated;
+    participant.use_isolated_waiting_for_test();
     participant.publish_view_at_start(&planes.private_content);
     planes.agent_data = Arc::new(participant);
     let stamp = head_stamp(SESSION, AGENT);

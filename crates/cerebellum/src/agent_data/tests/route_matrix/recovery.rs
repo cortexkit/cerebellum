@@ -24,7 +24,7 @@ async fn a_stalled_image_read_does_not_block_activation_or_publish_its_old_view(
     *route
         .planes
         .agent_data
-        .after_checkpoint_read
+        .read_hook_for_test(cerebellum_agent_data::for_tests::ReadPoint::AfterLoad)
         .lock()
         .unwrap() = Some(Box::new(move || {
         hold();
@@ -63,7 +63,7 @@ async fn a_live_status_discards_an_image_read_before_activation() {
     *route
         .planes
         .agent_data
-        .after_checkpoint_read
+        .read_hook_for_test(cerebellum_agent_data::for_tests::ReadPoint::AfterLoad)
         .lock()
         .unwrap() = Some(Box::new(hold));
     let status = route.start(1, Op::Status, params()).await;
@@ -105,7 +105,7 @@ async fn goodbye_after_readback_keeps_the_view_closed_without_a_generation_chang
         answer_for(&receiver, AGENT)["sources"],
         json!(["desktop_app"])
     );
-    receiver.private_content.publish_activated(None);
+    receiver.private_content.invalidate_activated_for_test();
 
     let mut route = Route::new(receiver).await;
     let running = route.start(1, Op::Status, params()).await;
@@ -116,7 +116,7 @@ async fn goodbye_after_readback_keeps_the_view_closed_without_a_generation_chang
     *route
         .planes
         .agent_data
-        .before_checkpoint_read_publication
+        .read_hook_for_test(cerebellum_agent_data::for_tests::ReadPoint::BeforePublication)
         .lock()
         .unwrap() = Some(Box::new(move || {
         // Close the route after the off-lock read returned, in the same poll
@@ -140,7 +140,7 @@ async fn goodbye_after_readback_keeps_the_view_closed_without_a_generation_chang
 
     // Let publication finish, but prevent this query from recovering the view
     // independently. No other request has read or changed the checkpoint.
-    let guard = route.planes.agent_data.state.lock().await;
+    let guard = route.planes.agent_data.lock_checkpoint_for_test().await;
     assert_eq!(answer_for(&route.planes, AGENT), closed_answer());
     drop(guard);
     wait_for_delivery_retirement(&route, &running).await;
@@ -594,7 +594,11 @@ async fn cold_start_refuses_until_it_can_publish_the_surviving_activated_image()
     let receiver = durable_planes(&home, &door);
     call(&receiver, Op::Import.method(), params()).await;
     call(&receiver, Op::Activate.method(), params()).await;
-    let path = receiver.agent_data.path.clone().unwrap();
+    let path = receiver
+        .agent_data
+        .checkpoint_path_for_test()
+        .clone()
+        .unwrap();
     let saved = fs::read(&path).unwrap();
     drop(receiver);
     door.calls.lock().unwrap().clear();
