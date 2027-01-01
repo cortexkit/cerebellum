@@ -183,12 +183,15 @@ impl Answer {
         let Some(signed) = self.signed else {
             return without_one(why);
         };
+        let Some(rule_save) = context.terminal.rule_save() else {
+            return without_one(why);
+        };
         let grants = &services.grants;
         let taken = grants.take_in_mail_answer(&signed.containers, signed.choice.as_ref());
         if Box::pin(taken).await == EnclosedMail::Refused {
             return without_one(why);
         }
-        context.terminal.rule_save().signed();
+        rule_save.signed();
         let _ = self.applied.send(());
         Refusal {
             retryable: false,
@@ -387,7 +390,10 @@ async fn save(
     evaluation: &mut Evaluation,
     cutoff: Instant,
 ) -> Result<(), Refusal> {
-    let rule_save = context.terminal.rule_save();
+    let rule_save = context
+        .terminal
+        .rule_save()
+        .ok_or_else(|| Refusal::new("cancelled"))?;
     let (rules, current_self) = services.lock_rules(context, cutoff).await?;
     let mut refused = None;
     let mut reservation = None;
@@ -474,7 +480,10 @@ async fn accept(
     cutoff: Instant,
     signed: &Signed,
 ) -> Result<Option<crate::ability_grants::mail_limit::CommandReservation>, (Refusal, WithoutOne)> {
-    let rule_save = context.terminal.rule_save();
+    let rule_save = context
+        .terminal
+        .rule_save()
+        .ok_or_else(|| (Refusal::new("cancelled"), as_it_is as WithoutOne))?;
     let locked = services.lock_rules(context, cutoff).await;
     let (rules, current_self) = locked.map_err(|why| (why, as_it_is as WithoutOne))?;
     let mut refused = None;
@@ -542,7 +551,10 @@ async fn take_in(
     evaluation: &mut Evaluation,
     signed: &Signed,
 ) -> Result<(), Refusal> {
-    let rule_save = context.terminal.rule_save();
+    let rule_save = context
+        .terminal
+        .rule_save()
+        .ok_or_else(|| Refusal::new("cancelled"))?;
     let grants = &services.grants;
     let taken = grants.take_in_mail_answer(&signed.containers, signed.choice.as_ref());
     match Box::pin(taken).await {

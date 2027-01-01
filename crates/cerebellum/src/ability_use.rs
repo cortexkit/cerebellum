@@ -143,10 +143,12 @@ pub(super) enum Replay {
 }
 
 #[cfg(test)]
-impl KeptGrant {
-    /// The grant of an installed ability that acted once.
-    pub(crate) fn after_an_action(ability: &str, stamp: Stamp) -> Self {
-        Self {
+pub(crate) mod for_tests {
+    use super::{KeptGrant, Progress, Stamp};
+
+    /// Fixture for testing a withheld reply after an installed ability acted once.
+    pub(crate) fn kept_after_one_action(ability: &str, stamp: Stamp) -> KeptGrant {
+        KeptGrant {
             ability: ability.into(),
             stamp,
             change: None,
@@ -443,7 +445,9 @@ pub(super) async fn handle<'a, 'services>(
         }
     }
     #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
-    let rule = audit.command.map(|_| call.gate.rule_save().disclosure());
+    let rule = audit
+        .command
+        .and_then(|_| call.gate.rule_save().map(|rule| rule.disclosure()));
     #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
     if let Some(rule) = rule {
         rule.disclose(&mut reply);

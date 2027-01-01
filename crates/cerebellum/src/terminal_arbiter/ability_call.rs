@@ -102,8 +102,8 @@ impl AbilityCall for TerminalArbiter {
     }
 
     #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
-    fn request_identity(&self) -> (u16, u32, u64) {
-        TerminalArbiter::request_identity(self)
+    fn request_identity(&self) -> Option<(u16, u32, u64)> {
+        Some(TerminalArbiter::request_identity(self))
     }
 
     #[cfg(any(mail_command_worker, test, organizer_changes_reviewed))]
@@ -154,8 +154,8 @@ impl AbilityCall for TerminalArbiter {
     }
 
     #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
-    fn rule_save(&self) -> &crate::mail_rule_save::RuleSave {
-        &self.rule_save
+    fn rule_save(&self) -> Option<&crate::mail_rule_save::RuleSave> {
+        Some(&self.rule_save)
     }
 
     #[cfg(all(test, mail_reviewed))]

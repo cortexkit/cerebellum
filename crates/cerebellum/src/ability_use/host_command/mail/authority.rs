@@ -172,7 +172,7 @@ impl Context {
     }
 
     pub(super) fn check_running(&self) -> Result<(), Refusal> {
-        if self.terminal.request_identity() != self.request {
+        if self.terminal.request_identity() != Some(self.request) {
             return Err(Refusal::new("withdrawn"));
         }
         if let Some(cause) = self.terminal.stop_cause() {

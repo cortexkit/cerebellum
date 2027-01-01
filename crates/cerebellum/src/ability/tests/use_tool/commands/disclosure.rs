@@ -75,7 +75,7 @@ async fn mail_command_c9_redacts_at_the_final_queue_in_both_encodings_and_on_rep
             &mut f,
             Arc::new(move |context, _| {
                 count.fetch_add(1, Ordering::SeqCst);
-                context.terminal.rule_save().saved();
+                context.terminal.rule_save().unwrap().saved();
                 assert!(context.terminal.begin_mutation().is_ok());
                 context.terminal.witness().mark_committed();
                 Box::pin(async {

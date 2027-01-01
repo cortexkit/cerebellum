@@ -79,44 +79,9 @@ impl AbilityCall for ReadOnly {
     ) -> crate::ability::call::BlockFuture {
         block
     }
-
-    fn stop_cause(&self) -> Option<TerminalCause> {
-        self.0.stop_cause()
-    }
-
-    #[cfg(any(mail_command_worker, any_app_commands_reviewed))]
-    fn request_identity(&self) -> (u16, u32, u64) {
-        self.0.request_identity()
-    }
-    #[cfg(any(mail_command_worker, any_app_commands_reviewed))]
-    fn ordinary_grants_live(&self) -> bool {
-        false
-    }
-    #[cfg(any(mail_command_worker, mail_reviewed))]
-    fn reserve_mail_event(
-        &self,
-        _: Instant,
-        _: crate::ability::call::MailReservation,
-        _: &mut dyn FnMut() -> Result<(), crate::ability_grants::GuardRefusal>,
-    ) -> Result<Result<(), crate::ability_grants::GuardRefusal>, TerminalCause> {
-        Err(TerminalCause::RouteClosed)
-    }
-    #[cfg(any(mail_command_worker, mail_reviewed))]
-    fn mail_make_did_not_reach(&self) {}
-    #[cfg(any(mail_command_worker, mail_reviewed))]
-    fn rule_save(&self) -> &crate::mail_rule_save::RuleSave {
-        AbilityCall::rule_save(&self.0)
-    }
-    #[cfg(mail_reviewed)]
-    fn mail_evidence_for_test(&self) -> (bool, bool) {
-        (false, false)
-    }
-    #[cfg(mail_reviewed)]
-    fn track_consent_for_test(&self, _: Arc<crate::cingulate_client::desk::ConsentDesk>, _: &str) {}
 }
 
-#[test]
-fn a_call_without_a_mutation_check_refuses_before_recording_a_dispatch() {
+fn read_only_call() -> Arc<ReadOnly> {
     let frame = subc_protocol::Frame::build(
         subc_protocol::FrameType::Request,
         crate::control_flags(),
@@ -126,10 +91,60 @@ fn a_call_without_a_mutation_check_refuses_before_recording_a_dispatch() {
         b"{}".to_vec(),
     )
     .unwrap();
-    let call = Arc::new(ReadOnly(TerminalArbiter::new(frame)));
+    Arc::new(ReadOnly(TerminalArbiter::new(frame)))
+}
+
+#[test]
+fn a_call_without_a_mutation_check_refuses_before_recording_a_dispatch() {
+    let call = read_only_call();
     assert!(matches!(
         call.clone().check_mutation(Instant::now()),
         Err(MutationDenied::Stopped)
     ));
     assert!(!call.witness().committed());
+}
+
+#[test]
+fn missing_ability_worker_hooks_do_not_make_a_route_or_permission_live() {
+    let call = read_only_call();
+    assert!(matches!(
+        call.stop_cause(),
+        Some(TerminalCause::RouteClosed)
+    ));
+
+    #[cfg(any(mail_command_worker, any_app_commands_reviewed))]
+    {
+        assert!(call.request_identity().is_none());
+        assert!(!call.ordinary_grants_live());
+    }
+
+    #[cfg(any(mail_command_worker, mail_reviewed))]
+    {
+        let mut reserved = false;
+        let result = call.reserve_mail_event(
+            Instant::now() + std::time::Duration::from_secs(60),
+            crate::ability::call::MailReservation::Final,
+            &mut || {
+                reserved = true;
+                Ok(())
+            },
+        );
+        assert!(matches!(result, Err(TerminalCause::RouteClosed)));
+        assert!(!reserved);
+        assert!(!call.witness().committed());
+        assert!(call.rule_save().is_none());
+
+        call.0.state.lock().unwrap().mail_draft_possible = true;
+        call.mail_make_did_not_reach();
+        assert!(call.0.state.lock().unwrap().mail_draft_possible);
+    }
+
+    #[cfg(mail_reviewed)]
+    {
+        use crate::cingulate_client::{desk::ConsentDesk, ScriptedCingulate};
+        assert_eq!(call.mail_evidence_for_test(), (false, false));
+        let desk = Arc::new(ConsentDesk::new(Arc::new(ScriptedCingulate::new())));
+        call.track_consent_for_test(Arc::clone(&desk), "not-a-real-ask");
+        assert_eq!(Arc::strong_count(&desk), 1);
+    }
 }

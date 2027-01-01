@@ -16,8 +16,6 @@ use super::{mail_limit, AbilityCall, Call, MutationDenied};
 pub(crate) struct WaitingCall {
     stopped: AtomicBool,
     witness: DispatchWitness,
-    #[cfg(any(mail_command_worker, mail_reviewed))]
-    rule_save: crate::mail_rule_save::RuleSave,
 }
 
 impl WaitingCall {
@@ -25,8 +23,6 @@ impl WaitingCall {
         Self {
             stopped: AtomicBool::new(false),
             witness: DispatchWitness::armed(),
-            #[cfg(any(mail_command_worker, mail_reviewed))]
-            rule_save: Default::default(),
         }
     }
 }
@@ -112,40 +108,4 @@ impl AbilityCall for WaitingCall {
     fn stop_cause(&self) -> Option<TerminalCause> {
         self.stopped().then_some(TerminalCause::Cancelled)
     }
-
-    #[cfg(any(mail_command_worker, any_app_commands_reviewed))]
-    fn request_identity(&self) -> (u16, u32, u64) {
-        (0, 0, 0)
-    }
-
-    #[cfg(any(mail_command_worker, any_app_commands_reviewed))]
-    fn ordinary_grants_live(&self) -> bool {
-        false
-    }
-
-    #[cfg(any(mail_command_worker, mail_reviewed))]
-    fn reserve_mail_event(
-        &self,
-        _: tokio::time::Instant,
-        _: super::MailReservation,
-        _: &mut dyn FnMut() -> Result<(), crate::ability_grants::GuardRefusal>,
-    ) -> Result<Result<(), crate::ability_grants::GuardRefusal>, TerminalCause> {
-        Err(TerminalCause::RouteClosed)
-    }
-
-    #[cfg(any(mail_command_worker, mail_reviewed))]
-    fn mail_make_did_not_reach(&self) {}
-
-    #[cfg(any(mail_command_worker, mail_reviewed))]
-    fn rule_save(&self) -> &crate::mail_rule_save::RuleSave {
-        &self.rule_save
-    }
-
-    #[cfg(mail_reviewed)]
-    fn mail_evidence_for_test(&self) -> (bool, bool) {
-        (false, false)
-    }
-
-    #[cfg(mail_reviewed)]
-    fn track_consent_for_test(&self, _: Arc<crate::cingulate_client::desk::ConsentDesk>, _: &str) {}
 }

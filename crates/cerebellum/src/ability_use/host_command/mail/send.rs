@@ -468,7 +468,9 @@ async fn prepare_and_send<R: Request, A: Adapter>(
     };
     if let Some(review) = review {
         if services.rules.remove_review(review).await {
-            context.terminal.rule_save().taken_back();
+            if let Some(rule) = context.terminal.rule_save() {
+                rule.taken_back();
+            }
         }
     }
     outcome

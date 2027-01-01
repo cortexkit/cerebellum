@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use cerebellum_core::call::{Call, MutationDenied};
+use cerebellum_core::call::{Call, MutationDenied, TerminalCause};
 use cerebellum_permissions::ability_grants::mail_limit;
 
 #[cfg(test)]
@@ -16,7 +16,11 @@ tokio::task_local! {
 pub(crate) type BlockFuture =
     std::pin::Pin<Box<dyn std::future::Future<Output = crate::ability_runtime::BlockReply> + Send>>;
 
-#[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+#[cfg(any(mail_command_worker, mail_reviewed))]
+#[cfg_attr(
+    not(any(mail_command_worker, test)),
+    allow(dead_code, reason = "no Mail worker can reserve in this build")
+)]
 pub(crate) enum MailReservation {
     Make,
     Final,
@@ -107,10 +111,23 @@ pub(crate) trait AbilityCall: Call {
     #[cfg(ability_package_host_reviewed)]
     fn scope_block(self: Arc<Self>, block: BlockFuture) -> BlockFuture;
 
-    #[cfg(any(mail_command_worker, test, organizer_changes_reviewed))]
-    fn stop_cause(&self) -> Option<cerebellum_core::call::TerminalCause>;
-    #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
-    fn request_identity(&self) -> (u16, u32, u64);
+    // Missing worker hooks report a closed route or no evidence; they never
+    // reserve work or treat the call as live.
+    #[cfg_attr(
+        not(any(mail_command_worker, test, organizer_changes_reviewed)),
+        allow(dead_code, reason = "no change worker reads stop causes")
+    )]
+    fn stop_cause(&self) -> Option<TerminalCause> {
+        Some(TerminalCause::RouteClosed)
+    }
+    #[cfg(any(mail_command_worker, any_app_commands_reviewed))]
+    #[cfg_attr(
+        not(any(mail_command_worker, test)),
+        allow(dead_code, reason = "no worker needs the call identity")
+    )]
+    fn request_identity(&self) -> Option<(u16, u32, u64)> {
+        None
+    }
     /// A caller with no mutation check cannot reserve or start work.
     #[cfg_attr(
         not(any(mail_command_worker, test, organizer_changes_reviewed)),
@@ -122,25 +139,58 @@ pub(crate) trait AbilityCall: Call {
     ) -> Result<Box<dyn CheckedMutation>, MutationDenied> {
         Err(MutationDenied::Stopped)
     }
-    #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
-    fn ordinary_grants_live(&self) -> bool;
-    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    #[cfg(any(mail_command_worker, any_app_commands_reviewed))]
+    #[cfg_attr(
+        not(any(mail_command_worker, test)),
+        allow(dead_code, reason = "no worker needs command grant liveness")
+    )]
+    fn ordinary_grants_live(&self) -> bool {
+        false
+    }
+    #[cfg(any(mail_command_worker, mail_reviewed))]
+    #[cfg_attr(
+        not(any(mail_command_worker, test)),
+        allow(dead_code, reason = "no Mail worker can reserve in this build")
+    )]
     fn reserve_mail_event(
         &self,
-        cutoff: tokio::time::Instant,
-        kind: MailReservation,
-        reserve: &mut dyn FnMut() -> Result<(), crate::ability_grants::GuardRefusal>,
-    ) -> Result<Result<(), crate::ability_grants::GuardRefusal>, cerebellum_core::call::TerminalCause>;
-    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
-    fn mail_make_did_not_reach(&self);
-    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
-    fn rule_save(&self) -> &crate::mail_rule_save::RuleSave;
-    #[cfg(all(test, mail_reviewed))]
-    fn mail_evidence_for_test(&self) -> (bool, bool);
-    #[cfg(all(test, mail_reviewed))]
+        _cutoff: tokio::time::Instant,
+        _kind: MailReservation,
+        _reserve: &mut dyn FnMut() -> Result<(), crate::ability_grants::GuardRefusal>,
+    ) -> Result<Result<(), crate::ability_grants::GuardRefusal>, TerminalCause> {
+        Err(TerminalCause::RouteClosed)
+    }
+    #[cfg(any(mail_command_worker, mail_reviewed))]
+    #[cfg_attr(
+        not(any(mail_command_worker, test)),
+        allow(dead_code, reason = "no Mail worker can create a draft in this build")
+    )]
+    fn mail_make_did_not_reach(&self) {}
+    #[cfg(any(mail_command_worker, mail_reviewed))]
+    #[cfg_attr(
+        not(any(mail_command_worker, test)),
+        allow(dead_code, reason = "no Mail worker can save a rule in this build")
+    )]
+    fn rule_save(&self) -> Option<&cerebellum_ability_service::mail_rule_save::RuleSave> {
+        None
+    }
+    #[cfg(mail_reviewed)]
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "the module only inspects Mail evidence in tests")
+    )]
+    fn mail_evidence_for_test(&self) -> (bool, bool) {
+        (false, false)
+    }
+    #[cfg(mail_reviewed)]
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "the module only calls this consent hook in tests")
+    )]
     fn track_consent_for_test(
         &self,
-        desk: Arc<crate::cingulate_client::desk::ConsentDesk>,
-        ask_id: &str,
-    );
+        _desk: Arc<crate::cingulate_client::desk::ConsentDesk>,
+        _ask_id: &str,
+    ) {
+    }
 }
