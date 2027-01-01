@@ -2726,7 +2726,7 @@ where
     #[cfg(not(test))]
     {
         #[cfg(module_fixtures)]
-        let reconcile = !planes.browser_fixture;
+        let reconcile = !(planes.browser_fixture || planes.desktop_fixture);
         #[cfg(not(module_fixtures))]
         let reconcile = true;
         if reconcile {

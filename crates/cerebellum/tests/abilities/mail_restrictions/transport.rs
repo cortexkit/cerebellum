@@ -1,9 +1,9 @@
-use crate::{
+use cerebellum::for_tests::abilities::mail::{catalog_for_connection, supervised_open_body};
+use cerebellum_ability_service::for_tests::catalog::route as route_fixture;
+use cerebellum_ability_service::{
     ability_catalog::reader::CallError,
     mail_restrictions::{ACCESS, ACK, RESTRICTIONS},
-    module_runtime::ability_catalog_route::supervised_open_body,
 };
-use cerebellum_ability_service::for_tests::catalog::route as route_fixture;
 use cortexkit_test_support::ScratchDir;
 use serde_json::{json, Value};
 use subc_protocol::claim::{Claim, ClaimPresentReply, ClaimPresentRequest};
@@ -118,8 +118,7 @@ async fn round_trip(
     };
     let path = home.join("connection.json");
     connection_file::write_atomic(&path, &info).unwrap();
-    let catalog =
-        crate::module_runtime::ability_catalog_route::for_connection_file(path, MODULE.into());
+    let catalog = catalog_for_connection(path, MODULE.into());
     let params = match method {
         RESTRICTIONS => json!({}),
         ACCESS => json!({"agent_id":"synthetic-a","fresh":true}),
@@ -160,7 +159,7 @@ async fn round_trip(
             json!({
                 "op":"route.open",
                 "target": RouteTarget::ManagementSurface { module_id: "entorhinal".into() },
-                "identity": BindIdentity::new(MODULE, crate::ability_catalog::SERVICE),
+                "identity": BindIdentity::new(MODULE, cerebellum_ability_service::ability_catalog::SERVICE),
             })
         );
         send(
@@ -190,7 +189,7 @@ async fn round_trip(
             }
         }
     };
-    let (result, ()) = tokio::time::timeout(crate::test_support::HANG_GUARD, async {
+    let (result, ()) = tokio::time::timeout(cerebellum::test_support::HANG_GUARD, async {
         tokio::join!(client, peer)
     })
     .await
@@ -216,7 +215,7 @@ async fn send(stream: &mut TcpStream, request: &Frame, kind: FrameType, body: Ve
     let header = &request.header;
     let frame = Frame::build(
         kind,
-        crate::control_flags(),
+        cerebellum::control_flags(),
         header.channel,
         header.epoch,
         header.corr,

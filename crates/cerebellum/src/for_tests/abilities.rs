@@ -9,6 +9,7 @@ use subc_protocol::Frame;
 use tokio::sync::mpsc;
 
 pub mod catalog;
+pub mod mail;
 
 pub mod cause_samples {
     pub use crate::test_support::cause_samples::{sample, without_causes};
