@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 
 /// The reply as the model reads it, with its error code.
 fn read(reply: &Value) -> (String, Value) {
-    let encoded = crate::tool_result::encode(reply.clone()).unwrap();
+    let encoded = cerebellum::for_tests::encode_tool_result(reply.clone()).unwrap();
     let encoded: Value = serde_json::from_slice(&encoded).unwrap();
     let parts = encoded["content"].as_array().unwrap();
     assert_eq!(parts.len(), 1, "{encoded}");

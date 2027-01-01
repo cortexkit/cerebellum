@@ -1,21 +1,21 @@
-use crate::outlook_guard::*;
-use crate::{
-    ability::Refusal,
-    ability_tests::readers::for_readers::{
-        assert_refusal, body, exchange, fixture, flow, reserved, Block, Release, CALL, DESCRIBE,
-        SCOPE_CHOICES,
-    },
-    Planes,
+use cerebellum::for_tests::abilities::readers::{
+    assert_refusal, body, exchange, fixture, flow, reserved, unit_in,
 };
+use cerebellum::Planes;
 use cerebellum_ability::{
     items::{BodyState, Contact, Event, MailMessage, Reminder},
     time::ReminderDue,
     tokens::{Platform, Token},
     ValidatedArgs,
 };
+use cerebellum_ability_service::ability::Refusal;
 use cerebellum_ability_service::for_tests::ability::{
-    self as for_tests, outlook::*, unavailable_reason, StatusSource,
+    outlook::*,
+    reader::{CALL, DESCRIBE, SCOPE_CHOICES},
+    status::{Block, Release},
+    unavailable_reason, StatusSource,
 };
+use cerebellum_browser::outlook_guard::*;
 use serde_json::{json, Value};
 use std::{
     collections::BTreeSet,
@@ -716,7 +716,7 @@ async fn outlook_source_late_session_drops_on_its_thread_after_deadline_reply() 
         .unwrap()
         .iter()
         .any(|(_, name, _)| *name == "drop"));
-    let unit = for_tests::unit(&planes.management.abilities.abilities, Token::Contacts).unwrap();
+    let unit = unit_in(&planes, Token::Contacts).unwrap();
     assert!(unit.quarantined());
     assert_refusal(
         &reserved(

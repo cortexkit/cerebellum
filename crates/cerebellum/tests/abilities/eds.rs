@@ -1,21 +1,24 @@
-use crate::{
-    ability::Refusal,
-    ability_grants::card_picks::{PickError, PickRequest},
-    ability_tests::readers::for_readers::{
-        assert_refusal, body, facts, fixture, request, reserved, CALL, DESCRIBE, SCOPE_CHOICES,
+use cerebellum::for_tests::{
+    abilities::{
+        mail::assigned::activity,
+        readers::{assert_refusal, body, facts, fixture, request, reserved},
     },
-    Planes, TerminalArbiter,
+    route_terminal,
 };
+use cerebellum::Planes;
 use cerebellum_ability::{
     events::occurrence_id,
     tokens::{Platform, Token},
 };
+use cerebellum_ability_service::ability::Refusal;
 use cerebellum_ability_service::for_tests::ability::{
     eds::{
         self, Bus, BusFactory, Client, EdsSource, Kind, Source as EdsContainer, ACCEPTED_BUS_NAMES,
     },
+    reader::{CALL, DESCRIBE, SCOPE_CHOICES},
     unavailable_reason, StatusSource,
 };
+use cerebellum_permissions::ability_grants::card_picks::{PickError, PickRequest};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -145,7 +148,7 @@ fn source(token: Token, uid: &str) -> EdsContainer {
 
 #[tokio::test]
 async fn eds_offer_uses_raw_labels_and_accounts_in_source_order() {
-    use crate::ability_grants::{card_picks::OfferedPicks, Reach};
+    use cerebellum_permissions::ability_grants::{card_picks::OfferedPicks, Reach};
 
     let token = Token::Calendar;
     let (planes, _) = eds_fixture(FakeData {
@@ -159,10 +162,9 @@ async fn eds_offer_uses_raw_labels_and_accounts_in_source_order() {
             .collect(),
         ..FakeData::default()
     });
-    let gate = Arc::new(TerminalArbiter::new(request(json!({"method":"fixture"}))));
+    let gate = route_terminal(request(json!({"method":"fixture"})));
     let offer = OfferedPicks::read(
-        planes
-            .ability_pick_source()
+        cerebellum::for_tests::abilities::readers::pick_source(&planes)
             .for_call(&facts("prefrontal"), gate),
         &Reach {
             app_commands: vec![],
@@ -190,10 +192,12 @@ async fn eds_offer_uses_raw_labels_and_accounts_in_source_order() {
     for (choice, source) in choices.iter().zip(["b", "a"]) {
         assert_eq!(
             offer.target("calendar", &choice.id),
-            Some(&crate::ability_grants::card_picks::Target::Store {
-                token,
-                id: source.into()
-            })
+            Some(
+                &cerebellum_permissions::ability_grants::card_picks::Target::Store {
+                    token,
+                    id: source.into()
+                }
+            )
         );
     }
 }
@@ -358,13 +362,13 @@ async fn a_card_without_the_data_service_says_that_the_source_is_missing() {
     fake.owned.clear();
     let (planes, _) = eds_fixture(fake);
     for &token in Platform::Linux.tokens() {
-        let gate = Arc::new(TerminalArbiter::new(request(json!({}))));
+        let gate = route_terminal(request(json!({})));
         let refused = planes
             .management
             .abilities
             .abilities
             .card_choices(
-                &planes.activity,
+                activity(&planes),
                 &facts("cingulate"),
                 gate,
                 token,
@@ -469,10 +473,8 @@ async fn eds_source_filters_actual_source_before_paging_and_get_for_three_tokens
 
 #[tokio::test]
 async fn eds_source_unsupported_shared_corpus_reaches_handler_row_13() {
-    let corpus: Value = serde_json::from_str(include_str!(
-        "../../tests/fixtures/eds/unsupported-events.json"
-    ))
-    .unwrap();
+    let corpus: Value =
+        serde_json::from_str(include_str!("../fixtures/eds/unsupported-events.json")).unwrap();
     for case in corpus.as_array().unwrap() {
         let name = case["name"].as_str().unwrap();
         let object = calendar(

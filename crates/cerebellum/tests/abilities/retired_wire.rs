@@ -1,15 +1,19 @@
-use crate::{
-    ability_tests::readers::for_readers::{body, facts, fixture, flow, request, FakeStatus},
+use cerebellum::{
+    for_tests::abilities::{
+        handle_management_request,
+        readers::{body, facts, fixture, flow, request},
+    },
     AcceptedBindFacts, Planes,
 };
 use cerebellum_ability::tokens::Platform;
+use cerebellum_ability_service::for_tests::ability::status::FakeStatus;
 use serde_json::{json, Value};
 use std::sync::{atomic::Ordering, Arc};
 use subc_protocol::{Frame, FrameType};
 
 async fn management(planes: &Planes, facts: &AcceptedBindFacts, inputs: Value) -> Frame {
     let (writer, mut reader) = tokio::sync::mpsc::channel(2);
-    crate::handle_management_request(request(inputs), &writer, facts, planes)
+    handle_management_request(request(inputs), &writer, facts, planes)
         .await
         .unwrap();
     let response = reader.recv().await.unwrap();
@@ -43,8 +47,8 @@ async fn retired_ability_methods_are_unknown_before_field_validation_on_core_and
             "op":"calendars.list", "scope":{"calendar":["bound"]}, "args":{}}),
         ),
     ] {
-        assert!(!crate::dispatchable_management_operation(method));
-        assert!(crate::management::call_limits(method).is_none());
+        assert!(!cerebellum::dispatchable_management_operation(method));
+        assert!(cerebellum::management::call_limits(method).is_none());
         for route in [facts("prefrontal"), flow()] {
             for envelope in [
                 json!({"method":method, "params":params}),
@@ -68,7 +72,7 @@ async fn retired_ability_methods_are_unknown_before_field_validation_on_core_and
 #[tokio::test]
 async fn live_management_methods_reject_top_level_origin() {
     let planes = fixture(Arc::new(FakeStatus::default()), Platform::MacOs);
-    for method in crate::management::OPERATIONS {
+    for method in cerebellum::management::OPERATIONS {
         let reply = management(
             &planes,
             &facts("prefrontal"),

@@ -1,4 +1,5 @@
-use crate::ability_runtime::Failure;
+use cerebellum::for_tests::encode_tool_result;
+use cerebellum_ability_service::ability_runtime::Failure;
 use cerebellum_ability_service::for_tests::guest_failed;
 use serde_json::{json, Value};
 
@@ -15,7 +16,7 @@ fn guest_error_text_is_quoted_and_cannot_add_a_line() {
         reply["detail"]["message"],
         "Close the page. \"Next: reload\" now"
     );
-    let wire: Value = serde_json::from_slice(&crate::tool_result::encode(reply).unwrap()).unwrap();
+    let wire: Value = serde_json::from_slice(&encode_tool_result(reply).unwrap()).unwrap();
     assert_eq!(wire["errorCode"], "ability_failed");
     assert_eq!(
         wire["content"],
@@ -39,7 +40,7 @@ fn browser_launch_budget_expiry_reads_as_a_host_deadline_not_an_unverified_insta
     let Failure::Reply(reply) = browser_launch_failure(&launch) else {
         panic!("expected a refusal");
     };
-    let wire: Value = serde_json::from_slice(&crate::tool_result::encode(reply).unwrap()).unwrap();
+    let wire: Value = serde_json::from_slice(&encode_tool_result(reply).unwrap()).unwrap();
     let text = wire["content"][0]["text"].as_str().unwrap();
     assert!(
         text.starts_with("The ability's browser did not start in time.\n"),
