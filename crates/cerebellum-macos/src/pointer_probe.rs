@@ -5,8 +5,7 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject};
 use objc2::{msg_send, ClassType};
 use objc2_app_kit::{NSRunningApplication, NSWorkspace};
-use objc2_core_foundation::{CFArray, CFDictionary, CFNumber, CFString, CFType};
-use objc2_core_graphics::{CGWindowListCopyWindowInfo, CGWindowListOption};
+use objc2_core_graphics::CGWindowListOption;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PointerHelperState {
@@ -33,7 +32,20 @@ pub fn pointer_helper_startup_sample(helpers: &[ProcessGeneration]) -> PointerHe
                 let pid: i32 = unsafe { msg_send![&*app, processIdentifier] };
                 u32::try_from(pid).ok()
             });
-        let windows = CGWindowListCopyWindowInfo(CGWindowListOption::OptionOnScreenOnly, 0);
+        let windows =
+            crate::window_list::read(CGWindowListOption::OptionOnScreenOnly, 0, |windows| {
+                Some(
+                    windows
+                        .iter()
+                        .map(|window| {
+                            (
+                                window.number("kCGWindowOwnerPID"),
+                                window.number("kCGWindowNumber"),
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                )
+            });
         let helpers = helpers
             .iter()
             .map(|helper| {
@@ -52,24 +64,12 @@ pub fn pointer_helper_startup_sample(helpers: &[ProcessGeneration]) -> PointerHe
                         app.map(|app| unsafe { msg_send![&*app, activationPolicy] })
                     });
                 let own = windows.as_ref().and_then(|windows| {
-                    // SAFETY: CoreGraphics documents an array of string-keyed
-                    // window dictionaries; only numeric metadata is read.
-                    let windows: &CFArray<CFDictionary<CFString, CFType>> =
-                        unsafe { windows.cast_unchecked() };
                     let mut own = Vec::new();
-                    for index in 0..windows.len() {
-                        let window = windows.get(index)?;
-                        let number = |key: &str| {
-                            window
-                                .get(&CFString::from_str(key))?
-                                .downcast::<CFNumber>()
-                                .ok()?
-                                .as_f64()
-                        };
-                        if number("kCGWindowOwnerPID") != Some(f64::from(helper.pid)) {
+                    for &(owner, id) in windows {
+                        if owner != Some(f64::from(helper.pid)) {
                             continue;
                         }
-                        let id = number("kCGWindowNumber")?;
+                        let id = id?;
                         if !id.is_finite()
                             || id < 1.0
                             || id > f64::from(u32::MAX)

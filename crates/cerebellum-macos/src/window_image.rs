@@ -5,14 +5,14 @@ use std::ffi::c_void;
 use std::ptr::NonNull;
 
 use objc2_core_foundation::{
-    CFArray, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGPoint, CGRect, CGSize,
+    CFDictionary, CFNumber, CFRetained, CFString, CGPoint, CGRect, CGSize,
 };
 use objc2_core_graphics::{
-    CGBitmapContextCreateImage, CGColorSpace, CGContext, CGInterpolationQuality,
-    CGWindowListCopyWindowInfo, CGWindowListOption,
+    CGBitmapContextCreateImage, CGColorSpace, CGContext, CGInterpolationQuality, CGWindowListOption,
 };
 
 use crate::macos::{bgra_image, encode_image};
+use crate::window_list::{self, WindowList};
 
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
@@ -134,39 +134,27 @@ pub fn visible_window_ids(pid: u32) -> Option<Vec<u32>> {
         "target_window_ids_started",
         "target_window_ids_returned",
     );
-    let windows = CGWindowListCopyWindowInfo(
+    window_list::read(
         CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements,
         0,
-    )?;
-    let owner_key = CFString::from_static_str("kCGWindowOwnerPID");
-    let layer_key = CFString::from_static_str("kCGWindowLayer");
-    let number_key = CFString::from_static_str("kCGWindowNumber");
-    let alpha_key = CFString::from_static_str("kCGWindowAlpha");
-    // SAFETY: the window list is documented as an array of dictionaries keyed
-    // by strings; the cast only names that element type for reading.
-    let windows: &CFArray<CFDictionary<CFString, CFType>> = unsafe { windows.cast_unchecked() };
-    let mut ids = Vec::new();
-    for index in 0..windows.len() {
-        let Some(window) = windows.get(index) else {
-            continue;
-        };
-        let number = |key: &CFString| -> Option<f64> {
-            window.get(key)?.downcast::<CFNumber>().ok()?.as_f64()
-        };
-        if number(&owner_key) != Some(f64::from(pid)) {
-            continue;
-        }
-        if number(&layer_key) != Some(0.0) {
-            continue;
-        }
-        if number(&alpha_key).is_some_and(|alpha| alpha <= 0.0) {
-            continue;
-        }
-        if let Some(id) = number(&number_key) {
-            ids.push(id as u32);
-        }
-    }
-    Some(ids)
+        move |windows| {
+            let mut ids = Vec::new();
+            for window in windows.iter() {
+                if window.number("kCGWindowOwnerPID") != Some(f64::from(pid))
+                    || window.number("kCGWindowLayer") != Some(0.0)
+                    || window
+                        .number("kCGWindowAlpha")
+                        .is_some_and(|alpha| alpha <= 0.0)
+                {
+                    continue;
+                }
+                if let Some(id) = window.number("kCGWindowNumber") {
+                    ids.push(id as u32);
+                }
+            }
+            Some(ids)
+        },
+    )
 }
 
 /// Active display rectangles in the same top-down coordinates as AX frames.
@@ -225,42 +213,25 @@ pub fn process_window_counts(pid: u32) -> ProcessWindowCounts {
 }
 
 fn process_window_bounds(pid: u32, options: CGWindowListOption) -> Option<Vec<Option<CGRect>>> {
-    let windows = CGWindowListCopyWindowInfo(options, 0)?;
-    // SAFETY: CoreGraphics documents this array as string-keyed window dictionaries.
-    let windows: &CFArray<CFDictionary<CFString, CFType>> = unsafe { windows.cast_unchecked() };
-    let mut bounds = Vec::new();
-    for index in 0..windows.len() {
-        let window = windows.get(index)?;
-        let owner = window
-            .get(&CFString::from_static_str("kCGWindowOwnerPID"))?
-            .downcast::<CFNumber>()
-            .ok()?
-            .as_f64()?;
-        if owner != f64::from(pid) {
-            continue;
+    let bounds = window_list::read(options, 0, move |windows| {
+        let mut bounds = Vec::new();
+        for window in windows.iter() {
+            if window.number("kCGWindowOwnerPID")? == f64::from(pid) {
+                bounds.push(window.bounds());
+            }
         }
-        let rect = window
-            .get(&CFString::from_static_str("kCGWindowBounds"))
-            .and_then(|value| value.downcast::<CFDictionary>().ok())
-            .and_then(|dictionary| {
-                // SAFETY: CoreGraphics window bounds use numeric X/Y/Width/Height keys.
-                let dictionary: &CFDictionary<CFString, CFType> =
-                    unsafe { dictionary.cast_unchecked() };
-                let value = |key: &str| {
-                    dictionary
-                        .get(&CFString::from_str(key))?
-                        .downcast::<CFNumber>()
-                        .ok()?
-                        .as_f64()
-                };
-                Some(CGRect::new(
-                    CGPoint::new(value("X")?, value("Y")?),
-                    CGSize::new(value("Width")?, value("Height")?),
-                ))
-            });
-        bounds.push(rect);
-    }
-    Some(bounds)
+        Some(bounds)
+    })?;
+    Some(
+        bounds
+            .into_iter()
+            .map(|bounds| {
+                bounds.map(|[x, y, width, height]| {
+                    CGRect::new(CGPoint::new(x, y), CGSize::new(width, height))
+                })
+            })
+            .collect(),
+    )
 }
 
 fn diagnostic_display_bounds() -> Option<Vec<(CGRect, bool)>> {
@@ -400,17 +371,14 @@ pub fn observe_window_overlap_for_probe<T>(
 #[cfg(feature = "desk-probe")]
 pub fn sample_window_overlap_for_probe(pid: u32, id: u32) -> WindowOverlapSample {
     let started_at = std::time::Instant::now();
-    let snapshot = on_screen_window_dictionaries().and_then(|dictionaries| {
-        let entries = cursor_windows_from(&dictionaries)?;
-        Some((dictionaries, entries, visibility_displays()?))
-    });
+    let snapshot = on_screen_scene(true).and_then(|scene| Some((scene, visibility_displays()?)));
     overlap_sample(
         pid,
         id,
         started_at,
         snapshot
             .as_ref()
-            .map(|(d, w, s)| (&**d, w.as_slice(), s.as_slice())),
+            .map(|(scene, displays)| (scene, displays.as_slice())),
     )
 }
 
@@ -419,16 +387,13 @@ fn overlap_sample(
     pid: u32,
     id: u32,
     started_at: std::time::Instant,
-    snapshot: Option<(
-        &WindowDictionaries,
-        &[crate::window_visibility::Window],
-        &[crate::window_visibility::Rect],
-    )>,
+    snapshot: Option<(&SceneWindows, &[crate::window_visibility::Rect])>,
 ) -> WindowOverlapSample {
     let mut frontmost_normal_pid = None;
     let mut rectangles = Vec::new();
     let (visibility, rule) = snapshot
-        .map(|(dictionaries, entries, displays)| {
+        .map(|(scene, displays)| {
+            let entries = &scene.entries;
             frontmost_normal_pid = crate::window_visibility::frontmost_from_windows(entries);
             let mut cover = Vec::new();
             let decision = crate::window_visibility::visibility_with_cover(
@@ -436,22 +401,16 @@ fn overlap_sample(
             );
             rectangles.extend(cover.into_iter().filter_map(|slot| {
                 let entry = &entries[slot];
-                let dictionary = dictionaries.get(slot)?;
+                let (owner_name, sharing_state) = scene.overlap_fields.get(slot)?;
                 let bounds = entry.bounds?;
                 Some(WindowOverlapRectangle {
                     owner_pid: entry.pid,
-                    owner_name: dictionary
-                        .get(&CFString::from_static_str("kCGWindowOwnerName"))
-                        .and_then(|name| name.downcast::<CFString>().ok())
-                        .map(|name| name.to_string()),
+                    owner_name: owner_name.clone(),
                     window_number: entry.id,
                     layer: entry.layer?,
                     bounds: [bounds.x, bounds.y, bounds.width, bounds.height],
                     alpha: entry.alpha?,
-                    sharing_state: dictionary
-                        .get(&CFString::from_static_str("kCGWindowSharingState"))
-                        .and_then(|state| state.downcast::<CFNumber>().ok())
-                        .and_then(|state| state.as_i64()),
+                    sharing_state: *sharing_state,
                 })
             }));
             decision
@@ -488,13 +447,16 @@ pub(super) fn fronted_visibility_snapshot(
 )> {
     #[cfg(feature = "desk-probe")]
     let started = std::time::Instant::now();
-    let dictionaries = match scope {
-        VisibilityScope::ThroughTarget => on_screen_through_target(id)?,
-        VisibilityScope::AllOnScreen => on_screen_window_dictionaries()?,
+    #[cfg(feature = "desk-probe")]
+    let include_overlap = OVERLAP_WITNESS.with_borrow(Option::is_some);
+    #[cfg(not(feature = "desk-probe"))]
+    let include_overlap = false;
+    let scene = match scope {
+        VisibilityScope::ThroughTarget => on_screen_through_target(id, include_overlap)?,
+        VisibilityScope::AllOnScreen => on_screen_scene(include_overlap)?,
     };
-    let windows = cursor_windows_from(&dictionaries)?;
     if scope == VisibilityScope::ThroughTarget
-        && !windows.last().is_some_and(|target| {
+        && !scene.entries.last().is_some_and(|target| {
             target.id == Some(id) && target.alpha.is_some_and(|alpha| alpha > 0.0)
         })
     {
@@ -502,16 +464,11 @@ pub(super) fn fronted_visibility_snapshot(
     }
     let displays = visibility_displays()?;
     #[cfg(feature = "desk-probe")]
-    if OVERLAP_WITNESS.with_borrow(Option::is_some) {
-        let sample = overlap_sample(
-            _pid,
-            id,
-            started,
-            Some((&dictionaries, &windows, &displays)),
-        );
+    if include_overlap {
+        let sample = overlap_sample(_pid, id, started, Some((&scene, &displays)));
         OVERLAP_WITNESS.with_borrow_mut(|slot| *slot = Some(Some(sample)));
     }
-    Some((windows, displays))
+    Some((scene.entries, displays))
 }
 
 static CURSOR_GENERATION: std::sync::Mutex<Option<crate::ProcessGeneration>> =
@@ -526,11 +483,13 @@ pub fn register_cursor_generation(generation: Option<crate::ProcessGeneration>) 
         .unwrap_or_else(std::sync::PoisonError::into_inner) = generation;
 }
 
-type WindowDictionaries = CFArray<CFDictionary<CFString, CFType>>;
+struct SceneWindows {
+    entries: Vec<crate::window_visibility::Window>,
+    #[cfg(feature = "desk-probe")]
+    overlap_fields: Vec<(Option<String>, Option<i64>)>,
+}
 
-fn on_screen_through_target(id: u32) -> Option<CFRetained<WindowDictionaries>> {
-    use objc2_core_foundation::CFBoolean;
-
+fn on_screen_through_target(id: u32, include_overlap: bool) -> Option<SceneWindows> {
     #[cfg(feature = "desk-probe")]
     let _step = crate::picture_probe_timing::Step::new(
         crate::picture_probe_timing::token(id),
@@ -540,42 +499,35 @@ fn on_screen_through_target(id: u32) -> Option<CFRetained<WindowDictionaries>> {
     // Quartz's at-or-above list contains all on-screen windows in front of
     // the target, in z order, with the same desktop exclusion as the full
     // list. An ID-only query would miss other possible covers.
-    let windows = CGWindowListCopyWindowInfo(
+    window_list::read(
         CGWindowListOption::OptionOnScreenAboveWindow
             | CGWindowListOption::OptionIncludingWindow
             | CGWindowListOption::ExcludeDesktopElements,
         id,
-    )?;
-    // SAFETY: CoreGraphics documents this result as string-keyed dictionaries.
-    let windows: CFRetained<WindowDictionaries> = unsafe { CFRetained::cast_unchecked(windows) };
-    // IncludingWindow can include the reference window itself. Require that
-    // it is actually on screen, just as in the full on-screen list.
-    let candidate = windows.get(windows.len().checked_sub(1)?)?;
-    let on_screen = candidate.get(&CFString::from_static_str("kCGWindowIsOnscreen"))?;
-    on_screen
-        .downcast_ref::<CFBoolean>()?
-        .as_bool()
-        .then_some(windows)
+        move |windows| {
+            // IncludingWindow can include an off-screen reference window.
+            let on_screen = windows.iter().next_back()?.is_on_screen()?;
+            on_screen.then(|| cursor_windows_from(windows, include_overlap))
+        },
+    )
 }
 
-fn on_screen_window_dictionaries() -> Option<CFRetained<WindowDictionaries>> {
+fn on_screen_scene(include_overlap: bool) -> Option<SceneWindows> {
     #[cfg(feature = "desk-probe")]
     let _step = crate::picture_probe_timing::Step::new(
         crate::picture_probe_timing::enumeration_token(),
         "quartz_window_list_started",
         "quartz_window_list_returned",
     );
-    let windows = CGWindowListCopyWindowInfo(
+    window_list::read(
         CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements,
         0,
-    )?;
-    // SAFETY: CoreGraphics documents this result as an array of string-keyed dictionaries.
-    Some(unsafe { CFRetained::cast_unchecked(windows) })
+        move |windows| Some(cursor_windows_from(windows, include_overlap)),
+    )
 }
 
 pub(super) fn cursor_window_list() -> Option<Vec<crate::window_visibility::Window>> {
-    let dictionaries = on_screen_window_dictionaries()?;
-    cursor_windows_from(&dictionaries)
+    Some(on_screen_scene(false)?.entries)
 }
 
 /// The windows and displays that show which system window lies over a target.
@@ -648,11 +600,12 @@ fn is_mouse_pointer(
         })
 }
 
-fn cursor_windows_from(
-    windows: &WindowDictionaries,
-) -> Option<Vec<crate::window_visibility::Window>> {
+fn cursor_windows_from(windows: WindowList<'_>, _include_overlap: bool) -> SceneWindows {
     use crate::window_visibility::{Rect, Window};
-    let mut entries = Vec::new();
+    let windows = windows.iter();
+    let mut entries = Vec::with_capacity(windows.len());
+    #[cfg(feature = "desk-probe")]
+    let mut overlap_fields = Vec::new();
     let cursor = *CURSOR_GENERATION
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -662,57 +615,39 @@ fn cursor_windows_from(
                 == crate::ProcessStartTime::Started(g.start_time_micros)
         })
         .map(|g| g.pid);
-    for index in 0..windows.len() {
-        let window = windows.get(index)?;
-        let number = |key: &str| -> Option<f64> {
+    for window in windows {
+        let bounds = window.bounds().map(|[x, y, width, height]| Rect {
+            x,
+            y,
+            width,
+            height,
+        });
+        let identifier = |key: &'static str| {
             window
-                .get(&CFString::from_str(key))?
-                .downcast::<CFNumber>()
-                .ok()?
-                .as_f64()
-        };
-        let bounds = window
-            .get(&CFString::from_static_str("kCGWindowBounds"))
-            .and_then(|value| value.downcast::<CFDictionary>().ok())
-            .and_then(|dictionary| {
-                // SAFETY: the window bounds dictionary contains numeric X/Y/Width/Height keys.
-                let dictionary: &CFDictionary<CFString, CFType> =
-                    unsafe { dictionary.cast_unchecked() };
-                let value = |key: &str| -> Option<f64> {
-                    dictionary
-                        .get(&CFString::from_str(key))?
-                        .downcast::<CFNumber>()
-                        .ok()?
-                        .as_f64()
-                };
-                Some(Rect {
-                    x: value("X")?,
-                    y: value("Y")?,
-                    width: value("Width")?,
-                    height: value("Height")?,
-                })
-            });
-        let identifier = |key: &str| {
-            number(key)
+                .number(key)
                 .filter(|v| {
                     v.is_finite() && *v >= 0.0 && *v <= f64::from(u32::MAX) && v.fract() == 0.0
                 })
                 .map(|v| v as u32)
         };
+        let pid = identifier("kCGWindowOwnerPID");
+        let layer = window.number("kCGWindowLayer");
+        #[cfg(feature = "desk-probe")]
+        if _include_overlap {
+            overlap_fields.push((window.owner_name(), window.integer("kCGWindowSharingState")));
+        }
         entries.push(Window {
             cursor_picture: (cursor_pid.is_some()
-                && identifier("kCGWindowOwnerPID") == cursor_pid
-                && number("kCGWindowLayer").is_some_and(|layer| layer != 0.0))
-                || is_mouse_pointer(
-                    number("kCGWindowLayer"),
-                    identifier("kCGWindowOwnerPID"),
-                    |pid| crate::process_executable_path(pid).ok().flatten(),
-                ),
+                && pid == cursor_pid
+                && layer.is_some_and(|layer| layer != 0.0))
+                || is_mouse_pointer(layer, pid, |pid| {
+                    crate::process_executable_path(pid).ok().flatten()
+                }),
             id: identifier("kCGWindowNumber"),
-            pid: identifier("kCGWindowOwnerPID"),
+            pid,
             bounds,
-            alpha: number("kCGWindowAlpha"),
-            layer: number("kCGWindowLayer")
+            alpha: window.number("kCGWindowAlpha"),
+            layer: layer
                 .filter(|v| {
                     v.is_finite()
                         && *v >= i64::MIN as f64
@@ -722,7 +657,11 @@ fn cursor_windows_from(
                 .map(|v| v as i64),
         });
     }
-    Some(entries)
+    SceneWindows {
+        entries,
+        #[cfg(feature = "desk-probe")]
+        overlap_fields,
+    }
 }
 
 /// Read the exact on-screen window's frame without reading its pixels or title.
@@ -941,22 +880,15 @@ pub(super) fn visibility_displays() -> Option<Vec<crate::window_visibility::Rect
 /// ScreenCaptureKit enumeration, or any permission-requesting API.
 #[cfg(feature = "desk-probe")]
 pub fn pointer_probe_own_window_count() -> Option<usize> {
-    let windows = CGWindowListCopyWindowInfo(CGWindowListOption::OptionOnScreenOnly, 0)?;
-    // SAFETY: CoreGraphics documents this array as string-keyed dictionaries.
-    let windows: &CFArray<CFDictionary<CFString, CFType>> = unsafe { windows.cast_unchecked() };
     let own_pid = f64::from(std::process::id());
-    Some(
-        (0..windows.len())
-            .filter(|index| {
-                windows
-                    .get(*index)
-                    .and_then(|window| window.get(&CFString::from_static_str("kCGWindowOwnerPID")))
-                    .and_then(|value| value.downcast::<CFNumber>().ok())
-                    .and_then(|value| value.as_f64())
-                    == Some(own_pid)
-            })
-            .count(),
-    )
+    window_list::read(CGWindowListOption::OptionOnScreenOnly, 0, move |windows| {
+        Some(
+            windows
+                .iter()
+                .filter(|window| window.number("kCGWindowOwnerPID") == Some(own_pid))
+                .count(),
+        )
+    })
 }
 
 #[cfg(test)]

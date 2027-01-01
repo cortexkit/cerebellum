@@ -1141,7 +1141,8 @@ pub fn probe_cursor_hide(motion: CursorMotion) -> Result<HideProbe, String> {
     let number = picture.panel.windowNumber();
     let listed_while_shown = window_listed_on_screen(number);
     picture.remove();
-    let listed_after_hide = stays_listed_without_a_turn(number);
+    let listed_while_shown = listed_while_shown.ok_or("window list unavailable")?;
+    let listed_after_hide = stays_listed_without_a_turn(number).ok_or("window list unavailable")?;
     Ok(HideProbe {
         listed_while_shown,
         listed_after_hide,
@@ -1155,41 +1156,31 @@ pub fn probe_cursor_hide(motion: CursorMotion) -> Result<HideProbe, String> {
 /// The helper may sleep right after a hide, so the hide must take effect on its
 /// own: nothing here turns the run loop. The window server is a process of its own
 /// and carries the hide out some milliseconds later, more on a busy computer.
-fn stays_listed_without_a_turn(number: isize) -> bool {
+fn stays_listed_without_a_turn(number: isize) -> Option<bool> {
     let deadline = Instant::now() + std::time::Duration::from_secs(2);
-    while window_listed_on_screen(number) {
+    while window_listed_on_screen(number)? {
         if Instant::now() >= deadline {
-            return true;
+            return Some(true);
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    false
+    Some(false)
 }
 
 /// Whether the window server's on-screen list holds window `number` of this
 /// process.
-fn window_listed_on_screen(number: isize) -> bool {
-    use objc2_core_foundation::{CFArray, CFDictionary, CFNumber, CFString, CFType};
-    use objc2_core_graphics::{CGWindowListCopyWindowInfo, CGWindowListOption};
-    let Some(windows) = CGWindowListCopyWindowInfo(CGWindowListOption::OptionOnScreenOnly, 0)
-    else {
-        return false;
-    };
-    // SAFETY: CoreGraphics documents this result as an array of string-keyed
-    // dictionaries; the cast only names that element type for reading.
-    let windows: &CFArray<CFDictionary<CFString, CFType>> = unsafe { windows.cast_unchecked() };
-    let number_key = CFString::from_static_str("kCGWindowNumber");
-    let owner_key = CFString::from_static_str("kCGWindowOwnerPID");
+fn window_listed_on_screen(number: isize) -> Option<bool> {
     let pid = f64::from(std::process::id());
-    (0..windows.len()).any(|index| {
-        let Some(window) = windows.get(index) else {
-            return false;
-        };
-        let value = |key: &CFString| -> Option<f64> {
-            window.get(key)?.downcast::<CFNumber>().ok()?.as_f64()
-        };
-        value(&owner_key) == Some(pid) && value(&number_key) == Some(number as f64)
-    })
+    crate::window_list::read(
+        objc2_core_graphics::CGWindowListOption::OptionOnScreenOnly,
+        0,
+        move |windows| {
+            Some(windows.iter().any(|window| {
+                window.number("kCGWindowOwnerPID") == Some(pid)
+                    && window.number("kCGWindowNumber") == Some(number as f64)
+            }))
+        },
+    )
 }
 
 /// What the window server and AppKit reported about one background-mode
@@ -1272,7 +1263,8 @@ pub fn probe_preview_hide() -> Result<PreviewHideProbe, String> {
     let number = panel.windowNumber();
     let listed_while_shown = window_listed_on_screen(number);
     previews.hide(AGENT);
-    let listed_after_hide = stays_listed_without_a_turn(number);
+    let listed_while_shown = listed_while_shown.ok_or("window list unavailable")?;
+    let listed_after_hide = stays_listed_without_a_turn(number).ok_or("window list unavailable")?;
     Ok(PreviewHideProbe {
         listed_while_shown,
         listed_after_hide,
