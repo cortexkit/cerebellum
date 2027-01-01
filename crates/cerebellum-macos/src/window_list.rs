@@ -1,7 +1,6 @@
 //! WindowServer may never reply, even to a metadata-only query.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::{mpsc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use objc2_core_foundation::{
@@ -12,19 +11,28 @@ use objc2_core_graphics::{CGWindowListCopyWindowInfo, CGWindowListOption};
 const READ_TIMEOUT: Duration = Duration::from_secs(1);
 static READER: Reader = Reader::new();
 
-struct Reader(AtomicBool);
+/// One read at a time. Others wait for it, within their own time limit.
+struct Reader {
+    busy: Mutex<bool>,
+    freed: Condvar,
+}
 
-struct Reading<'a>(&'a AtomicBool);
+/// The reader's only slot, given back when this is dropped.
+struct Reading(&'static Reader);
 
-impl Drop for Reading<'_> {
+impl Drop for Reading {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        *self.0.busy.lock().unwrap_or_else(PoisonError::into_inner) = false;
+        self.0.freed.notify_one();
     }
 }
 
 impl Reader {
     const fn new() -> Self {
-        Self(AtomicBool::new(false))
+        Self {
+            busy: Mutex::new(false),
+            freed: Condvar::new(),
+        }
     }
 
     fn read<T: Send + 'static>(
@@ -32,12 +40,19 @@ impl Reader {
         read: impl FnOnce() -> Option<T> + Send + 'static,
     ) -> Option<T> {
         let deadline = Instant::now() + READ_TIMEOUT;
-        if self.0.swap(true, Ordering::Acquire) {
+        let busy = self.busy.lock().unwrap_or_else(PoisonError::into_inner);
+        let (mut busy, _) = self
+            .freed
+            .wait_timeout_while(busy, READ_TIMEOUT, |busy| *busy)
+            .unwrap_or_else(PoisonError::into_inner);
+        if *busy {
             return None;
         }
+        *busy = true;
+        drop(busy);
         // The helper owns the slot even after the caller times out. A stuck
         // server can therefore strand only one reader, not one per caller.
-        let reading = Reading(&self.0);
+        let reading = Reading(self);
         let (send, receive) = mpsc::sync_channel(1);
         std::thread::Builder::new()
             .name("window-list-read".into())
@@ -196,7 +211,7 @@ mod tests {
             }),
             None
         );
-        assert!(start.elapsed() < READ_TIMEOUT / 2);
+        assert!(start.elapsed() < READ_TIMEOUT * 2);
         assert_eq!(attempted.try_recv(), Err(mpsc::TryRecvError::Disconnected));
 
         release.send(()).unwrap();
@@ -205,6 +220,27 @@ mod tests {
             Err(mpsc::RecvTimeoutError::Disconnected)
         );
         assert_eq!(READER.read(|| Some(3)), Some(3));
+    }
+
+    #[test]
+    fn a_second_caller_waits_for_the_read_that_is_running() {
+        static READER: Reader = Reader::new();
+        let (entered, started) = mpsc::channel();
+        let (release, blocked) = mpsc::channel::<()>();
+        let first = std::thread::spawn(move || {
+            READER.read(move || {
+                entered.send(()).unwrap();
+                blocked.recv().ok()?;
+                Some(1)
+            })
+        });
+        started.recv().unwrap();
+        let second = std::thread::spawn(|| READER.read(|| Some(2)));
+        std::thread::sleep(READ_TIMEOUT / 20);
+        assert!(!second.is_finished(), "it must not fail while it can wait");
+        release.send(()).unwrap();
+        assert_eq!(first.join().unwrap(), Some(1));
+        assert_eq!(second.join().unwrap(), Some(2));
     }
 
     fn fake_list() -> CFRetained<CFArray<Dictionary>> {

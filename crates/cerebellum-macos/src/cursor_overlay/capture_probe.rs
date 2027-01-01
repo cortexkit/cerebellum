@@ -644,8 +644,10 @@ pub fn probe_overlay_capture_exclusion() -> Result<String, String> {
         let on_screen = loop {
             let shareable = on_worker(mtm, || shareable_windows(Duration::from_secs(10)))?;
             record(&mut seen, &shareable);
-            let on_screen: [bool; 3] =
-                std::array::from_fn(|i| window_listed_on_screen(panels[i].windowNumber()));
+            // A list that can't be read counts as "not yet": the loop asks again.
+            let on_screen: [bool; 3] = std::array::from_fn(|i| {
+                window_listed_on_screen(panels[i].windowNumber()).unwrap_or(false)
+            });
             let all_on_screen = on_screen.iter().all(|on_screen| *on_screen);
             let control_on_screen = shareable
                 .iter()
