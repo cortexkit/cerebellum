@@ -435,6 +435,9 @@ pub fn website_access_copy(
             prompt.extend([Phrase::CardSiteBrowse, Phrase::CardSiteBrowseCanSave])
         }
         WebsiteAccessOffer::Edit => {
+            if escalation {
+                prompt.push(Phrase::CardSiteBrowseAlready);
+            }
             prompt.push(Phrase::CardSiteEdit);
         }
         WebsiteAccessOffer::Full => prompt.push(Phrase::CardSiteFull),
@@ -444,9 +447,6 @@ pub fn website_access_copy(
     }
     if site == WebsiteAccessOffer::Edit {
         prompt.push(Phrase::CardSiteEditCanSave);
-        if escalation {
-            prompt.push(Phrase::CardSiteBrowseAlready);
-        }
     }
     (
         title,

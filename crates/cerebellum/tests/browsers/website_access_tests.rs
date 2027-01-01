@@ -498,7 +498,7 @@ fn assert_site_card(card: &Value, target: BrowserTarget, level: u8, added: bool)
     };
     let context = browser_context(target);
     let already = if added && level == 3 {
-        " So far it can only browse there."
+        "So far it can only browse there. "
     } else {
         ""
     };
@@ -508,7 +508,7 @@ fn assert_site_card(card: &Value, target: BrowserTarget, level: u8, added: bool)
     );
     assert_eq!(
         card["prompt"],
-        format!("{context} {text}{already}"),
+        format!("{context} {already}{text}"),
         "{card}"
     );
     assert_eq!(card["facts"], json!([]));

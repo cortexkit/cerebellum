@@ -1274,7 +1274,7 @@ phrases! {
         "Text below a Browse website approval card's title, describing what Browse includes.":
         "It can read pages and use ordinary links and buttons.",
     CardSiteBrowseAlready = "card_site_browse_already", SENTENCE,
-        "Last text below an Edit website approval card's title if the Fonso can already Browse.":
+        "Text below an Edit website approval card's title if the Fonso can already Browse.":
         "So far it can only browse there.",
     CardSiteBrowseCanSave = "card_site_browse_can_save", SENTENCE,
         "Text below a Browse website approval card's title, warning that the website can save something when clicked.":
