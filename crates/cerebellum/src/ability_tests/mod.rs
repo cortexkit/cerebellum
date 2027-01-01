@@ -8,3 +8,4 @@ mod outlook_source;
 mod runtime;
 #[cfg(ability_package_host_reviewed)]
 mod runtime_bridge;
+mod source_stop;

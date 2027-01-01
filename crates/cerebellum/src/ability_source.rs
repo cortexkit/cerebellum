@@ -346,4 +346,6 @@ impl Drop for WorkDone {
 }
 
 #[cfg(test)]
+pub(crate) mod for_tests;
+#[cfg(test)]
 mod tests;
