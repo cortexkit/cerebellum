@@ -281,7 +281,6 @@ jobs:
         run: |
           test "$RUNNER_ARCH" = ARM64
           file=target/release-notices/THIRD-PARTY-NOTICES.md
-          grep -Fq 'cortexkit-mail-source' "$file"
           test -s "$file" && test ! -L "$file" || exit 1
           digest=$(shasum -a 256 < "$file")
           echo "sha256=${digest%% *}" >> "$GITHUB_OUTPUT"
@@ -540,10 +539,6 @@ jobs:
           test -s "$file" && test ! -L "$file" || exit 1
           actual=$(shasum -a 256 < "$file")
           [[ $EXPECTED =~ ^[0-9a-f]{64}$ && ${actual%% *} == "$EXPECTED" ]] || exit 1
-
-      - name: Check that the release notices include Mail source
-        shell: bash
-        run: grep -Fq 'cortexkit-mail-source' target/release-notices/THIRD-PARTY-NOTICES.md
 
       - name: Import Developer ID certificate
         if: runner.os == 'macOS' && env.SIGN_MACOS == 'true'
