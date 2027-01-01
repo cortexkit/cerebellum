@@ -179,7 +179,7 @@ fn the_approved_examples_show_the_whole_question_and_short_answers() {
     check(
         "login-capture",
         "Save your shop.example login in the Credential Vault?",
-        "You sign in yourself, in a new browser window. Some sites then sign you out in your other browsers. Your own browser is not touched.",
+        "You sign in yourself, in a new browser window. Some sites then sign you out in your other browsers.",
         json!([{"label":"Account", "value":"work"}, {"label":"Storage", "value":"In the Credential Vault on this computer."}]),
         &[("Allow", None), deny],
     );

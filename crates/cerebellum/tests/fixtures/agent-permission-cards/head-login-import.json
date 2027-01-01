@@ -3,14 +3,6 @@
   "expires_in_ms": 1800000,
   "facts": [
     {
-      "label": "Google Chrome",
-      "value": "login available"
-    },
-    {
-      "label": "Privacy",
-      "value": "The Fonso can then use this site as you. No Fonso or worker reads the cookies themselves."
-    },
-    {
       "label": "Copied from",
       "value": "A browser on this computer."
     }
@@ -36,7 +28,7 @@
       "label": "Don't allow"
     }
   ],
-  "prompt": "Copy your x.com login into the Fonso browser?",
+  "prompt": "This Fonso can then use this site as you. It can't read the cookies themselves.",
   "requester_ref": "pf:card-golden",
   "scope": {
     "origin": "https://x.com"
@@ -45,6 +37,6 @@
     "kind": "site",
     "label": "x.com"
   },
-  "title": "Copy a login",
+  "title": "Copy your x.com login into the Fonso browser?",
   "urgency": "high"
 }

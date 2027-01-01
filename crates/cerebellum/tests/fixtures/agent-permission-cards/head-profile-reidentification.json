@@ -5,14 +5,6 @@
     {
       "label": "New location",
       "value": "/Users/someone/Library/Application Support/cerebellum/profiles"
-    },
-    {
-      "label": "Profiles affected",
-      "value": "3"
-    },
-    {
-      "label": "What it affects",
-      "value": "Only Fonso browser profiles are affected."
     }
   ],
   "kind": "consent",
@@ -31,7 +23,7 @@
       "label": "Don't allow"
     }
   ],
-  "prompt": "Use the Fonso browser profiles at their new location?",
+  "prompt": "Keeps 3 browser profiles. Only Fonso browser profiles are affected.",
   "requester_ref": "pf:card-golden",
   "scope": {
     "generation": 7,
@@ -51,6 +43,6 @@
     "kind": "machine",
     "label": "the Fonso browser profiles"
   },
-  "title": "Browser profiles moved",
+  "title": "Use the Fonso browser profiles at their new location?",
   "urgency": "normal"
 }

@@ -1,32 +1,21 @@
 {
   "default": "deny",
   "expires_in_ms": 1800000,
-  "facts": [
-    {
-      "label": "Browse on the sites named on this card",
-      "value": "Read pages and click ordinary links and buttons."
-    },
-    {
-      "label": "Warning",
-      "value": "A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds."
-    }
-  ],
+  "facts": [],
   "kind": "consent",
   "late_execution": "execute",
   "material_damage": true,
   "on_expiry": "deny",
   "options": [
     {
-      "detail": "Browse: Read pages and click ordinary links and buttons. Ends early if Browser and Computer Use restarts.",
       "effect": "grant",
       "id": "allow_30m",
-      "label": "Allow on http://10.0.0.5 for up to 30 minutes, without subdomains"
+      "label": "Allow for 30 minutes"
     },
     {
-      "detail": "Browse: Read pages and click ordinary links and buttons.",
       "effect": "grant",
       "id": "allow_origin_always",
-      "label": "Always allow on http://10.0.0.5, without subdomains"
+      "label": "Always allow"
     },
     {
       "effect": "decline",
@@ -34,7 +23,7 @@
       "label": "Don't allow"
     }
   ],
-  "prompt": "Fonso's own browser: allow Browse access?",
+  "prompt": "In its own browser. It can read pages and use ordinary links and buttons. A click can already save something on some sites.",
   "scope": {
     "origins": [
       "http://10.0.0.5"
@@ -45,6 +34,6 @@
     "kind": "site",
     "label": "http://10.0.0.5"
   },
-  "title": "Allow browser access",
+  "title": "Let this Fonso browse http://10.0.0.5?",
   "urgency": "high"
 }

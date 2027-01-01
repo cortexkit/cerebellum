@@ -1234,9 +1234,6 @@ phrases! {
     CardComputerForMinutesDetail = "card_computer_for_minutes_detail", SENTENCE,
         "Second line of the timed whole-computer answer. A separate sentence explains terminal access unless the card already says it.":
         "Every app, with your mouse and keyboard.",
-    CardLoginBrowserUntouched = "card_login_browser_untouched", SENTENCE,
-        "Text below the save-login approval card's title clarifying that signing in doesn't alter the person's own browser.":
-        "Your own browser is not touched.",
     CardLoginCaptureQuestion { site: Name } = "card_login_capture_question", TITLE,
         "Title of the approval card asking to save the named site's login in the Credential Vault.":
         format!("Save your {site} login in the Credential Vault?"),

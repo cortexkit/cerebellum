@@ -1566,11 +1566,6 @@
       "about": "Second line of the timed whole-computer answer. A separate sentence explains terminal access unless the card already says it."
     },
     {
-      "code": "card_login_browser_untouched",
-      "as": "sentence",
-      "about": "Text below the save-login approval card's title clarifying that signing in doesn't alter the person's own browser."
-    },
-    {
       "code": "card_login_capture_question",
       "as": "title",
       "about": "Title of the approval card asking to save the named site's login in the Credential Vault.",

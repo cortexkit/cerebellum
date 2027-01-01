@@ -11,16 +11,8 @@
       "value": "ollama.com/settings"
     },
     {
-      "label": "Browser",
-      "value": "You sign in in a new, empty browser window. Your own browser is not touched. On Windows, the temporary sign-in folder isn't excluded from backup programs other than Windows' own, for the few minutes it exists."
-    },
-    {
       "label": "Storage",
       "value": "In the Credential Vault on this computer."
-    },
-    {
-      "label": "Other browsers",
-      "value": "Some sites allow one sign-in at a time; signing in here may sign you out of this site in your other browsers."
     }
   ],
   "kind": "consent",
@@ -39,7 +31,7 @@
       "label": "Don't allow"
     }
   ],
-  "prompt": "Save your ollama.com login in the Credential Vault?",
+  "prompt": "You sign in yourself, in a new browser window. Some sites then sign you out in your other browsers. On Windows, the temporary sign-in folder isn't excluded from backup programs other than Windows' own, for the few minutes it exists.",
   "requester_ref": "pf:card-golden",
   "scope": {
     "account": "work",
@@ -49,6 +41,6 @@
     "kind": "site",
     "label": "ollama.com"
   },
-  "title": "Save a login",
+  "title": "Save your ollama.com login in the Credential Vault?",
   "urgency": "high"
 }

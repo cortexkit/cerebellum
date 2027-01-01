@@ -1,36 +1,22 @@
 {
   "default": "deny",
   "expires_in_ms": 120000,
-  "facts": [
-    {
-      "label": "Browser",
-      "value": "Your own Chrome, signed in as you"
-    },
-    {
-      "label": "Site",
-      "value": "https://example.net"
-    },
-    {
-      "label": "Full site access on the sites named on this card",
-      "value": "Read, click, fill in forms and make lasting changes. This includes saving, sending, posting and submitting sign-in forms, payment forms and forms the browser can't fully check."
-    }
-  ],
+  "facts": [],
   "kind": "consent",
   "late_execution": "execute",
   "material_damage": true,
   "on_expiry": "deny",
   "options": [
     {
-      "detail": "Full site access: Read, click, fill in forms and make lasting changes. This includes saving, sending, posting and submitting sign-in forms, payment forms and forms the browser can't fully check. Ends early if Browser and Computer Use restarts.",
       "effect": "grant",
       "id": "allow_30m",
-      "label": "Allow on example.net for up to 30 minutes, without subdomains"
+      "label": "Allow for 30 minutes"
     },
     {
-      "detail": "Full site access: Read, click, fill in forms and make lasting changes. This includes saving, sending, posting and submitting sign-in forms, payment forms and forms the browser can't fully check. Only over HTTPS on the standard port (443).",
+      "detail": "Also on its subdomains.",
       "effect": "grant",
       "id": "allow_origin_always",
-      "label": "Always allow on example.net and its subdomains"
+      "label": "Always allow"
     },
     {
       "effect": "decline",
@@ -38,7 +24,7 @@
       "label": "Don't allow"
     }
   ],
-  "prompt": "Your Chrome: allow Full site access, including sign-in and payment forms?",
+  "prompt": "In your Chrome, signed in as you. Everything you can do there, including signing in, paying, sending and posting.",
   "requester_ref": "pf:card-golden",
   "scope": {
     "browser": "user",
@@ -56,6 +42,6 @@
     "kind": "site",
     "label": "https://example.net"
   },
-  "title": "Allow access in your Chrome",
+  "title": "Let this Fonso do everything on example.net?",
   "urgency": "high"
 }
