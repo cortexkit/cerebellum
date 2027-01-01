@@ -534,7 +534,9 @@ async fn watch(
         if last == Some(digest) {
             continue;
         }
-        let body = format!("{{\"digest\":\"{digest}\"}}").into_bytes();
+        // In the same envelope as an answer: Alfonso drops an event without it, and
+        // a row on its page would then keep the state from before the change.
+        let body = format!("{{\"result\":{{\"digest\":\"{digest}\"}}}}").into_bytes();
         let live = connection.source.lock().unwrap();
         if live.is_none()
             || route
