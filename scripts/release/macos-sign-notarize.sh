@@ -40,11 +40,27 @@ codesign --verify --strict \
   "$binary"
 
 zip -q -j "$archive" "$binary" "$notices"
-result=$(xcrun notarytool submit "$archive" \
-  --key "$APP_STORE_CONNECT_API_KEY_PATH" \
-  --key-id "$APP_STORE_CONNECT_API_KEY_ID" \
-  --issuer "$APP_STORE_CONNECT_API_ISSUER_ID" \
-  --wait --output-format json)
+# A release counts only when all its packages come from one run, so a short loss
+# of the connection to Apple must not end it. Submitting the same ZIP twice does
+# no harm. An answer from Apple, also a refusal, is never asked for again.
+errors="$archive.errors"
+for wait in 30 60 120 last; do
+  status=0
+  result=$(xcrun notarytool submit "$archive" \
+    --key "$APP_STORE_CONNECT_API_KEY_PATH" \
+    --key-id "$APP_STORE_CONNECT_API_KEY_ID" \
+    --issuer "$APP_STORE_CONNECT_API_ISSUER_ID" \
+    --wait --output-format json 2> "$errors") || status=$?
+  said=$(< "$errors")
+  rm -- "$errors"
+  [[ $status != 0 ]] || break
+  printf '%s\n' "$said" >&2
+  if [[ $wait == last ]] || ! grep -Eq 'NSURLErrorDomain|statusCode: (Optional\()?5[0-9]{2}' <<< "$result$said"; then
+    fail "Notarization of $archive failed: $result"
+  fi
+  echo "::warning title=notary-unreachable::Apple's notary service didn't answer. Trying again in $wait seconds."
+  sleep "$wait"
+done
 if ! jq -e '.status == "Accepted"' <<< "$result" >/dev/null; then
   fail "Notarization did not accept $archive: $result"
 fi
