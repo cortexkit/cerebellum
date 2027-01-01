@@ -1481,6 +1481,19 @@
       "about": "Text below an app approval card's title, describing what access to the app includes."
     },
     {
+      "code": "card_app_access_named",
+      "as": "sentence",
+      "about": "Text below the title of the approval card for an app whose signature has changed, after the sentence about the signature. It names the Fonso, because 'it' would mean the app there. With no fonso use 'This Fonso'.",
+      "values": [
+        {
+          "name": "fonso",
+          "type": "thing",
+          "of": "fonso",
+          "optional": true
+        }
+      ]
+    },
+    {
       "code": "card_app_files_can_change",
       "as": "sentence",
       "about": "Text below an app approval card's title when other programs can change the app's files and approval is limited to this running process."
@@ -1713,6 +1726,11 @@
       "code": "card_site_edit_can_save",
       "as": "sentence",
       "about": "Text below an Edit website approval card's title, warning that the website can save something on clicks and typing."
+    },
+    {
+      "code": "card_site_edit_if_allowed",
+      "as": "sentence",
+      "about": "Text below an Edit website approval card's title, right after the sentence that the Fonso can only browse there so far. It describes what Edit would include and when it asks again."
     },
     {
       "code": "card_site_full",

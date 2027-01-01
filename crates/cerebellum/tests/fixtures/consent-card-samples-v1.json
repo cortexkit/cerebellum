@@ -1038,7 +1038,7 @@
         "label": "Don't allow"
       }
     ],
-    "prompt": "This app's signature has changed since you allowed it. It may not be the same app any more. It can read this app and act in it.",
+    "prompt": "This app's signature has changed since you allowed it. It may not be the same app any more. This Fonso can read this app and act in it.",
     "scope": {
       "app": "com.example.Editor"
     },
@@ -1047,6 +1047,46 @@
       "label": "Editor"
     },
     "title": "Let this Fonso use Editor?",
+    "urgency": "high"
+  },
+  "app-changed-for-a-named-fonso": {
+    "default": "deny",
+    "expires_in_ms": 1800000,
+    "facts": [
+      {
+        "label": "Publisher",
+        "value": "Example Publisher"
+      },
+      {
+        "label": "App",
+        "value": "com.example.Editor"
+      }
+    ],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "effect": "grant",
+        "id": "allow_30m",
+        "label": "Allow for 30 minutes"
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't allow"
+      }
+    ],
+    "prompt": "This app's signature has changed since you allowed it. It may not be the same app any more. Cedar can read this app and act in it.",
+    "scope": {
+      "app": "com.example.Editor"
+    },
+    "target": {
+      "kind": "app",
+      "label": "Editor"
+    },
+    "title": "Let Cedar use Editor?",
     "urgency": "high"
   },
   "app-for-a-named-fonso": {
@@ -3092,7 +3132,7 @@
         "label": "Don't allow"
       }
     ],
-    "prompt": "In its own browser. So far it can only browse there. It can read, click and fill in fields. It asks again before it sends a form, as far as the browser can tell. Clicks and typing can already save something on some sites.",
+    "prompt": "In its own browser. So far it can only browse there. If you allow it, it can read, click and fill in fields. It asks again before it sends a form, as far as the browser can tell. Clicks and typing can already save something on some sites.",
     "scope": {
       "origins": [
         "https://example.com"
@@ -3132,7 +3172,7 @@
         "label": "Don't allow"
       }
     ],
-    "prompt": "In its own browser. So far it can only browse there. It can read, click and fill in fields. It asks again before it sends a form, as far as the browser can tell. Clicks and typing can already save something on some sites.",
+    "prompt": "In its own browser. So far it can only browse there. If you allow it, it can read, click and fill in fields. It asks again before it sends a form, as far as the browser can tell. Clicks and typing can already save something on some sites.",
     "scope": {
       "origins": [
         "https://example.com"
@@ -4293,7 +4333,7 @@
         "label": "Don't allow"
       }
     ],
-    "prompt": "In your Chrome, signed in as you. So far it can only browse there. It can read, click and fill in fields. It asks again before it sends a form, as far as the browser can tell. Clicks and typing can already save something on some sites.",
+    "prompt": "In your Chrome, signed in as you. So far it can only browse there. If you allow it, it can read, click and fill in fields. It asks again before it sends a form, as far as the browser can tell. Clicks and typing can already save something on some sites.",
     "scope": {
       "browser": "user",
       "hazards": [],
