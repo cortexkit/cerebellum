@@ -105,8 +105,16 @@ async fn unstamped_and_non_service_callers_fail_before_arguments_and_reads() {
         facts(None),
         facts(Some(reserved("cingulate"))),
         AcceptedBindFacts {
-            paired_device: Some(PairedDevice::ProductionPhone),
+            paired_device: Some(PairedDevice::UnprovenPhone),
             ..facts(Some(reserved("callosum")))
+        },
+        AcceptedBindFacts {
+            paired_device: Some(PairedDevice::App),
+            ..facts(Some(reserved("callosum")))
+        },
+        AcceptedBindFacts {
+            paired_device: Some(PairedDevice::ProductionPhone),
+            ..facts(Some(reserved("basal")))
         },
         AcceptedBindFacts {
             flow_id: Some("not-the-service".into()),
@@ -142,6 +150,33 @@ async fn unstamped_and_non_service_callers_fail_before_arguments_and_reads() {
     assert!(rig.trial.events().is_empty());
     assert_eq!(decoded(rig.call(BASAL, REQUEST, json!({"assignment_id":ONE,"revision":"2","accepted_position":null,"rule":"private"})).await)["error"]["code"], "invalid_request");
     assert_eq!(registry.calls(), before);
+}
+
+/// A person's own phone may use what Alfonso's Mail page on the computer uses,
+/// and nothing that hands over mail.
+#[tokio::test]
+async fn a_proven_phone_has_the_mail_page_but_no_mail() {
+    use cerebellum_core::identity::PairedDevice;
+    let registry = first().await;
+    let rig = served(&registry, vec![sample("a", 1, 10)], 12_000);
+    let phone = 20;
+    abilities::routes(&rig.planes).insert(
+        phone,
+        1,
+        AcceptedBindFacts {
+            paired_device: Some(PairedDevice::ProductionPhone),
+            ..facts(Some(reserved("callosum")))
+        },
+    );
+    let on_the_computer = decoded(rig.call(DESKTOP, "mail.source_addresses", json!({})).await);
+    let on_the_phone = decoded(rig.call(phone, "mail.source_addresses", json!({})).await);
+    assert!(
+        on_the_phone["result"]["addresses"].is_array(),
+        "{on_the_phone}"
+    );
+    assert_eq!(on_the_phone["result"], on_the_computer["result"]);
+    let batch = rig.call(phone, REQUEST, draw(ONE, 2, Json::Null)).await;
+    assert_eq!(decoded(batch)["error"]["code"], "principal_denied");
 }
 
 #[tokio::test]

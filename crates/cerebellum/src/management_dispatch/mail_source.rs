@@ -8,7 +8,7 @@ use crate::{
     },
     CancelHandle, RouteBindings,
 };
-use cerebellum_core::dispatch::InFlightGuard;
+use cerebellum_core::{dispatch::InFlightGuard, identity::PairedDevice};
 use serde_json::Value;
 use std::{
     collections::HashMap,
@@ -88,10 +88,16 @@ impl Operation {
     fn admits(self, facts: &AcceptedBindFacts) -> bool {
         if facts.surface != RouteSurface::Management
             || facts.scope.is_some()
-            || facts.paired_device.is_some()
             || !ability_access::outside_agent_run(facts)
         {
             return false;
+        }
+        if let Some(device) = facts.paired_device {
+            // The list of addresses names a person's mailboxes, so a phone
+            // without the daemon's production stamp doesn't get it either.
+            return device == PairedDevice::ProductionPhone
+                && ability_access::is_paired_device(facts)
+                && self != Self::Batch;
         }
         if ability_access::desktop_operator(facts) {
             return self != Self::Batch;

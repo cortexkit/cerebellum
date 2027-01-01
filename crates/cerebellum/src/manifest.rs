@@ -474,16 +474,11 @@ fn provider_declarations() -> ProviderDeclarations {
     // This limits what Connected Devices can offer; the dispatcher still checks who may call.
     // A person reads the title and the description on the page where they
     // switch off what a paired device may do.
-    let operation = |name: &str, title: &str, description: &str| {
+    let operation = |name: &str, audience: &[&str], title: &str, description: &str| {
         json!({
             "surface": "management",
             "name": name,
-            // Only the list is offered to the phone simulator, because it changes nothing.
-            "audience": if name == LIST {
-                vec!["phone", "simulator", "app"]
-            } else {
-                vec!["phone", "app"]
-            },
+            "audience": audience,
             "title": title,
             "description": description,
         })
@@ -491,23 +486,58 @@ fn provider_declarations() -> ProviderDeclarations {
     let phone_operations = vec![
         operation(
             LIST,
+            // Only the list is offered to the phone simulator, because it changes nothing.
+            &["phone", "simulator", "app"],
             "See a Fonso's abilities",
             "Shows the abilities on this computer and which of them a Fonso may use.",
         ),
         operation(
             CHOICES,
+            &["phone", "app"],
             "See what an ability can use",
             "Shows what you can choose for an ability, for example calendars, mail accounts or chats.",
         ),
         operation(
             GRANT,
+            &["phone", "app"],
             "Turn on an ability",
             "Lets a Fonso use an ability with the choices you made, after you confirmed it.",
         ),
         operation(
             REVOKE,
+            &["phone", "app"],
             "Turn off an ability",
             "Takes an ability away from a Fonso, without a further question.",
+        ),
+        // A paired computer has a Mail page of its own addresses, so only a
+        // phone is offered these. None of them opens Mail or asks for anything.
+        #[cfg(mail_source_reviewed)]
+        operation(
+            mail::ADDRESSES,
+            &["phone"],
+            "See the addresses in Apple Mail",
+            "Shows which mail addresses on this computer you can assign to a Fonso.",
+        ),
+        #[cfg(mail_source_reviewed)]
+        operation(
+            mail::STATE,
+            &["phone"],
+            "See whether assigned mail is checked",
+            "Shows when Apple Mail was last checked for an assigned address, or what stands in the way.",
+        ),
+        #[cfg(mail_source_reviewed)]
+        operation(
+            mail::WATCH,
+            &["phone"],
+            "Keep the Mail page up to date",
+            "Tells your phone that the check of an assigned address changed while the page is open.",
+        ),
+        #[cfg(mail_source_reviewed)]
+        operation(
+            mail::GAP,
+            &["phone"],
+            "Dismiss a warning about missed mail",
+            "Saves that you have read a warning that a Fonso may have missed mail.",
         ),
     ];
     let declaration = serde_json::Map::from_iter([
@@ -1569,7 +1599,8 @@ mod tests {
                 assert!((1..=limit).contains(&length), "{field}: {text}");
             }
         }
-        let expected = json!({
+        #[cfg_attr(not(mail_source_reviewed), allow(unused_mut))]
+        let mut expected = json!({
             "callosum": {
                 "version": 1,
                 "phone_operations": [
@@ -1584,6 +1615,18 @@ mod tests {
                 "grants": [{"category": "browser-session", "operation": "deposit"}]
             }
         });
+        #[cfg(mail_source_reviewed)]
+        for name in [
+            "mail.source_addresses",
+            "mail.source_state",
+            "mail.source_state_watch",
+            "mail.gap_seen",
+        ] {
+            expected["callosum"]["phone_operations"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"surface": "management", "name": name, "audience": ["phone"]}));
+        }
         assert_eq!(
             canonical_json_bytes(&declarations),
             canonical_json_bytes(&expected)
