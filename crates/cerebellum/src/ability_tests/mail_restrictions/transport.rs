@@ -1,11 +1,16 @@
+use crate::{
+    ability_catalog::{reader::CallError, route::for_tests as route_fixture},
+    mail_restrictions::{ACCESS, ACK, RESTRICTIONS},
+    module_runtime::ability_catalog_route::supervised_open_body,
+};
 use cortexkit_test_support::ScratchDir;
+use serde_json::{json, Value};
 use subc_protocol::claim::{Claim, ClaimPresentReply, ClaimPresentRequest};
-use subc_protocol::{BindIdentity, RouteTarget};
-use subc_transport::{authenticate_server, ConnectionInfo, Endpoint};
-use tokio::net::TcpListener;
-
-use super::*;
-use crate::module_runtime::ability_catalog_route::supervised_open_body;
+use subc_protocol::{BindIdentity, ErrorBody, Frame, FrameType, RouteTarget};
+use subc_transport::{
+    authenticate_server, connection_file, read_frame, write_frame, ConnectionInfo, Endpoint,
+};
+use tokio::net::{TcpListener, TcpStream};
 
 const MODULE: &str = "cerebellum";
 const STAMP: &str = "reserved:cerebellum";
@@ -110,52 +115,17 @@ async fn round_trip(
         pid: std::process::id(),
         daemon_ver: "test".into(),
     };
-    let catalog = crate::module_runtime::ability_catalog_route::for_connection_file(
-        home.join("connection.json"),
-        MODULE.into(),
-    );
-    connection_file::write_atomic(&catalog.connection_file, &info).unwrap();
+    let path = home.join("connection.json");
+    connection_file::write_atomic(&path, &info).unwrap();
+    let catalog =
+        crate::module_runtime::ability_catalog_route::for_connection_file(path, MODULE.into());
     let params = match method {
         RESTRICTIONS => json!({}),
         ACCESS => json!({"agent_id":"synthetic-a","fresh":true}),
         ACK => json!({"agent_id":"agent_0123456789abcdef","restriction_revision":"1"}),
         _ => unreachable!(),
     };
-    let client = async {
-        let mut stream = catalog.authenticate().await.unwrap();
-        // The isolated daemon supplies this bearer instead of starting a
-        // supervised module just to mint one. The route and calls below use
-        // the production framing, with no hook in the production binder.
-        let present = Frame::build(
-            FrameType::Request,
-            crate::control_flags(),
-            0,
-            0,
-            1,
-            serde_json::to_vec(&ClaimPresentRequest::new(Claim::new(BEARER))).unwrap(),
-        )
-        .unwrap();
-        write_frame(&mut stream, &present).await.unwrap();
-        let reply = receive(&mut stream, 0, 0, 1).await.unwrap();
-        assert_eq!(reply.header.ty, FrameType::Response);
-        serde_json::from_slice::<ClaimPresentReply>(&reply.body).unwrap();
-        let mut route = DaemonRoute::open(stream, supervised_open_body())
-            .await
-            .unwrap();
-        if method == ACK {
-            let mut prepared = route
-                .prepare_ack(
-                    params["agent_id"].as_str().unwrap(),
-                    NonZeroU64::MIN,
-                    Instant::now() + crate::test_support::HANG_GUARD,
-                )
-                .unwrap();
-            assert!(prepared.handoff().send());
-            prepared.reply().await
-        } else {
-            route.call(method, params.clone()).await
-        }
-    };
+    let client = route_fixture::request(&catalog, supervised_open_body(), BEARER, method, &params);
     let peer = async {
         let (mut stream, _) = listener.accept().await.unwrap();
         authenticate_server(
@@ -163,7 +133,7 @@ async fn round_trip(
             &info.key,
             &info.daemon_id,
             &info.daemon_ver,
-            AUTH_DEADLINE,
+            route_fixture::AUTHENTICATE_CUTOFF,
         )
         .await
         .unwrap();
@@ -230,7 +200,7 @@ async fn round_trip(
 #[tokio::test]
 async fn r1_attested_handoff_receives_the_recorded_cerebellum_ack() {
     let recording: Value = serde_json::from_slice(include_bytes!(
-        "reader/fixtures/restriction-ack-cerebellum.json"
+        "../../mail_restrictions/reader/fixtures/restriction-ack-cerebellum.json"
     ))
     .unwrap();
     assert_eq!(recording["caller"], STAMP);
@@ -239,39 +209,6 @@ async fn r1_attested_handoff_receives_the_recorded_cerebellum_ack() {
         round_trip(ACK, DECLARED, &reply).await,
         Ok(recording["reply"]["result"].clone())
     );
-}
-
-#[tokio::test]
-async fn k3_a_silent_tcp_peer_sees_eof_after_the_ack_deadline() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let (client, peer) = tokio::join!(
-        TcpStream::connect(listener.local_addr().unwrap()),
-        listener.accept(),
-    );
-    let route = DaemonRoute {
-        stream: client.unwrap(),
-        channel: 2,
-        epoch: 1,
-        next_correlation: 1,
-    };
-    let (mut peer, _) = peer.unwrap();
-    let budget = Duration::from_secs(2);
-    let mut prepared = route
-        .prepare_ack("synthetic-a", NonZeroU64::MIN, Instant::now() + budget)
-        .unwrap();
-    assert!(prepared.handoff().send());
-    let serve = async {
-        let frame = read_frame(&mut peer).await.unwrap().expect("the ack frame");
-        let request: Value = serde_json::from_slice(&frame.body).unwrap();
-        assert_eq!(request["method"], ACK);
-        assert!(read_frame(&mut peer).await.unwrap().is_none());
-    };
-    let (result, ()) = tokio::time::timeout(crate::test_support::HANG_GUARD, async {
-        tokio::join!(prepared.reply(), serve)
-    })
-    .await
-    .unwrap();
-    assert_eq!(result, Err(CallError::Transport));
 }
 
 async fn send(stream: &mut TcpStream, request: &Frame, kind: FrameType, body: Vec<u8>) {

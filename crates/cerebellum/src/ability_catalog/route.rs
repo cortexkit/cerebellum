@@ -319,13 +319,45 @@ async fn receive(
 }
 
 #[cfg(test)]
-#[path = "../mail_restrictions/transport_tests.rs"]
-mod mail_transport_tests;
+pub(crate) mod for_tests;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn k3_a_silent_tcp_peer_sees_eof_after_the_ack_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (client, peer) = tokio::join!(
+            TcpStream::connect(listener.local_addr().unwrap()),
+            listener.accept(),
+        );
+        let route = DaemonRoute {
+            stream: client.unwrap(),
+            channel: 2,
+            epoch: 1,
+            next_correlation: 1,
+        };
+        let (mut peer, _) = peer.unwrap();
+        let budget = Duration::from_secs(2);
+        let mut prepared = route
+            .prepare_ack("synthetic-a", NonZeroU64::MIN, Instant::now() + budget)
+            .unwrap();
+        assert!(prepared.handoff().send());
+        let serve = async {
+            let frame = read_frame(&mut peer).await.unwrap().expect("the ack frame");
+            let request: Value = serde_json::from_slice(&frame.body).unwrap();
+            assert_eq!(request["method"], ACK);
+            assert!(read_frame(&mut peer).await.unwrap().is_none());
+        };
+        let (result, ()) = tokio::time::timeout(crate::test_support::HANG_GUARD, async {
+            tokio::join!(prepared.reply(), serve)
+        })
+        .await
+        .unwrap();
+        assert_eq!(result, Err(CallError::Transport));
+    }
 
     #[tokio::test]
     async fn installation_requires_one_unambiguous_named_result() {
