@@ -6,17 +6,15 @@ mod source;
 use super::{
     super::{
         super::assigned::{
-            accounts::{
-                AccountKind, Binding, Inventory, Loopback, Property, RowReason, SelectionError,
-            },
+            accounts::{Inventory, Loopback, Property, RowReason, SelectionError},
             Check, Decision, Failure, MissingPermission, Result,
         },
         assigned::{Checked, Listing},
     },
     *,
 };
+use crate::mail_address::apple::for_tests::assigned::{account, sample, trial, trial_with, Trial};
 
-const HEADERS: &str = "From: ada@example.com\r\nTo: billing@example.com\r\nSubject: Hello";
 fn account_events() -> Vec<Event> {
     let mut events = vec![Event::AccountIds];
     for id in ["a", "b"] {
@@ -53,55 +51,6 @@ const _: fn() = || {
     <Check as NoDebug<_>>::check();
     <Check as NoDisplay<_>>::check();
 };
-
-struct Trial {
-    raw: Arc<Fake>,
-    worker: MailWorker,
-    binding: Binding,
-}
-
-fn trial_with(letters: Vec<Letter>) -> Trial {
-    let rig = rig(letters);
-    rig.change(|mail| {
-        mail.assigned_accounts = vec![account("a", ADDRESS), account("b", "receipts@example.com")];
-        mail.assigned_places = Some(vec![None, Some("a"), Some("b")]);
-    });
-    Trial {
-        raw: rig.raw,
-        binding: binding(),
-        worker: MailWorker::start(rig.source).unwrap().counting(rig.pauses),
-    }
-}
-
-fn binding() -> Binding {
-    Inventory::new(vec![account("a", ADDRESS)], Loopback::Refuse)
-        .unwrap()
-        .rows()[0]
-        .select()
-        .unwrap()
-}
-
-fn trial() -> Trial {
-    trial_with(vec![sample("a", 1, 10), sample("b", 2, 20)])
-}
-
-fn account(id: &str, address: &str) -> Account {
-    Account {
-        id: id.into(),
-        name: Property::Value(id.into()),
-        enabled: Property::Value(true),
-        addresses: Property::Value(vec![Some(address.into())]),
-        incoming_server: Property::Value(Some("imap.example.com".into())),
-        kind: Property::Value(AccountKind::Imap),
-    }
-}
-
-fn sample(account: &'static str, number: u64, date: i64) -> Letter {
-    Letter {
-        headers: HEADERS,
-        ..letter(account, number, date)
-    }
-}
 
 fn strict(facts: &incoming_facts::Facts, second: i64) -> Decision {
     if matches!(&facts.sender, Incoming::Value(sender) if sender == "ada@example.com")

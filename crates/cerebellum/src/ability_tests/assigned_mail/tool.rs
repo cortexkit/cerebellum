@@ -1,15 +1,29 @@
-use std::sync::atomic::AtomicU16;
+use serde_json::{json, Value as Json};
+use std::{
+    sync::{
+        atomic::{AtomicU16, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
+};
 
 use subc_protocol::{
     call_mode::CallMode,
     scope::{ParentState, ScopeAttributes, ScopeKind, ScopeParent, ScopeStamp},
-    BindIdentity, Frame, FrameType, Principal, RouteTarget,
+    BindIdentity, Frame, FrameType, MachineId, Principal, RouteTarget,
 };
+use tokio::{sync::oneshot, time::timeout};
 
-use super::*;
 use crate::{
     journal::call_records::{CallRecords, InMemoryCallRecordStorage},
-    mail_address::source::tool::Config,
+    mail_address::{
+        for_tests::{
+            confirmed_batch, first, reply, row, sample, some_text, trial_with, Event, Fact, Fake,
+            Letter, Mail, Trial, Value, A, ADDRESS, B, ONE, OTHER, TWO,
+        },
+        source::tool::Config,
+    },
+    mail_restrictions::SourceRegistry as Registry,
     AcceptedBindFacts, HealthState, Planes,
 };
 
@@ -450,40 +464,7 @@ async fn the_1001st_reference_evicts_only_the_oldest() {
 #[tokio::test]
 async fn a_confirmed_notice_selects_only_its_members_and_an_edit_ends_it() {
     let registry = first().await;
-    let checker = setup(&registry, vec![sample("a", 1, 10)], 12_000);
-    let checked = checker.task.check_now(ONE, 2, by()).await.unwrap();
-    let file = &checked.file;
-    let scope = file.scope(2);
-    let Handoff::Proposed(new) = Progress::new(scope)
-        .next_batch(scope, null_request(2), checked.observation(), 12_000)
-        .unwrap()
-    else {
-        panic!("expected a batch");
-    };
-    let (
-        progress,
-        batches::Reply::Batch {
-            batch_ref,
-            position,
-            ..
-        },
-    ) = new.commit(file).unwrap()
-    else {
-        panic!("expected a batch reply");
-    };
-    let accepted = batches::Request {
-        accepted_position: Some(&position),
-        ..null_request(2)
-    };
-    let Handoff::Proposed(confirm) = progress
-        .next_batch(scope, accepted, checked.observation(), 12_000)
-        .unwrap()
-    else {
-        panic!("expected a confirmation");
-    };
-    let (_, confirmed) = confirm.commit(file).unwrap();
-    assert!(matches!(confirmed, batches::Reply::Nothing { .. }));
-    drop(checker);
+    let batch_ref = confirmed_batch(&registry, vec![sample("a", 1, 10)], 12_000).await;
 
     let fixture = Fixture::new(&registry, vec![sample("a", 1, 10), sample("a", 2, 11)]);
     let mut request = list_args(2);

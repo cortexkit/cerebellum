@@ -27,6 +27,8 @@ pub(crate) mod assigned_tool;
     all(target_os = "macos", notes_reviewed)
 ))]
 pub(crate) mod automation;
+#[cfg(test)]
+pub(crate) mod for_tests;
 // `ck doctor` checks the saved progress in every build that has a doctor.
 #[cfg(any(test, unix, all(windows, windows_agent_browser_reviewed)))]
 mod batches;

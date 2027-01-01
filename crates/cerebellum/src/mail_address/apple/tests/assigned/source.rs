@@ -1,9 +1,6 @@
-mod tool;
+use std::sync::atomic::Ordering;
 
-use std::sync::atomic::{AtomicU64, Ordering};
-
-use serde_json::{json, Value as Json};
-use subc_protocol::MachineId;
+use serde_json::json;
 use tokio::{
     sync::oneshot,
     time::{timeout, Instant as AsyncInstant},
@@ -11,84 +8,19 @@ use tokio::{
 
 use super::*;
 
-mod management;
 use crate::mail_address::source::task::State as PageState;
 use crate::{
     mail_address::{
         batches::{self, Handoff, Observation, Progress},
         source::{
             progress::{Loaded, ProgressFile},
-            task::{NotChecked, Task},
+            task::NotChecked,
         },
     },
     mail_restrictions::SourceRegistry as Registry,
 };
 
-const ONE: &str = "first-assignment";
-const TWO: &str = "second-assignment";
-const A: &str = Registry::FIRST;
-const B: &str = Registry::SECOND;
-const OTHER: &str = "receipts@example.com";
-
-fn row(owner: &str, id: &str, account_id: &str, address: &str, revision: u64) -> Json {
-    let machine = MachineId::parse(Registry::MACHINE).unwrap();
-    let inventory = Inventory::new(vec![account(account_id, address)], Loopback::Refuse).unwrap();
-    let picker = inventory.picker_reply(&machine).unwrap();
-    json!({
-        "agent_id": owner, "assignment_id": id, "revision": revision.to_string(),
-        "address_id": picker["addresses"][0]["address_id"], "address": address,
-        "rule": {"all_new": true}, "effective_ms": 1700,
-        "history": [], "state": "active", "source": "apple_mail", "module_id": "cerebellum",
-        "computer_id": Registry::MACHINE,
-    })
-}
-
-fn reply(position: u64, row: Json) -> Json {
-    Registry::reply(position, 1, "here", 0, vec![row])
-}
-
-struct Setup {
-    task: Arc<Task>,
-    worker: Arc<MailWorker>,
-    raw: Arc<Fake>,
-    now: Arc<AtomicU64>,
-    hints: tokio::sync::mpsc::UnboundedReceiver<(String, u64, [u8; 16])>,
-}
-
-fn setup(registry: &Registry, letters: Vec<Letter>, now: u64) -> Setup {
-    let Trial { raw, worker, .. } = trial_with(letters);
-    let worker = Arc::new(worker);
-    let now = Arc::new(AtomicU64::new(now));
-    let clock = Arc::clone(&now);
-    let (publish, hints) = tokio::sync::mpsc::unbounded_channel();
-    let task = Arc::new(Task::simulated(
-        registry,
-        Arc::clone(&worker),
-        move || Some(clock.load(Ordering::Acquire)),
-        move |hint| {
-            let _ = publish.send((hint.assignment.to_owned(), hint.revision, hint.change_id));
-        },
-    ));
-    Setup {
-        raw,
-        worker,
-        task,
-        hints,
-        now,
-    }
-}
-
-async fn first() -> Registry {
-    Registry::new(
-        &[(A, 1, true)],
-        &[(A, reply(1, row(A, ONE, "a", ADDRESS, 2)))],
-    )
-    .await
-}
-
-fn by() -> AsyncInstant {
-    AsyncInstant::now() + Duration::from_secs(8)
-}
+use crate::mail_address::apple::for_tests::source::*;
 
 impl Setup {
     fn change(&self, change: impl FnOnce(&mut Mail)) {
@@ -440,15 +372,6 @@ async fn a_joined_check_releases_only_under_the_same_assignment_authority() {
                 "{changed}"
             );
         }
-    }
-}
-
-fn null_request(revision: u64) -> batches::Request<'static> {
-    batches::Request {
-        revision,
-        accepted_position: None,
-        discard_batch_ref: None,
-        settle_previous: None,
     }
 }
 

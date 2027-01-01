@@ -7,6 +7,8 @@ mod asking;
     all(feature = "desk-probe", target_os = "macos")
 ))]
 pub(super) mod assigned;
+#[cfg(test)]
+pub(super) mod for_tests;
 #[cfg(all(
     target_os = "macos",
     any(test, mail_source_reviewed, feature = "desk-probe")
@@ -14,7 +16,7 @@ pub(super) mod assigned;
 mod native;
 pub(crate) mod raw;
 #[cfg(test)]
-pub(super) mod tests;
+mod tests;
 mod text;
 
 use std::{

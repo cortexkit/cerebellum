@@ -1,14 +1,32 @@
-use super::*;
 use crate::{
-    mail_address::source::service::{Service, TestPause},
+    mail_address::{
+        for_tests::{
+            first, last_mail_second, reply, row, sample, trial_with, Event, EventError, Fact, Fake,
+            Letter, Mail, Property, Trial, Value, A, ADDRESS, B, ONE, OTHER, TWO,
+        },
+        source::service::{Service, TestPause},
+        State,
+    },
+    mail_restrictions::SourceRegistry as Registry,
     planes::isolated_test_planes,
     AcceptedBindFacts, HealthState, Planes,
+};
+use serde_json::{json, Value as Json};
+use std::{
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::Duration,
 };
 use subc_protocol::{
     peer::OperatorApp, session::ModuleControlRequest, BindIdentity, Frame, FrameType, Principal,
     RouteTarget,
 };
-use tokio::sync::mpsc;
+use tokio::{
+    sync::{mpsc, oneshot},
+    time::timeout,
+};
 
 mod vectors;
 
@@ -454,8 +472,8 @@ async fn recorded_mail_picker_requests_reach_the_service() {
         assert!(
             body.get("result").is_some()
                 || body["error"]["code"].as_str().is_some_and(|code| {
-                    // This capture names a batch from a different run. The
-                    // service must not allow that literal to discard ours.
+                    // This request names a batch from another run. Its batch
+                    // identifier must not discard this run's batch.
                     !matches!(code, "unknown_method" | "principal_denied")
                         && (code != "invalid_request" || case == "closed-without-acceptance")
                 }),
@@ -607,11 +625,7 @@ async fn impossible_inbox_dates_do_not_stop_the_check() {
         &registry,
         vec![
             sample("a", 1, -1),
-            sample(
-                "a",
-                2,
-                (crate::mail_address::LAST_MAIL_MS / 1_000 + 1) as i64,
-            ),
+            sample("a", 2, (last_mail_second() + 1) as i64),
             sample("a", 3, 10),
         ],
         12_000,
@@ -1201,8 +1215,8 @@ async fn unsupported_authority_never_asks_mail_and_unavailable_mail_is_not_empty
 async fn source_state_reports_only_the_missing_permission_observed_by_the_check() {
     let vectors = |state| {
         match state {
-        State::NotAskedYet => include_bytes!("../../../../../../tests/vectors/permission-mail-automation-v1/source-not-requested-response.json").as_slice(),
-        State::Refused => include_bytes!("../../../../../../tests/vectors/permission-mail-automation-v1/source-denied-response.json").as_slice(),
+        State::NotAskedYet => include_bytes!("../../../tests/vectors/permission-mail-automation-v1/source-not-requested-response.json").as_slice(),
+        State::Refused => include_bytes!("../../../tests/vectors/permission-mail-automation-v1/source-denied-response.json").as_slice(),
         _ => unreachable!(),
     }
     };
@@ -1223,7 +1237,12 @@ async fn source_state_reports_only_the_missing_permission_observed_by_the_check(
             "mail.source_state",
             json!({"assignment_id":ONE,"revision":"2"}),
         );
-        assert_eq!(request.body, include_bytes!("../../../../../../tests/vectors/permission-mail-automation-v1/source-state-request.json"));
+        assert_eq!(
+            request.body,
+            include_bytes!(
+                "../../../tests/vectors/permission-mail-automation-v1/source-state-request.json"
+            )
+        );
         let (_writer, mut reader) = rig.start(request).await;
         let reply = recv(&mut reader).await;
         if matches!(permission, State::NotAskedYet | State::Refused) {
@@ -1277,6 +1296,74 @@ async fn source_addresses_reports_missing_automation_permission() {
         r#"{"error":{"code":"source_unavailable","message":"Apple Mail can't be read right now. Try again in a few minutes.","detail":{"retryable":true,"reason":"permission_missing","permission":"automation"}}}"#,
     );
     assert!(rig.trial.events().is_empty());
+}
+
+#[tokio::test]
+async fn plain_mail_refusals_keep_their_bytes_and_send_only_one_answer() {
+    const UNKNOWN: &[u8] = br#"{"error":{"code":"source_unavailable","message":"Apple Mail can't be read right now. Try again in a few minutes.","detail":{"retryable":true,"reason":"unknown"}}}"#;
+    const PERMISSION: &[u8] = br#"{"error":{"code":"source_unavailable","message":"Apple Mail can't be read right now. Try again in a few minutes.","detail":{"retryable":true,"reason":"permission_missing","permission":"automation"}}}"#;
+    const TIMEOUT: &[u8] = br#"{"result":{"outcome":"not_now","state":{"code":"unknown"}}}"#;
+
+    async fn only_answer(
+        writer: mpsc::Sender<Frame>,
+        mut reader: mpsc::Receiver<Frame>,
+        expected: &[u8],
+    ) {
+        drop(writer);
+        let response = recv(&mut reader).await;
+        assert_eq!(response.header.ty, FrameType::Response);
+        assert_eq!(response.body, expected);
+        assert!(timeout(crate::test_support::HANG_GUARD, reader.recv())
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    let registry = first().await;
+    let rig = served(&registry, vec![], 12_000);
+    rig.planes.mail_source.close();
+    let (writer, reader) = rig
+        .start(frame(DESKTOP, 1, "mail.source_addresses", json!({})))
+        .await;
+    only_answer(writer, reader, UNKNOWN).await;
+
+    let registry = first().await;
+    let rig = served(&registry, vec![], 12_000);
+    rig.trial
+        .change(|mail| mail.permission = Some(State::NotAskedYet));
+    let (writer, reader) = rig
+        .start(frame(DESKTOP, 1, "mail.source_addresses", json!({})))
+        .await;
+    only_answer(writer, reader, PERMISSION).await;
+
+    let queued_registry = first().await;
+    let queued = served(&queued_registry, vec![sample("a", 1, 10)], 12_000);
+    queued.wait_ready().await;
+    let (writer, mut queued_reader) = queued
+        .start(frame(BASAL, 1, REQUEST, draw(ONE, 2, Json::Null)))
+        .await;
+    assert_eq!(decoded(recv(&mut queued_reader).await)["result"]["count"], 1);
+    drop(writer);
+
+    let registry = first().await;
+    let rig = served(&registry, vec![sample("a", 1, 10)], 12_000);
+    rig.wait_ready().await;
+    let (saved, continue_reply) = rig.after_save.hold();
+    let (writer, reader) = rig
+        .start(frame(BASAL, 1, REQUEST, draw(ONE, 2, Json::Null)))
+        .await;
+    timeout(crate::test_support::HANG_GUARD, saved)
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(30)).await;
+    only_answer(writer, reader, TIMEOUT).await;
+    assert!(continue_reply.send(()).is_err());
+    assert!(timeout(crate::test_support::HANG_GUARD, queued_reader.recv())
+        .await
+        .unwrap()
+        .is_none());
 }
 
 #[tokio::test]

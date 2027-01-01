@@ -336,7 +336,7 @@ mod tests {
     #[tokio::test]
     async fn the_thread_that_reads_mail_is_the_silent_one() {
         let worker =
-            MailWorker::start(super::super::apple::tests::silent_worker_fixture()).unwrap();
+            MailWorker::start(super::super::apple::for_tests::silent_worker_fixture()).unwrap();
         let deadline = Instant::now() + HANG_GUARD;
         let silent = worker.run(deadline, |_, _| Ok(READS_MAIL.get()));
         assert_eq!(silent.await, Ok(true));
