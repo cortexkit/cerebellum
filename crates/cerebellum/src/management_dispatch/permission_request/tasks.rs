@@ -1,6 +1,6 @@
-use std::{collections::HashMap, future::Future, sync::Mutex};
+use std::{collections::HashMap, future::Future, sync::Mutex, time::Duration};
 
-use tokio::{sync::watch, task::JoinHandle};
+use tokio::{sync::watch, task::JoinHandle, time::timeout};
 
 use super::{reading, Reading, Row, State};
 use crate::ability_helper::{permission_prompt::Start, Failure, PermissionStatus::*};
@@ -22,18 +22,46 @@ struct Flight {
     task: JoinHandle<()>,
 }
 
+impl Flight {
+    // The task owns the sender, so the channel closes as the task ends. The
+    // handle alone can still say "running" in that moment.
+    fn ended(&self) -> bool {
+        self.task.is_finished() || self.answer.has_changed().is_err()
+    }
+}
+
+/// How long a second request waits for a question that the person may just have
+/// answered. The first request's reader still has to report that and to end.
+const ENDING: Duration = Duration::from_millis(500);
+
 impl Tasks {
+    /// Ask once for each permission at a time: a second request joins the first.
+    /// Alfonso sends one when its window is in front again, often in the moment
+    /// after the answer. It must not get the "not requested" from before it.
     pub(super) async fn request<F: Future<Output = ()> + Send + 'static>(
         &self,
         row: Row,
         run: impl FnOnce(watch::Receiver<bool>, watch::Sender<Option<Reading>>) -> F,
     ) -> Reading {
+        let mut joined = {
+            let state = self.state.lock().unwrap();
+            state
+                .flights
+                .get(&row)
+                .filter(|flight| !flight.ended())
+                .map(|flight| flight.answer.clone())
+        };
+        if let Some(answer) = &mut joined {
+            if answer.borrow_and_update().is_some() {
+                let _ = timeout(ENDING, answer.changed()).await;
+            }
+        }
         let mut answer = {
             let mut state = self.state.lock().unwrap();
             if state.stopped {
                 return reading(row, State::Unknown);
             }
-            state.flights.retain(|_, flight| !flight.task.is_finished());
+            state.flights.retain(|_, flight| !flight.ended());
             state
                 .flights
                 .entry(row)

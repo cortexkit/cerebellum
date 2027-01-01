@@ -208,6 +208,39 @@ async fn two_permission_request_presses_share_one_reader_while_it_waits() {
     tasks.stop_and_join().await;
 }
 
+/// The person answers and Alfonso's window comes to the front in the same
+/// moment, so its next request can arrive before the first reader has ended.
+#[tokio::test(start_paused = true)]
+async fn a_request_right_after_the_answer_gets_the_answer() {
+    let tasks = Tasks::default();
+    let (first, mut reader) = fixture();
+    let (answer, ()) = tokio::join!(ask(first.clone(), &tasks), async {
+        setup(&mut reader, Reply::Prompting).await;
+        assert!(matches!(
+            read_frame(&mut reader, REQUEST_MAX).await.unwrap(),
+            Request::Proceed
+        ));
+    });
+    assert_eq!(answer.state, State::NotRequested);
+    let granted = || Reply::Setup {
+        status: PermissionStatus::Granted,
+    };
+    let (second, mut next_reader) = fixture();
+    let (answer, (), ()) = tokio::join!(
+        ask(second.clone(), &tasks),
+        async {
+            tokio::time::sleep(ENDING / 2).await;
+            write_frame(&mut reader, &granted(), REPLY_MAX)
+                .await
+                .unwrap();
+        },
+        setup(&mut next_reader, granted())
+    );
+    assert_eq!(answer.state, State::Granted);
+    assert_eq!(first.life.reaps.load(Ordering::SeqCst), 1);
+    tasks.stop_and_join().await;
+}
+
 #[tokio::test]
 async fn permission_request_teardown_kills_and_reaps_the_unanswered_reader() {
     #[cfg(not(target_os = "macos"))]
