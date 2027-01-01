@@ -7,7 +7,7 @@ use super::{
     append_ustar, bind, call_frame, digest, entorhinal, planes, request, Catalog, Published,
     CHANNEL,
 };
-use crate::ability_catalog::{CHECK, SERVICE};
+use cerebellum_ability_service::ability_catalog::{CHECK, SERVICE};
 
 const WRITE_VECTORS: &str = "CEREBELLUM_WRITE_ABILITY_INSTALL_REVIEW_VECTORS";
 const NAME: &str = "@cortexkit/ability-install-check";

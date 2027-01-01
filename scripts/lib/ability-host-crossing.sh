@@ -6,31 +6,38 @@ source "$(dirname "${BASH_SOURCE[0]}")/fail-closed-exit.sh"
 root=$(mktemp -d)
 root=$(cd "$root" && pwd -P)
 trap 'fail_closed_exit rm -rf -- "$root"' EXIT
-case_name=ability_catalog::service_fixture::lookup::key_isolation::installed_ability_across_host_change
+case_name=catalog::service_fixture::lookup::key_isolation::installed_ability_across_host_change
 # These run in both programs, and each expects what its own program supports.
 own_build_tests=(
-    ability_catalog::service_fixture::lookup::list_and_unknown_show_only_committed_root_metadata_without_copy_reads
-    ability_catalog::service_fixture::lookup::key_then_revocation_then_platform_refuse_without_loading_package_bytes
-    ability_catalog::service_fixture::lookup::unavailable_installed_rows_match_the_recorded_list_sample
-    ability_catalog::service_fixture::lookup::host_unreviewed_list_row_matches_the_recorded_sample
-    ability_catalog::service_fixture::lookup::codemode_sample::automations_and_guides_match_the_recorded_sample
-    ability_catalog::service_fixture::lookup::codemode_sample::codemode_lists_its_own_agent_and_matches_the_recorded_sample
-    ability_catalog::service_fixture::grant_effects::live_applied_write_failure_blocks_catalog_use_and_list_until_detached_retry
+    catalog::service_fixture::lookup::list_and_unknown_show_only_committed_root_metadata_without_copy_reads
+    catalog::service_fixture::lookup::key_then_revocation_then_platform_refuse_without_loading_package_bytes
+    catalog::service_fixture::lookup::unavailable_installed_rows_match_the_recorded_list_sample
+    catalog::service_fixture::lookup::host_unreviewed_list_row_matches_the_recorded_sample
+    catalog::service_fixture::lookup::codemode_sample::automations_and_guides_match_the_recorded_sample
+    catalog::service_fixture::lookup::codemode_sample::codemode_lists_its_own_agent_and_matches_the_recorded_sample
+)
+lib_tests=(
+    ability_tests::catalog::service_fixture::grant_effects::live_applied_write_failure_blocks_catalog_use_and_list_until_detached_retry
     management_dispatch::ability_access::tests::grant::a_grant_whose_marker_write_fails_still_succeeds_and_publishes
     management_dispatch::ability_access::tests::grant::catalog_settings_fence_refuses_a_reinstall_and_fresh_turn_on_clears_the_marker
     management_dispatch::ability_access::tests::grant_items::an_installed_item_is_rechecked_with_the_batch_and_a_lost_marker_write_still_succeeds
 )
 
 build() {
-    local binary
-    binary=$(cargo test --locked -p cerebellum --lib --no-run --message-format=json-render-diagnostics |
-        jq -ser '[.[] | select(.reason=="compiler-artifact" and .target.name=="cerebellum" and .profile.test and .executable) | .executable] | if length==1 then .[0] else error("expected one module test program") end')
-    cp "$binary" "$root/$1"
+    local binary name=$1
+    shift
+    binary=$(cargo test --locked -p cerebellum "$@" --no-run --message-format=json-render-diagnostics |
+        jq -ser --arg name "$name" '[.[] | select(.reason=="compiler-artifact" and .target.name==$name and .profile.test and .executable) | .executable] | if length==1 then .[0] else error("expected one module test program: " + $name) end')
+    cp "$binary" "$root/$name-$key"
 }
 unset CEREBELLUM_ABILITY_PACKAGE_HOST_REVIEW_REVISION
-build without
+key=without
+build abilities --test abilities
+build cerebellum --lib
 export CEREBELLUM_ABILITY_PACKAGE_HOST_REVIEW_REVISION=ability-package-host-ci
-build with
+key=with
+build abilities --test abilities
+build cerebellum --lib
 
 # A test program also succeeds when a name matches nothing or the test is
 # ignored, so compare all of its result lines with the tests that must pass.
@@ -68,10 +75,10 @@ refuses() {
         exit 1
     fi
 }
-"$root/without" --exact "$case_name" > "$root/result"
+"$root/abilities-without" --exact "$case_name" > "$root/result"
 grep -Fq "test $case_name ... ignored" "$root/result"
 refuses require_passed "$root/result" "$case_name"
-"$root/without" --exact "$case_name::matches_nothing" > "$root/result"
+"$root/abilities-without" --exact "$case_name::matches_nothing" > "$root/result"
 refuses require_passed "$root/result" "$case_name"
 printf 'test %s ... ok\n' "${own_build_tests[0]}" > "$root/result"
 refuses require_passed "$root/result" "${own_build_tests[@]}"
@@ -82,15 +89,17 @@ refuses require_passed "$root/result" "$case_name"
 
 for key in without with; do
     echo "Installed-ability tests: $key host support"
-    "$root/$key" --exact "${own_build_tests[@]}" | tee "$root/result"
+    "$root/abilities-$key" --exact "${own_build_tests[@]}" | tee "$root/result"
     require_passed "$root/result" "${own_build_tests[@]}"
+    "$root/cerebellum-$key" --exact "${lib_tests[@]}" | tee "$root/result"
+    require_passed "$root/result" "${lib_tests[@]}"
 done
 
 exercise() {
     local phase=$1 key=$2
     echo "Catalog crossing: $phase $key host support"
     # The named test also checks which support was actually compiled in.
-    CEREBELLUM_CROSSING_PHASE=$phase-$key "$root/$key" --ignored --exact "$case_name" | tee "$root/result"
+    CEREBELLUM_CROSSING_PHASE=$phase-$key "$root/abilities-$key" --ignored --exact "$case_name" | tee "$root/result"
     require_passed "$root/result" "$case_name"
 }
 for before in without with; do

@@ -2,9 +2,10 @@ use super::{
     calls::{invoke, invoke_with_args, reply, settings},
     planes, Home, Loaded,
 };
+use cerebellum::{for_tests::abilities::cause_samples, Planes};
 #[cfg(ability_package_host_reviewed)]
-use crate::ability_catalog::reader::CatalogOpener;
-use crate::ability_catalog::{
+use cerebellum_ability_service::ability_catalog::reader::CatalogOpener;
+use cerebellum_ability_service::ability_catalog::{
     reader::CallError,
     reconcile::{
         tests::{
@@ -18,12 +19,11 @@ use crate::ability_catalog::{
         CatalogIdentity, Reconciler,
     },
 };
-#[cfg(target_os = "linux")]
-use crate::ability_grants::{turn_on::AbilityVersion, GrantRow, Picks};
-use crate::{test_support::cause_samples, Planes};
 #[cfg(ability_package_host_reviewed)]
 use cerebellum_permissions::ability_catalog::test_packages::Catalog;
 use cerebellum_permissions::ability_catalog::test_packages::Published;
+#[cfg(target_os = "linux")]
+use cerebellum_permissions::ability_grants::{turn_on::AbilityVersion, GrantRow, Picks};
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -90,7 +90,7 @@ fn names(entries: &[Value]) -> Vec<&str> {
         .collect()
 }
 
-pub(in crate::ability_tests::catalog) async fn grant(
+pub(in crate::catalog) async fn grant(
     planes: &Planes,
     agent: &str,
     name: &str,
@@ -142,9 +142,7 @@ async fn unknown_off_platform_builtin_still_suggests_applied_roots() {
     let install = home.load();
     catalog_io!(install_card_version(&install, 1, "1.0.0", "inc", false)).await;
     let mut planes = planes(&install);
-    Arc::get_mut(&mut planes.management)
-        .unwrap()
-        .abilities
+    cerebellum::for_tests::abilities::abilities_mut(&mut planes)
         .reader_mut()
         .pretend(cerebellum_ability::Platform::Linux);
     let unknown = unknown(&planes, "@cortexkit/ability-mail").await;
@@ -161,7 +159,7 @@ async fn prefetched_copy_is_neither_selectable_nor_listed() {
     // Hold a stand-in for the shared slot without stalling any other test.
     static BUSY_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
     let busy = BUSY_SLOT.try_acquire().unwrap();
-    crate::ability_catalog::module_load::TEST_COMPILE_SLOT
+    cerebellum_ability_service::ability_catalog::module_load::TEST_COMPILE_SLOT
         .scope(&BUSY_SLOT, catalog_io!(prefetch(&install, bytes, &pin)))
         .await;
     drop(busy);
@@ -262,7 +260,7 @@ async fn offline_alteration_refuses_use_and_turn_on_but_allows_turn_off() {
     let reopened = home.load();
     let planes = planes(&reopened);
     let before = grant_store(&reopened).snapshot(AGENT, ROOT).unwrap();
-    let invalid_before = crate::ability_catalog::copy_store::health_counts().0;
+    let invalid_before = cerebellum_ability_service::ability_catalog::copy_store::health_counts().0;
     let code = host_outcome("ability_copy_invalid");
     assert_eq!(reply(&invoke(&planes, ROOT, true).await)["outcome"], code);
     assert_eq!(
@@ -270,7 +268,10 @@ async fn offline_alteration_refuses_use_and_turn_on_but_allows_turn_off() {
         code
     );
     if cfg!(ability_package_host_reviewed) {
-        assert!(crate::ability_catalog::copy_store::health_counts().0 >= invalid_before + 2);
+        assert!(
+            cerebellum_ability_service::ability_catalog::copy_store::health_counts().0
+                >= invalid_before + 2
+        );
     } else {
         assert_eq!(copy_store(&reopened).applied_loads.load(Relaxed), 0);
     }
@@ -329,9 +330,11 @@ async fn verified_catalog_module_refused_by_host_counts_and_keeps_the_grant() {
     // Simulate a copy left by a build that checked archive identity but not Wasm admissibility.
     let catalog = Catalog::new(vec![bytes]);
     let mut route = catalog.open().await.unwrap();
-    let mut reader =
-        crate::ability_catalog::reader::CatalogReader::new(route.as_mut(), untimed_deadline());
-    let verified = crate::ability_catalog::verify::read_archived_package(
+    let mut reader = cerebellum_ability_service::ability_catalog::reader::CatalogReader::new(
+        route.as_mut(),
+        untimed_deadline(),
+    );
+    let verified = cerebellum_ability_service::ability_catalog::verify::read_archived_package(
         &mut reader,
         &serde_json::from_value(pin.clone()).unwrap(),
     )
@@ -352,7 +355,7 @@ async fn verified_catalog_module_refused_by_host_counts_and_keeps_the_grant() {
         let ModuleControlResponse::HealthCheck {
             metrics: Some(metrics),
             ..
-        } = crate::control::health_report(&planes.health, &planes.routes, Some(&planes))
+        } = cerebellum::for_tests::abilities::health_report(&planes)
         else {
             panic!("expected a health report with metrics")
         };
@@ -405,9 +408,7 @@ fn recorded_list_reply(name: &str) -> Vec<u8> {
 fn linux_list_planes(install: &Loaded) -> Planes {
     let mut planes = planes(install);
     // Built-in rows must not depend on the host running the test.
-    std::sync::Arc::get_mut(&mut planes.management)
-        .unwrap()
-        .abilities
+    cerebellum::for_tests::abilities::abilities_mut(&mut planes)
         .reader_mut()
         .pretend(cerebellum_ability::Platform::Linux);
     planes

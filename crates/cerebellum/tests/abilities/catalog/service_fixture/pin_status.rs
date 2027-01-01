@@ -7,7 +7,7 @@ use super::{
     lookup::grant,
     planes, Home, Loaded,
 };
-use crate::ability_catalog::{
+use cerebellum_ability_service::ability_catalog::{
     reader::{CallError, CatalogOpener, OpenedRoute},
     reconcile::tests::{copy_store, grant_store, pin_status, reports_queued, ROOT},
 };
@@ -31,7 +31,7 @@ pub(super) async fn assert_offline_refusal(install: &Loaded) {
     };
     let mut planes = planes(install);
     cerebellum_ability_service::for_tests::catalog::set_opener(
-        Arc::get_mut(planes.catalog.as_mut().unwrap()).unwrap(),
+        cerebellum::for_tests::abilities::unique_catalog(&mut planes),
         Arc::new(Offline),
     );
     let before = grant_store(install).snapshot(AGENT, ROOT).unwrap();
@@ -73,7 +73,7 @@ async fn degraded_tombstone_survives_an_active_without_status_and_a_locked_only_
     pin_status::locked_restart(
         &home,
         assert_offline_refusal,
-        crate::event_publish::Publisher::drain_queued_access_changes,
+        cerebellum::for_tests::abilities::catalog::Publisher::drain_queued_access_changes,
     )
     .await;
 }
@@ -90,7 +90,7 @@ async fn status_marks_at_the_applied_revision_even_with_a_newer_unresolved_ack()
     pin_status::unresolved_ack(
         &home,
         assert_offline_refusal,
-        crate::event_publish::Publisher::drain_queued_access_changes,
+        cerebellum::for_tests::abilities::catalog::Publisher::drain_queued_access_changes,
     )
     .await;
 }

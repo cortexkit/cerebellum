@@ -1,13 +1,15 @@
 use super::*;
-use crate::{
-    ability_catalog::{reconcile::tests::Unsupported, CHECK, PREFETCH, SERVICE},
-    ability_grants::turn_on::AbilityVersion,
-    ability_tests::catalog::check_tests,
-    cingulate_client::{desk::ConsentDesk, ScriptedCingulate},
-};
+use cerebellum::for_tests::abilities::catalog as check_tests;
 use cerebellum_ability::{
     package::{builtin_manifest, parse_builtin},
     Token,
+};
+use cerebellum_ability_service::ability_catalog::{
+    reconcile::tests::Unsupported, CHECK, PREFETCH, SERVICE,
+};
+use cerebellum_permissions::{
+    ability_grants::turn_on::AbilityVersion,
+    cingulate_client::{desk::ConsentDesk, ScriptedCingulate},
 };
 use subc_protocol::FrameType;
 
@@ -30,7 +32,7 @@ async fn installed_ability_across_host_change() {
     assert_eq!(reviewed, key == "with");
     assert_eq!(
         reviewed,
-        crate::ABILITY_PACKAGE_HOST_REVIEW_REVISION.is_some()
+        cerebellum::ABILITY_PACKAGE_HOST_REVIEW_REVISION.is_some()
     );
 
     // The test runner supplies a private, disposable working directory. Never
@@ -62,7 +64,9 @@ async fn installed_ability_across_host_change() {
             if state == "given" {
                 seed(&install, row(&install, AGENT).0);
             } else if state == "withdrawn" {
-                crate::ability_catalog::reconcile::tests::mark_withdrawn(&install, AGENT);
+                cerebellum_ability_service::ability_catalog::reconcile::tests::mark_withdrawn(
+                    &install, AGENT,
+                );
             }
         }
         assert!(install.installed(ROOT));
@@ -107,9 +111,9 @@ async fn package_host_release_key_isolated() {
     let revision = option_env!("CEREBELLUM_ABILITY_PACKAGE_HOST_REVIEW_REVISION")
         .filter(|value| !value.trim().is_empty());
     assert_eq!(cfg!(ability_package_host_reviewed), revision.is_some());
-    assert_eq!(crate::ABILITY_PACKAGE_HOST_REVIEW_REVISION, revision);
+    assert_eq!(cerebellum::ABILITY_PACKAGE_HOST_REVIEW_REVISION, revision);
 
-    let manifest = crate::manifest_for_inspection();
+    let manifest = cerebellum::manifest_for_inspection();
     assert!(manifest["capabilities"]["provides"]
         .as_array()
         .unwrap()
@@ -142,14 +146,14 @@ async fn package_host_release_key_isolated() {
         ),
     );
     let mut planes = planes(&install);
-    planes.catalog = Some(consumer.clone());
-    Arc::get_mut(&mut planes.management)
-        .unwrap()
-        .abilities
-        .abilities =
+    cerebellum::for_tests::abilities::install_catalog(&mut planes, consumer.clone());
+    cerebellum::for_tests::abilities::abilities_mut(&mut planes).abilities =
         cerebellum_ability_service::for_tests::ability::stores::fake_calendar_plane().into();
     let consent = ScriptedCingulate::new();
-    planes.consent = Arc::new(ConsentDesk::new(Arc::new(consent.clone())));
+    cerebellum::for_tests::abilities::set_consent(
+        &mut planes,
+        Arc::new(ConsentDesk::new(Arc::new(consent.clone()))),
+    );
 
     let (kind, body) = check_tests::bind(&planes, Some(check_tests::entorhinal()), SERVICE).await;
     assert_eq!(kind, FrameType::Response, "{body}");
@@ -192,13 +196,13 @@ async fn package_host_release_key_isolated() {
     let version = AbilityVersion::from_package(&calendar);
     seed(
         &install,
-        crate::ability_grants::GrantRow {
+        cerebellum_permissions::ability_grants::GrantRow {
             agent_id: AGENT.into(),
             ability: version.ability,
             reach_digest: version.reach_digest,
             reach: version.reach,
             acts_allowed: version.acts,
-            picks: crate::ability_grants::Picks {
+            picks: cerebellum_permissions::ability_grants::Picks {
                 apps: vec![],
                 sites: vec![],
                 stores: [(Token::Calendar.as_str().into(), vec!["second".into()])].into(),

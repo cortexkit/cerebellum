@@ -341,7 +341,7 @@ pub(super) async fn handle_control_request(
     send_control_response(&frame, writer, response_body).await
 }
 
-#[cfg(test)]
+#[cfg(any(test, module_fixtures))]
 pub(super) fn health_report(
     health_state: &HealthState,
     route_bindings: &RouteBindings,

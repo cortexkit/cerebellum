@@ -3,7 +3,7 @@
 //! Nothing here switches installed-ability support on or off while it runs.
 
 use super::*;
-use crate::ability_catalog::reconcile::tests::Unsupported;
+use cerebellum_ability_service::ability_catalog::reconcile::tests::Unsupported;
 
 const HOST_REVIEWED: bool = cfg!(ability_package_host_reviewed);
 
@@ -190,7 +190,7 @@ pub(super) async fn check_refusals(install: &Loaded, planes: &Planes) {
             listing.iter().find(|row| row["ability"] == name).unwrap()["unavailable"],
             code
         );
-        let identity = crate::ability_catalog::reconcile::CatalogIdentity {
+        let identity = cerebellum_ability_service::ability_catalog::reconcile::CatalogIdentity {
             name: name.into(),
             version: "1.0.0".into(),
             incarnation: "inc".into(),

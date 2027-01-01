@@ -44,6 +44,11 @@ pub(crate) use changes::turns as change_turns;
 pub(crate) struct NotesSource(Worker<Question>);
 
 pub(crate) fn source() -> Result<Arc<NotesSource>, Refusal> {
+    // The native reader can start Notes and ask for Automation permission.
+    // Whole-module fixtures must use their scripted reader instead.
+    if cfg!(all(ability_fixtures, not(test))) {
+        return Err(Refusal::SourceFailed);
+    }
     static SOURCE: OnceLock<Result<Arc<NotesSource>, Refusal>> = OnceLock::new();
     SOURCE
         .get_or_init(|| {

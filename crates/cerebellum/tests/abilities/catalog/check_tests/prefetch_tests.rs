@@ -1,5 +1,6 @@
 use std::{fs, path::PathBuf};
 
+use cerebellum::for_tests::abilities::{unique_catalog, unix_now_ms};
 use cortexkit_test_support::ScratchDir;
 
 use super::*;
@@ -18,7 +19,7 @@ impl Prefetch {
         let root = path.join("cortexkit/cerebellum/abilities/packages");
         let mut check = Check::new(packages, change, 0).await;
         for_tests::set_copies(
-            Arc::get_mut(check.planes.catalog.as_mut().unwrap()).unwrap(),
+            unique_catalog(&mut check.planes),
             Arc::new(CopyStore::startup(&path)),
         );
         let packages = check.pins.clone();
@@ -42,7 +43,7 @@ impl Prefetch {
     async fn health(&self) -> Value {
         let frame = request(0, json!({"op":"health.check"}));
         let (writer, mut outgoing) = mpsc::channel(1);
-        crate::handle_frame_for_test(frame, &writer, &self.check.planes)
+        handle_frame_for_test(frame, &writer, &self.check.planes)
             .await
             .unwrap();
         let (kind, body) = decode(outgoing.try_recv().unwrap());
@@ -200,7 +201,7 @@ async fn prefetch_health_records_overwrites_and_clears_the_last_refusal() {
         )
     };
     assert!(prefetch.health().await.is_null());
-    let before = crate::event_publish::unix_now_ms();
+    let before = unix_now_ms();
     assert_eq!(
         run(0).await,
         (
@@ -216,7 +217,7 @@ async fn prefetch_health_records_overwrites_and_clears_the_last_refusal() {
         .unwrap()
         .as_u64()
         .unwrap();
-    assert!((before..=crate::event_publish::unix_now_ms()).contains(&when));
+    assert!((before..=unix_now_ms()).contains(&when));
     assert_eq!(
         last,
         json!({"package":"@acme/ability-sample","version":"1.0.0","reason":"archive_invalid","rule":"path_duplicate","offset":duplicate_offset,"member":"module.wasm"})

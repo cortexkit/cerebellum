@@ -16,25 +16,27 @@ use super::{
     pin_status::assert_offline_refusal,
     Home, Loaded,
 };
-use crate::{
-    ability_catalog::{
-        reader::{CallError, CatalogOpener, CatalogReadReply, CatalogReadRoute, OpenedRoute},
-        reconcile::tests::{
-            active, assert_no_pending, calendar_fixture, capture_failures, copy_store,
-            failure_code, generation,
-            grant_effects::{row, seed},
-            grant_store, next, publish_fixture, recorded_failure_codes, recorded_failure_count,
-            reports_queued, untimed_deadline, view, Route, ACK, INSTALL, ROOT,
-        },
-        Consumer, PREFETCH, SERVICE,
+use cerebellum::for_tests::{
+    abilities::{self, catalog as check_tests},
+    route_terminal,
+};
+use cerebellum::{AcceptedBindFacts, HealthState, Planes, TerminalArbiter};
+use cerebellum_ability_service::ability_catalog::{
+    reader::{CallError, CatalogOpener, CatalogReadReply, CatalogReadRoute, OpenedRoute},
+    reconcile::tests::{
+        active, assert_no_pending, calendar_fixture, capture_failures, copy_store, failure_code,
+        generation,
+        grant_effects::{row, seed},
+        grant_store, next, publish_fixture, recorded_failure_codes, recorded_failure_count,
+        reports_queued, untimed_deadline, view, Route, ACK, INSTALL, ROOT,
     },
-    ability_tests::catalog::check_tests,
-    call_context::{CALL_DEADLINE, ROUTE_GUARD},
-    AcceptedBindFacts, Frame, FrameType, HealthState, Planes, TerminalArbiter,
+    Consumer, PREFETCH, SERVICE,
 };
 use cerebellum_ability_service::for_tests::catalog::watch_bus::{
     isolate_watch_refusal, Delivery, Driver, FakeBus,
 };
+use cerebellum_core::call_context::{CALL_DEADLINE, ROUTE_GUARD};
+use subc_protocol::{Frame, FrameType};
 
 const AGENT: &str = "agent";
 const INSTALL_KEY: &str = "catalog.install";
@@ -169,7 +171,10 @@ impl Rig {
         };
         let opener = Arc::new(script.clone());
         let install = home
-            .try_load_with_opener(crate::ability::platform(), opener.clone())
+            .try_load_with_opener(
+                cerebellum_ability_service::ability::platform(),
+                opener.clone(),
+            )
             .unwrap();
         let consumer = Arc::new(
             cerebellum_ability_service::for_tests::catalog::consumer_with(
@@ -179,11 +184,12 @@ impl Rig {
                 Arc::default(),
             ),
         );
-        let mut planes = crate::isolated_test_planes(&Arc::new(HealthState::new()));
-        planes.catalog = Some(consumer.clone());
-        let management = Arc::get_mut(&mut planes.management).unwrap();
-        management.abilities.ability_grants = Some(grant_store(&install).clone());
-        management.abilities.abilities =
+        let mut planes =
+            cerebellum::for_tests::abilities::isolated_test_planes(&Arc::new(HealthState::new()));
+        cerebellum::for_tests::abilities::install_catalog(&mut planes, consumer.clone());
+        let abilities = abilities::abilities_mut(&mut planes);
+        abilities.ability_grants = Some(grant_store(&install).clone());
+        abilities.abilities =
             Arc::new(cerebellum_ability_service::for_tests::ability::stores::fake_calendar_plane());
         Self {
             _home: home,
@@ -203,7 +209,10 @@ impl Rig {
         let opener = Arc::new(self.script.clone());
         self.install = self
             ._home
-            .try_load_with_opener(crate::ability::platform(), opener.clone())
+            .try_load_with_opener(
+                cerebellum_ability_service::ability::platform(),
+                opener.clone(),
+            )
             .unwrap();
         self.consumer = Arc::new(
             cerebellum_ability_service::for_tests::catalog::consumer_with(
@@ -213,11 +222,9 @@ impl Rig {
                 cerebellum_ability_service::for_tests::catalog::trigger_handle(&self.consumer),
             ),
         );
-        self.planes.catalog = Some(self.consumer.clone());
-        Arc::get_mut(&mut self.planes.management)
-            .unwrap()
-            .abilities
-            .ability_grants = Some(grant_store(&self.install).clone());
+        cerebellum::for_tests::abilities::install_catalog(&mut self.planes, self.consumer.clone());
+        cerebellum::for_tests::abilities::abilities_mut(&mut self.planes).ability_grants =
+            Some(grant_store(&self.install).clone());
     }
 
     fn read(&self, read: Read) {
@@ -239,10 +246,10 @@ impl Rig {
 
     async fn flow(&self) -> Value {
         let frame = use_frame();
-        let terminal = Arc::new(TerminalArbiter::new(frame.clone()));
+        let terminal = route_terminal(frame.clone());
         let value = self.use_ability(frame, terminal.clone(), true).await;
         assert_eq!(
-            terminal.guest_started_for_test(),
+            abilities::guest_started(&terminal),
             value.get("result").is_some()
         );
         value
@@ -278,9 +285,11 @@ impl Rig {
     ) -> Value {
         let mut facts = tool_facts(flow);
         facts.scope.as_mut().unwrap().attributes.delegates = !flow;
-        self.planes
-            .routes
-            .insert(frame.header.channel, frame.header.epoch, facts.clone());
+        abilities::routes(&self.planes).insert(
+            frame.header.channel,
+            frame.header.epoch,
+            facts.clone(),
+        );
         let (writer, mut outgoing) = mpsc::channel(8);
         let args = json!({"ability":name,"action":action,"input":{}});
         let end = Instant::now() + Duration::from_secs(2);
@@ -288,10 +297,10 @@ impl Rig {
             .scope(
                 end,
                 ROUTE_GUARD.scope(
-                    Arc::new(self.planes.health.enter_request()),
-                    crate::terminal_arbiter::scope_call(
+                    Arc::new(abilities::health(&self.planes).enter_request()),
+                    cerebellum::for_tests::with_terminal(
                         terminal,
-                        crate::tool_dispatch::ability_calls::handle(
+                        cerebellum::for_tests::abilities::handle_ability(
                             &frame,
                             &writer,
                             &facts,
@@ -322,7 +331,7 @@ impl Rig {
         facts.operator_app = Some(OperatorApp::new("alfonso-desktop", 42));
         let frame = Frame::build(
             FrameType::Request,
-            crate::control_flags(),
+            cerebellum::control_flags(),
             19,
             1,
             7,
@@ -338,7 +347,7 @@ impl Rig {
         CALL_DEADLINE
             .scope(
                 start + budget,
-                crate::management_dispatch::handle_management_request(
+                cerebellum::for_tests::abilities::handle_management_request(
                     frame,
                     &writer,
                     &facts,
@@ -364,7 +373,7 @@ impl Rig {
 fn use_frame() -> Frame {
     Frame::build(
         FrameType::Request,
-        crate::control_flags(),
+        cerebellum::control_flags(),
         20,
         1,
         7,
@@ -395,7 +404,7 @@ async fn watching_with_paused_deadline<T>(
     slot: &'static Semaphore,
     work: impl Future<Output = T>,
 ) -> T {
-    let real_end = std::time::Instant::now() + crate::test_support::HANG_GUARD;
+    let real_end = std::time::Instant::now() + cerebellum::test_support::HANG_GUARD;
     // Schema validation and the guest compare the absolute call deadline to
     // real time. Start the paused clock at the watchdog's deadline so a slow
     // compile cannot expire the ability call on only one of the two clocks.
@@ -413,7 +422,7 @@ async fn watching_with_paused_deadline<T>(
             let _ = expire.send(());
         }
     });
-    let trial = crate::ability_catalog::module_load::TEST_COMPILE_SLOT
+    let trial = cerebellum_ability_service::ability_catalog::module_load::TEST_COMPILE_SLOT
         .scope(slot, watching(consumer, bus, work));
     let result = tokio::select! {
         biased;
@@ -429,7 +438,7 @@ fn health(rig: &Rig) -> Map<String, Value> {
     let subc_protocol::session::ModuleControlResponse::HealthCheck {
         metrics: Some(Value::Object(metrics)),
         ..
-    } = crate::control::health_report(&rig.planes.health, &rig.planes.routes, Some(&rig.planes))
+    } = cerebellum::for_tests::abilities::health_report(&rig.planes)
     else {
         panic!("health metrics are missing");
     };
@@ -803,7 +812,7 @@ async fn fallback_ticks_do_not_queue_copy_workers_behind_a_timed_out_read() {
     let (release, hold) = std::sync::mpsc::channel::<()>();
     copy_store(&rig.install).before_prefetched_read(move || {
         let _ = started.send(());
-        let _ = hold.recv_timeout(crate::test_support::HANG_GUARD);
+        let _ = hold.recv_timeout(cerebellum::test_support::HANG_GUARD);
     });
     let before = health(&rig).get(BUSY).and_then(Value::as_u64).unwrap_or(0);
     let consumer = rig.consumer.clone();
@@ -871,7 +880,7 @@ async fn recovered_watch_retry(fail_first: Option<FailurePoint>) {
     let (release, hold) = std::sync::mpsc::channel::<()>();
     copy_store(&rig.install).before_prefetched_read(move || {
         let _ = started.send(());
-        let _ = hold.recv_timeout(crate::test_support::HANG_GUARD);
+        let _ = hold.recv_timeout(cerebellum::test_support::HANG_GUARD);
     });
     let consumer = rig.consumer.clone();
     let work = async move {
@@ -1026,15 +1035,14 @@ async fn refused_watch_prefetch_reconciles_only_after_the_ready_reply_flushes() 
             request.header.corr += u64::from(!fail_flush);
             // A failed writer stops admitting replies for that connection.
             // Give the retry fresh egress but keep the catalog and route binding.
-            let mut planes = rig.planes.clone();
-            planes.egress_deadlines = Arc::default();
+            let planes = abilities::fresh_egress(&rig.planes);
             let (writer, queued) = mpsc::channel(1);
             let (mut peer, socket) = tokio::io::duplex(1);
-            let write = crate::egress::drain_writer(socket, queued, planes.egress_deadlines.clone());
+            let write = abilities::drain_writer(socket, queued, &planes);
             tokio::pin!(write);
             // Register the writer before dispatch so the reply can attach
             // its delivery to this queue, as on a live connection.
-            crate::handle_frame_for_test(request, &writer, &planes)
+            cerebellum::handle_frame_for_test(request, &writer, &planes)
                 .await
                 .unwrap();
             drop(writer);
@@ -1057,7 +1065,7 @@ async fn refused_watch_prefetch_reconciles_only_after_the_ready_reply_flushes() 
                 continue;
             }
             let mut reply_stream = first.as_slice().chain(peer);
-            let (frame, flush) = tokio::join!(crate::read_frame(&mut reply_stream), write);
+            let (frame, flush) = tokio::join!(subc_transport::read_frame(&mut reply_stream), write);
             flush.unwrap();
             assert_eq!(
                 reply(&frame.unwrap().unwrap()),
@@ -1234,8 +1242,8 @@ async fn initial_dial_failure_parks_until_an_inbound_trigger() {
 #[cfg(ability_package_host_reviewed)]
 #[tokio::test]
 async fn k4_installed_broad_mail_wakes_the_bus_but_builtin_mail_does_not() {
-    use crate::{ability_grants::GuardRefusal, module_runtime::shared_bus::SharedBus};
     use cerebellum_ability_service::for_tests::catalog::next_watch_connections;
+    use cerebellum_permissions::{ability_grants::GuardRefusal, shared_bus::SharedBus};
     use cortexkit_bus_client::ConnectionState;
     use std::{
         pin::Pin,
@@ -1284,7 +1292,7 @@ async fn k4_installed_broad_mail_wakes_the_bus_but_builtin_mail_does_not() {
     let frame = use_frame();
     rig.use_named(
         frame.clone(),
-        Arc::new(TerminalArbiter::new(frame)),
+        route_terminal(frame),
         true,
         "@cortexkit/ability-mail",
         "mailboxes.list",
@@ -1335,7 +1343,7 @@ async fn stalled_generation_read_leaves_half_the_settings_deadline_for_the_appli
 #[tokio::test(start_paused = true)]
 async fn refused_watch_first_attended_use_applies_then_runs_only_after_the_card_even_if_reconnect_stalls(
 ) {
-    use crate::cingulate_client::{
+    use cerebellum_permissions::cingulate_client::{
         desk::ConsentDesk, features::CingulateFeatures, wire, Reply, ScriptedCingulate,
     };
 
@@ -1347,7 +1355,10 @@ async fn refused_watch_first_attended_use_applies_then_runs_only_after_the_card_
         card_presence: true,
         ..Default::default()
     }));
-    rig.planes.consent = Arc::new(ConsentDesk::new(Arc::new(consent.clone())));
+    cerebellum::for_tests::abilities::set_consent(
+        &mut rig.planes,
+        Arc::new(ConsentDesk::new(Arc::new(consent.clone()))),
+    );
     let (called, awaiting) = oneshot::channel();
     let (allow, answer) = oneshot::channel();
     consent
@@ -1370,12 +1381,12 @@ async fn refused_watch_first_attended_use_applies_then_runs_only_after_the_card_
         refused(&mut driver, &rig, before).await;
         rig.saw_read().await;
         let frame = use_frame();
-        let terminal = Arc::new(TerminalArbiter::new(frame.clone()));
+        let terminal = route_terminal(frame.clone());
         let respond = async {
             awaiting.await.unwrap();
             rig.saw_read().await;
             rig.assert_applied();
-            assert!(!terminal.guest_started_for_test());
+            assert!(!abilities::guest_started(&terminal));
             assert!(grant_store(&rig.install).snapshot(AGENT, ROOT).unwrap().row.is_none());
 
             // Hold the reconcile lock while the card settles and the next
@@ -1392,7 +1403,7 @@ async fn refused_watch_first_attended_use_applies_then_runs_only_after_the_card_
         let (attended, ()) = tokio::join!(rig.use_ability(frame, terminal.clone(), false), respond);
         let expected = json!({"ability":ROOT,"version":"1.0.0","action":"sample.read","result":{}});
         assert_eq!(attended, expected);
-        assert!(terminal.guest_started_for_test());
+        assert!(abilities::guest_started(&terminal));
         assert!(grant_store(&rig.install).snapshot(AGENT, ROOT).unwrap().row.is_some());
         assert!(reports_queued(&rig.install) > 0, "the catalog report is queued, not sent by settlement");
         assert_eq!(rig.flow().await, expected);
@@ -1529,6 +1540,6 @@ fn ability_reconcile_schedules_only_the_marker_watch_and_the_detached_commit() {
             assert!(!code.contains(extra), "unexpected scheduling: {extra}");
         }
     }
-    let startup = include_str!("../../../module_runtime.rs");
+    let startup = include_str!("../../../../src/module_runtime.rs");
     assert_eq!(startup.matches("marker_watch::start(").count(), 1);
 }

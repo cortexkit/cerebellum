@@ -20,7 +20,10 @@ pub async fn ask(
 ) {
     use crate::ability::{ability_launcher_kind, AbilityLauncherKind};
 
-    let path = (ability_launcher_kind() == AbilityLauncherKind::Verified)
+    // Permission fixtures call Reader::ask with a scripted launcher. The
+    // default path can start a signed helper and ask the person for access.
+    let path = (!cfg!(ability_fixtures)
+        && ability_launcher_kind() == AbilityLauncherKind::Verified)
         .then(|| macos::installed_directory(UnitKind::Pim))
         .flatten()
         .map(|dir| dir.join(helper_identifier(UnitKind::Pim)));

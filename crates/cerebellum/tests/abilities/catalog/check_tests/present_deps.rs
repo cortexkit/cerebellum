@@ -1,4 +1,5 @@
 use super::{call_frame, decode, Check, Fixture, ARCHIVE, CHANNEL, EPOCH};
+use cerebellum::control_flags;
 use serde_json::{json, Value};
 use subc_protocol::{Frame, FrameType};
 
@@ -12,7 +13,7 @@ async fn persona_sample_is_rejected_as_an_unsupported_kind() {
     let request = sample[0]["request"].as_str().unwrap();
     let frame = Frame::build(
         FrameType::Request,
-        crate::control_flags(),
+        control_flags(),
         CHANNEL,
         EPOCH,
         5,

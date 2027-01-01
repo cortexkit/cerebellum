@@ -4,12 +4,17 @@ use serde_json::{json, Value};
 use subc_protocol::FrameType;
 
 use super::Home;
-use crate::ability_catalog::reconcile::tests::{active, copy_store, publish_fixture, run, ROOT};
-use crate::{
-    ability_catalog::{CHECK, SERVICE},
-    ability_tests::catalog::check_tests::{bind, call, entorhinal},
-    HealthState, Planes,
+use cerebellum::{
+    for_tests::abilities::{
+        catalog::{bind, call, entorhinal},
+        short_browser_planes,
+    },
+    HealthState,
 };
+use cerebellum_ability_service::ability_catalog::reconcile::tests::{
+    active, copy_store, publish_fixture, run, ROOT,
+};
+use cerebellum_ability_service::ability_catalog::{CHECK, SERVICE};
 use cerebellum_permissions::ability_catalog::test_packages::{digest, Catalog, Fixture};
 
 const NEW_VERSION: &str = "1.1.0";
@@ -67,8 +72,8 @@ async fn checked_update(
             Arc::default(),
         ),
     );
-    let mut planes = Planes::new(Arc::new(HealthState::default()));
-    planes.catalog = Some(consumer);
+    let mut planes = short_browser_planes(Arc::new(HealthState::default()));
+    cerebellum::for_tests::abilities::install_catalog(&mut planes, consumer);
     let (kind, body) = bind(&planes, Some(entorhinal()), SERVICE).await;
     assert_eq!(kind, FrameType::Response, "{body}");
     let (kind, reply) = call(&planes, CHECK, std::slice::from_ref(&pin)).await;

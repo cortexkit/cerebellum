@@ -19,11 +19,9 @@ use super::{
     calendar_fixture, linux_list_planes, publish_fixture, run, seed, settings, vectors_dir, view,
     Home, Reconciler, Route, AGENT,
 };
-use crate::{
-    ability_grants::{turn_on::AbilityVersion, GrantRow, Picks},
-    AcceptedBindFacts, Planes,
-};
+use cerebellum::{AcceptedBindFacts, Planes};
 use cerebellum_ability::package::{builtin_manifest, parse_builtin, Package};
+use cerebellum_permissions::ability_grants::{turn_on::AbilityVersion, GrantRow, Picks};
 
 const PLANNER: &str = "@acme/ability-planner";
 const BROWSER_NOTES: &str = "@acme/ability-browser-notes";
@@ -83,7 +81,10 @@ fn automation_facts(agent: &str) -> AcceptedBindFacts {
     facts.agent_project_id_attested = true;
     facts.flow_id = Some("test-flow".into());
     facts.acts_as_agent = true;
-    assert_eq!(crate::ability_use::agent(&facts), Some(agent));
+    assert_eq!(
+        cerebellum_ability_service::ability_use::agent(&facts),
+        Some(agent)
+    );
     facts
 }
 
@@ -137,11 +138,11 @@ fn codemode_facts(head_module: &str) -> AcceptedBindFacts {
 /// Send one management request body on a route, returning the request bytes
 /// as sent and the reply frame.
 async fn send(planes: &Planes, facts: AcceptedBindFacts, body: Value) -> (Vec<u8>, Frame) {
-    planes.routes.insert(CHANNEL, 1, facts);
+    cerebellum::for_tests::abilities::routes(planes).insert(CHANNEL, 1, facts);
     let body = serde_json::to_vec(&body).unwrap();
     let frame = Frame::build(
         FrameType::Request,
-        crate::control_flags(),
+        cerebellum::control_flags(),
         CHANNEL,
         1,
         7,
@@ -149,7 +150,7 @@ async fn send(planes: &Planes, facts: AcceptedBindFacts, body: Value) -> (Vec<u8
     )
     .unwrap();
     let (writer, mut outgoing) = mpsc::channel(8);
-    crate::handle_frame_for_test(frame, &writer, planes)
+    cerebellum::handle_frame_for_test(frame, &writer, planes)
         .await
         .unwrap();
     let reply = tokio::time::timeout(Duration::from_secs(30), outgoing.recv())
@@ -315,7 +316,7 @@ async fn automations_and_guides_match_the_recorded_sample() {
         assert_eq!(rows[0]["guide"]["path"], "GUIDE.md");
         assert!(rows[0]["guide"]["sha256"]
             .as_str()
-            .is_some_and(crate::ability_catalog::verify::is_sha256));
+            .is_some_and(cerebellum_ability_service::ability_catalog::verify::is_sha256));
         &rows[1]
     } else {
         assert_eq!(rows.len(), 1, "{guides}");
@@ -341,7 +342,10 @@ async fn codemode_lists_its_own_agent_and_matches_the_recorded_sample() {
     let (_install, planes) = sample_planes(&home).await;
     let facts = codemode_facts("prefrontal");
     assert!(facts.flow_id.is_none());
-    assert_eq!(crate::ability_use::agent(&facts), Some(AGENT));
+    assert_eq!(
+        cerebellum_ability_service::ability_use::agent(&facts),
+        Some(AGENT)
+    );
     let (request, reply) = send(
         &planes,
         facts,
@@ -360,7 +364,10 @@ async fn codemode_refuses_foreign_agents_and_non_list_methods() {
     let home = Home::new();
     let (_install, planes) = sample_planes(&home).await;
     let facts = codemode_facts("prefrontal");
-    assert_eq!(crate::ability_use::agent(&facts), Some(AGENT));
+    assert_eq!(
+        cerebellum_ability_service::ability_use::agent(&facts),
+        Some(AGENT)
+    );
     for (method, params) in [
         ("ability_access.list", json!({"agent_id": "another-agent"})),
         ("ability_access.automations", json!({})),
@@ -404,7 +411,7 @@ async fn codemode_refuses_a_head_ineligible_for_ability_use() {
     let facts = codemode_facts("broca");
     // The runner may carry this head, but the stamp does not delegate agent authority.
     assert!(facts.head_context().is_runner_head_route());
-    assert_eq!(crate::ability_use::agent(&facts), None);
+    assert_eq!(cerebellum_ability_service::ability_use::agent(&facts), None);
     let (_, reply) = send(
         &planes,
         facts,

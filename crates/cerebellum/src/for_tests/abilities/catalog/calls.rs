@@ -16,14 +16,11 @@ fn principal(module: &str) -> Principal {
     }
 }
 
-pub(in crate::ability_tests::catalog) fn tool_facts(flow: bool) -> AcceptedBindFacts {
+pub fn tool_facts(flow: bool) -> AcceptedBindFacts {
     tool_facts_for("agent", flow)
 }
 
-pub(in crate::ability_tests::catalog) fn tool_facts_for(
-    agent: &str,
-    flow: bool,
-) -> AcceptedBindFacts {
+pub fn tool_facts_for(agent: &str, flow: bool) -> AcceptedBindFacts {
     let stamp = ScopeStamp::new(principal("prefrontal"), "catalog-test", 1, ScopeKind::Head)
         .with_attributes(
             ScopeAttributes::new()
@@ -51,16 +48,12 @@ pub(in crate::ability_tests::catalog) fn tool_facts_for(
     facts
 }
 
-pub(in crate::ability_tests::catalog) async fn invoke(
-    planes: &Planes,
-    name: &str,
-    flow: bool,
-) -> Frame {
+pub async fn invoke(planes: &Planes, name: &str, flow: bool) -> Frame {
     // This would fail input validation without the commit or withdrawn check.
     invoke_with_args(planes, name, "sample.read", false.into(), flow).await
 }
 
-pub(in crate::ability_tests::catalog) async fn invoke_with_args(
+pub async fn invoke_with_args(
     planes: &Planes,
     name: &str,
     action: &str,
@@ -97,11 +90,7 @@ pub(in crate::ability_tests::catalog) async fn invoke_with_args(
     outgoing.try_recv().unwrap()
 }
 
-pub(in crate::ability_tests::catalog) async fn settings(
-    planes: &Planes,
-    method: &str,
-    params: Value,
-) -> Frame {
+pub async fn settings(planes: &Planes, method: &str, params: Value) -> Frame {
     let mut facts = AcceptedBindFacts::from_bind(
         &BindIdentity::new("test", "catalog"),
         Some(Principal::Direct),
@@ -126,6 +115,6 @@ pub(in crate::ability_tests::catalog) async fn settings(
         .unwrap()
 }
 
-pub(in crate::ability_tests::catalog) fn reply(frame: &Frame) -> Value {
+pub fn reply(frame: &Frame) -> Value {
     serde_json::from_slice(&frame.body).unwrap()
 }

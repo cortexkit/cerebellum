@@ -2,7 +2,9 @@
 //! also in a build without the Mail commands.
 
 #[cfg(any(test, app_commands_test_support))]
-use std::{fs, path::PathBuf};
+use std::fs;
+#[cfg(any(test, module_fixtures, app_commands_test_support))]
+use std::path::PathBuf;
 
 #[cfg(any(test, app_commands_test_support))]
 use serde_json::Value;
@@ -31,7 +33,7 @@ const RECORDINGS: &str = "apple-mail-v1";
 #[cfg(test)]
 const EMAIL_SCOPE: &str = "permissions-email-scope-v1";
 
-#[cfg(any(test, app_commands_test_support))]
+#[cfg(any(test, module_fixtures, app_commands_test_support))]
 pub(super) fn vectors(set: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/vectors")

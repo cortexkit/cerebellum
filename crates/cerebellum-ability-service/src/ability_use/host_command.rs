@@ -794,9 +794,9 @@ pub(super) async fn run_change_worker(
 async fn run_adapter(_context: Context, _args: CommandArgs) -> Outcome {
     #[cfg(target_os = "macos")]
     {
-        // A unit test that installs no fake adapter gets the same answer here
-        // as on a host without Mail, and never reaches the real one.
-        if cfg!(test) {
+        // A fixture without a scripted adapter must not send an Apple Event or
+        // make macOS show a permission question.
+        if cfg!(any(test, ability_fixtures)) {
             return Outcome::Refused("internal_error");
         }
         match _args {

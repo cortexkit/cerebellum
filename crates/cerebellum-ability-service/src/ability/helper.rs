@@ -75,11 +75,14 @@ impl Helpers {
 
     #[cfg(target_os = "macos")]
     pub(super) fn at_startup(verified_launcher_enabled: bool) -> Self {
-        let launcher: Arc<dyn Launcher> = if verified_launcher_enabled {
-            Arc::new(AbilityHelperLauncher::default())
-        } else {
-            Arc::new(Unverified)
-        };
+        // A separately linked fixture supplies its own launcher. It must not
+        // spawn a helper from the installed bundle even when verification is enabled.
+        let launcher: Arc<dyn Launcher> =
+            if verified_launcher_enabled && !cfg!(all(ability_fixtures, not(test))) {
+                Arc::new(AbilityHelperLauncher::default())
+            } else {
+                Arc::new(Unverified)
+            };
         let manager = |kind| {
             Arc::new(Manager::with_directory(
                 kind,

@@ -274,7 +274,7 @@ impl Gauges {
     }
 }
 
-pub(crate) struct Publisher {
+pub struct Publisher {
     sender: mpsc::Sender<Queued>,
     receiver: Mutex<Option<mpsc::Receiver<Queued>>>,
     transport_installed: AtomicBool,
@@ -531,13 +531,13 @@ impl Publisher {
     }
 
     /// A publisher with its own counters and an in-memory display store.
-    #[cfg(test)]
+    #[cfg(any(test, module_fixtures))]
     pub(crate) fn in_memory(gauges: Arc<Gauges>) -> Self {
         Self::new(gauges)
     }
 
-    #[cfg(test)]
-    pub(crate) fn drain_queued_access_changes(&self) -> Vec<Value> {
+    #[cfg(any(test, module_fixtures))]
+    pub fn drain_queued_access_changes(&self) -> Vec<Value> {
         let mut receiver = self.receiver.lock().unwrap();
         let receiver = receiver.as_mut().expect("test publisher is not connected");
         std::iter::from_fn(|| receiver.try_recv().ok())
