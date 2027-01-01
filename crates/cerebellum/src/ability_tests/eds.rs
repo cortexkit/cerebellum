@@ -1,8 +1,5 @@
 use crate::{
     ability::{
-        for_readers::{
-            assert_refusal, body, facts, fixture, request, reserved, CALL, DESCRIBE, SCOPE_CHOICES,
-        },
         for_tests::{
             eds::{
                 self, Bus, BusFactory, Client, EdsSource, Kind, Source as EdsContainer,
@@ -13,6 +10,9 @@ use crate::{
         Refusal,
     },
     ability_grants::card_picks::{PickError, PickRequest},
+    ability_tests::readers::for_readers::{
+        assert_refusal, body, facts, fixture, request, reserved, CALL, DESCRIBE, SCOPE_CHOICES,
+    },
     Planes, TerminalArbiter,
 };
 use cerebellum_ability::{

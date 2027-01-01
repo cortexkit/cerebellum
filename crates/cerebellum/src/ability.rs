@@ -715,11 +715,9 @@ impl Refusal {
 #[cfg(test)]
 pub(crate) mod for_tests;
 #[cfg(test)]
-mod tests;
+mod reader_tests;
 #[cfg(test)]
-pub(crate) use tests::counting_mail_plane;
-#[cfg(test)]
-pub(crate) use tests::for_readers;
+pub(crate) use for_tests::stores::{counting_mail_plane, fake_calendar_plane};
 
 #[cfg(all(test, target_os = "macos"))]
 #[test]
@@ -766,7 +764,3 @@ fn default_ability_helpers_use_the_compiled_review() {
         );
     }
 }
-#[cfg(test)]
-pub(crate) use tests::fake_calendar_plane;
-#[cfg(all(test, app_commands_reviewed, mail_reviewed))]
-pub(crate) use tests::CommandHarness;

@@ -1,4 +1,7 @@
 pub(crate) use super::{serving::SourceRead, Availability, StatusSource};
+pub(crate) mod reader;
+pub(crate) mod status;
+pub(crate) mod stores;
 
 pub(crate) fn available() -> Availability {
     Availability {

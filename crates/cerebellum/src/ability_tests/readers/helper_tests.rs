@@ -3,10 +3,7 @@ use crate::ability_grants::{
     card_picks::{OfferedPicks, Target},
     Reach,
 };
-use crate::{
-    ability::helper::Helpers, ability_helper::*, ability_source::SOURCE_LIMIT,
-    terminal_arbiter::TerminalCause,
-};
+use crate::{ability_helper::*, ability_source::SOURCE_LIMIT, terminal_arbiter::TerminalCause};
 use std::{
     collections::VecDeque,
     future::Future,
@@ -343,45 +340,44 @@ fn install_helper(abilities: &mut AbilityPlane, config: Config) -> Arc<Fake> {
         config: Mutex::new(config),
         ..Default::default()
     });
-    abilities.helpers = Some(Helpers::new(
+    stores::set_helper(
+        abilities,
         "same-commit".into(),
         Arc::new(FakeLauncher(fake.clone())),
-    ));
+    );
     fake
 }
 
-impl AbilityPlane {
-    pub(crate) fn for_permission_setup_test() -> (Self, impl Fn(PermissionStatus)) {
-        let mut abilities = Self::new(Platform::MacOs, Arc::new(FakeStatus::default()), true);
-        let fake = install_helper(
-            &mut abilities,
-            Config {
-                status: PermissionStatus::Denied,
-                ..Config::default()
-            },
-        );
-        (abilities, move |status| {
-            fake.config.lock().unwrap().status = status
-        })
-    }
+pub(crate) fn for_permission_setup_test() -> (AbilityPlane, impl Fn(PermissionStatus)) {
+    let mut abilities = stores::plane(Platform::MacOs, Arc::new(FakeStatus::default()));
+    let fake = install_helper(
+        &mut abilities,
+        Config {
+            status: PermissionStatus::Denied,
+            ..Config::default()
+        },
+    );
+    (abilities, move |status| {
+        fake.config.lock().unwrap().status = status
+    })
+}
 
-    pub(crate) fn for_access_setup_tests(unavailable: bool) -> Self {
-        let mut abilities = Self::new(Platform::MacOs, Arc::new(FakeStatus::default()), true);
-        install_helper(
-            &mut abilities,
-            Config {
-                status: if unavailable {
-                    PermissionStatus::SourceMissing
-                } else {
-                    PermissionStatus::Undecided
-                },
-                prompting: true,
-                setup_status: Some(PermissionStatus::Denied),
-                ..Config::default()
+pub(crate) fn for_access_setup_tests(unavailable: bool) -> AbilityPlane {
+    let mut abilities = stores::plane(Platform::MacOs, Arc::new(FakeStatus::default()));
+    install_helper(
+        &mut abilities,
+        Config {
+            status: if unavailable {
+                PermissionStatus::SourceMissing
+            } else {
+                PermissionStatus::Undecided
             },
-        );
-        abilities
-    }
+            prompting: true,
+            setup_status: Some(PermissionStatus::Denied),
+            ..Config::default()
+        },
+    );
+    abilities
 }
 
 fn setup_request(token: Token) -> Value {
@@ -490,11 +486,13 @@ async fn helper_peer_verification_error_refuses_every_request_and_reaps() {
 #[tokio::test]
 async fn probed_macos_13_keeps_contacts_available_without_starting_pim_for_other_tokens() {
     let (mut planes, fake) = fixture_helper(Config::default());
-    Arc::get_mut(&mut planes.management)
-        .unwrap()
-        .abilities
-        .reader_mut()
-        .macos_14_or_newer = macos_14_or_newer(Ok(13));
+    stores::set_macos_version(
+        Arc::get_mut(&mut planes.management)
+            .unwrap()
+            .abilities
+            .reader_mut(),
+        13,
+    );
 
     for token in [Token::Calendar, Token::Reminders] {
         assert_refusal(
@@ -539,11 +537,13 @@ async fn helper_peer_verification_describe_preserves_os_unsupported() {
             unverified_at: Some("status"),
             ..Default::default()
         });
-        Arc::get_mut(&mut planes.management)
-            .unwrap()
-            .abilities
-            .reader_mut()
-            .macos_14_or_newer = macos_14_or_newer(Ok(major));
+        stores::set_macos_version(
+            Arc::get_mut(&mut planes.management)
+                .unwrap()
+                .abilities
+                .reader_mut(),
+            major,
+        );
         let description = body(&reserved(&planes, json!({"method":DESCRIBE})).await);
         let tokens = description["tokens"].as_array().unwrap();
         assert_eq!(tokens.len(), Platform::MacOs.tokens().len());
@@ -916,13 +916,7 @@ async fn helper_open_prompt_stop_kills_within_one_second_and_holds_unit_until_re
     }
     assert_eq!(fake.kills.load(Ordering::SeqCst), 1);
     assert!(Instant::now() - stopped_at <= Duration::from_secs(1));
-    let unit = planes
-        .management
-        .abilities
-        .abilities
-        .units
-        .for_token(Token::Contacts)
-        .unwrap();
+    let unit = unit_in(&planes, Token::Contacts).unwrap();
     let next_gate = Arc::new(TerminalArbiter::new(request(setup_request(
         Token::Contacts,
     ))));
@@ -949,11 +943,13 @@ async fn helper_busy_prompt_or_hang_and_older_os_precedence_have_no_source_or_jo
             hang: true,
             ..Default::default()
         });
-        Arc::get_mut(&mut planes.management)
-            .unwrap()
-            .abilities
-            .reader_mut()
-            .macos_14_or_newer = false;
+        stores::set_macos_version(
+            Arc::get_mut(&mut planes.management)
+                .unwrap()
+                .abilities
+                .reader_mut(),
+            13,
+        );
         let gate = Arc::new(TerminalArbiter::new(request(setup_request(
             Token::Contacts,
         ))));
@@ -1007,11 +1003,13 @@ async fn helper_older_os_describe_keeps_os_reason_over_missing_revision_and_hung
         ),
     ] {
         let (mut planes, fake) = fixture_helper(config);
-        Arc::get_mut(&mut planes.management)
-            .unwrap()
-            .abilities
-            .reader_mut()
-            .macos_14_or_newer = false;
+        stores::set_macos_version(
+            Arc::get_mut(&mut planes.management)
+                .unwrap()
+                .abilities
+                .reader_mut(),
+            13,
+        );
         for token in [Token::Calendar, Token::Reminders] {
             assert_eq!(
                 body(&reserved(&planes, setup_request(token)).await)["code"],

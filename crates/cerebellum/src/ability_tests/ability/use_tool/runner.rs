@@ -173,6 +173,7 @@ async fn runner_identity_without_delegation_cannot_use_an_ability_grant() {
 #[cfg(photoshop_export_reviewed)]
 mod photoshop {
     use super::*;
+    use crate::ability::host_builtin;
     use crate::ability_use::host_command::Outcome;
     use cerebellum_ability::{app_command::CommandArgs, package::PHOTOSHOP_EXPORT};
 

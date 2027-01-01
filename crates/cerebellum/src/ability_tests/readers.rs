@@ -1,41 +1,53 @@
-use super::*;
 use crate::{
-    ability_source::{SourceUnit, UnitKind, UnitStatus},
+    ability::{
+        for_tests::{
+            available,
+            reader::{self, CALL, DESCRIBE, SCOPE_CHOICES, SETUP},
+            status::{Block, FakeStatus, Release},
+            stores, Availability, StatusSource,
+        },
+        platform,
+        serving::{ReadReply, ReadRequest, ReadResult},
+        AbilityPlane, Refusal, StoreCall,
+    },
+    ability_grants::{
+        card_picks::{PickError, PickRequest},
+        InvocationGuard,
+    },
+    ability_source::{SourceUnit, UnitKind},
     browser::BrowserPlane,
-    HealthState, Planes, TerminalArbiter,
+    AcceptedBindFacts, HealthState, Planes, TerminalArbiter,
 };
-use cerebellum_ability::{address::Address, schema::token_schemas};
-use serde_json::Map;
+use cerebellum_ability::{
+    cursor::CursorContext,
+    schema::token_schemas,
+    tokens::{Platform, Token},
+    validate_args, validate_scope, BoundScope, ValidatedArgs,
+};
+use serde_json::{json, Map, Value};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
-    Condvar, Mutex,
+    Arc, Mutex,
 };
 use subc_protocol::{
     scope::{ScopeAttributes, ScopeKind, ScopeStamp},
     BindIdentity, Frame, FrameType, Principal, RouteTarget,
 };
 
-mod retired_wire;
 mod serving_tests;
 pub(crate) mod for_readers {
-    pub(crate) use super::serving_tests::{call, list, reserved};
-    pub(crate) use super::{
-        assert_refusal, body, exchange, facts, fixture, flow, request, Block, Release, CALL,
-        DESCRIBE, SCOPE_CHOICES,
+    pub(crate) use super::serving_tests::helper_tests::{
+        for_access_setup_tests, for_permission_setup_test,
     };
+    pub(crate) use super::serving_tests::reserved;
+    pub(crate) use super::{
+        assert_refusal, body, exchange, facts, fixture, flow, principal, request,
+    };
+    pub(crate) use crate::ability::for_tests::reader::{call, list, CALL, DESCRIBE, SCOPE_CHOICES};
+    pub(crate) use crate::ability::for_tests::status::{Block, FakeStatus, Release};
 }
-mod use_tool;
-pub(crate) use use_tool::counting_mail_plane;
-pub(crate) use use_tool::fake_calendar_plane;
-#[cfg(all(app_commands_reviewed, mail_reviewed))]
-pub(crate) use use_tool::CommandHarness;
 
-pub(crate) const DESCRIBE: &str = "fixture.status";
-pub(crate) const SCOPE_CHOICES: &str = "fixture.choices";
-const SETUP: &str = "fixture.setup";
-pub(crate) const CALL: &str = "fixture.read";
-
-fn principal(name: &str) -> Option<Principal> {
+pub(crate) fn principal(name: &str) -> Option<Principal> {
     Some(Principal::Reserved {
         module_id: name.into(),
     })
@@ -66,217 +78,8 @@ pub(crate) fn flow() -> AcceptedBindFacts {
     )))
 }
 
-#[derive(Default)]
-struct FakeStatus {
-    calls: AtomicUsize,
-    seen: Mutex<Vec<Vec<Token>>>,
-    fail_pim: bool,
-    block_pim: Option<Arc<Block>>,
-}
-
-#[derive(Default)]
-pub(crate) struct Block {
-    pub(crate) started: tokio::sync::Notify,
-    pub(crate) done: Mutex<bool>,
-    pub(crate) wake: Condvar,
-}
-impl Block {
-    fn release(&self) {
-        *self.done.lock().unwrap() = true;
-        self.wake.notify_all();
-    }
-}
-pub(crate) struct Release(pub(crate) Arc<Block>);
-impl Drop for Release {
-    fn drop(&mut self) {
-        self.0.release();
-    }
-}
-
-impl StatusSource for FakeStatus {
-    fn status(&self, tokens: &'static [Token]) -> Result<Vec<(Token, Availability)>, ()> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        self.seen.lock().unwrap().push(tokens.to_vec());
-        if tokens.contains(&Token::Calendar) {
-            if let Some(block) = &self.block_pim {
-                block.started.notify_one();
-                let mut done = block.done.lock().unwrap();
-                while !*done {
-                    done = block.wake.wait(done).unwrap();
-                }
-            }
-            if self.fail_pim {
-                return Err(());
-            }
-        }
-        Ok(tokens
-            .iter()
-            .map(|&token| {
-                (
-                    token,
-                    Availability {
-                        unavailable_reason: None,
-                    },
-                )
-            })
-            .collect())
-    }
-}
-
-impl AbilityPlane {
-    async fn describe(&self, gate: Arc<TerminalArbiter>) -> Value {
-        let mut checks = tokio::task::JoinSet::new();
-        let mut statuses = Vec::new();
-        for unit in self.units.iter() {
-            #[cfg(notes_reviewed)]
-            if unit.kind() == UnitKind::Notes {
-                // Notes has no helper. Describing Notes must not open the app
-                // or test the person's Automation permission.
-                if !unit.quarantined() {
-                    statuses.push((
-                        Token::Notes,
-                        Availability {
-                            unavailable_reason: None,
-                        },
-                    ));
-                }
-                continue;
-            }
-            let unit = unit.clone();
-            let source = self.source.clone();
-            let gate = gate.clone();
-            let tokens = if unit.kind() == UnitKind::Pim && !self.macos_14_or_newer {
-                &[Token::Contacts][..]
-            } else {
-                unit.kind().tokens()
-            };
-            let helper = self
-                .helpers
-                .as_ref()
-                .map(|helpers| helpers.for_unit(unit.kind()));
-            checks.spawn(async move {
-                if let Some(helper) = helper {
-                    helper::describe(&unit, &helper, gate, tokens).await
-                } else {
-                    unit.status_for_tokens(source, gate, tokens).await
-                }
-            });
-        }
-        while let Some(result) = checks.join_next().await {
-            if let Ok(UnitStatus::Responsive(values)) = result {
-                statuses.extend(values);
-            }
-        }
-        let tokens: Vec<_> = token_schemas(self.platform)
-            .into_iter()
-            .map(|schema| {
-                let reason = if self.os_unsupported(schema.token) {
-                    Some("os_unsupported")
-                } else {
-                    statuses
-                        .iter()
-                        .find(|(token, _)| *token == schema.token)
-                        .map_or(Some("source_unresponsive"), |(_, availability)| {
-                            availability.unavailable_reason
-                        })
-                };
-                let mut entry = serde_json::to_value(schema).unwrap();
-                entry["available"] = json!(reason.is_none());
-                if let Some(reason) = reason {
-                    entry["unavailable_reason"] = json!(reason);
-                }
-                entry
-            })
-            .collect();
-        json!({"tokens": tokens})
-    }
-
-    /// For settings tests: nothing can be listed from any store, for this reason.
-    pub(crate) fn for_refused_access_tests(platform: Platform, reason: &'static str) -> Self {
-        struct Refusing(&'static str);
-        impl StatusSource for Refusing {
-            fn status(&self, tokens: &'static [Token]) -> Result<Vec<(Token, Availability)>, ()> {
-                let refused = |&token| (token, Availability::unavailable(self.0));
-                Ok(tokens.iter().map(refused).collect())
-            }
-        }
-        // A system that is too old is refused before anything is read.
-        let system_is_new_enough = reason != "os_unsupported";
-        Self::new(platform, Arc::new(Refusing(reason)), system_is_new_enough)
-    }
-
-    pub(crate) fn for_access_tests(
-        platform: Platform,
-        choices: Arc<Mutex<Vec<serving::ScopeChoice>>>,
-        source_calls: Arc<AtomicUsize>,
-    ) -> Self {
-        struct Choices {
-            records: Arc<Mutex<Vec<serving::ScopeChoice>>>,
-            source_calls: Arc<AtomicUsize>,
-        }
-        impl StatusSource for Choices {
-            fn status(&self, tokens: &'static [Token]) -> Result<Vec<(Token, Availability)>, ()> {
-                self.source_calls.fetch_add(1, Ordering::SeqCst);
-                FakeStatus::default().status(tokens)
-            }
-
-            fn choices(&self, _: Token) -> Result<Vec<serving::ScopeChoice>, Refusal> {
-                self.source_calls.fetch_add(1, Ordering::SeqCst);
-                Ok(self.records.lock().unwrap().clone())
-            }
-
-            // As the macOS helper does for an address on no contact card: one
-            // option per address, in its canonical spelling.
-            fn choices_with_saved(
-                &self,
-                token: Token,
-                saved: &[String],
-            ) -> Result<Vec<serving::ScopeChoice>, Refusal> {
-                let mut choices = self.choices(token)?;
-                for id in saved {
-                    let Some(address) = id.strip_prefix("h:").map(Address::parse) else {
-                        continue;
-                    };
-                    let id = format!("h:{}", address.canonical());
-                    if choices.iter().any(|choice| choice.id == id) {
-                        continue;
-                    }
-                    choices.push(serving::ScopeChoice {
-                        id,
-                        label: address.canonical().into(),
-                        account: None,
-                        kind: None,
-                        detail: None,
-                    });
-                }
-                Ok(choices)
-            }
-
-            fn read(
-                &self,
-                _: Token,
-                _: &str,
-                _: &ValidatedArgs,
-                _: &BoundScope,
-            ) -> Result<serving::SourceRead, Refusal> {
-                self.source_calls.fetch_add(1, Ordering::SeqCst);
-                Err(Refusal::SourceFailed)
-            }
-        }
-        Self::new(
-            platform,
-            Arc::new(Choices {
-                records: choices,
-                source_calls,
-            }),
-            true,
-        )
-    }
-
-    /// A plane whose stores are set up but can't be read.
-    pub(crate) fn unreadable_for_access_tests(platform: Platform) -> Self {
-        Self::new(platform, Arc::new(FakeStatus::default()), true)
-    }
+fn unit_in(planes: &Planes, token: Token) -> Option<&SourceUnit> {
+    crate::ability::for_tests::unit(&planes.management.abilities.abilities, token)
 }
 
 pub(crate) fn fixture(source: Arc<dyn StatusSource>, platform: Platform) -> Planes {
@@ -284,7 +87,7 @@ pub(crate) fn fixture(source: Arc<dyn StatusSource>, platform: Platform) -> Plan
     let mut management = crate::management::ManagementPlane::new(Arc::new(
         crate::computer_capability::apps::PlatformResolver::new(),
     ));
-    management.abilities.abilities = Arc::new(AbilityPlane::new(platform, source, true));
+    management.abilities.abilities = Arc::new(stores::plane(platform, source));
     planes.management = Arc::new(management);
     planes
 }
@@ -314,8 +117,6 @@ pub(crate) fn request(body: Value) -> Frame {
     .unwrap()
 }
 
-// Existing adapter fixtures express their inputs as JSON. Translate them to
-// internal operations without exercising a management envelope or admission.
 async fn dispatch(
     plane: &AbilityPlane,
     _browser: &BrowserPlane,
@@ -324,46 +125,7 @@ async fn dispatch(
     request: &Map<String, Value>,
     gate: Arc<TerminalArbiter>,
 ) -> Result<Option<Value>, Refusal> {
-    if method == DESCRIBE {
-        return Ok(Some(plane.describe(gate).await));
-    }
-    let params = request["params"].as_object().unwrap();
-    let token = Token::parse(params["token"].as_str().unwrap()).unwrap();
-    assert!(plane.platform.tokens().contains(&token));
-    if plane.os_unsupported(token) {
-        return Err(Refusal::Unavailable("os_unsupported"));
-    }
-    let operation = match method {
-        CALL => {
-            let op = params["op"].as_str().unwrap();
-            let scope =
-                validate_scope(token, &params["scope"]).map_err(|_| Refusal::ScopeInvalid)?;
-            let args = StoreCall::prepare(token, op, &params["args"], None)
-                .map_err(|_| Refusal::ArgsInvalid)?
-                .args;
-            if let Some(cursor) = args.cursor() {
-                CursorContext::for_call(token, op, &args, &scope)
-                    .and_then(|context| context.validate(cursor))
-                    .map_err(|_| Refusal::ArgsInvalid)?;
-            }
-            check_message_scope(token, op, &args, &scope)?;
-            ReadOperation::Call {
-                op: op.into(),
-                args,
-                scope,
-            }
-        }
-        SCOPE_CHOICES => ReadOperation::choices(params),
-        SETUP => {
-            assert!(plane.helpers.is_some(), "setup runs only on the helper");
-            ReadOperation::Setup
-        }
-        _ => unreachable!("unknown reader fixture"),
-    };
-    plane
-        .read(token, gate, operation, || Ok(()))
-        .await
-        .map(|result| result.map(wire_read))
+    reader::dispatch(plane, method, request, gate).await
 }
 
 pub(crate) async fn exchange(planes: &Planes, facts: &AcceptedBindFacts, inputs: Value) -> Frame {
@@ -465,31 +227,6 @@ fn declared_manifest_capabilities_pass_pinned_hello_and_placement_grammar() {
     }
 }
 
-#[test]
-fn catalog_mapping_matches_entorhinal_resolver_token_vectors() {
-    let vectors: Value = serde_json::from_str(include_str!(
-        "../../tests/vectors/ability-v1/catalog-token-mapping.json"
-    ))
-    .unwrap();
-    for value in vectors["capability_tokens"]["valid"].as_array().unwrap() {
-        assert!(map_capability(value.as_str().unwrap()).is_some(), "{value}");
-    }
-    for value in vectors["capability_tokens"]["invalid"].as_array().unwrap() {
-        assert!(map_capability(value.as_str().unwrap()).is_none(), "{value}");
-    }
-    let mapping = &vectors["capability_manifest_mapping"];
-    for pair in mapping["pairs"].as_array().unwrap() {
-        let token = pair["token"].as_str().unwrap();
-        let capability = pair["capability"].as_str().unwrap();
-        assert_eq!(map_capability(token).as_deref(), Some(capability));
-        assert_eq!(map_capability(capability).as_deref(), Some(token));
-    }
-    assert!(map_capability(mapping["token_too_long"].as_str().unwrap()).is_none());
-    for value in mapping["capability_not_a_token"].as_array().unwrap() {
-        assert!(map_capability(value.as_str().unwrap()).is_none(), "{value}");
-    }
-}
-
 #[tokio::test]
 async fn describe_is_schema_complete_ordered_and_only_availability_changes() {
     let source = Arc::new(FakeStatus::default());
@@ -564,7 +301,7 @@ async fn describe_is_schema_complete_ordered_and_only_availability_changes() {
 async fn default_adapters_never_advertise_available_and_manifest_is_unchanged() {
     let before = serde_json::to_value(crate::manifest::build("cerebellum")).unwrap();
     for platform in [Platform::MacOs, Platform::Windows, Platform::Linux] {
-        let plane = AbilityPlane::new(platform, Arc::new(UnavailableSource(platform)), true);
+        let plane = stores::unavailable_readers(platform);
         let reply = plane
             .describe(Arc::new(TerminalArbiter::new(request(
                 json!({"method":DESCRIBE}),
@@ -595,12 +332,7 @@ async fn assert_pending(method: &str, route: AcceptedBindFacts, code: &str) {
     let planes = fixture(source.clone(), platform());
     let before = planes.activity_lines_for_test();
     let gate = Arc::new(TerminalArbiter::new(request(json!({"method": method}))));
-    let holder = planes
-        .management
-        .abilities
-        .abilities
-        .units
-        .for_token(Token::Calendar)
+    let holder = unit_in(&planes, Token::Calendar)
         .unwrap()
         .arrive(gate)
         .unwrap()
@@ -648,16 +380,7 @@ async fn hung_or_quarantined_unit_describes_unresponsive_without_hiding_other_un
     while source.calls.load(Ordering::SeqCst) < 2 {
         tokio::task::yield_now().await;
     }
-    wait_for_status_to_release(
-        planes
-            .management
-            .abilities
-            .abilities
-            .units
-            .for_token(Token::Mail)
-            .unwrap(),
-    )
-    .await;
+    wait_for_status_to_release(unit_in(&planes, Token::Mail).unwrap()).await;
     tokio::time::advance(std::time::Duration::from_secs(10)).await;
     let reply = work.await.unwrap();
     assert_eq!(reply.header.ty, FrameType::Response);
@@ -668,14 +391,7 @@ async fn hung_or_quarantined_unit_describes_unresponsive_without_hiding_other_un
             assert_eq!(token["unavailable_reason"], "source_unresponsive");
         }
     }
-    assert!(planes
-        .management
-        .abilities
-        .abilities
-        .units
-        .for_token(Token::Calendar)
-        .unwrap()
-        .quarantined());
+    assert!(unit_in(&planes, Token::Calendar).unwrap().quarantined());
     let reply = exchange(&planes, &facts("prefrontal"), json!({"method":DESCRIBE})).await;
     assert_eq!(reply.header.ty, FrameType::Response);
     assert_eq!(
@@ -695,12 +411,7 @@ async fn busy_unit_describe_uses_queue_limit_and_still_returns_tokens() {
     let source = Arc::new(FakeStatus::default());
     let planes = Arc::new(fixture(source.clone(), Platform::MacOs));
     let gate = Arc::new(TerminalArbiter::new(request(json!({"method":DESCRIBE}))));
-    let holder = planes
-        .management
-        .abilities
-        .abilities
-        .units
-        .for_token(Token::Calendar)
+    let holder = unit_in(&planes, Token::Calendar)
         .unwrap()
         .arrive(gate)
         .unwrap()
@@ -719,16 +430,7 @@ async fn busy_unit_describe_uses_queue_limit_and_still_returns_tokens() {
     while source.calls.load(Ordering::SeqCst) < 1 {
         tokio::task::yield_now().await;
     }
-    wait_for_status_to_release(
-        planes
-            .management
-            .abilities
-            .abilities
-            .units
-            .for_token(Token::Mail)
-            .unwrap(),
-    )
-    .await;
+    wait_for_status_to_release(unit_in(&planes, Token::Mail).unwrap()).await;
     tokio::time::advance(std::time::Duration::from_secs(10)).await;
     let reply = work.await.unwrap();
     assert_eq!(reply.header.ty, FrameType::Response);
@@ -750,12 +452,7 @@ async fn queued_then_hung_status_gets_a_source_budget_after_the_queue_wait() {
     });
     let planes = Arc::new(fixture(source.clone(), Platform::MacOs));
     let gate = Arc::new(TerminalArbiter::new(request(json!({"method": DESCRIBE}))));
-    let holder = planes
-        .management
-        .abilities
-        .abilities
-        .units
-        .for_token(Token::Calendar)
+    let holder = unit_in(&planes, Token::Calendar)
         .unwrap()
         .arrive(gate)
         .unwrap()
@@ -775,16 +472,7 @@ async fn queued_then_hung_status_gets_a_source_budget_after_the_queue_wait() {
     while source.calls.load(Ordering::SeqCst) < 1 {
         tokio::task::yield_now().await;
     }
-    wait_for_status_to_release(
-        planes
-            .management
-            .abilities
-            .abilities
-            .units
-            .for_token(Token::Mail)
-            .unwrap(),
-    )
-    .await;
+    wait_for_status_to_release(unit_in(&planes, Token::Mail).unwrap()).await;
     tokio::time::advance(std::time::Duration::from_millis(9_999)).await;
     drop(holder);
     block.started.notified().await;

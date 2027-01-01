@@ -1,17 +1,30 @@
-use super::*;
 use crate::{
+    ability::{
+        for_tests::stores::{self, FakeStore},
+        Refusal, StoreCall,
+    },
     ability_grants::{turn_on::AbilityVersion, AbilityGrants, GrantRow, Picks},
+    ability_source::{SourceUnit, UnitKind},
+    ability_tests::readers::for_readers::{fixture, principal, request, Block, Release},
     cingulate_client::{
         desk::ConsentDesk, features::CingulateFeatures, wire, Reply, ScriptedCingulate,
     },
     flat_tools::{ABILITY_USE, ABILITY_USE_CAPABILITY},
+    AcceptedBindFacts, Planes, TerminalArbiter,
 };
 use cerebellum_ability::{
-    filter::TaggedItem,
     items::Event,
     package::{builtin_manifest, parse_builtin},
-    page::ScopeChoice,
-    Item,
+    tokens::{Platform, Token},
+};
+use serde_json::{json, Value};
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc, Mutex,
+};
+use subc_protocol::{
+    scope::{ScopeAttributes, ScopeKind, ScopeStamp},
+    BindIdentity, Frame, FrameType, Principal, RouteTarget,
 };
 use tokio::sync::mpsc;
 
@@ -31,105 +44,6 @@ const AGENT: &str = "fixture-alfonso";
 const CALENDAR: &str = "@cortexkit/ability-calendar";
 const ASK: &str = "el_ability_test";
 const CHANNEL: u16 = 51;
-
-#[derive(Default)]
-struct FakeStore {
-    steps: Mutex<Vec<&'static str>>,
-    scopes: Mutex<Vec<(BoundScope, usize, String)>>,
-    availability: Option<&'static str>,
-    events: Vec<Event>,
-    read_error: Option<Refusal>,
-    block_read: Option<Arc<Block>>,
-}
-
-pub(crate) fn fake_calendar_plane() -> AbilityPlane {
-    AbilityPlane::new(Platform::Linux, Arc::new(FakeStore::default()), true)
-}
-
-pub(crate) fn counting_mail_plane() -> (AbilityPlane, impl Fn() -> bool) {
-    let source = Arc::new(FakeStore::default());
-    let plane = AbilityPlane::new(
-        Platform::MacOs,
-        Arc::clone(&source) as Arc<dyn StatusSource>,
-        true,
-    );
-    (plane, move || {
-        source.steps.lock().unwrap().contains(&"read")
-    })
-}
-
-impl StatusSource for FakeStore {
-    fn status(&self, tokens: &'static [Token]) -> Result<Vec<(Token, Availability)>, ()> {
-        self.steps.lock().unwrap().push("status");
-        Ok(tokens
-            .iter()
-            .map(|&token| {
-                (
-                    token,
-                    Availability {
-                        unavailable_reason: self.availability,
-                    },
-                )
-            })
-            .collect())
-    }
-
-    fn choices(&self, token: Token) -> Result<Vec<ScopeChoice>, Refusal> {
-        assert!(matches!(token, Token::Calendar | Token::Mail), "{token:?}");
-        self.steps.lock().unwrap().push("choices");
-        Ok(["first", "second"]
-            .map(|id| ScopeChoice {
-                id: id.into(),
-                label: id.into(),
-                account: None,
-                kind: None,
-                detail: None,
-            })
-            .into())
-    }
-
-    fn read(
-        &self,
-        token: Token,
-        op: &str,
-        args: &ValidatedArgs,
-        scope: &BoundScope,
-    ) -> Result<serving::SourceRead, Refusal> {
-        assert_eq!(token, scope.token());
-        self.steps.lock().unwrap().push("read");
-        self.scopes
-            .lock()
-            .unwrap()
-            .push((scope.clone(), args.limit().unwrap_or(0), op.to_owned()));
-        if let Some(block) = &self.block_read {
-            block.started.notify_one();
-            let mut done = block.done.lock().unwrap();
-            while !*done {
-                done = block.wake.wait(done).unwrap();
-            }
-        }
-        if let Some(error) = self.read_error {
-            return Err(error);
-        }
-        Ok(serving::SourceRead {
-            containers: ["first", "second", "bound", "outside"]
-                .into_iter()
-                .map(str::to_owned)
-                .collect(),
-            time_zone: Some("America/New_York".into()),
-            omitted: 0,
-            records: self
-                .events
-                .iter()
-                .cloned()
-                .map(|event| serving::SourceRecord {
-                    tagged: TaggedItem::from_item(Item::Event(event)),
-                    reminder_due: None,
-                })
-                .collect(),
-        })
-    }
-}
 
 struct Fixture {
     planes: Planes,
@@ -366,17 +280,18 @@ async fn native_events_read_rechecks_its_original_grant_before_reading() {
         .as_ref()
         .unwrap()
         .clone();
-    Arc::get_mut(&mut management.abilities.abilities)
-        .unwrap()
-        .before_read = Some(Arc::new(move || {
-        let mut row = store.snapshot(AGENT, CALENDAR).unwrap().row.unwrap();
-        store.revoke(AGENT, CALENDAR).unwrap();
-        row.picks
-            .stores
-            .insert(Token::Calendar.as_str().into(), vec!["first".into()]);
-        let stamp = store.snapshot(AGENT, CALENDAR).unwrap().stamp;
-        store.compare_and_write(row, stamp).unwrap().unwrap();
-    }));
+    stores::before_read(
+        Arc::get_mut(&mut management.abilities.abilities).unwrap(),
+        move || {
+            let mut row = store.snapshot(AGENT, CALENDAR).unwrap().row.unwrap();
+            store.revoke(AGENT, CALENDAR).unwrap();
+            row.picks
+                .stores
+                .insert(Token::Calendar.as_str().into(), vec!["first".into()]);
+            let stamp = store.snapshot(AGENT, CALENDAR).unwrap().stamp;
+            store.compare_and_write(row, stamp).unwrap().unwrap();
+        },
+    );
 
     let (kind, reply) = fixture
         .call(
@@ -396,14 +311,11 @@ async fn native_events_read_rechecks_its_original_grant_before_reading() {
 }
 
 fn calendar_unit(fixture: &Fixture) -> &SourceUnit {
-    fixture
-        .planes
-        .management
-        .abilities
-        .abilities
-        .units
-        .for_token(Token::Calendar)
-        .unwrap()
+    stores::unit(
+        &fixture.planes.management.abilities.abilities,
+        Token::Calendar,
+    )
+    .unwrap()
 }
 
 async fn hold_calendar(unit: &SourceUnit) -> crate::ability_source::SourceLease {

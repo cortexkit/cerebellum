@@ -15,7 +15,6 @@ use tokio::{io::DuplexStream, sync::oneshot};
 
 use super::*;
 use crate::{
-    ability::helper::Helpers,
     ability_grants::organizer::fixture::{Labels, Rule, Store, StoredAbility},
     ability_helper::{
         change_turn::ApplyOutcome, read_frame, write_frame, Channel, ErrorCode, HelperFuture,
@@ -216,9 +215,10 @@ impl Rig {
         let home = ScratchDir::new("organizer-changes-call");
         let f = Fixture::with_source(Platform::MacOs, FakeStore::default());
         let mut rig = Self { f, home, helper };
-        Arc::get_mut(&mut rig.management().abilities.abilities)
-            .unwrap()
-            .helpers = Some(Helpers::new("build".into(), launcher).past_startup());
+        stores::set_helper_for_changes(
+            Arc::get_mut(&mut rig.management().abilities.abilities).unwrap(),
+            launcher,
+        );
         rig.management()
             .abilities
             .ability_access_fixture

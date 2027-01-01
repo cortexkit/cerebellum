@@ -1,6 +1,6 @@
 use crate::{
-    ability::CommandHarness,
     ability_grants::AbilityGrants,
+    ability_tests::ability::CommandHarness,
     ability_use::host_command::mail::tests::{Fake, Step, Step::*},
     journal::call_records::{
         CallRecordError, CallRecordStorage, CallRecords, InMemoryCallRecordStorage,

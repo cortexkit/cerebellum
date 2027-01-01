@@ -1,12 +1,12 @@
 use crate::outlook_guard::*;
 use crate::{
     ability::{
-        for_readers::{
-            assert_refusal, body, exchange, fixture, flow, reserved, Block, Release, CALL,
-            DESCRIBE, SCOPE_CHOICES,
-        },
         for_tests::{self, outlook::*, unavailable_reason, StatusSource},
         Refusal,
+    },
+    ability_tests::readers::for_readers::{
+        assert_refusal, body, exchange, fixture, flow, reserved, Block, Release, CALL, DESCRIBE,
+        SCOPE_CHOICES,
     },
     Planes,
 };

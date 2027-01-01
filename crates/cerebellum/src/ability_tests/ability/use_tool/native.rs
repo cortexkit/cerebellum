@@ -1,12 +1,14 @@
 use super::*;
 
-use crate::{ability_helper::PermissionStatus, permission_setup as setup};
+use crate::{
+    ability_grants::InvocationGuard, ability_helper::PermissionStatus, permission_setup as setup,
+};
 use setup::SetupCall;
 
 #[tokio::test]
 async fn permission_setup_standing_head_grant_needs_no_card_and_never_awaits_daemon() {
     let mut fixture = Fixture::with_source(Platform::MacOs, FakeStore::default());
-    let (reader, status) = AbilityPlane::for_permission_setup_test();
+    let (reader, status) = crate::ability_tests::readers::for_readers::for_permission_setup_test();
     Arc::get_mut(&mut fixture.planes.management)
         .unwrap()
         .abilities
@@ -515,17 +517,18 @@ async fn activity_has_one_note_per_call_and_no_requested_or_read_text() {
         &home.0,
         Some("fixture-machine".into()),
     )));
-    Arc::get_mut(&mut management.abilities.abilities)
-        .unwrap()
-        .before_read = Some(Arc::new({
-        let path = path.clone();
-        let corrupt_before_read = corrupt_before_read.clone();
-        move || {
-            if corrupt_before_read.load(Ordering::Relaxed) {
-                std::fs::write(&path, "store-private-marker").unwrap();
+    stores::before_read(
+        Arc::get_mut(&mut management.abilities.abilities).unwrap(),
+        {
+            let path = path.clone();
+            let corrupt_before_read = corrupt_before_read.clone();
+            move || {
+                if corrupt_before_read.load(Ordering::Relaxed) {
+                    std::fs::write(&path, "store-private-marker").unwrap();
+                }
             }
-        }
-    }));
+        },
+    );
     fixture.flow();
     fixture.seed(AGENT);
 

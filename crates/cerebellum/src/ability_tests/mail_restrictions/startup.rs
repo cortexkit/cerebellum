@@ -556,7 +556,7 @@ async fn u1_registry_without_current_read_methods_never_authorizes_at_startup() 
 #[tokio::test]
 async fn k5_bus_reconnect_keeps_the_native_drain_and_failed_settlement() {
     use crate::{
-        ability::CommandHarness,
+        ability_tests::ability::CommandHarness,
         ability_use::host_command::mail::tests::{Fake, Step},
         journal::call_records::CallRecords,
     };

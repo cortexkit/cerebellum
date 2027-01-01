@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(feature = "test-support")]
+use crate::HealthState;
 use cortexkit_test_support::ScratchDir;
 use std::{fs, path::Path};
 
@@ -46,7 +48,7 @@ fn fixture_with_source(folder: &Path, source: FakeStore) -> Fixture {
     Arc::get_mut(&mut planes.management)
         .unwrap()
         .abilities
-        .abilities = AbilityPlane::new(Platform::Linux, source.clone(), true).into();
+        .abilities = stores::plane(Platform::Linux, source.clone()).into();
     let fixture = Fixture::with_planes(planes, source);
     fixture.head();
     fixture

@@ -1,5 +1,6 @@
 use super::*;
 use crate::TerminalCause;
+use cerebellum_ability::items::GroupKind;
 
 #[tokio::test]
 async fn a_mail_dispatch_gives_back_its_hold_on_error_panic_and_cancellation() {
@@ -17,12 +18,7 @@ async fn a_mail_dispatch_gives_back_its_hold_on_error_panic_and_cancellation() {
     struct MailSource(Ending);
     impl StatusSource for MailSource {
         fn status(&self, _: &'static [Token]) -> Result<Vec<(Token, Availability)>, ()> {
-            Ok(vec![(
-                Token::Mail,
-                Availability {
-                    unavailable_reason: None,
-                },
-            )])
+            Ok(vec![(Token::Mail, available())])
         }
 
         fn read(
@@ -82,8 +78,7 @@ async fn a_mail_dispatch_gives_back_its_hold_on_error_panic_and_cancellation() {
         let stamp = store.snapshot(owner, &row.ability).unwrap().stamp;
         let guard = InvocationGuard::bind(&store, &row, stamp, version, None, None).unwrap();
         let call = guard.mail_call().unwrap();
-        let reader =
-            AbilityPlane::with_readers(Platform::MacOs, Arc::new(MailSource(ending)), true);
+        let reader = stores::native_readers(Platform::MacOs, Arc::new(MailSource(ending)));
         let waiting = Arc::clone(&guard);
         let dispatch = tokio::spawn(async move {
             let args = json!({});
@@ -207,13 +202,15 @@ async fn stop_before_read_starts_no_source() {
     let request_body = list(Token::Calendar, 100);
     let gate = Arc::new(TerminalArbiter::new(request(request_body.clone())));
     let stop = gate.clone();
-    Arc::get_mut(&mut planes.management)
-        .unwrap()
-        .abilities
-        .reader_mut()
-        .before_read = Some(Arc::new(move || {
-        assert!(stop.stop(TerminalCause::Cancelled));
-    }));
+    stores::before_read(
+        Arc::get_mut(&mut planes.management)
+            .unwrap()
+            .abilities
+            .reader_mut(),
+        move || {
+            assert!(stop.stop(TerminalCause::Cancelled));
+        },
+    );
     let result = dispatch(
         &planes.management.abilities.abilities,
         &planes.browser,
@@ -230,13 +227,7 @@ async fn stop_before_read_starts_no_source() {
 #[tokio::test(start_paused = true)]
 async fn a_call_stopped_in_the_queue_never_calls_source() {
     let (planes, source) = setup(Data::default(), Platform::MacOs);
-    let unit = planes
-        .management
-        .abilities
-        .abilities
-        .units
-        .for_token(Token::Calendar)
-        .unwrap();
+    let unit = unit_in(&planes, Token::Calendar).unwrap();
     let holder = unit
         .arrive(Arc::new(TerminalArbiter::new(request(
             json!({"method":CALL}),
@@ -284,13 +275,7 @@ async fn a_timed_out_read_replies_before_its_quarantined_worker_finishes() {
     tokio::select! {biased; _=&mut run=>panic!("read did not park"), _=block.started.notified()=>{} }
     tokio::time::advance(std::time::Duration::from_secs(10)).await;
     assert_refusal(&run.await, "ability_source_timeout");
-    let unit = planes
-        .management
-        .abilities
-        .abilities
-        .units
-        .for_token(Token::Calendar)
-        .unwrap();
+    let unit = unit_in(&planes, Token::Calendar).unwrap();
     assert!(unit.quarantined());
     assert_refusal(
         &reserved(&planes, list(Token::Calendar, 100)).await,
@@ -317,17 +302,7 @@ async fn source_refusals_keep_their_reply_codes() {
         struct Failed(Refusal);
         impl StatusSource for Failed {
             fn status(&self, tokens: &'static [Token]) -> Result<Vec<(Token, Availability)>, ()> {
-                Ok(tokens
-                    .iter()
-                    .map(|&t| {
-                        (
-                            t,
-                            Availability {
-                                unavailable_reason: None,
-                            },
-                        )
-                    })
-                    .collect())
+                Ok(tokens.iter().map(|&t| (t, available())).collect())
             }
             fn read(
                 &self,
@@ -352,15 +327,12 @@ async fn unsupported_os_refuses_before_the_busy_unit_and_status_omits_its_tokens
     let source = Arc::new(FakeStatus::default());
     let mut planes = fixture(source.clone(), Platform::MacOs);
     let management = Arc::get_mut(&mut planes.management).unwrap();
-    management.abilities.abilities =
-        Arc::new(AbilityPlane::new(Platform::MacOs, source.clone(), false));
-    let unit = planes
-        .management
-        .abilities
-        .abilities
-        .units
-        .for_token(Token::Calendar)
-        .unwrap();
+    management.abilities.abilities = Arc::new(stores::plane_with_version(
+        Platform::MacOs,
+        source.clone(),
+        false,
+    ));
+    let unit = unit_in(&planes, Token::Calendar).unwrap();
     let holder = unit
         .arrive(Arc::new(TerminalArbiter::new(request(
             json!({"method":CALL}),

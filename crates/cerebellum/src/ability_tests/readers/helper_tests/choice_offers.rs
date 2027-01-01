@@ -97,13 +97,14 @@ async fn offer(choices: Vec<ScopeChoice>) -> (Result<Vec<ScopeChoice>, PickError
         .abilities
         .reader_mut();
     let calls = Calls::default();
-    abilities.helpers = Some(Helpers::new(
+    stores::set_helper(
+        abilities,
         COMMIT.into(),
         Arc::new(ChoiceServer {
             choices: choices.into(),
             calls: calls.clone(),
         }),
-    ));
+    );
     let result = abilities
         .offer_choices(
             &planes.activity,

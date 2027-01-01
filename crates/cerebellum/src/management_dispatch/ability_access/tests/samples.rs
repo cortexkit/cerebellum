@@ -268,14 +268,16 @@ async fn choices_source_refusals_match_the_wire_samples() {
     Arc::get_mut(&mut f.planes.management)
         .unwrap()
         .abilities
-        .abilities = crate::ability::AbilityPlane::for_access_setup_tests(true).into();
+        .abilities =
+        crate::ability_tests::readers::for_readers::for_access_setup_tests(true).into();
     sample(&f, "choices", "ability_store_unavailable.source_missing").await;
 
     let mut f = Fixture::new();
     Arc::get_mut(&mut f.planes.management)
         .unwrap()
         .abilities
-        .abilities = crate::ability::AbilityPlane::for_access_setup_tests(false).into();
+        .abilities =
+        crate::ability_tests::readers::for_readers::for_access_setup_tests(false).into();
     f.planes
         .routes
         .insert(CHANNEL, EPOCH, paired(PairedDevice::ProductionPhone));

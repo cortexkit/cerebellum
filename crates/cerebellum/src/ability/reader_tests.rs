@@ -1,178 +1,94 @@
-use super::*;
-use crate::ability::serving::{ScopeChoice, SourceRead, SourceRecord};
-use cerebellum_ability::{filter::TaggedItem, items::*, time::ReminderDue, Item};
-use std::collections::{BTreeMap, BTreeSet};
+use super::for_tests::{
+    reader::{self, call, fixture_tokens, item, list, Data, SCOPE_CHOICES},
+    stores,
+};
+use super::{call::for_tests::WaitingCall, map_capability, AbilityPlane, Platform, Token};
+use cerebellum_ability::{
+    cursor::CursorContext, items::*, page::ScopeChoice, time::ReminderDue, validate_args,
+    validate_scope, Item,
+};
+use serde_json::{json, Value};
+use std::sync::{atomic::Ordering, Arc};
+use subc_protocol::{ErrorBody, Flags, Frame, FrameType, Priority};
 
-#[path = "helper_tests.rs"]
-mod helper_tests;
-#[path = "reader_cases.rs"]
 mod reader_cases;
-#[path = "source_admission_tests.rs"]
-mod source_admission_tests;
 
-struct Data {
-    items: Vec<Item>,
-    choices: Vec<ScopeChoice>,
-    containers: BTreeSet<String>,
-    zone: Option<String>,
-    due: BTreeMap<String, ReminderDue>,
-    unavailable: Option<&'static str>,
-    calls: AtomicUsize,
-    block: Option<Arc<Block>>,
-}
-
-impl Default for Data {
-    fn default() -> Self {
-        Self {
-            items: vec![],
-            choices: vec![],
-            containers: ["bound", "also-bound", "outside"].map(str::to_owned).into(),
-            zone: Some("UTC".into()),
-            due: BTreeMap::new(),
-            unavailable: None,
-            calls: AtomicUsize::new(0),
-            block: None,
-        }
+#[test]
+fn catalog_mapping_matches_entorhinal_resolver_token_vectors() {
+    let vectors: Value = serde_json::from_str(include_str!(
+        "../../tests/vectors/ability-v1/catalog-token-mapping.json"
+    ))
+    .unwrap();
+    for value in vectors["capability_tokens"]["valid"].as_array().unwrap() {
+        assert!(map_capability(value.as_str().unwrap()).is_some(), "{value}");
+    }
+    for value in vectors["capability_tokens"]["invalid"].as_array().unwrap() {
+        assert!(map_capability(value.as_str().unwrap()).is_none(), "{value}");
+    }
+    let mapping = &vectors["capability_manifest_mapping"];
+    for pair in mapping["pairs"].as_array().unwrap() {
+        let token = pair["token"].as_str().unwrap();
+        let capability = pair["capability"].as_str().unwrap();
+        assert_eq!(map_capability(token).as_deref(), Some(capability));
+        assert_eq!(map_capability(capability).as_deref(), Some(token));
+    }
+    assert!(map_capability(mapping["token_too_long"].as_str().unwrap()).is_none());
+    for value in mapping["capability_not_a_token"].as_array().unwrap() {
+        assert!(map_capability(value.as_str().unwrap()).is_none(), "{value}");
     }
 }
 
-impl StatusSource for Data {
-    fn status(&self, tokens: &'static [Token]) -> Result<Vec<(Token, Availability)>, ()> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        Ok(tokens
-            .iter()
-            .map(|&token| {
-                (
-                    token,
-                    Availability {
-                        unavailable_reason: self.unavailable,
-                    },
-                )
-            })
-            .collect())
-    }
-
-    fn choices(&self, _: Token) -> Result<Vec<ScopeChoice>, Refusal> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        Ok(self.choices.clone())
-    }
-
-    fn read(
-        &self,
-        _: Token,
-        _: &str,
-        _: &ValidatedArgs,
-        _: &BoundScope,
-    ) -> Result<SourceRead, Refusal> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        if let Some(block) = &self.block {
-            block.started.notify_one();
-            let mut done = block.done.lock().unwrap();
-            while !*done {
-                done = block.wake.wait(done).unwrap();
-            }
-        }
-        Ok(SourceRead {
-            containers: self.containers.clone(),
-            time_zone: self.zone.clone(),
-            omitted: 0,
-            records: self
-                .items
-                .iter()
-                .cloned()
-                .map(|item| SourceRecord {
-                    reminder_due: self.due.get(item.id()).copied(),
-                    tagged: TaggedItem::from_item(item),
-                })
-                .collect(),
-        })
-    }
-}
-
-fn setup(data: Data, platform: Platform) -> (Planes, Arc<Data>) {
+fn setup(data: Data, platform: Platform) -> (AbilityPlane, Arc<Data>) {
     let source = Arc::new(data);
-    (fixture(source.clone(), platform), source)
+    (stores::plane(platform, source.clone()), source)
 }
 
-pub(crate) fn call(token: Token, op: &str, args: Value) -> Value {
-    json!({"method":CALL,"params":{"key":format!("{}-first", token.as_str()),"token":token.as_str(),"op":op,"args":args,
-        "scope":{token.info().scope_key:["bound"]}}})
-}
-
-pub(crate) async fn reserved(planes: &Planes, request_body: Value) -> Frame {
-    let method = request_body["method"].as_str().unwrap();
-    let route = if method == CALL {
-        flow()
-    } else {
-        facts("prefrontal")
+// These cases test the reader result. Separate module tests cover actual outbound responses.
+async fn reserved(plane: &AbilityPlane, request: Value) -> Frame {
+    let result = reader::dispatch(
+        plane,
+        request["method"].as_str().unwrap(),
+        request.as_object().unwrap(),
+        Arc::new(WaitingCall::new()),
+    )
+    .await;
+    let (kind, body) = match result {
+        Ok(Some(reply)) => (FrameType::Response, serde_json::to_vec(&reply).unwrap()),
+        Err(refusal) => {
+            let (code, message) = refusal.wire();
+            (
+                FrameType::Error,
+                serde_json::to_vec(&ErrorBody {
+                    code: code.into(),
+                    message: message.into(),
+                    detail: None,
+                })
+                .unwrap(),
+            )
+        }
+        Ok(None) => panic!("the reader did not return a result"),
     };
-    exchange(planes, &route, request_body).await
+    Frame::build(
+        kind,
+        Flags::new(false, Priority::Interactive, false),
+        19,
+        1,
+        7,
+        body,
+    )
+    .unwrap()
 }
 
-fn fixture_tokens() -> impl Iterator<Item = Token> {
-    Platform::MacOs
-        .tokens()
-        .iter()
-        .copied()
-        .filter(|&token| token != Token::Notes)
+fn body(frame: &Frame) -> Value {
+    serde_json::from_slice(&frame.body).unwrap()
 }
 
-fn item(token: Token, id: &str, container: &str) -> Item {
-    match token {
-        Token::Calendar => Item::Event(Event {
-            id: id.into(),
-            calendar: container.into(),
-            start_ms: Some(10),
-            end_ms: Some(20),
-            ..Default::default()
-        }),
-        Token::Reminders => Item::Reminder(Reminder {
-            id: id.into(),
-            list: container.into(),
-            ..Default::default()
-        }),
-        Token::Contacts => Item::Contact(Contact {
-            id: id.into(),
-            groups: vec![container.into()],
-            ..Default::default()
-        }),
-        Token::Messages => Item::Message(Message {
-            id: id.into(),
-            conversation: container.into(),
-            sent_ms: Some(10),
-            ..Default::default()
-        }),
-        Token::Mail => Item::MailSummary(MailSummary {
-            id: id.into(),
-            mailbox: container.into(),
-            date_ms: Some(10),
-            ..Default::default()
-        }),
-        Token::Notes => unreachable!("Notes uses its own worker"),
-    }
-}
-
-pub(crate) fn list(token: Token, limit: usize) -> Value {
-    match token {
-        Token::Calendar => call(
-            token,
-            "events.list",
-            json!({"from_ms":0,"to_ms":30,"limit":limit}),
-        ),
-        Token::Reminders => call(token, "reminders.list", json!({"limit":limit})),
-        Token::Contacts => call(token, "contacts.list", json!({"limit":limit})),
-        Token::Messages => call(
-            token,
-            "messages.list",
-            json!({"conversation":"bound","limit":limit}),
-        ),
-        Token::Mail => call(
-            token,
-            "messages.list",
-            json!({"mailbox":"bound","limit":limit}),
-        ),
-        Token::Notes => unreachable!("Notes uses its own worker"),
-    }
+fn assert_refusal(frame: &Frame, code: &str) {
+    assert_eq!(frame.header.ty, FrameType::Error, "{}", body(frame));
+    let body = body(frame);
+    assert_eq!(body["code"], code);
+    assert_eq!(body.as_object().unwrap().len(), 2);
+    assert!(body["message"].is_string());
 }
 
 #[tokio::test]
@@ -409,47 +325,6 @@ async fn reply_byte_cut_keeps_whole_items_and_normalized_truncation_flags() {
     request["params"]["args"]["cursor"] = first["next_cursor"].clone();
     let second = body(&reserved(&planes, request).await);
     assert_eq!(second["items"][0]["id"], format!("{:03}", items.len()));
-}
-
-#[tokio::test]
-async fn internal_reader_lists_items_and_choices_on_the_same_source() {
-    let (planes, source) = setup(
-        Data {
-            items: vec![item(Token::Calendar, "one", "bound")],
-            ..Default::default()
-        },
-        Platform::MacOs,
-    );
-    assert_eq!(
-        body(&exchange(&planes, &flow(), list(Token::Calendar, 100)).await)["items"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
-    let choices = planes
-        .management
-        .abilities
-        .abilities
-        .offer_choices(
-            &planes.activity,
-            &facts("prefrontal"),
-            Arc::new(TerminalArbiter::new(request(json!({})))),
-            Token::Calendar,
-            PickRequest::Grant,
-            Vec::new(),
-        )
-        .await
-        .unwrap();
-    assert!(choices.is_empty());
-    assert_eq!(source.calls.load(Ordering::SeqCst), 4);
-    let lines = planes.activity_lines_for_test();
-    let [line] = lines.lines().collect::<Vec<_>>()[..] else {
-        panic!("{lines}");
-    };
-    let note: Value = serde_json::from_str(line).unwrap();
-    assert_eq!(note["what"], "ability.scope_choices");
-    assert_eq!(note["with"]["items"], 0);
 }
 
 #[tokio::test]
@@ -776,285 +651,6 @@ async fn events_preserve_occurrence_identity_window_edges_and_all_day_members() 
         .await,
     );
     assert_eq!(got["item"], page["items"][0]);
-}
-
-#[tokio::test]
-async fn largest_ability_reply_fits_one_management_frame_using_the_real_serializer() {
-    use cerebellum_ability::{
-        ids::MAX_ID_BYTES,
-        page::{ChoicePage, ItemPage, MAX_PAGE_BYTES},
-    };
-    // Serde is not const: measure the real management serializer in this test.
-    // A NUL requires six JSON bytes, the maximum per UTF-8 input byte. i64::MIN
-    // has the longest timestamp spelling. The digest has fixed ASCII length,
-    // and the resulting base64url cursor requires no JSON escaping.
-    let scope = validate_scope(Token::Reminders, &json!({"list":["bound"]})).unwrap();
-    let args = validate_args(Token::Reminders, "reminders.list", &json!({})).unwrap();
-    let context =
-        CursorContext::for_call(Token::Reminders, "reminders.list", &args, &scope).unwrap();
-    let cursor = context
-        .mint(&Item::Reminder(Reminder {
-            id: "\0".repeat(MAX_ID_BYTES),
-            due_ms: Some(i64::MIN),
-            ..Default::default()
-        }))
-        .unwrap();
-    assert_eq!(serde_json::to_vec(&cursor).unwrap().len(), cursor.len() + 2);
-    let envelopes = [
-        serde_json::to_value(ItemPage {
-            items: vec![],
-            next_cursor: Some(cursor.clone()),
-        })
-        .unwrap(),
-        serde_json::to_value(ChoicePage {
-            choices: vec![],
-            next_cursor: Some(cursor),
-        })
-        .unwrap(),
-    ];
-    for envelope in envelopes {
-        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-        crate::send_tool_response(&tx, 1, 19, 1, 7, envelope.clone())
-            .await
-            .unwrap();
-        let frame = rx.recv().await.unwrap();
-        assert_eq!(frame.body.as_ref(), serde_json::to_vec(&envelope).unwrap());
-        let empty_array_bytes = serde_json::to_vec(&Vec::<Value>::new()).unwrap().len();
-        let envelope_bytes = frame.body.len() - empty_array_bytes;
-        assert!(MAX_PAGE_BYTES + envelope_bytes <= subc_protocol::MAX_FRAME_BODY_LEN as usize);
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn queued_read_taken_just_before_limit_reports_source_timeout() {
-    let block = Arc::new(Block::default());
-    let release = Release(block.clone());
-    let (planes, _) = setup(
-        Data {
-            block: Some(block.clone()),
-            ..Default::default()
-        },
-        Platform::MacOs,
-    );
-    let planes = Arc::new(planes);
-    let unit = planes
-        .management
-        .abilities
-        .abilities
-        .units
-        .for_token(Token::Calendar)
-        .unwrap();
-    let holder = unit
-        .arrive(Arc::new(TerminalArbiter::new(request(
-            json!({"method":CALL}),
-        ))))
-        .unwrap()
-        .wait()
-        .await
-        .unwrap();
-    let started = tokio::time::Instant::now();
-    let read = {
-        let planes = planes.clone();
-        tokio::spawn(async move { reserved(&planes, list(Token::Calendar, 100)).await })
-    };
-    while !unit.has_users_for_test(2) {
-        tokio::task::yield_now().await;
-    }
-    tokio::time::advance(std::time::Duration::from_millis(9_999)).await;
-    drop(holder);
-    block.started.notified().await;
-    tokio::time::advance(std::time::Duration::from_secs(10)).await;
-    let reply = read.await.unwrap();
-    assert_refusal(&reply, "ability_source_timeout");
-    assert_eq!(started.elapsed(), std::time::Duration::from_millis(19_999));
-    drop(release);
-    while unit.quarantined() {
-        tokio::task::yield_now().await;
-    }
-    wait_for_status_to_release(unit).await;
-}
-
-#[tokio::test]
-async fn fresh_calendar_choices_never_outlive_the_call_that_requested_them() {
-    use crate::ability_grants::turn_on::FreshChoices;
-    use crate::terminal_arbiter::TerminalCause;
-    use crate::test_support::HANG_GUARD;
-
-    #[derive(Clone, Copy, PartialEq)]
-    enum Stop {
-        Before,
-        During,
-        AfterRead,
-        Never,
-    }
-
-    struct Calendar {
-        stop: Stop,
-        gate: Arc<TerminalArbiter>,
-        reads: AtomicUsize,
-        block: Arc<Block>,
-    }
-
-    impl StatusSource for Calendar {
-        fn status(&self, tokens: &'static [Token]) -> Result<Vec<(Token, Availability)>, ()> {
-            FakeStatus::default().status(tokens)
-        }
-
-        fn choices(&self, token: Token) -> Result<Vec<ScopeChoice>, Refusal> {
-            assert_eq!(token, Token::Calendar);
-            self.reads.fetch_add(1, Ordering::SeqCst);
-            if self.stop == Stop::During {
-                self.block.started.notify_one();
-                let done = self.block.done.lock().unwrap();
-                let (done, _) = self
-                    .block
-                    .wake
-                    .wait_timeout_while(done, HANG_GUARD, |done| !*done)
-                    .unwrap();
-                assert!(*done, "the call never released the calendar read");
-            }
-            Ok(vec![ScopeChoice {
-                id: "one".into(),
-                label: "Home".into(),
-                kind: None,
-                account: None,
-                detail: None,
-            }])
-        }
-
-        fn request(&self, request: ReadRequest) -> ReadResult {
-            let result = serving::read_inner(self, request);
-            if self.stop == Stop::AfterRead {
-                // Cancel the enclosing request after the source has returned its choices.
-                assert!(
-                    matches!(&result, Ok(Some(ReadReply::OfferChoices(rows))) if rows.len() == 1)
-                );
-                assert!(self.gate.stop(TerminalCause::Cancelled));
-            }
-            result
-        }
-    }
-
-    for stop in [Stop::Never, Stop::Before, Stop::During, Stop::AfterRead] {
-        let gate = Arc::new(TerminalArbiter::new(request(
-            json!({"method": SCOPE_CHOICES}),
-        )));
-        let source = Arc::new(Calendar {
-            stop,
-            gate: gate.clone(),
-            reads: AtomicUsize::new(0),
-            block: Arc::default(),
-        });
-        let planes = fixture(source.clone(), Platform::MacOs);
-        let route = facts("prefrontal");
-        let choices = planes.ability_pick_source().for_call(&route, gate.clone());
-        if stop == Stop::Before {
-            assert!(gate.stop(TerminalCause::Cancelled));
-        }
-        let release = Release(source.block.clone());
-        let interrupt = async {
-            if stop == Stop::During {
-                source.block.started.notified().await;
-                assert!(gate.stop(TerminalCause::Cancelled));
-            }
-            drop(release);
-        };
-        let (reply, ()) = tokio::time::timeout(HANG_GUARD, async {
-            tokio::join!(choices.list(Token::Calendar), interrupt)
-        })
-        .await
-        .expect("calendar refresh did not settle");
-        assert_eq!(
-            source.reads.load(Ordering::SeqCst),
-            usize::from(stop != Stop::Before)
-        );
-        if stop == Stop::Never {
-            let rows = reply.unwrap();
-            assert_eq!(rows.len(), 1);
-            assert_eq!(rows[0].id, "one");
-        } else {
-            assert!(matches!(reply, Err(PickError::Stopped)));
-        }
-    }
-}
-
-#[tokio::test]
-async fn stopped_status_preflight_never_starts_read_or_choices() {
-    use crate::terminal_arbiter::TerminalCause;
-
-    struct StopDuringStatus {
-        gate: Arc<TerminalArbiter>,
-        status_calls: AtomicUsize,
-        data_calls: AtomicUsize,
-    }
-    impl StatusSource for StopDuringStatus {
-        fn status(&self, tokens: &'static [Token]) -> Result<Vec<(Token, Availability)>, ()> {
-            self.status_calls.fetch_add(1, Ordering::SeqCst);
-            assert!(self.gate.stop(TerminalCause::Cancelled));
-            Ok(tokens
-                .iter()
-                .map(|&token| {
-                    (
-                        token,
-                        Availability {
-                            unavailable_reason: None,
-                        },
-                    )
-                })
-                .collect())
-        }
-
-        fn choices(&self, _: Token) -> Result<Vec<ScopeChoice>, Refusal> {
-            self.data_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(vec![])
-        }
-
-        fn read(
-            &self,
-            _: Token,
-            _: &str,
-            _: &ValidatedArgs,
-            _: &BoundScope,
-        ) -> Result<SourceRead, Refusal> {
-            self.data_calls.fetch_add(1, Ordering::SeqCst);
-            Err(Refusal::SourceFailed)
-        }
-    }
-
-    for request_body in [
-        list(Token::Calendar, 100),
-        json!({"method":SCOPE_CHOICES,"params":{"token":Token::Calendar.as_str(),"key":"calendar"}}),
-    ] {
-        let frame = request(request_body.clone());
-        let gate = Arc::new(TerminalArbiter::new(frame));
-        let source = Arc::new(StopDuringStatus {
-            gate: gate.clone(),
-            status_calls: AtomicUsize::new(0),
-            data_calls: AtomicUsize::new(0),
-        });
-        let planes = fixture(source.clone(), Platform::MacOs);
-        let method = request_body["method"].as_str().unwrap();
-        let route = if method == CALL {
-            flow()
-        } else {
-            facts("prefrontal")
-        };
-        let result = dispatch(
-            &planes.management.abilities.abilities,
-            &planes.browser,
-            &route,
-            method,
-            request_body.as_object().unwrap(),
-            gate,
-        )
-        .await;
-        assert!(
-            matches!(result, Ok(None)),
-            "stopped closure returned a reply"
-        );
-        assert_eq!(source.status_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(source.data_calls.load(Ordering::SeqCst), 0);
-    }
 }
 
 #[tokio::test]

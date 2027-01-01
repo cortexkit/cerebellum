@@ -170,7 +170,8 @@ async fn paired_choices_never_start_os_setup_while_local_desktop_still_asks() {
         Arc::get_mut(&mut f.planes.management)
             .unwrap()
             .abilities
-            .abilities = crate::ability::AbilityPlane::for_access_setup_tests(false).into();
+            .abilities =
+            crate::ability_tests::readers::for_readers::for_access_setup_tests(false).into();
         let (ty, reply) = bind_device(&f, harness, stamps).await;
         assert_eq!(ty, FrameType::Response, "{reply}");
         replies.push(call(&f.planes, CHOICES, params(CHOICES)).await);
