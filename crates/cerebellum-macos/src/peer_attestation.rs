@@ -1124,6 +1124,9 @@ mod tests {
                     }
                 }
             };
+            // On macOS the connection inherits the listener's non-blocking mode, in which a
+            // read fails at once and never waits for the time limit.
+            stream.set_nonblocking(false).unwrap();
             stream.set_read_timeout(Some(BOUND)).unwrap();
             let mut peer = Self {
                 stream,
