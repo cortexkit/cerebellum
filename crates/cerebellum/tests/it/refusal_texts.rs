@@ -110,10 +110,11 @@ fn crate_root() -> &'static Path {
 }
 
 /// The sources of the crates that word replies to an agent.
-fn source_roots() -> [PathBuf; 5] {
+fn source_roots() -> [PathBuf; 6] {
     [
         "src",
         "../cerebellum-permissions/src",
+        "../cerebellum-ability-service/src",
         "../cerebellum-desktop/src",
         "../cerebellum-browser/src",
         "../cerebellum-chrome/src",

@@ -129,7 +129,7 @@ const HARDENED_PEER_SIGN: &str = r#"
 // test binary also compiles with `#[path]`, which makes it test code here. It
 // spawns, once, the absolute helper path its caller passes; only a test build
 // adds the launcher fixture's child-test arguments.
-const ABILITY_LAUNCHER: &str = "cerebellum/src/ability_helper/macos.rs";
+const ABILITY_LAUNCHER: &str = "cerebellum-ability-service/src/ability_helper/macos.rs";
 const ABILITY_LAUNCHER_SPAWN: &str = "spawn_barred_socket(path, arguments)";
 const ABILITY_LAUNCHER_ARGUMENTS: &str = r#"
     #[cfg(test)]
@@ -968,10 +968,14 @@ fn macos_peer_fixture_approval_is_tied_to_its_own_copied_image() {
 
 #[test]
 fn ability_launcher_approval_is_tied_to_its_one_spawn_and_the_signing_binary() {
-    let launcher = include_str!("../../src/ability_helper/macos.rs");
+    let launcher = include_str!("../../../cerebellum-ability-service/src/ability_helper/macos.rs");
     assert!(violations(ABILITY_LAUNCHER, launcher).is_empty());
     assert_eq!(
-        violations("cerebellum/src/ability_helper/other.rs", launcher).len(),
+        violations(
+            "cerebellum-ability-service/src/ability_helper/other.rs",
+            launcher
+        )
+        .len(),
         1
     );
     for (from, to) in [
@@ -1193,8 +1197,9 @@ fn pinned_cursor_reexec_accepts_only_its_own_copied_test_binary() {
 
 /// The crates that start browsers, and the one whose tests are those of the
 /// permission rules.
-const LAUNCH_SCAN_CRATES: [&str; 5] = [
+const LAUNCH_SCAN_CRATES: [&str; 6] = [
     "cerebellum",
+    "cerebellum-ability-service",
     "cerebellum-browser",
     "cerebellum-chrome",
     "cerebellum-macos",
@@ -1210,9 +1215,10 @@ fn test_launch_bypasses(crates: &Path) -> (Vec<String>, [usize; LAUNCH_SCAN_CRAT
         let before = files.len();
         for name in ["src", "tests", "examples"] {
             let directory = crates.join(package).join(name);
-            // Chrome's tests live in src; the other crates also have integration targets.
-            let optional =
-                name == "examples" || (*package == "cerebellum-chrome" && name == "tests");
+            // Chrome and the ability service have unit tests under src.
+            let optional = name == "examples"
+                || (matches!(*package, "cerebellum-ability-service" | "cerebellum-chrome")
+                    && name == "tests");
             if directory.is_dir() || !optional {
                 rust_files(&directory, &mut files);
             }
@@ -1378,7 +1384,7 @@ fn the_launch_scan_reads_the_test_code_of_the_permission_rules() {
     let gone = std::panic::catch_unwind(|| test_launch_bypasses(&scratch));
     std::fs::remove_dir_all(&scratch).unwrap();
 
-    assert_eq!(scanned, [0, 0, 0, 0, 2]);
+    assert_eq!(scanned, [0, 0, 0, 0, 0, 2]);
     assert_eq!(failures.len(), 1, "{failures:?}");
     assert!(
         failures[0].starts_with("cerebellum-permissions/src/planted.rs:1:"),

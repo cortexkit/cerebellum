@@ -245,22 +245,29 @@ impl Planes {
 
     #[cfg(ability_package_host_reviewed)]
     pub(crate) fn ability_invocation(&self) -> ability_runtime::InvocationServices {
-        ability_runtime::InvocationServices {
-            host: tool_dispatch::inner::host(self),
-            routes: self.routes.clone(),
-            browser: ability_runtime::BrowserServices {
+        let services = ability_runtime::InvocationServices::new(
+            tool_dispatch::inner::host(self),
+            self.routes.clone(),
+            ability_runtime::BrowserServices {
                 browser: self.browser.clone(),
                 browser_config: self.browser_config.clone(),
                 sessions: self.sessions.clone(),
             },
-            store_reader: self.management.abilities.abilities.clone(),
-            apps: self.management.apps.clone(),
-            computer: self.computer.as_ref().ok().cloned(),
-            #[cfg(all(any(test, module_fixtures), target_os = "macos"))]
-            scripted_computer: self.computer_for_test.clone(),
-            #[cfg(all(module_fixtures, target_os = "macos"))]
-            desktop_fixture: self.desktop_fixture,
-        }
+            self.management.abilities.abilities.clone(),
+            self.management.apps.clone(),
+            self.computer.as_ref().ok().cloned(),
+        );
+        #[cfg(all(any(test, module_fixtures), target_os = "macos"))]
+        let services = cerebellum_ability_service::for_tests::runtime::scripted_computer(
+            services,
+            self.computer_for_test.clone(),
+        );
+        #[cfg(all(module_fixtures, target_os = "macos"))]
+        let services = cerebellum_ability_service::for_tests::runtime::desktop_fixture(
+            services,
+            self.desktop_fixture,
+        );
+        services
     }
 
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
@@ -379,10 +386,12 @@ impl Planes {
         folder: std::path::PathBuf,
     ) -> Self {
         let mut planes = Self::new(health);
-        Arc::get_mut(&mut planes.management)
-            .expect("new planes own their management plane")
-            .abilities
-            .ability_package_folder = Some(folder);
+        cerebellum_ability_service::for_tests::ability::package_folder(
+            &mut Arc::get_mut(&mut planes.management)
+                .expect("new planes own their management plane")
+                .abilities,
+            folder,
+        );
         planes
     }
 

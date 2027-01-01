@@ -81,11 +81,7 @@ fn selection_cause(error: &SelectionError) -> Option<Cause> {
 }
 
 pub(super) fn unresolved(error: ResolutionError) -> Value {
-    let cause = match &error {
-        ResolutionError::Applied(error) => selection_cause(error),
-        #[cfg(feature = "test-support")]
-        ResolutionError::Local(_) => None,
-    };
+    let cause = error.selection_error().and_then(selection_cause);
     beside(super::resolution_reply(error), cause)
 }
 

@@ -57,13 +57,16 @@ impl Planes {
             lookup: self.ability_lookup(),
             activity: &self.activity,
             #[cfg(any(mail_command_worker, test, organizer_changes_reviewed))]
-            hold_move: Box::new(|facts| Box::new(self.agent_data.extend_call(facts))),
+            hold_move: Some(Box::new(|facts| {
+                Box::new(self.agent_data.extend_call(facts))
+            })),
+            #[cfg(not(any(mail_command_worker, test, organizer_changes_reviewed)))]
+            hold_move: None,
             calls: self.calls.clone(),
             cancel_for: Box::new(|address| self.cancellations.get(address)),
             consent: &self.consent,
             consent_drain: &self.consent_drain,
             spawn_filing: super::filing_scope::spawn,
-            #[cfg(any(mail_command_worker, test, organizer_changes_reviewed))]
             agent_grants: self.management.agent_grants(),
             observe: Box::new(|feature, reply| {
                 self.permission_setup.observe(facts, feature, || {
@@ -74,7 +77,6 @@ impl Planes {
             unowned_call: Box::new(|| {
                 crate::terminal_arbiter::ability_call::unowned_ability_call(frame.clone())
             }),
-            #[cfg(any(test, organizer_changes_reviewed))]
             flow_consent_refusal: crate::tool_dispatch::flow_consent_refusal,
             consent_context: Box::new(move || {
                 let h = &frame.header;
@@ -88,7 +90,11 @@ impl Planes {
                 })
             }),
             send_stored: Box::new(move |reply| {
-                Box::pin(crate::egress::StoredReply::from(reply).send(writer, self))
+                Box::pin(async move {
+                    crate::egress::StoredReply::try_from(reply)?
+                        .send(writer, self)
+                        .await
+                })
             }),
             send_frame: Box::new(move |frame| Box::pin(crate::send(writer, frame))),
             build_reply,
@@ -133,7 +139,11 @@ pub(crate) async fn send_replay(
     key: String,
 ) -> Result<(), ModuleError> {
     let send = |reply: release::StoredDelivery| -> release::ReplyFuture<'_> {
-        Box::pin(crate::egress::StoredReply::from(reply).send(writer, planes))
+        Box::pin(async move {
+            crate::egress::StoredReply::try_from(reply)?
+                .send(writer, planes)
+                .await
+        })
     };
     let send_frame = |frame| -> release::ReplyFuture<'_> { Box::pin(crate::send(writer, frame)) };
     release::send_replay(
@@ -241,19 +251,11 @@ pub(super) async fn send_mail_replay(
             }
         }
     };
-    let grant = replay
-        .kept
-        .as_ref()
-        .filter(|_| !replay.policy.is_command())
-        .map(|kept| {
-            let (ability, stamp) = kept.release_stamp();
-            (ability.to_owned(), stamp)
-        });
     let grant_precheck = if flight.is_some()
         && frame.header.ty == subc_protocol::FrameType::Response
         && !replay.policy.is_command()
     {
-        if let Some(kept) = replay.kept {
+        if let Some(kept) = replay.kept.as_ref().cloned() {
             let owner = replay.mail.owner().to_owned();
             let planes = planes.clone();
             let check = tokio::time::timeout_at(cutoff, async move {
@@ -278,19 +280,16 @@ pub(super) async fn send_mail_replay(
     };
     crate::egress::StoredReply {
         frame,
-        check: crate::egress::Disclosure::Mail(Box::new(mail::Delivery {
-            store: Arc::clone(store),
-            call: replay.mail,
-            policy: replay.policy,
+        check: crate::egress::Disclosure::Mail(Box::new(mail::Delivery::for_replay(
+            Arc::clone(store),
+            replay.mail,
+            replay.policy,
             cutoff,
-            grant,
+            replay.kept.as_ref(),
             grant_precheck,
-            record: Some((planes.calls.clone(), key)),
-            activity: None,
-            admission: None,
-            replay: flight,
-            content_v1: mail::content_v1(),
-        })),
+            (planes.calls.clone(), key),
+            flight,
+        ))),
     }
     .send(writer, planes)
     .await

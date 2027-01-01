@@ -106,13 +106,14 @@ mod host {
             let stage = Stage::new(person, open);
             #[cfg(app_commands_test_support)]
             {
-                let apps = crate::ability_use::host_command::mail::tests::Fake::default().driver();
+                let apps =
+                    cerebellum_ability_service::for_tests::mail_commands::Fake::default().driver();
                 #[cfg(photoshop_export_reviewed)]
                 let apps = stage.adapter(apps);
-                management
-                    .abilities
-                    .ability_access_fixture
-                    .invoke_app_command = Some(apps);
+                cerebellum_ability_service::for_tests::ability::set_invoke_app_command(
+                    &mut management.abilities,
+                    Some(apps),
+                );
             }
             bind(&planes);
             Self {
@@ -203,10 +204,8 @@ mod host {
         use serde_json::{json, Value};
 
         use super::*;
-        use crate::{
-            photoshop_export::command::{Automation, Ended, Moment, Why},
-            test_support::pretend_photoshop::{Act, App, Sent},
-        };
+        use crate::test_support::pretend_photoshop::{Act, App, Sent};
+        use cerebellum_ability_service::for_tests::photoshop::{Automation, Ended, Moment, Why};
 
         impl Fixture {
             /// The next export crashes after it has committed.

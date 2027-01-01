@@ -15,16 +15,16 @@ default = []
 # lives in cerebellum-core.
 test-observer = ["cerebellum-core/test-observer"]
 # Keep display capture out of default builds; only the manual desk probe opts in.
-desk-probe = ["cerebellum-macos/desk-probe", "cerebellum-linux/desk-probe", "cerebellum-computer/desk-probe", "cerebellum-desktop/desk-probe", "cerebellum-permissions/desk-probe", "cerebellum-windows/desk-probe", "rustix/termios"]
+desk-probe = ["cerebellum-ability-service/desk-probe", "cerebellum-macos/desk-probe", "cerebellum-linux/desk-probe", "cerebellum-computer/desk-probe", "cerebellum-desktop/desk-probe", "cerebellum-permissions/desk-probe", "cerebellum-windows/desk-probe", "rustix/termios"]
 # Stock Chrome for Testing has an ad-hoc loader signature, not Google's
 # Developer ID. This weaker pin is for operator-approved browser tests only;
 # cerebellum-macos rejects the feature in signing-attested release builds.
 chrome-for-testing-parent-probe = ["cerebellum-chrome/chrome-for-testing-parent-probe", "cerebellum-macos/chrome-for-testing-parent-probe"]
 bridge-test-identities = ["cerebellum-bridge-protocol/bridge-test-identities", "cerebellum-chrome/bridge-test-identities"]
 # Lets tests load ability fixtures from a folder. Execution still needs the host review key.
-test-support = ["cerebellum-desktop/module-test-support", "cerebellum-permissions/module-test-support"]
+test-support = ["cerebellum-ability-service/test-support", "cerebellum-ability-service/module-test-support", "cerebellum-desktop/module-test-support", "cerebellum-permissions/module-test-support"]
 # Requests the whole-module fixtures; build.rs decides whether to include them.
-module-fixtures = ["cerebellum-desktop/test-support"]
+module-fixtures = ["cerebellum-ability-service/test-support", "cerebellum-desktop/test-support"]
 
 [[bin]]
 name = "ck-cerebellum"
@@ -59,6 +59,7 @@ async-nats = { version = "=0.50.0", default-features = false, features = ["jetst
 cortexkit-role-agent-data = { workspace = true }
 cerebellum-ability = { path = "../cerebellum-ability" }
 cerebellum-ability-host = { path = "../cerebellum-ability-host" }
+cerebellum-ability-service = { path = "../cerebellum-ability-service" }
 base64 = "0.22"
 png = "=0.17.16"
 jpeg-encoder = "=0.6.1"
@@ -129,6 +130,7 @@ cortexkit-doctor = "=0.7.8"
 cortexkit-windows-program-info = "=0.1.2"
 
 [dev-dependencies]
+cerebellum-ability-service = { path = "../cerebellum-ability-service", features = ["test-support"] }
 cerebellum = { path = ".", features = ["module-fixtures"] }
 cerebellum-native-host = { path = "../cerebellum-native-host" }
 cerebellum-core = { path = "../cerebellum-core", features = ["test-support"] }

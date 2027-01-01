@@ -17,14 +17,14 @@ use subc_protocol::{
 };
 use tokio::sync::mpsc;
 
-use crate::photoshop_export::desk::PICTURES_HOME;
-#[cfg(all(feature = "desk-probe", target_os = "macos"))]
-use crate::photoshop_export::desk::TEMPORARY;
 use crate::{
     ability::{app_command_reviewed, host_builtin, platform},
     ability_grants::{turn_on::AbilityVersion, GrantRow, Picks},
     AcceptedBindFacts, HealthState, JournalPersistence, Planes,
 };
+use cerebellum_ability_service::photoshop_export::desk::PICTURES_HOME;
+#[cfg(all(feature = "desk-probe", target_os = "macos"))]
+use cerebellum_ability_service::photoshop_export::desk::TEMPORARY;
 
 const AGENT: &str = "photoshop-desk-check";
 const CHANNEL: u16 = 61;
@@ -187,20 +187,21 @@ mod tests {
     async fn a_call_of_the_attended_check_reaches_the_commands() {
         let mut planes = crate::isolated_test_planes(&Arc::new(HealthState::new()));
         let management = Arc::get_mut(&mut planes.management).unwrap();
-        Arc::get_mut(&mut management.abilities.abilities)
-            .unwrap()
-            .platform = Platform::MacOs;
-        management
-            .abilities
-            .ability_access_fixture
-            .invoke_app_command = Some(Arc::new(|_, args| {
-            let code = match args {
-                CommandArgs::PhotoshopDocuments => "documents reached",
-                CommandArgs::PhotoshopExport(_) => "export reached",
-                _ => "another command",
-            };
-            Box::pin(async move { Outcome::Refused(code) })
-        }));
+        cerebellum_ability_service::for_tests::ability::stores::set_platform(
+            Arc::get_mut(&mut management.abilities.abilities).unwrap(),
+            Platform::MacOs,
+        );
+        cerebellum_ability_service::for_tests::ability::set_invoke_app_command(
+            &mut management.abilities,
+            Some(Arc::new(|_, args| {
+                let code = match args {
+                    CommandArgs::PhotoshopDocuments => "documents reached",
+                    CommandArgs::PhotoshopExport(_) => "export reached",
+                    _ => "another command",
+                };
+                Box::pin(async move { Outcome::Refused(code) })
+            })),
+        );
         let mut host = Host::new(planes);
         let documents = host.call("documents", json!({})).await;
         assert_eq!(documents["outcome"], "documents reached", "{documents}");

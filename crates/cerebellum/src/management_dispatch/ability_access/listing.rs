@@ -293,7 +293,7 @@ pub(crate) fn turned_on_guides(
     let copies = planes
         .catalog
         .as_ref()
-        .and_then(|consumer| consumer.copies.as_ref());
+        .and_then(|consumer| consumer.copies());
     if let (Some(catalog), Some(copies)) = (catalog, copies) {
         for (name, installed) in &catalog.applied_snapshot().packages {
             let covered = rows.get(name.as_str()).is_some_and(|row| {

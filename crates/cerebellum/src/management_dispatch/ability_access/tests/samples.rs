@@ -240,7 +240,7 @@ async fn authority_store_and_resolution_refusals_match_the_wire_samples() {
     sample(&f, "missing_ability", "ability_unknown").await;
     assert!(f.store().snapshot(AGENT, UNKNOWN).unwrap().row.is_some());
 
-    let home = crate::ability_catalog::service_fixture::Home::new();
+    let home = crate::ability_tests::catalog::service_fixture::Home::new();
     let removed = Fixture::after_uninstall(&home).await;
     sample(&removed, "missing_ability", "ability_not_installed").await;
     assert!(removed
@@ -268,14 +268,16 @@ async fn choices_source_refusals_match_the_wire_samples() {
     Arc::get_mut(&mut f.planes.management)
         .unwrap()
         .abilities
-        .abilities = crate::ability::AbilityPlane::for_access_setup_tests(true).into();
+        .abilities =
+        crate::ability_tests::readers::for_readers::for_access_setup_tests(true).into();
     sample(&f, "choices", "ability_store_unavailable.source_missing").await;
 
     let mut f = Fixture::new();
     Arc::get_mut(&mut f.planes.management)
         .unwrap()
         .abilities
-        .abilities = crate::ability::AbilityPlane::for_access_setup_tests(false).into();
+        .abilities =
+        crate::ability_tests::readers::for_readers::for_access_setup_tests(false).into();
     f.planes
         .routes
         .insert(CHANNEL, EPOCH, paired(PairedDevice::ProductionPhone));

@@ -20,6 +20,16 @@ MODULE = OWNER.parent
 BROWSER_TEST = Path("crates/cerebellum-browser/src/test_call.rs")
 CHROME_ROOT = Path("crates/cerebellum-chrome/src")
 CHROME_OWNER = CHROME_ROOT / "user_browser/call.rs"
+ABILITY_ROOT = Path("crates/cerebellum-ability-service/src")
+ABILITY_OWNER = ABILITY_ROOT / "ability/call.rs"
+RELEASE = Path("scripts/release-build.sh")
+ABILITY_FIXTURE_PATH = ["cerebellum_ability_service", ":", ":", "for_tests"]
+MODULE_FIXTURE_CFGS = ("test", "module_fixtures")
+ABILITY_FIXTURE_CFGS = ("feature=test-support", "app_commands_test_support")
+RELEASE_TEST_KEY_REFUSAL = """if [[ ${CEREBELLUM_APP_COMMANDS_REVIEW_REVISION:-} == app-commands-ci ]]; then
+  echo 'error: the app commands test review key cannot be used for release.' >&2
+  exit 1
+fi"""
 SLOT_PATHS = (
     "CALL_TERMINAL",
     "CURRENT_CALL",
@@ -33,7 +43,7 @@ SLOT_PATHS = (
 MODE_OWNER = Path("crates/cerebellum-core/src/call_context.rs")
 MODE_INSTALLERS = {
     MODULE / "lib.rs",
-    MODULE / "ability_runtime/bridge.rs",
+    ABILITY_ROOT / "ability_runtime/bridge.rs",
 }
 FILING_OWNER = MODULE / "tool_dispatch/filing_scope.rs"
 MODE_SCOPE = [".", "scope", "(", "facts", ".", "call_mode", ".", "clone", "(", ")", ","]
@@ -198,14 +208,29 @@ def production_paths(files, test_cfgs=("test",)):
     return scans, production
 
 
+def missing_ability_fixture_refusals(root):
+    script = (root / RELEASE).read_text(encoding="utf-8") if (root / RELEASE).is_file() else ""
+    feature_list = script.split("\nreadonly TEST_FEATURES=(\n", 1)[-1].split("\n)", 1)[0]
+    if "\nreadonly TEST_FEATURES=(\n" not in script or "  'cerebellum test-support'" not in feature_list.splitlines():
+        yield f"{RELEASE}: release must forbid cerebellum test-support"
+    if RELEASE_TEST_KEY_REFUSAL not in script:
+        yield f"{RELEASE}: release must refuse the app commands test review key"
+
+
 def fixture_uses(root, paths):
     files = [path for path in paths if path.relative_to(root).is_relative_to(MODULE)]
     # build.rs admits module_fixtures only for tests, not in shipping builds.
-    scans, production = production_paths(files, ("test", "module_fixtures"))
+    scans, production = production_paths(files, MODULE_FIXTURE_CFGS)
+    ability_scans, ability_production = production_paths(files, (*MODULE_FIXTURE_CFGS, *ABILITY_FIXTURE_CFGS))
     for path in sorted(production):
         scan = scans[path]
+        words = words_of(scan.tokens)
         for i, (kind, word, line) in enumerate(scan.tokens):
             if kind == "ident" and word == "for_tests" and not RUST.scan_in_regions(scan, i):
+                if (words[i - 3:i + 1] == ABILITY_FIXTURE_PATH
+                        and (path not in ability_production or RUST.scan_in_regions(ability_scans[path], i))):
+                    yield from missing_ability_fixture_refusals(root)
+                    continue
                 yield (f"{scan.path.relative_to(root)}:{line}: "
                        "for_tests requires cfg(test) or cfg(module_fixtures)")
 
@@ -266,6 +291,8 @@ def scan(root):
                         report(slot, f"only {MODE_OWNER} may declare CALL_MODE")
                     if words[slot] == "CHROME_CALL" and relative != CHROME_OWNER:
                         report(slot, f"only {CHROME_OWNER} may declare CHROME_CALL")
+                    if words[slot] == "ABILITY_CALL" and relative != ABILITY_OWNER:
+                        report(slot, f"only {ABILITY_OWNER} may declare ABILITY_CALL")
                     allowed.add(slot)
 
         for i, word in enumerate(words):

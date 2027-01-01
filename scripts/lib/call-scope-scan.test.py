@@ -12,11 +12,11 @@ SCANNER = Path(__file__).with_name("call-scope-scan.py")
 OWNER = "crates/cerebellum/src/terminal_arbiter.rs"
 LAUNCH_OWNER = "crates/cerebellum/src/terminal_arbiter/desktop_launch.rs"
 READER = "crates/another-crate/src/platform/nested/reader.rs"
-ABILITY = "crates/cerebellum/src/ability/call.rs"
+ABILITY = "crates/cerebellum-ability-service/src/ability/call.rs"
 PERMISSIONS = "crates/cerebellum-permissions/src/grant_enforcement.rs"
 MODE = "crates/cerebellum-core/src/call_context.rs"
 MODE_DISPATCH = "crates/cerebellum/src/lib.rs"
-MODE_BRIDGE = "crates/cerebellum/src/ability_runtime/bridge.rs"
+MODE_BRIDGE = "crates/cerebellum-ability-service/src/ability_runtime/bridge.rs"
 MODE_SCOPE = "fn install() { CALL_MODE.scope(facts.call_mode.clone(), work); }\n"
 FILING_OWNER = "crates/cerebellum/src/tool_dispatch/filing_scope.rs"
 FILING_MODE = """\
@@ -255,6 +255,39 @@ pub mod for_tests;
 use cerebellum_desktop::for_tests::root;
 ''')
         self.assert_rejected(f"{path}:2: for_tests requires cfg(test) or cfg(module_fixtures)")
+
+    def test_existing_module_fixture_conditions_apply_only_to_the_ability_service(self):
+        self.complete_tree()
+        self.write_ability_release_guards()
+        path = "crates/cerebellum/src/fixture_reader.rs"
+        for condition in ('feature = "test-support"', 'app_commands_test_support'):
+            self.write(path, f"#[cfg({condition})]\nuse cerebellum_ability_service::for_tests;\n")
+            result = self.scan()
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.write(path, f"#[cfg(any({condition}, unix))]\nuse cerebellum_ability_service::for_tests;\n")
+            self.assert_rejected("for_tests requires cfg(test) or cfg(module_fixtures)")
+            self.write(path, f"#[cfg({condition})]\nuse another_provider::for_tests;\n")
+            self.assert_rejected("for_tests requires cfg(test) or cfg(module_fixtures)")
+        self.write(path, "use cerebellum_ability_service::for_tests;\n")
+        self.assert_rejected("for_tests requires cfg(test) or cfg(module_fixtures)")
+
+    def write_ability_release_guards(self, *, feature=True, key=True):
+        feature_line = "  'cerebellum test-support'\n" if feature else ""
+        key_check = """if [[ ${CEREBELLUM_APP_COMMANDS_REVIEW_REVISION:-} == app-commands-ci ]]; then
+  echo 'error: the app commands test review key cannot be used for release.' >&2
+  exit 1
+fi
+""" if key else ""
+        self.write("scripts/release-build.sh", f"#!/bin/bash\nreadonly TEST_FEATURES=(\n{feature_line})\n{key_check}")
+
+    def test_old_ability_fixture_conditions_require_their_release_refusals(self):
+        self.complete_tree()
+        self.write("crates/cerebellum/src/fixture_reader.rs",
+                   '#[cfg(feature = "test-support")]\nuse cerebellum_ability_service::for_tests;\n')
+        self.write_ability_release_guards(feature=False)
+        self.assert_rejected("release must forbid cerebellum test-support")
+        self.write_ability_release_guards(key=False)
+        self.assert_rejected("release must refuse the app commands test review key")
 
     def test_desktop_fixture_file_cannot_also_be_included_as_product_code(self):
         self.complete_tree()

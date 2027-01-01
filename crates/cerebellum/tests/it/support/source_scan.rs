@@ -374,6 +374,7 @@ fn is_test_only(predicate: &str) -> bool {
             | "desktop_fixtures"
             | "browser_fixtures"
             | "chrome_fixtures"
+            | "ability_fixtures"
             | "module_fixtures"
     ) {
         return true;

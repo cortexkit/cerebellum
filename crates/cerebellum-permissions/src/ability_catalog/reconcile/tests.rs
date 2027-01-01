@@ -417,7 +417,7 @@ pub fn reports_queued(install: &Reconciler) -> usize {
     install.reports.queued().len()
 }
 
-#[cfg(all(ability_package_host_reviewed, not(feature = "module-test-support")))]
+#[cfg(ability_package_host_reviewed)]
 pub fn queued_report_incarnations(install: &Reconciler) -> Vec<String> {
     install
         .reports

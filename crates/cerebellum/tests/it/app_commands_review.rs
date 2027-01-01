@@ -279,8 +279,12 @@ const NOT_IN_A_BUILD: &[(&str, &str)] = &[
         "runs the scripts of that check in a pretend Photoshop",
     ),
     (
-        "scripts/lib/ability-boundary-scan.py",
-        "checks which code the abilities may name",
+        "scripts/lib/call-scope-scan.py",
+        "checks that calls into test fixtures have conditions refused by the release script",
+    ),
+    (
+        "scripts/lib/call-scope-scan.test.py",
+        "tests that fixture conditions and the release refusals stay in agreement",
     ),
     (
         "scripts/lib/fast-gate-plan.sh",
@@ -360,9 +364,9 @@ fn every_app_command_source_file_is_covered_by_the_reviews() {
         "crates/cerebellum-macos/src/apple_events/native.rs",
         "crates/cerebellum-macos/src/apple_mail/mod.rs",
         "crates/cerebellum-macos/src/photoshop/requests.rs",
-        "crates/cerebellum/src/ability_use/host_command/mail/send.rs",
+        "crates/cerebellum-ability-service/src/ability_use/host_command/mail/send.rs",
         "crates/cerebellum-permissions/src/email_rules.rs",
-        "crates/cerebellum/src/photoshop_export/command.rs",
+        "crates/cerebellum-ability-service/src/photoshop_export/command.rs",
         "scripts/desk-build-mail.sh",
         "scripts/release/signing-inputs.sh",
     ] {

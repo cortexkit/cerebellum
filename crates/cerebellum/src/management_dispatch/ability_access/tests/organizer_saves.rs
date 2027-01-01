@@ -214,17 +214,16 @@ pub(super) fn hold_commit(f: &mut Fixture) -> CommitHold {
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     let hold = (entered.clone(), release.clone());
-    Arc::get_mut(&mut f.planes.management)
-        .unwrap()
-        .abilities
-        .ability_access_fixture
-        .before_grant_commit = Some(Arc::new(move || {
-        let (entered, release) = hold.clone();
-        Box::pin(async move {
-            entered.notify_one();
-            release.notified().await;
-        })
-    }));
+    cerebellum_ability_service::for_tests::ability::set_before_grant_commit(
+        &mut Arc::get_mut(&mut f.planes.management).unwrap().abilities,
+        Some(Arc::new(move || {
+            let (entered, release) = hold.clone();
+            Box::pin(async move {
+                entered.notify_one();
+                release.notified().await;
+            })
+        })),
+    );
     CommitHold { entered, release }
 }
 

@@ -11,11 +11,9 @@ use tokio::{
 
 use super::*;
 use crate::{
-    ability_catalog::{
-        reconcile::{tests::hold_commit, Reconciler},
-        service_fixture::Home as Abilities,
-    },
+    ability_catalog::reconcile::{tests::hold_commit, Reconciler},
     ability_grants::{turn_on::AbilityVersion, GuardRefusal, InvocationGuard},
+    ability_tests::catalog::service_fixture::Home as Abilities,
 };
 
 const HOUR: Duration = Duration::from_secs(60 * 60);
@@ -37,7 +35,9 @@ async fn while_running(
 fn start_with_abilities(home: &Home, abilities: &Abilities) -> (Planes, Arc<Reconciler>) {
     let install = abilities.load().install;
     let mut planes = home.start();
-    planes.catalog = Some(crate::ability_catalog::service_fixture::consumer(&install));
+    planes.catalog = Some(crate::ability_tests::catalog::service_fixture::consumer(
+        &install,
+    ));
     (planes, install)
 }
 

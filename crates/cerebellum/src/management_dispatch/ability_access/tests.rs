@@ -231,8 +231,11 @@ impl Fixture {
 
     /// Apply both catalog revisions before restoring a stale grant. Without a
     /// confirmed uninstall, a lookup must leave the saved permission alone.
-    async fn after_uninstall(home: &crate::ability_catalog::service_fixture::Home) -> Self {
-        use crate::ability_catalog::{reconcile::tests::install_then_remove, service_fixture};
+    async fn after_uninstall(home: &crate::ability_tests::catalog::service_fixture::Home) -> Self {
+        use crate::{
+            ability_catalog::reconcile::tests::install_then_remove,
+            ability_tests::catalog::service_fixture,
+        };
 
         let mut f = Self::new();
         let grants = f
@@ -984,7 +987,7 @@ async fn grant_wire_request_has_300_seconds_and_never_grants_without_a_check() {
 
 #[tokio::test]
 async fn fixture_miss_before_first_refresh_keeps_both_agents_saved_grants() {
-    use crate::ability_catalog::service_fixture;
+    use crate::ability_tests::catalog::service_fixture;
 
     const OTHER: &str = "other-agent";
     let home = service_fixture::Home::new();
@@ -993,14 +996,17 @@ async fn fixture_miss_before_first_refresh_keeps_both_agents_saved_grants() {
     let catalog = home.load_for(Arc::clone(abilities.ability_grants.as_ref().unwrap()));
     assert!(catalog.never_refreshed());
     let misses = Arc::new(AtomicUsize::new(0));
-    abilities.ability_access_fixture.resolve = Some(Box::new({
-        let misses = Arc::clone(&misses);
-        move |name| {
-            assert_eq!(name, UNKNOWN);
-            misses.fetch_add(1, Ordering::Relaxed);
-            None
-        }
-    }));
+    cerebellum_ability_service::for_tests::ability::set_resolve(
+        abilities,
+        Some(Box::new({
+            let misses = Arc::clone(&misses);
+            move |name| {
+                assert_eq!(name, UNKNOWN);
+                misses.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+        })),
+    );
     f.planes.catalog = Some(service_fixture::consumer(&catalog));
 
     f.seed_named(UNKNOWN, true, &["live"]);

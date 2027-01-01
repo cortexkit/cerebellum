@@ -40,30 +40,29 @@ fn fixture_with(
         {"title":"Writer", "linux":{"desktop_id":"org.example.writer.desktop"}},
     ]);
     let routes = Arc::clone(&f.planes.routes);
-    Arc::get_mut(&mut f.planes.management)
-        .unwrap()
-        .abilities
-        .ability_access_fixture
-        .resolve = Some(Box::new(move |name| {
-        let title = if let Some(index) = name.strip_prefix(NUMBERED) {
-            format!("Example notes number {index}")
-        } else if let Some(index) = name.strip_prefix(SHORT) {
-            format!("Note {index}")
-        } else if LONG.contains(&name) {
-            format!("{:x<80}", "Long title ")
-        } else if name == NOTES {
-            "Notes".into()
-        } else {
-            return None;
-        };
-        let mut manifest = manifest.clone();
-        manifest["name"] = json!(name);
-        manifest["title"] = json!(title);
-        if name == NOTES {
-            on_notes(&routes, &mut manifest);
-        }
-        Some(parse_builtin(&serde_json::to_vec(&manifest).unwrap()).unwrap())
-    }));
+    cerebellum_ability_service::for_tests::ability::set_resolve(
+        &mut Arc::get_mut(&mut f.planes.management).unwrap().abilities,
+        Some(Box::new(move |name| {
+            let title = if let Some(index) = name.strip_prefix(NUMBERED) {
+                format!("Example notes number {index}")
+            } else if let Some(index) = name.strip_prefix(SHORT) {
+                format!("Note {index}")
+            } else if LONG.contains(&name) {
+                format!("{:x<80}", "Long title ")
+            } else if name == NOTES {
+                "Notes".into()
+            } else {
+                return None;
+            };
+            let mut manifest = manifest.clone();
+            manifest["name"] = json!(name);
+            manifest["title"] = json!(title);
+            if name == NOTES {
+                on_notes(&routes, &mut manifest);
+            }
+            Some(parse_builtin(&serde_json::to_vec(&manifest).unwrap()).unwrap())
+        })),
+    );
     f
 }
 
@@ -444,13 +443,15 @@ async fn an_installed_item_is_rechecked_with_the_batch_and_a_lost_marker_write_s
     use crate::ability_catalog::reconcile::tests::{
         fail_marker_writes, grant_store, install_card_version, mark_withdrawn, reports_queued, ROOT,
     };
-    use crate::ability_catalog::service_fixture::Home;
+    use crate::ability_tests::catalog::service_fixture::Home;
 
     let home = Home::new();
     let catalog = home.load();
     install_card_version(&catalog, 1, "1.0.0", "first", false).await;
     let mut f = fixture();
-    f.planes.catalog = Some(crate::ability_catalog::service_fixture::consumer(&catalog));
+    f.planes.catalog = Some(crate::ability_tests::catalog::service_fixture::consumer(
+        &catalog,
+    ));
     Arc::get_mut(&mut f.planes.management)
         .unwrap()
         .abilities

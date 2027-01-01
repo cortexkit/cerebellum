@@ -118,6 +118,37 @@ pub enum ResolutionError {
     Local(PackageError),
 }
 
+impl ResolutionError {
+    /// Only a published selection error has an installed-copy cause.
+    pub fn selection_error(&self) -> Option<&SelectionError> {
+        match self {
+            Self::Applied(error) => Some(error),
+            #[cfg(feature = "module-test-support")]
+            Self::Local(_) => None,
+        }
+    }
+}
+
+pub fn resolution_reply(error: ResolutionError) -> serde_json::Value {
+    use crate::ability_catalog::wording::catalog_refusal;
+    use serde_json::json;
+
+    match error {
+        ResolutionError::Applied(SelectionError::Checking) => json!({
+            "outcome": "unavailable",
+            "remedy": "The list of installed abilities is being checked. Try again in a minute.",
+        }),
+        ResolutionError::Applied(error) => catalog_refusal(error.code()),
+        #[cfg(feature = "module-test-support")]
+        ResolutionError::Local(error) => json!({"outcome": error.code(), "detail": {
+            "field": error.field, "reason": error.reason.as_str(),
+        }}),
+    }
+}
+
+#[cfg(test)]
+mod resolution_replies;
+
 /// Only the build script determines the reviewed set. Callers opening a store
 /// or looking up an ability cannot supply their own list of keys.
 pub fn host_builtin_reviewed(

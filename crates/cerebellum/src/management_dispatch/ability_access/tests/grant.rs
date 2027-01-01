@@ -18,13 +18,15 @@ async fn catalog_settings_fence_refuses_a_reinstall_and_fresh_turn_on_clears_the
     use crate::ability_catalog::reconcile::tests::{
         grant_store, install_card_version, mark_withdrawn, reports_queued, ROOT,
     };
-    use crate::ability_catalog::service_fixture::Home;
+    use crate::ability_tests::catalog::service_fixture::Home;
 
     let home = Home::new();
     let catalog = home.load();
     install_card_version(&catalog, 1, "1.0.0", "first", false).await;
     let mut f = Fixture::new();
-    f.planes.catalog = Some(crate::ability_catalog::service_fixture::consumer(&catalog));
+    f.planes.catalog = Some(crate::ability_tests::catalog::service_fixture::consumer(
+        &catalog,
+    ));
     Arc::get_mut(&mut f.planes.management)
         .unwrap()
         .abilities
@@ -66,13 +68,15 @@ async fn a_grant_whose_marker_write_fails_still_succeeds_and_publishes() {
     use crate::ability_catalog::reconcile::tests::{
         fail_marker_writes, grant_store, install_card_version, mark_withdrawn, ROOT,
     };
-    use crate::ability_catalog::service_fixture::Home;
+    use crate::ability_tests::catalog::service_fixture::Home;
 
     let home = Home::new();
     let catalog = home.load();
     install_card_version(&catalog, 1, "1.0.0", "first", false).await;
     let mut f = Fixture::new();
-    f.planes.catalog = Some(crate::ability_catalog::service_fixture::consumer(&catalog));
+    f.planes.catalog = Some(crate::ability_tests::catalog::service_fixture::consumer(
+        &catalog,
+    ));
     Arc::get_mut(&mut f.planes.management)
         .unwrap()
         .abilities
@@ -279,21 +283,20 @@ fn example(f: &mut Fixture) -> Arc<Mutex<Option<Value>>> {
         {"title":"Writer", "linux":{"desktop_id":"org.example.writer.desktop"}},
     ]);
     let manifest = Arc::new(Mutex::new(Some(manifest)));
-    Arc::get_mut(&mut f.planes.management)
-        .unwrap()
-        .abilities
-        .ability_access_fixture
-        .resolve = Some(Box::new({
-        let manifest = manifest.clone();
-        move |name| {
-            assert_eq!(name, EXAMPLE);
-            manifest
-                .lock()
-                .unwrap()
-                .as_ref()
-                .map(|value| parse_builtin(&serde_json::to_vec(value).unwrap()).unwrap())
-        }
-    }));
+    cerebellum_ability_service::for_tests::ability::set_resolve(
+        &mut Arc::get_mut(&mut f.planes.management).unwrap().abilities,
+        Some(Box::new({
+            let manifest = manifest.clone();
+            move |name| {
+                assert_eq!(name, EXAMPLE);
+                manifest
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|value| parse_builtin(&serde_json::to_vec(value).unwrap()).unwrap())
+            }
+        })),
+    );
     manifest
 }
 
@@ -498,7 +501,10 @@ async fn revoke_invalidates_the_old_invocation_before_confirmation_and_regrant()
 
 #[tokio::test]
 async fn reach_acts_and_removal_epoch_each_invalidate_a_waiting_grant() {
-    use crate::ability_catalog::{reconcile::tests::install_then_remove, service_fixture};
+    use crate::{
+        ability_catalog::reconcile::tests::install_then_remove,
+        ability_tests::catalog::service_fixture,
+    };
 
     for kind in ["reach", "acts", "removal"] {
         let home = (kind == "removal").then(service_fixture::Home::new);
@@ -691,20 +697,19 @@ async fn management_cancel_after_confirmation_cannot_commit() {
     let mut f = Fixture::new();
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
-    Arc::get_mut(&mut f.planes.management)
-        .unwrap()
-        .abilities
-        .ability_access_fixture
-        .before_grant_commit = Some(Arc::new({
-        let (entered, release) = (entered.clone(), release.clone());
-        move || {
+    cerebellum_ability_service::for_tests::ability::set_before_grant_commit(
+        &mut Arc::get_mut(&mut f.planes.management).unwrap().abilities,
+        Some(Arc::new({
             let (entered, release) = (entered.clone(), release.clone());
-            Box::pin(async move {
-                entered.notify_one();
-                release.notified().await;
-            })
-        }
-    }));
+            move || {
+                let (entered, release) = (entered.clone(), release.clone());
+                Box::pin(async move {
+                    entered.notify_one();
+                    release.notified().await;
+                })
+            }
+        })),
+    );
     let offer = choices(&f, ABILITY).await;
     let (writer, mut outgoing) = mpsc::channel(8);
     start(&f, &writer, 7, grant_params(&offer, first_pick(&offer))).await;

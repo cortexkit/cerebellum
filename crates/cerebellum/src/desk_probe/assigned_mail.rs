@@ -157,10 +157,7 @@ async fn run(
         home,
         |_| {},
     )?);
-    planes.assigned_mail = Some(Config {
-        machine,
-        data_home: home.into(),
-    });
+    planes.assigned_mail = Some(Config::new(machine, home.into()));
     let mut desktop = bind(None, false);
     desktop.operator_app = Some(OperatorApp::new("alfonso-desktop", 42));
     planes.routes.insert(2, 1, desktop);

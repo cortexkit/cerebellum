@@ -656,7 +656,7 @@ async fn a_batch_groups_all_narrowed_abilities_in_one_removal_in_request_order()
 
 #[tokio::test]
 async fn package_and_deleted_fonso_cleanup_do_not_report_a_press() {
-    let home = crate::ability_catalog::service_fixture::Home::new();
+    let home = crate::ability_tests::catalog::service_fixture::Home::new();
     let f = Fixture::after_uninstall(&home).await;
     assert_eq!(
         call(

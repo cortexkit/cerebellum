@@ -1730,7 +1730,10 @@ impl CallRecords {
                             action: tool.action.clone(),
                             outcome: entry.record.outcome.clone(),
                             kept: entry.ability_grant.clone(),
-                            policy: entry.mail_reply_policy.clone().unwrap_or_default(),
+                            policy: entry
+                                .mail_reply_policy
+                                .clone()
+                                .unwrap_or_else(MailReplyPolicy::without_saved_policy),
                             found_at: tokio::time::Instant::now(),
                         }));
                     }

@@ -104,12 +104,9 @@ pub fn consent_service(
 }
 
 #[cfg(all(module_fixtures, target_os = "macos"))]
-pub(crate) fn assert_not_native_desktop(desktop_fixture: bool) {
-    assert!(
-        !desktop_fixture,
-        "a desktop fixture tried to use the native desktop"
-    );
-}
+pub(crate) use cerebellum_desktop::for_tests::root::{
+    assert_not_native_desktop, assert_substitute_desktop,
+};
 
 #[cfg(any(target_os = "macos", windows))]
 pub fn install_substitute_desktop(
@@ -121,16 +118,6 @@ pub fn install_substitute_desktop(
     planes.computer = Ok(Arc::new(
         cerebellum_desktop::for_tests::root::with_substitute_desktop(plane, source, locked),
     ));
-}
-
-#[cfg(all(module_fixtures, target_os = "macos"))]
-pub(crate) fn assert_substitute_desktop(
-    desktop_fixture: bool,
-    plane: &crate::computer_capability::RunningComputerPlane,
-) {
-    assert_not_native_desktop(
-        desktop_fixture && !cerebellum_desktop::for_tests::root::has_substitute_desktop(plane),
-    );
 }
 
 pub fn script_cursor_route(

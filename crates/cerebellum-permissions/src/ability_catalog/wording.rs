@@ -9,6 +9,15 @@ pub struct RefusalText {
     pub remedy: &'static str,
 }
 
+pub fn catalog_refusal(code: &str) -> serde_json::Value {
+    use serde_json::json;
+
+    refusal_text(code).map_or_else(
+        || json!({"outcome": code}),
+        |text| json!({"outcome": code, "message": text.message, "remedy": text.remedy}),
+    )
+}
+
 pub fn refusal_text(code: &str) -> Option<RefusalText> {
     let (message, remedy) = match code {
         "ability_host_unavailable" => (

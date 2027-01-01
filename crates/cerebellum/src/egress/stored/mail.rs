@@ -17,7 +17,7 @@ impl ConnectionDeadlines {
         let (id, ack, end) =
             terminal.map_or((None, None, None), |(id, ack, end)| (id, ack, Some(end)));
         let mut delivery = id.map(|id| TerminalDelivery { id, ack });
-        let cutoff = end.map_or(mail.cutoff, |end| end.min(mail.cutoff));
+        let cutoff = end.map_or(mail.cutoff(), |end| end.min(mail.cutoff()));
         let enqueue =
             |place: mpsc::Permit<'_, Frame>, frame, delivery: &mut Option<TerminalDelivery>| {
                 // The grant and call locks, when needed, precede this delivery lock.
@@ -38,23 +38,23 @@ impl ConnectionDeadlines {
                 }
             };
 
-        let owner = mail.call.owner();
-        let command = mail.policy.is_command();
+        let owner = mail.call().owner();
+        let command = mail.policy().is_command();
         let mut fresh = None;
         let mut full_frame = Some(full);
         let mut refusal = None;
         loop {
-            if mail.call.safe_reply().is_some() {
+            if mail.call().safe_reply().is_some() {
                 break;
             }
             if Instant::now() >= cutoff {
-                refusal = Some(mail.store.mail_refusal(owner));
+                refusal = Some(mail.store().mail_refusal(owner));
                 break;
             }
             if fresh.is_none() {
                 match mail
-                    .store
-                    .mail_release_answer(&mail.call, cutoff, !command)
+                    .store()
+                    .mail_release_answer(mail.call(), cutoff, !command)
                     .await
                 {
                     Ok(answer) => fresh = Some(answer),
@@ -64,21 +64,21 @@ impl ConnectionDeadlines {
                     }
                 }
             }
-            if let Some(reason) = mail.grant_precheck {
+            if let Some(reason) = mail.grant_precheck() {
                 refusal = Some(reason);
                 break;
             }
             #[cfg(test)]
             if let Some(pause) = {
                 let mut hooks = self.mail_before_queue.lock().unwrap();
-                hooks.take().map(|pause| pause(mail.call.clone()))
+                hooks.take().map(|pause| pause(mail.call().clone()))
             } {
                 pause.await;
             }
             let place = tokio::select! {
                 biased;
-                _ = mail.call.command_reply_invalidated(command) => {
-                    refusal = Some(mail.store.mail_refusal(owner));
+                _ = mail.call().command_reply_invalidated(command) => {
+                    refusal = Some(mail.store().mail_refusal(owner));
                     break;
                 }
                 place = tokio::time::timeout_at(cutoff, writer.reserve()) => place,
@@ -87,28 +87,24 @@ impl ConnectionDeadlines {
                 Ok(Ok(place)) => place,
                 Ok(Err(_)) => return Err(closed()),
                 Err(_) => {
-                    refusal = Some(mail.store.mail_refusal(owner));
+                    refusal = Some(mail.store().mail_refusal(owner));
                     break;
                 }
             };
             // The callback owns the place. If it is not called, the place is
             // returned before any retry waits for the registry, disk or lock.
             let answer = fresh.as_mut().unwrap();
-            match mail.store.try_recorded_mail_release(
-                &mail.call,
+            match mail.store().try_recorded_mail_release(
+                mail.call(),
                 answer,
-                mail.grant
-                    .as_ref()
-                    .map(|(ability, stamp)| (ability.as_str(), *stamp)),
+                mail.grant(),
                 cutoff,
                 !command,
                 || enqueue(place, full_frame.take().unwrap(), &mut delivery),
             ) {
                 Ok(ReleaseStep::Sent(result)) => {
                     if result.is_ok() {
-                        if let Some(audit) = &mut mail.activity {
-                            audit.finish(None);
-                        }
+                        mail.finish_activity(None);
                     }
                     return result;
                 }
@@ -118,23 +114,23 @@ impl ConnectionDeadlines {
                     self.stored_test_barrier(true).await;
                     tokio::select! {
                         biased;
-                        _ = mail.call.command_reply_invalidated(command) => {
-                            refusal = Some(mail.store.mail_refusal(owner));
+                        _ = mail.call().command_reply_invalidated(command) => {
+                            refusal = Some(mail.store().mail_refusal(owner));
                             break;
                         }
-                        () = mail.store.wait_mail_release_lock(cutoff) => {}
+                        () = mail.store().wait_mail_release_lock(cutoff) => {}
                     }
                 }
                 Ok(ReleaseStep::RefreshWatch) if !command => fresh = None,
                 Ok(ReleaseStep::RefreshWatch) => {
-                    refusal = Some(mail.store.mail_refusal(owner));
+                    refusal = Some(mail.store().mail_refusal(owner));
                     break;
                 }
                 Ok(ReleaseStep::RefreshFiles) => {
                     let renewed = tokio::select! {
                         biased;
-                        _ = mail.call.command_reply_invalidated(command) => Err(mail.store.mail_refusal(owner)),
-                        renewed = mail.store.renew_release_files(&mail.call, answer, cutoff) => renewed,
+                        _ = mail.call().command_reply_invalidated(command) => Err(mail.store().mail_refusal(owner)),
+                        renewed = mail.store().renew_release_files(mail.call(), answer, cutoff) => renewed,
                     };
                     if let Err(reason) = renewed {
                         refusal = Some(reason);
@@ -148,20 +144,18 @@ impl ConnectionDeadlines {
             }
         }
 
-        let safe = mail.call.safe_reply().unwrap_or_else(|| {
-            mail.call.choose_reply(
-                mail.policy
+        let safe = mail.call().safe_reply().unwrap_or_else(|| {
+            mail.call().choose_reply(
+                mail.policy()
                     .safe(refusal.unwrap_or(GuardRefusal::MailLimitUnknown { retryable: true })),
             )
         });
         mail.release_hold();
-        if let Some(audit) = &mut mail.activity {
-            audit.finish(Some(&safe));
-        }
+        mail.finish_activity(Some(&safe));
         full = full_frame.unwrap();
         full.header.ty = FrameType::Response;
-        if let Some((calls, key)) = mail.record.take() {
-            let recorded = mail.call.clone();
+        if let Some((calls, key)) = mail.take_record() {
+            let recorded = mail.call().clone();
             let template = Frame {
                 header: full.header,
                 body: Vec::new(),
@@ -170,7 +164,7 @@ impl ConnectionDeadlines {
                 calls.keep_safe_mail_reply(&key, &recorded, template);
             });
         }
-        let body = if mail.content_v1 {
+        let body = if mail.content_v1() {
             crate::tool_result::encode(safe.body().clone())?
         } else {
             serde_json::to_vec(safe.body()).map_err(ModuleError::Json)?

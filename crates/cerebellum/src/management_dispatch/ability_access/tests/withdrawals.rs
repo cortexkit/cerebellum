@@ -237,14 +237,13 @@ fn site_fixture() -> (Fixture, Arc<Mutex<Value>>) {
     ]);
     let manifest = Arc::new(Mutex::new(manifest));
     let current = manifest.clone();
-    Arc::get_mut(&mut f.planes.management)
-        .unwrap()
-        .abilities
-        .ability_access_fixture
-        .resolve = Some(Box::new(move |name| {
-        let bytes = serde_json::to_vec(&*current.lock().unwrap()).unwrap();
-        (name == SITES).then(|| parse_builtin(&bytes).unwrap())
-    }));
+    cerebellum_ability_service::for_tests::ability::set_resolve(
+        &mut Arc::get_mut(&mut f.planes.management).unwrap().abilities,
+        Some(Box::new(move |name| {
+            let bytes = serde_json::to_vec(&*current.lock().unwrap()).unwrap();
+            (name == SITES).then(|| parse_builtin(&bytes).unwrap())
+        })),
+    );
     (f, manifest)
 }
 

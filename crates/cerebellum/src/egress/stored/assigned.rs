@@ -11,7 +11,7 @@ impl ConnectionDeadlines {
         terminal: Option<(Option<DeliveryId>, Option<FlushAck>, Instant)>,
     ) -> Result<(), ModuleError> {
         let request = super::super::request_id(&frame);
-        let (id, ack, end) = terminal.unwrap_or((None, None, mail.end));
+        let (id, ack, end) = terminal.unwrap_or((None, None, mail.end()));
         let mut delivery = id.map(|id| TerminalDelivery { id, ack });
         let mut frame = Some(frame);
         let mut authorized = true;
@@ -50,17 +50,17 @@ impl ConnectionDeadlines {
             }
             if !authorized
                 || stopped()
-                || caller(planes, &facts) != Some(mail.owner.as_str())
-                || Instant::now() >= mail.end
+                || caller(planes, &facts) != Some(mail.owner())
+                || Instant::now() >= mail.end()
             {
                 mail.record(if stopped() {
                     "stopped"
                 } else {
                     "source_unavailable"
                 });
-                return enqueue(mail.fallback);
+                return mail.with_fallback(enqueue);
             }
-            let mail_end = mail.end;
+            let mail_end = mail.end();
             let sent = mail.check(|release| {
                 let pending = self.pending.lock().unwrap();
                 if id.is_some_and(|id| !pending.contains_key(&id))

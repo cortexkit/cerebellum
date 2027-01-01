@@ -469,6 +469,8 @@ readonly TEST_FEATURES=(
   'cerebellum module-fixtures'
   'cerebellum test-support'
   'cerebellum test-observer'
+  'cerebellum-ability-service test-support'
+  'cerebellum-ability-service module-test-support'
   'cerebellum-browser test-support'
   'cerebellum-chrome test-support'
   'cerebellum-computer test-support'
@@ -491,6 +493,7 @@ readonly PLATFORM_TEST_FEATURES=(
 # A program that includes one of these packages' fixtures carries its marker bytes.
 readonly TEST_SUPPORT_MARKERS=(
   CEREBELLUM_WHOLE_MODULE_FIXTURES_V1
+  CEREBELLUM_ABILITY_SERVICE_TEST_SUPPORT_V1
   CEREBELLUM_PERMISSIONS_TEST_SUPPORT_V1
   CEREBELLUM_DESKTOP_TEST_SUPPORT_V1
   CEREBELLUM_BROWSER_TEST_SUPPORT_V1
@@ -740,6 +743,11 @@ if [[ -n $worktree_status ]]; then
   exit 1
 fi
 build_commit=$(checkout_git rev-parse --verify HEAD)
+
+if [[ ${CEREBELLUM_APP_COMMANDS_REVIEW_REVISION:-} == app-commands-ci ]]; then
+  echo 'error: the app commands test review key cannot be used for release.' >&2
+  exit 1
+fi
 
 for name in "${ATTESTATIONS[@]}"; do
   [[ $name == *_REVIEW_REVISION ]] || continue

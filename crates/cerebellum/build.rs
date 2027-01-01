@@ -9,6 +9,7 @@
 //! Read here instead, so a reused target directory reports the commit it was
 //! actually compiled from.
 
+mod ability_reviews;
 mod app_commands_review;
 #[path = "../build-provenance.rs"]
 mod build_provenance;
@@ -36,9 +37,11 @@ mod windows_agent_browser_review;
 mod windows_program_linking;
 
 use cortexkit_windows_program_info::{embed, module_name, Program};
-use review_keys::{review_env, MacReviewRevisions};
+use review_keys::review_env;
 
 fn main() {
+    // The standalone signing test includes the service's launcher source.
+    println!("cargo:rustc-check-cfg=cfg(ability_fixtures)");
     fixture_build::bind_fixtures(
         "cerebellum",
         "module_fixtures",
@@ -50,23 +53,9 @@ fn main() {
     for arg in windows_program_linking::program_link_args() {
         println!("cargo:rustc-link-arg-bins={arg}");
     }
-    bind_windows_agent_browser_review();
     bind_takeover_timed_approval_review();
-    bind_ability_package_host_review();
     bind_permission_notice_review();
-    let mac_reviews = MacReviewRevisions::read();
-    bind_mail_reviews(&mac_reviews);
-    review_keys::bind_mail_source(&mac_reviews);
-    println!("cargo:rustc-check-cfg=cfg(macos_ability_readers_reviewed)");
-    if review_keys::check_macos_ability_readers_review(&mac_reviews) {
-        println!("cargo:rustc-cfg=macos_ability_readers_reviewed");
-    }
-    println!("cargo:rustc-check-cfg=cfg(macos_picture_text_reviewed)");
-    if review_keys::check_macos_picture_text_review(&mac_reviews) {
-        println!("cargo:rustc-cfg=macos_picture_text_reviewed");
-    }
-    organizer_changes_review::bind();
-    notes_review::bind();
+    ability_reviews::bind("CARGO_FEATURE_TEST_SUPPORT");
 
     // The name that Windows shows in its Task Manager and the firewall's question.
     embed(&Program {
@@ -75,61 +64,6 @@ fn main() {
         version: env!("CARGO_PKG_VERSION"),
     });
     build_provenance::bind();
-}
-
-fn bind_mail_reviews(revisions: &MacReviewRevisions) {
-    for cfg in [
-        "mail_reviewed",
-        "app_commands_reviewed",
-        "app_commands_test_support",
-        "mail_command_worker",
-        "photoshop_export_reviewed",
-        "any_app_commands_reviewed",
-    ] {
-        println!("cargo:rustc-check-cfg=cfg({cfg})");
-    }
-    let reviews = review_keys::check_command_reviews(
-        revisions,
-        std::env::var_os("CARGO_FEATURE_TEST_SUPPORT").is_some(),
-    );
-    if reviews.fixture {
-        println!("cargo:rustc-cfg=app_commands_test_support");
-    }
-    // Integration tests run the same worker against fake Mail events on any host.
-    if reviews.fixture || std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
-        println!("cargo:rustc-cfg=mail_command_worker");
-    }
-    if reviews.commands {
-        println!("cargo:rustc-cfg=app_commands_reviewed");
-    }
-    if reviews.commands {
-        println!("cargo:rustc-cfg=mail_reviewed");
-    }
-    if reviews.photoshop {
-        println!("cargo:rustc-cfg=photoshop_export_reviewed");
-    }
-    if reviews.commands || reviews.photoshop {
-        println!("cargo:rustc-cfg=any_app_commands_reviewed");
-    }
-
-    println!(
-        "cargo:rustc-env=CEREBELLUM_BOUND_HOST_BUILTINS={}",
-        reviews.bound_host_builtins()
-    );
-}
-
-fn bind_ability_package_host_review() {
-    use review_keys::ABILITY_PACKAGE_HOST_KEY as KEY;
-
-    println!("cargo:rerun-if-env-changed={KEY}");
-    println!("cargo:rustc-check-cfg=cfg(ability_package_host_reviewed)");
-    let revision = std::env::var(KEY).unwrap_or_default();
-    if review_keys::ability_package_host_reviewed(
-        &revision,
-        std::env::var_os("CARGO_FEATURE_TEST_SUPPORT").is_some(),
-    ) {
-        println!("cargo:rustc-cfg=ability_package_host_reviewed");
-    }
 }
 
 fn bind_takeover_timed_approval_review() {
@@ -157,18 +91,5 @@ fn bind_permission_notice_review() {
         Ok(true) => println!("cargo:rustc-cfg=permission_notice_reviewed"),
         Ok(false) => {}
         Err(message) => panic!("{KEY}: {message}"),
-    }
-}
-
-fn bind_windows_agent_browser_review() {
-    use windows_agent_browser_review::{
-        windows_agent_browser_reviewed, WINDOWS_AGENT_BROWSER_KEY as KEY,
-    };
-
-    println!("cargo:rerun-if-env-changed={KEY}");
-    println!("cargo:rustc-check-cfg=cfg(windows_agent_browser_reviewed)");
-    let revision = std::env::var(KEY).unwrap_or_default();
-    if windows_agent_browser_reviewed(&revision) {
-        println!("cargo:rustc-cfg=windows_agent_browser_reviewed");
     }
 }

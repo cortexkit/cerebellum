@@ -5,11 +5,11 @@ use super::organizer_commits::is_withdrawn;
 use super::organizer_saves::{item, rig, saved_grant, single, unasked, Rig, CALENDAR};
 use super::*;
 use crate::ability_grants::organizer::fixture::{Phase, Rule, SaveError, Step};
-use crate::ability_helper::change_turn::HandoffEnd;
 use crate::email_rules::{Add, ComputerId, Effect, RecipientScope, ReviewedAccount};
 use crate::module_runtime::revokes::mail_test_feed::deliver;
 use crate::organizer_wording::unconfirmed_withdrawal;
 use crate::organizer_wording::{ALL_CHANGES_NOW_OFF, ALL_CHANGES_NOW_OFF_BUT_ONE};
+use cerebellum_permissions::ability_grants::organizer::HandoffEnd;
 
 const LIST_RULES: &str = crate::permissions::LIST;
 const REMOVE_RULE: &str = crate::permissions::REVOKE;

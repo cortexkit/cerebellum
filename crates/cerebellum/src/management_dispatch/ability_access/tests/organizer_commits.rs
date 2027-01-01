@@ -10,12 +10,12 @@ use crate::ability_grants::organizer::{
     fixture::{Attempt, Labels, Phase, Rule, RuleSaveError, SaveError, Step, Store, StoredAbility},
     ChangeHandoff,
 };
-use crate::ability_helper::change_turn::HandoffEnd;
 use cerebellum_ability::changes::{
     approval::{RuleKey, SaveExpectation},
     target::{Caller, Sharing},
     Ability, Operation,
 };
+use cerebellum_permissions::ability_grants::organizer::HandoffEnd;
 
 pub(super) const CALENDAR_ON: &str =
     "Turn on Calendar (read and change) for this Fonso: “Work · 1”";

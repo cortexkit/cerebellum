@@ -59,29 +59,23 @@ impl TerminalArbiter {
         let text = if self.witness.committed() {
             mail::CommandText::uncertain(command.sends)
         } else {
-            mail::CommandText {
+            mail::CommandText::stopped({
                 #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
-                residual_warning: (full["residual_message"] == true).then(|| {
+                let warning = (full["residual_message"] == true).then(|| {
                     crate::ability_use::host_command::mail::residual_warning(command.sends)
-                }),
-                ..Default::default()
-            }
+                });
+                #[cfg(not(any(mail_command_worker, all(test, mail_reviewed))))]
+                let warning = None;
+                warning
+            })
         };
         // The worker did not choose this reply. Take one snapshot of the rule
         // so the safe copy and its flags describe the same state.
         #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
-        let rule = self.rule_save.disclosure();
-        #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
-        let full = {
-            let mut full = full;
-            rule.disclose(&mut full);
-            full
-        };
-        let summary = mail::CommandSummary::from_typed_reply(&full, text, |_safe| {
-            #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
-            rule.disclose(_safe);
-        });
-        let policy = mail::Policy::ability(Default::default(), Some(summary));
+        let rule = Some(self.rule_save.disclosure());
+        #[cfg(not(any(mail_command_worker, all(test, mail_reviewed))))]
+        let rule = None;
+        let policy = mail::Policy::for_stopped_command(full, text, rule);
         let safe =
             policy.safe(crate::ability_grants::GuardRefusal::MailLimitUnknown { retryable: false });
         debug_assert!(matches!(safe, SafeReply::Redacted(_)));
@@ -100,19 +94,16 @@ impl TerminalArbiter {
         if let Some((calls, key)) = &record {
             calls.bind_mail_reply_policy(key, &call, policy.clone());
         }
-        Some(crate::egress::Disclosure::Mail(Box::new(mail::Delivery {
-            store: store.clone(),
-            call,
-            cutoff: mail::cutoff(tokio::time::Instant::now(), Some(deadline), true),
-            policy,
-            grant: None,
-            grant_precheck: None,
-            record,
-            activity: None,
-            admission: Some(command.admission),
-            replay: None,
-            content_v1: false,
-        })))
+        Some(crate::egress::Disclosure::Mail(Box::new(
+            mail::Delivery::for_stopped_command(
+                store.clone(),
+                call,
+                policy,
+                mail::cutoff(tokio::time::Instant::now(), Some(deadline), true),
+                record,
+                command.admission,
+            ),
+        )))
     }
 
     pub(crate) fn bind_stored_proxy(&self, writer: &mpsc::Sender<Frame>) {
