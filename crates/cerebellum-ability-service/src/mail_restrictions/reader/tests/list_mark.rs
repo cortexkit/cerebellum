@@ -118,3 +118,67 @@ async fn w18_membership_change_during_list_cannot_write_a_mark() {
         reached(|| mark_file(&rig).exists()).await;
     }
 }
+
+/// After a change of group the register can still answer for the last group, or
+/// name none. Such a list says nothing about the limits of the present group.
+#[tokio::test(start_paused = true)]
+async fn w21_a_list_of_another_group_writes_no_mark_and_is_read_again() {
+    for earlier in [json!("fleet-before"), Value::Null] {
+        let desk = Desk::new();
+        membership(&desk, Some(MEMBER)).await;
+        let peer = Peer::default();
+        let mut list = inventory(1, &[]);
+        if earlier.is_null() {
+            list.as_object_mut().unwrap().remove("fleet_id");
+        } else {
+            list["fleet_id"] = earlier;
+        }
+        peer.inventory(list);
+        let rig = marked_rig(&desk, peer.clone(), true, None);
+        rig.snapshot().await.unwrap();
+        let before = peer.count(RESTRICTIONS);
+        sleep(RETRY_DELAY - Duration::from_secs(1)).await;
+        assert_eq!(peer.count(RESTRICTIONS), before);
+        assert!(!mark_file(&rig).exists());
+
+        peer.inventory(inventory(1, &[]));
+        sleep(Duration::from_secs(2)).await;
+        reached(|| mark_file(&rig).exists()).await;
+        assert_eq!(peer.count(RESTRICTIONS), before + 1);
+    }
+}
+
+#[test]
+fn pages_of_two_groups_are_not_one_list() {
+    use cerebellum_permissions::ability_grants::mail_limit::replies::{InventoryPages, Page};
+    let mut first = inventory(1, &[(A, 1, true)]);
+    first["next_cursor"] = json!("more");
+    for (state, unusable) in [("current", false), ("offline", true)] {
+        first["sync_state"] = json!(state);
+        let mut second = inventory(1, &[(B, 1, true)]);
+        second["sync_state"] = json!(state);
+        second["fleet_id"] = json!("fleet-before");
+        let mut pages = InventoryPages::new(Some(1)).unwrap();
+        assert!(matches!(pages.push(first.clone()), Page::Next(_)));
+        match pages.push(second) {
+            Page::Changed => assert!(!unusable),
+            Page::Unusable => assert!(unusable),
+            _ => panic!("{state}: taken as one list"),
+        }
+    }
+    for (name, is_offline) in [("shared", false), ("offline", true)] {
+        match InventoryPages::new(None)
+            .unwrap()
+            .push(recorded_result(name))
+        {
+            Page::Complete(list) => assert_eq!(list.offline(), is_offline, "{name}"),
+            _ => panic!("{name} isn't read"),
+        }
+    }
+    let mut unreadable = inventory(1, &[]);
+    unreadable["fleet_id"] = json!(7);
+    assert!(matches!(
+        InventoryPages::new(None).unwrap().push(unreadable),
+        Page::Unusable
+    ));
+}

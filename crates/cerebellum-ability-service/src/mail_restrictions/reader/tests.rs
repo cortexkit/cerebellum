@@ -69,6 +69,16 @@ const FROZEN: &[(&str, &[u8], &str)] = &[
         include_bytes!("fixtures/restrictions-re-restricted.json"),
         "e9b3bbf30e3ac09c1cacee64757ec0ad487cbd841fb733c1bdcabdb8da3698fb",
     ),
+    (
+        "shared",
+        include_bytes!("fixtures/restrictions-shared.json"),
+        "4d398f92511ef4e6115689447741fcfb0f4108d0eb75ff99d3d9dbde7dfbfaf0",
+    ),
+    (
+        "offline",
+        include_bytes!("fixtures/restrictions-offline.json"),
+        "e28bce61d12f60778b4153403705989a532361bc2ea0271e174ef3b4aff1034c",
+    ),
 ];
 
 fn recorded(name: &str) -> Value {

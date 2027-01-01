@@ -31,6 +31,7 @@ impl AbilityGrants {
         if self.lock().is_ok_and(|state| {
             let mail = &state.mail;
             !inventory.offline()
+                && inventory.of_group(began)
                 && mail.service_identified
                 && mail.watch_current()
                 && mail.seen_watch == stamp

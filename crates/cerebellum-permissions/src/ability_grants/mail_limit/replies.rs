@@ -9,12 +9,16 @@ use std::{
 use serde_json::Value;
 
 use super::limits_file::Decision;
+use crate::fleet_permissions::MailMembership;
 
 #[derive(Debug)]
 pub struct Inventory {
     pub(super) position: u64,
     pub(super) rows: Vec<Decision>,
     offline: bool,
+    /// The group whose limits these are, by the id that Connected Devices uses.
+    /// The register leaves it out while it has no group.
+    group: Option<String>,
     /// Whether the store holds this one. Only the store changes it, under its
     /// lock; reading it needs no lock.
     held: AtomicBool,
@@ -39,6 +43,12 @@ impl Inventory {
 
     pub fn offline(&self) -> bool {
         self.offline
+    }
+
+    /// Whether these are the limits of the group that `member` is in. Right
+    /// after a change of group, the register can still answer for the last one.
+    pub fn of_group(&self, member: &MailMembership) -> bool {
+        self.group.as_ref() == Some(&member.group)
     }
 
     #[cfg(any(test, permission_fixtures, mail_source_reviewed))]
@@ -174,16 +184,21 @@ impl InventoryPages {
             _ => return None,
         };
         let position = decimal(value.get("log_position")?)?;
+        let group = match value.get("fleet_id") {
+            Some(group) => Some(group.as_str()?.to_owned()),
+            None => None,
+        };
         let inventory = self.inventory.get_or_insert_with(|| Inventory {
             position,
             rows: Vec::new(),
             offline,
+            group: group.clone(),
             held: AtomicBool::new(false),
         });
         if inventory.offline != offline {
             return None;
         }
-        if inventory.position != position {
+        if inventory.position != position || inventory.group != group {
             return (!offline).then_some(Page::Changed);
         }
         let rows = value.get("restrictions")?.as_array()?;

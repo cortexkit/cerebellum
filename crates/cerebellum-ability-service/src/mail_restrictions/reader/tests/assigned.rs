@@ -96,6 +96,7 @@ async fn foreign_routes_and_inactive_revisions_do_not_authorize_an_assigned_read
         );
     }
     for (state, time) in [
+        ("pending", None),
         ("pending", Some(json!(null))),
         ("pending", Some(json!(1_700))),
         ("future-state", None),

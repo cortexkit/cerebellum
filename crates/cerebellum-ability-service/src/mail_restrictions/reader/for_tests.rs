@@ -199,7 +199,8 @@ pub fn inventory(position: u64, rows: &[(&str, u64, bool)]) -> Value {
     let rows: Vec<_> = rows.iter().map(|(owner, revision, restricted)| json!({
         "agent_id": owner, "restriction_revision": revision.to_string(), "broad_access_restricted": restricted,
     })).collect();
-    json!({"restrictions": rows, "log_position": position.to_string(), "sync_state": "current"})
+    json!({"restrictions": rows, "log_position": position.to_string(), "sync_state": "current",
+        "fleet_id": cerebellum_permissions::fleet_permissions::tests::FLEET})
 }
 
 pub fn access(
