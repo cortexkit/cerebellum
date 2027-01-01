@@ -10,6 +10,8 @@ use subc_protocol::{
 };
 use tokio::sync::mpsc;
 
+mod vectors;
+
 const DESKTOP: u16 = 3;
 const BASAL: u16 = 4;
 const REGISTRY: u16 = 5;

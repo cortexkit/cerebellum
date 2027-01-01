@@ -234,12 +234,24 @@ pub(super) async fn run<B: crate::mail_restrictions::watch::Bus + Send + Sync + 
         #[cfg(not(test))]
         let bus = registry.as_ref().map(|registry| &registry.shared_bus);
         let mail_reader = registry.as_ref().and_then(|registry| {
+            let mark = real_module
+                .then(cerebellum_core::platform_dirs::data_home)
+                .flatten()
+                .map(|home| cerebellum_core::format_floor::module_directory(&home))
+                .filter(|root| !crate::restored::waits(root))
+                .map(|root| {
+                    crate::ability_grants::mail_limit::MailListMark::new(
+                        root,
+                        &planes.management.agent_grants().fleet,
+                    )
+                });
             crate::mail_restrictions::start(
                 planes.management.abilities.ability_grants.clone()?,
                 registry.bus.clone(),
                 planes.catalog.clone(),
                 registry.opener.clone(),
                 ack.machine_id.as_deref(),
+                mark,
             )
         });
         #[cfg(all(mail_source_reviewed, not(test)))]

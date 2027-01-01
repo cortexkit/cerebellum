@@ -20,21 +20,18 @@ use crate::login_capture::vault_wire::{self, ConsumerIdentity, RouteOpened};
 struct DaemonVaultCatalog(PathBuf);
 
 impl VaultCatalog for DaemonVaultCatalog {
-    fn query(&self, query: CatalogQuery) -> BoxFuture<'_, Option<[bool; 2]>> {
+    fn query(&self, query: CatalogQuery) -> BoxFuture<'_, Option<bool>> {
         Box::pin(async move {
             match query {
                 CatalogQuery::VaultFeatures => {
-                    read_module_provides(
-                        &self.0,
-                        vault_wire::VAULT_MODULE_ID,
-                        ["secret-workers-choice/v1", "secret-edit/v1"],
-                    )
-                    .await
+                    let vault = vault_wire::VAULT_MODULE_ID;
+                    let [edit] = read_module_provides(&self.0, vault, ["secret-edit/v1"]).await?;
+                    Some(edit)
                 }
                 CatalogQuery::AnnouncesAnswers => {
                     let [announces] =
                         module_provides(&self.0, "cingulate", ["consent-detach-vault/v1"]).await;
-                    Some([announces, false])
+                    Some(announces)
                 }
             }
         })

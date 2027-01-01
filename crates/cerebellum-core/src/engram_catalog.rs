@@ -284,6 +284,7 @@ mod tests {
                 ("removal-reports", Class::DeviceLocal),
                 ("ability-changes", Class::DeviceLocal),
                 ("mail-restrictions", Class::Excluded),
+                ("mail-list-read.json", Class::Excluded),
                 ("mail-source", Class::Excluded),
             ]
         );

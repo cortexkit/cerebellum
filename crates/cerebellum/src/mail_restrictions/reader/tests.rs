@@ -13,6 +13,8 @@ use super::{for_tests::*, *};
 
 mod assigned;
 mod confirmations;
+mod list_mark;
+mod offline;
 
 const FROZEN: &[(&str, &[u8], &str)] = &[
     (
@@ -407,7 +409,7 @@ async fn u10_u11_lower_true_and_unpaired_high_false_retire_earlier_work() {
     ));
     store.mail_call_records_opened(true).unwrap();
     let (reader, lease, snapshots) =
-        Reader::attach(&store, Arc::new(peer.clone()), Some(ID), None).unwrap();
+        Reader::attach(&store, Arc::new(peer.clone()), Some(ID), None, None).unwrap();
     let handle = tokio::spawn(async move { reader.drive_inventory(snapshots).await });
     lease.update(Update::Opened);
     higher["log_position"] = json!("4");

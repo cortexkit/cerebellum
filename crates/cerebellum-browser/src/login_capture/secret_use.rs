@@ -32,7 +32,7 @@ pub enum CatalogQuery {
 /// Read a peer's declaration from the module's current daemon connection.
 #[doc(hidden)]
 pub trait VaultCatalog: Send + Sync {
-    fn query(&self, query: CatalogQuery) -> BoxFuture<'_, Option<[bool; 2]>>;
+    fn query(&self, query: CatalogQuery) -> BoxFuture<'_, Option<bool>>;
 }
 
 pub struct VaultLoginSource {
@@ -60,20 +60,16 @@ impl VaultLoginSource {
 
     async fn read_features(
         &self,
-        provides: impl Future<Output = Option<[bool; 2]>>,
+        provides: impl Future<Output = Option<bool>>,
     ) -> LoginVaultFeatures {
         let reported = tokio::time::timeout(CATALOG_DEADLINE, provides).await;
         let mut last = self
             .last_features
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        // A missed catalog reply must not change who a question covers, or the
-        // vault can open a second card for the same login.
-        if let Ok(Some([workers_choice, edit])) = reported {
-            *last = LoginVaultFeatures {
-                workers_choice,
-                edit,
-            };
+        // A missed catalog reply must not change what the person is told to do.
+        if let Ok(Some(edit)) = reported {
+            *last = LoginVaultFeatures { edit };
         }
         *last
     }
@@ -99,15 +95,14 @@ impl LoginMaterialSource for VaultLoginSource {
             let Some(catalog) = &self.catalog else {
                 return false;
             };
-            let [announces, _] = tokio::time::timeout(
+            tokio::time::timeout(
                 CATALOG_DEADLINE,
                 catalog.query(CatalogQuery::AnnouncesAnswers),
             )
             .await
             .ok()
             .flatten()
-            .unwrap_or_default();
-            announces
+            .unwrap_or_default()
         })
     }
 
@@ -174,7 +169,7 @@ struct Target<'a> {
 pub fn encode_params(request: &SecretUseRequest) -> Vec<u8> {
     serde_json::to_vec(&Params {
         name: &request.name,
-        coverage: request.coverage.as_str(),
+        coverage: crate::browser::fill::COVERAGE,
         stamp: &request.stamp,
         target: Target {
             origin: &request.origin,
@@ -570,7 +565,6 @@ mod tests {
         let original: serde_json::Value = serde_json::from_slice(REQUEST).unwrap();
         let request = SecretUseRequest {
             name: original["name"].as_str().unwrap().into(),
-            coverage: crate::browser::fill::SecretUseCoverage::Scope,
             stamp: original["stamp"].clone(),
             origin: original["target"]["origin"].as_str().unwrap().into(),
         };
@@ -586,22 +580,6 @@ mod tests {
         expected.extend_from_slice(EXPLICIT);
         expected.push(b'}');
         assert_eq!(encode_request(&request), expected);
-    }
-
-    #[test]
-    fn fill_login_encodes_worker_choice_without_changing_the_other_params() {
-        use crate::browser::fill::SecretUseCoverage;
-
-        let request = SecretUseRequest {
-            name: "work".into(),
-            coverage: SecretUseCoverage::AgentAndWorkers,
-            stamp: serde_json::json!({"scope_ref": "test-head"}),
-            origin: "https://login.example".into(),
-        };
-        assert_eq!(
-            encode_params(&request),
-            br#"{"name":"work","coverage":"agent_and_workers","stamp":{"scope_ref":"test-head"},"target":{"origin":"https://login.example"}}"#
-        );
     }
 
     #[test]
@@ -957,7 +935,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_failed_vault_catalog_read_does_not_change_the_question() {
+    async fn a_failed_vault_catalog_read_keeps_the_last_answer() {
         use std::future::{pending, ready};
 
         let source = VaultLoginSource::new(
@@ -968,15 +946,15 @@ mod tests {
             SECRET_USE_DEADLINE,
         );
         let first = source.read_features(ready(None)).await;
-        assert!(!first.workers_choice && !first.edit);
-        let read = source.read_features(ready(Some([true, true]))).await;
-        assert!(read.workers_choice && read.edit);
+        assert!(!first.edit);
+        let read = source.read_features(ready(Some(true))).await;
+        assert!(read.edit);
         let missing = source.read_features(ready(None)).await;
-        assert!(missing.workers_choice && missing.edit);
+        assert!(missing.edit);
         let timed_out = source.read_features(pending()).await;
-        assert!(timed_out.workers_choice && timed_out.edit);
-        let downgraded = source.read_features(ready(Some([false, false]))).await;
-        assert!(!downgraded.workers_choice && !downgraded.edit);
+        assert!(timed_out.edit);
+        let downgraded = source.read_features(ready(Some(false))).await;
+        assert!(!downgraded.edit);
     }
 
     struct Route {
@@ -1024,7 +1002,6 @@ mod tests {
     async fn transport_refusals_are_uniform_but_loss_and_timeout_are_unavailable() {
         let request = SecretUseRequest {
             name: "login".into(),
-            coverage: crate::browser::fill::SecretUseCoverage::Scope,
             stamp: serde_json::json!({}),
             origin: "https://x.test".into(),
         };

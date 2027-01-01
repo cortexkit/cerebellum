@@ -7,7 +7,7 @@ use crate::{
 const FIRST: &str = "00000000000000000000000000000004";
 const UNKNOWN: AssignedRefusal = AssignedRefusal::Unknown { retryable: true };
 
-fn row(owner: &str, id: &str) -> Value {
+pub(super) fn row(owner: &str, id: &str) -> Value {
     json!({
         "agent_id": owner, "assignment_id": id, "revision": "2", "address_id": "address-1",
         "address": "route@example.test", "rule": {"all_new": true}, "effective_ms": 1700,

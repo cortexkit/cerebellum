@@ -180,6 +180,8 @@ This works on macOS, with the accounts you set up in Apple Mail.
 
 The Fonso is told when new mail for that address arrives in the inbox. It can read each of those emails by itself, without attachments, and never the rest of your mailbox or of a conversation. It can't answer, move or delete them. As long as it looks after an address, the other ways to your mail, **Apple Mail** and **Writing in Apple Mail**, are off for it.
 
+If the hub can't be reached, Fonsos without a limit can still use Apple Mail once this computer has read the limits for your group, and Fonsos with a limit stay limited. Mail for an assigned address waits until the hub can be reached again.
+
 ### Let a Fonso write emails in Apple Mail
 
 This works on macOS, with the accounts you set up in Mail.

@@ -19,6 +19,10 @@ use crate::{
 
 use super::*;
 
+mod offline;
+pub(crate) use offline::{
+    live_reply, mark_file, marked_rig_at, membership, offline, reached, seed_read, MEMBER,
+};
 mod source_support;
 pub(crate) use source_support::SourceRegistry;
 
@@ -34,6 +38,7 @@ pub(crate) const LIMITED: GuardRefusal = GuardRefusal::MailLimited;
 pub(crate) enum Reply {
     Body(Value),
     Refused,
+    HubNotReady,
     Silent,
     Held(Arc<Notify>, Value),
     Lost,
@@ -175,6 +180,7 @@ impl Route {
             match reply {
                 Reply::Body(value) => Ok(value),
                 Reply::Refused => Err(CallError::Refused("unknown_method".into(), None)),
+                Reply::HubNotReady => Err(CallError::Refused("hub_not_ready".into(), None)),
                 Reply::Silent => pending().await,
                 Reply::Lost => Err(CallError::Transport),
                 Reply::Envelope(body) => {
@@ -264,13 +270,27 @@ impl Rig {
         identity: Option<&str>,
         limit: Option<usize>,
     ) -> Self {
+        Self::attach_mark(home, store, peer, identity, limit, None, true)
+    }
+
+    fn attach_mark(
+        home: Arc<ScratchDir>,
+        store: Arc<AbilityGrants>,
+        peer: Peer,
+        identity: Option<&str>,
+        limit: Option<usize>,
+        mark: Option<MailListMark>,
+        open: bool,
+    ) -> Self {
         let (reader, lease, published) =
-            Reader::attach(&store, Arc::new(peer.clone()), identity, limit).unwrap();
+            Reader::attach(&store, Arc::new(peer), identity, limit, mark).unwrap();
         let task = tokio::spawn({
             let reader = Arc::clone(&reader);
             async move { reader.drive_inventory(published).await }
         });
-        lease.update(Update::Opened);
+        if open {
+            lease.update(Update::Opened);
+        }
         Self {
             home,
             store,
@@ -298,8 +318,14 @@ impl Rig {
 
     #[cfg(all(app_commands_reviewed, mail_reviewed))]
     pub(crate) fn marker_update(&self) -> impl Fn() + Send + Sync + 'static {
+        let update = self.watch_updater();
+        move || update(Update::MarkerChanged)
+    }
+
+    #[cfg(all(app_commands_reviewed, mail_reviewed))]
+    pub(crate) fn watch_updater(&self) -> impl Fn(Update) + Send + Sync + 'static {
         let lease = Lease(self.lease.0.clone());
-        move || lease.update(Update::MarkerChanged)
+        move |update| lease.update(update)
     }
 
     #[cfg(all(app_commands_reviewed, mail_reviewed))]

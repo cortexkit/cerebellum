@@ -88,6 +88,13 @@
       "path": "mail-restrictions"
     },
     {
+      "entry_id": "cerebellum/mail-list-read",
+      "class": "excluded",
+      "reason": "This file says that this computer has read the full list of Apple Mail limits since it joined its current group. CortexKit leaves it out of backups so that after a restore the computer reads the full list again before using Apple Mail without the hub.",
+      "mechanism": "filetree",
+      "path": "mail-list-read.json"
+    },
+    {
       "entry_id": "cerebellum/mail-source",
       "class": "excluded",
       "reason": "Apple Mail notice progress belongs to this computer. Restoring an older copy could announce mail that was already delivered.",

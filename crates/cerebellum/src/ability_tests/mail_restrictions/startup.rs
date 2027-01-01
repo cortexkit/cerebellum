@@ -26,7 +26,9 @@ use crate::{
     ability_grants::{AbilityGrants, GuardRefusal},
     cingulate_client::{desk::ConsentDesk, ScriptedCingulate},
     mail_restrictions::{
-        for_tests::{access, cutoff, inventory, Peer, Reply, A, HARD, ID, LIMITED, UNKNOWN},
+        for_tests::{
+            access, cutoff, inventory, seed_read, Peer, Reply, A, HARD, ID, LIMITED, UNKNOWN,
+        },
         watch::for_tests::{self as fake_bus, Dial, Driver},
         ACCESS, ACK, RESTRICTIONS,
     },
@@ -304,20 +306,7 @@ async fn send(stream: &mut TcpStream, ty: FrameType, channel: u16, corr: u64, bo
 }
 
 fn seed(home: &Path) {
-    use cerebellum_ability::{
-        package::{builtin_manifest, parse_builtin},
-        tokens::Token,
-    };
-    let version = crate::ability_grants::turn_on::AbilityVersion::from_package(
-        &parse_builtin(builtin_manifest(Token::Mail)).unwrap(),
-    );
-    let grants = home.join("cortexkit/cerebellum/journal/ability-grants.json");
-    std::fs::create_dir_all(grants.parent().unwrap()).unwrap();
-    std::fs::write(grants, serde_json::to_vec(&json!({"format":1,"rows":[{
-        "agent_id":B,"ability":MAIL,"reach":version.reach,"reach_digest":version.reach_digest,
-        "acts_allowed":false,"picks":{"apps":[],"sites":[],"stores":{(Token::Mail.as_str()):["first"]}},
-        "granted_at_ms":1,"machine_uuid":HARDWARE
-    }]})).unwrap()).unwrap();
+    seed_read(home, B, HARDWARE);
 }
 
 async fn open(
