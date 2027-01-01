@@ -693,9 +693,9 @@ pub(super) fn facts(
     let mut lines = Vec::new();
     let outcome = text(object, "outcome");
     let failed = sent_unconfirmed.is_none() && outcome.is_some_and(|code| !super::is_success(code));
-    #[cfg(any(test, organizer_changes_reviewed))]
+    #[cfg(any(test, module_fixtures, organizer_changes_reviewed))]
     let own_text = crate::ability_use::organizer::replies::own_text(object);
-    #[cfg(not(any(test, organizer_changes_reviewed)))]
+    #[cfg(not(any(test, module_fixtures, organizer_changes_reviewed)))]
     let own_text: Option<&str> = None;
     let worded = login_notice.is_some() || own_text.is_some();
     if let Some(own_text) = own_text {

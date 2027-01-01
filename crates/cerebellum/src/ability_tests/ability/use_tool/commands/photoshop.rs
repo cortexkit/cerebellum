@@ -74,7 +74,8 @@ fn desk(open: &[(i32, &str)]) -> Desk {
     #[cfg(app_commands_reviewed)]
     let mail = cerebellum_ability_service::for_tests::mail_commands::Fake::default().driver();
     #[cfg(not(app_commands_reviewed))]
-    let mail: TestAdapter = Arc::new(|_, _| panic!("the Photoshop key does not enable Mail"));
+    let mail: cerebellum_ability_service::ability_use::host_command::TestAdapter =
+        Arc::new(|_, _| panic!("the Photoshop key does not enable Mail"));
     let mut f = rig();
     with_adapter(&mut f, stage.adapter(mail));
     let manifest = crate::ability::host_builtin(PHOTOSHOP_EXPORT)
@@ -1288,17 +1289,18 @@ async fn a_lost_mail_worker_keeps_its_answers() {
     ] {
         let mut f = rig();
         seed(&f);
-        let adapter: TestAdapter = Arc::new(move |context, _| {
-            if marked {
-                let cutoff = Instant::now() + HANG_GUARD;
-                let checked = Arc::clone(context.terminal())
-                    .check_mutation(cutoff)
-                    .unwrap();
-                assert!(checked.begin(cutoff).is_ok());
-                context.terminal().witness().mark_committed();
-            }
-            panic!("the worker is lost")
-        });
+        let adapter: cerebellum_ability_service::ability_use::host_command::TestAdapter =
+            Arc::new(move |context, _| {
+                if marked {
+                    let cutoff = Instant::now() + HANG_GUARD;
+                    let checked = Arc::clone(context.terminal())
+                        .check_mutation(cutoff)
+                        .unwrap();
+                    assert!(checked.begin(cutoff).is_ok());
+                    context.terminal().witness().mark_committed();
+                }
+                panic!("the worker is lost")
+            });
         with_adapter(&mut f, adapter);
         let (_, reply) = wire_call(&f, command("create_draft", MAIL, "", None)).await;
         assert_eq!(without_ability(reply), expected);

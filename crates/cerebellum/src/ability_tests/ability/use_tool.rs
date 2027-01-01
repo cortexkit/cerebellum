@@ -4,7 +4,7 @@ use crate::{
     ability_tests::readers::for_readers::{principal, request},
     cingulate_client::{features::CingulateFeatures, wire, Reply},
     flat_tools::{ABILITY_USE, ABILITY_USE_CAPABILITY},
-    AcceptedBindFacts, TerminalArbiter,
+    TerminalArbiter,
 };
 use cerebellum_ability::tokens::{Platform, Token};
 use cerebellum_ability_service::for_tests::ability::stores::{self, FakeStore};

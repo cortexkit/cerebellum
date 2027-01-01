@@ -13,7 +13,7 @@ const DRAFT_INPUT: &str = r#"{"from":"From@example.net","to":["test@example.com"
 
 pub(super) fn declare_v1(f: &Fixture) {
     let scope = f.planes.routes.get(CHANNEL, 1).unwrap().scope;
-    let mut facts = AcceptedBindFacts::from_bind(
+    let mut facts = crate::AcceptedBindFacts::from_bind(
         &BindIdentity::new("command-disclosure-test", "synthetic-session"),
         principal("prefrontal"),
         None,
