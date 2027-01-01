@@ -11,6 +11,8 @@ use tokio::sync::mpsc;
 pub mod catalog;
 pub mod mail;
 
+pub use crate::test_support::organizer_vectors::check as check_organizer_vectors;
+
 pub mod cause_samples {
     pub use crate::test_support::cause_samples::{sample, without_causes};
 }

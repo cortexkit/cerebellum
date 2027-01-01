@@ -13,6 +13,8 @@ use cerebellum_permissions::{
 };
 use std::{path::PathBuf, sync::Arc};
 
+pub mod assigned;
+
 pub fn supervised_open_body() -> Vec<u8> {
     crate::module_runtime::ability_catalog_route::supervised_open_body()
 }

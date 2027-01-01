@@ -4,10 +4,10 @@ pub use cerebellum_permissions::test_support::HANG_GUARD;
 pub(crate) mod cause_samples;
 #[cfg(any(test, module_fixtures))]
 pub(crate) mod live_call;
-#[cfg(test)]
+#[cfg(any(test, module_fixtures))]
 pub(crate) mod mail_source_vectors;
 pub(crate) mod mail_vectors;
-#[cfg(test)]
+#[cfg(any(test, module_fixtures))]
 pub(crate) mod organizer_vectors;
 
 #[cfg(app_commands_test_support)]

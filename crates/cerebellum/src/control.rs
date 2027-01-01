@@ -50,10 +50,10 @@ pub(super) async fn handle_control_request(
             call_mode,
         } => {
             use cerebellum_core::identity::{PairedBind, PAIRED_DEVICE_CARRIER};
-            #[cfg(any(test, mail_source_reviewed))]
+            #[cfg(any(test, module_fixtures, mail_source_reviewed))]
             let mail_source = scope.is_none()
                 && management_dispatch::mail_source::bind_admitted(principal.as_ref(), &target);
-            #[cfg(not(any(test, mail_source_reviewed)))]
+            #[cfg(not(any(test, module_fixtures, mail_source_reviewed)))]
             let mail_source = false;
             if scope.is_none()
                 && !mail_source
@@ -386,7 +386,7 @@ pub(super) fn collected_health(
             json!(planes.map_or("not_opened", |planes| planes.private_content.health())),
         );
     }
-    #[cfg(any(test, mail_source_reviewed))]
+    #[cfg(any(test, module_fixtures, mail_source_reviewed))]
     if let Some(worker) = planes.and_then(|planes| planes.mail_address.as_ref()) {
         if let ModuleControlResponse::HealthCheck {
             metrics: Some(Value::Object(metrics)),

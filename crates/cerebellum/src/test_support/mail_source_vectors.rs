@@ -3,22 +3,21 @@ use std::{collections::HashMap, path::PathBuf};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde_json::{json, Value};
 
-use super::{
-    mail_vectors::check_sums,
-    organizer_vectors::{compare_samples, read_samples, write_samples},
-};
+#[cfg(test)]
+use super::mail_vectors::check_sums;
+use super::organizer_vectors::{compare_samples, read_samples, write_samples};
 
 const SET: &str = "mail-source-v1";
 const RECORD: &str = "CEREBELLUM_MAIL_SOURCE_RECORDING_OUTPUT";
 
 #[derive(Default)]
-pub(crate) struct Samples {
+pub struct Samples {
     rows: Vec<Value>,
     tokens: HashMap<String, String>,
 }
 
 impl Samples {
-    pub(crate) fn push(&mut self, case: &str, caller: &str, request: Value, reply: Value) {
+    pub fn push(&mut self, case: &str, caller: &str, request: Value, reply: Value) {
         let mut sample =
             json!({"case": case, "caller": caller, "request": request, "reply": reply});
         // Keep equality across replies and later requests, replacing only the
@@ -56,7 +55,7 @@ impl Samples {
         self.rows.push(sample);
     }
 
-    pub(crate) fn check(self, name: &str) {
+    pub fn check(self, name: &str) {
         let samples = Value::Array(self.rows);
         if let Some(dir) = std::env::var_os(RECORD) {
             write_samples(PathBuf::from(dir), name, &samples);

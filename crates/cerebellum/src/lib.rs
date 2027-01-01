@@ -3326,7 +3326,7 @@ async fn handle_frame(
                 return Ok(true);
             }
             let arrived = tokio::time::Instant::now();
-            #[cfg(any(test, mail_source_reviewed))]
+            #[cfg(any(test, module_fixtures, mail_source_reviewed))]
             if !planes.draining.load(std::sync::atomic::Ordering::Acquire)
                 && management_dispatch::mail_source::dispatch(&frame, writer, planes, arrived)
             {
@@ -3500,7 +3500,7 @@ async fn handle_route_request(
     if wire::automations_discovery::applies(&facts) {
         return Box::pin(wire::automations_discovery::serve(&frame, writer, planes)).await;
     }
-    #[cfg(any(test, mail_source_reviewed))]
+    #[cfg(any(test, module_fixtures, mail_source_reviewed))]
     if let Some(method) = management_dispatch::mail_source::refused_method(&frame, &facts) {
         return send_route_error(
             writer,

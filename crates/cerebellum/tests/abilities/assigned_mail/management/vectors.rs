@@ -1,7 +1,6 @@
 use super::*;
-use crate::{
-    management_dispatch::mail_source::{ADDRESSES, BATCH, GAP, STATE, WATCH},
-    test_support::mail_source_vectors::Samples,
+use cerebellum::for_tests::abilities::mail::assigned::{
+    Samples, ADDRESSES, BATCH, GAP, STATE, WATCH,
 };
 
 const NOW: u64 = 12_000;
@@ -311,14 +310,14 @@ async fn edited_batches(samples: &mut Samples, disposition: &str) {
     // Drop the reply after the commit, then retry the same request on a new connection.
     let (saved, continue_reply) = rig.after_save.hold();
     let (writer, mut reader) = rig.start(frame(BASAL, 1, BATCH, settle.clone())).await;
-    timeout(crate::test_support::HANG_GUARD, saved)
+    timeout(cerebellum::test_support::HANG_GUARD, saved)
         .await
         .unwrap()
         .unwrap();
-    rig.planes.mail_source.close();
+    assigned::close_service(&rig.planes);
     let _ = continue_reply.send(());
     drop(writer);
-    assert!(timeout(crate::test_support::HANG_GUARD, reader.recv())
+    assert!(timeout(cerebellum::test_support::HANG_GUARD, reader.recv())
         .await
         .unwrap()
         .is_none());
@@ -382,7 +381,7 @@ async fn unavailable_batches(samples: &mut Samples) {
                 mail.assigned_accounts[0].enabled = Property::Value(false);
             }),
             "clock-wrong" => rig.now.store(1_000, Ordering::Release),
-            "unknown" => rig.planes.mail_source.close(),
+            "unknown" => assigned::close_service(&rig.planes),
             _ => unreachable!(),
         }
         batch(samples, &rig, case, first_draw()).await;

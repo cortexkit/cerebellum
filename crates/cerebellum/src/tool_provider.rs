@@ -141,7 +141,7 @@ fn definition_for_call(
         flat_tools::BROWSER_USE => browser_definition(browser_admitted),
         flat_tools::COMPUTER_USE => computer_definition(planes),
         flat_tools::ABILITY_USE => Some(ability_definition()),
-        #[cfg(any(test, mail_source_reviewed))]
+        #[cfg(any(test, module_fixtures, mail_source_reviewed))]
         mail_address::assigned_tool::NAME
             if cfg!(mail_source_reviewed) || planes.assigned_mail.is_some() =>
         {
@@ -191,8 +191,8 @@ fn build_ability_definition() -> CatalogTool {
     )
 }
 
-#[cfg(any(test, mail_source_reviewed))]
-pub(crate) fn assigned_mail_definition() -> Arc<CatalogTool> {
+#[cfg(any(test, module_fixtures, mail_source_reviewed))]
+pub fn assigned_mail_definition() -> Arc<CatalogTool> {
     static DEFINITION: LazyLock<Arc<CatalogTool>> = LazyLock::new(|| {
         use mail_address::assigned_tool::{self, CAPABILITY};
 
@@ -273,7 +273,7 @@ pub(crate) fn check_call_mode(
     if is_operation(name) || name == ops::TOOL_WITHDRAW {
         return Ok(());
     }
-    #[cfg(any(test, mail_source_reviewed))]
+    #[cfg(any(test, module_fixtures, mail_source_reviewed))]
     if name == mail_address::assigned_tool::NAME
         && (cfg!(mail_source_reviewed) || planes.assigned_mail.is_some())
     {

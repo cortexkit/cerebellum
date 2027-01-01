@@ -1,7 +1,6 @@
 //! Ability tests that exercise the module's actual dispatch and reply path.
 
 pub(crate) mod ability;
-mod assigned_mail;
 pub(crate) mod catalog;
 mod eds;
 mod guest_reply;

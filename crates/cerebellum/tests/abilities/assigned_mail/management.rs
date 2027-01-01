@@ -1,17 +1,15 @@
-use crate::{
-    mail_address::{
-        source::service::{Service, TestPause},
-        State,
-    },
-    planes::isolated_test_planes,
-    AcceptedBindFacts, HealthState, Planes,
-};
+use cerebellum::for_tests::abilities::{self, isolated_test_planes, mail::assigned};
+use cerebellum::{AcceptedBindFacts, HealthState, Planes};
 use cerebellum_ability_service::for_tests::{
     mail_address::{
         first, last_mail_second, reply, row, sample, trial_with, Event, EventError, Fact, Fake,
         Letter, Mail, Property, Trial, Value, A, ADDRESS, B, ONE, OTHER, TWO,
     },
     mail_restrictions::SourceRegistry as Registry,
+};
+use cerebellum_ability_service::mail_address::{
+    source::service::{Service, TestPause},
+    State,
 };
 use serde_json::{json, Value as Json};
 use std::{
@@ -77,7 +75,7 @@ impl TrialHandle {
                 if condition(event) {
                     if let Some(entered) = entered.take() {
                         let _ = entered.send(());
-                        let _ = proceed.recv_timeout(crate::test_support::HANG_GUARD);
+                        let _ = proceed.recv_timeout(cerebellum::test_support::HANG_GUARD);
                     }
                 }
                 None
@@ -126,7 +124,7 @@ async fn unstamped_and_non_service_callers_fail_before_arguments_and_reads() {
     ];
     for (n, caller) in callers.into_iter().enumerate() {
         let channel = 20 + n as u16;
-        rig.planes.routes.insert(channel, 1, caller);
+        abilities::routes(&rig.planes).insert(channel, 1, caller);
         for operation in [
             "mail.source_addresses",
             "mail.source_state",
@@ -159,7 +157,7 @@ async fn picker_coalesces_in_flight_inventory_and_never_uses_an_old_result() {
         &writer,
     )
     .await;
-    timeout(crate::test_support::HANG_GUARD, waiting)
+    timeout(cerebellum::test_support::HANG_GUARD, waiting)
         .await
         .unwrap()
         .unwrap();
@@ -168,8 +166,8 @@ async fn picker_coalesces_in_flight_inventory_and_never_uses_an_old_result() {
         &writer,
     )
     .await;
-    timeout(crate::test_support::HANG_GUARD, async {
-        while rig.planes.mail_source.picker_waiters() != 2 {
+    timeout(cerebellum::test_support::HANG_GUARD, async {
+        while assigned::picker_waiters(&rig.planes) != 2 {
             tokio::task::yield_now().await;
         }
     })
@@ -289,14 +287,10 @@ fn served(registry: &Registry, letters: Vec<Letter>, now: u64) -> Rig {
     let planes = isolated_test_planes(&Arc::new(HealthState::default()));
     let mut desktop = facts(Some(Principal::Direct));
     desktop.operator_app = Some(OperatorApp::new("alfonso-desktop", 42));
-    planes.routes.insert(DESKTOP, 1, desktop);
-    planes
-        .routes
-        .insert(BASAL, 1, facts(Some(reserved("basal"))));
-    planes
-        .routes
-        .insert(REGISTRY, 1, facts(Some(reserved("entorhinal"))));
-    planes.mail_source.install(service);
+    abilities::routes(&planes).insert(DESKTOP, 1, desktop);
+    abilities::routes(&planes).insert(BASAL, 1, facts(Some(reserved("basal"))));
+    abilities::routes(&planes).insert(REGISTRY, 1, facts(Some(reserved("entorhinal"))));
+    assigned::install_service(&planes, service);
     Rig {
         planes,
         trial: TrialHandle(raw),
@@ -308,7 +302,7 @@ fn served(registry: &Registry, letters: Vec<Letter>, now: u64) -> Rig {
 fn frame(channel: u16, corr: u64, method: &str, params: Json) -> Frame {
     Frame::build(
         FrameType::Request,
-        crate::control_flags(),
+        cerebellum::control_flags(),
         channel,
         1,
         corr,
@@ -318,7 +312,7 @@ fn frame(channel: u16, corr: u64, method: &str, params: Json) -> Frame {
 }
 
 async fn recv(reader: &mut mpsc::Receiver<Frame>) -> Frame {
-    timeout(crate::test_support::HANG_GUARD, reader.recv())
+    timeout(cerebellum::test_support::HANG_GUARD, reader.recv())
         .await
         .unwrap()
         .unwrap()
@@ -335,9 +329,11 @@ fn draw(id: &str, revision: u64, position: Json) -> Json {
 
 impl Rig {
     async fn dispatch(&self, request: Frame, writer: &mpsc::Sender<Frame>) {
-        assert!(crate::handle_frame_for_test(request, writer, &self.planes)
-            .await
-            .unwrap());
+        assert!(
+            cerebellum::handle_frame_for_test(request, writer, &self.planes)
+                .await
+                .unwrap()
+        );
     }
 
     async fn start(&self, request: Frame) -> (mpsc::Sender<Frame>, mpsc::Receiver<Frame>) {
@@ -359,7 +355,7 @@ impl Rig {
     /// check that is already running, and a test that changes the mailbox or the
     /// clock during that check makes it end without a result.
     async fn settled_batch(&self, position: Json) -> Json {
-        timeout(crate::test_support::HANG_GUARD, async {
+        timeout(cerebellum::test_support::HANG_GUARD, async {
             loop {
                 let answer = self.batch(position.clone()).await;
                 if answer["result"]["state"]["code"] != "unknown" {
@@ -388,7 +384,7 @@ impl Rig {
     }
 
     async fn wait_gap(&self) -> Json {
-        timeout(crate::test_support::HANG_GUARD, async {
+        timeout(cerebellum::test_support::HANG_GUARD, async {
             loop {
                 let page = self.state().await;
                 let gap = &page["result"]["gap"]["gap_id"];
@@ -403,7 +399,7 @@ impl Rig {
     }
 
     async fn wait_state(&self, code: &str) -> Json {
-        timeout(crate::test_support::HANG_GUARD, async {
+        timeout(cerebellum::test_support::HANG_GUARD, async {
             loop {
                 let state = self.state().await;
                 if state["result"]["state"]["code"] == code {
@@ -507,7 +503,7 @@ async fn concurrent_calls_and_a_lost_reply_keep_one_frozen_batch() {
     let params = draw(ONE, 2, Json::Null);
     rig.dispatch(frame(BASAL, 1, REQUEST, params.clone()), &writer)
         .await;
-    timeout(crate::test_support::HANG_GUARD, saved)
+    timeout(cerebellum::test_support::HANG_GUARD, saved)
         .await
         .unwrap()
         .unwrap();
@@ -718,7 +714,7 @@ async fn a_slow_watch_gets_the_latest_counter_and_route_close_ends_it() {
     let rig = served(&registry, vec![], 12_000);
     // Let the checker publish its initial empty index before counting just
     // the changes produced by the ten inventories below.
-    timeout(crate::test_support::HANG_GUARD, async {
+    timeout(cerebellum::test_support::HANG_GUARD, async {
         while rig.state().await["error"]["code"] != "assignment_not_current" {
             tokio::task::yield_now().await;
         }
@@ -737,7 +733,7 @@ async fn a_slow_watch_gets_the_latest_counter_and_route_close_ends_it() {
             .unwrap()
     };
     let start = counter(recv(&mut prompt).await);
-    timeout(crate::test_support::HANG_GUARD, async {
+    timeout(cerebellum::test_support::HANG_GUARD, async {
         while lagging.is_empty() {
             tokio::task::yield_now().await;
         }
@@ -754,12 +750,14 @@ async fn a_slow_watch_gets_the_latest_counter_and_route_close_ends_it() {
     }
     assert_eq!(counter(recv(&mut lagging).await), start);
     assert_eq!(counter(recv(&mut lagging).await), start.wrapping_add(10));
-    rig.planes.routes.remove(DESKTOP, 1);
+    abilities::routes(&rig.planes).remove(DESKTOP, 1);
     drop(slow);
-    assert!(timeout(crate::test_support::HANG_GUARD, lagging.recv())
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        timeout(cerebellum::test_support::HANG_GUARD, lagging.recv())
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -774,7 +772,7 @@ async fn automations_can_confirm_while_another_draw_is_rechecking_mail() {
     let (writer, mut reader) = mpsc::channel(2);
     rig.dispatch(frame(BASAL, 11, REQUEST, draw(ONE, 2, Json::Null)), &writer)
         .await;
-    timeout(crate::test_support::HANG_GUARD, reading)
+    timeout(cerebellum::test_support::HANG_GUARD, reading)
         .await
         .unwrap()
         .unwrap();
@@ -813,15 +811,15 @@ async fn a_closed_connection_drops_the_queued_answer_after_saving() {
     let (writer, mut reader) = rig
         .start(frame(BASAL, 1, REQUEST, draw(ONE, 2, Json::Null)))
         .await;
-    timeout(crate::test_support::HANG_GUARD, saved)
+    timeout(cerebellum::test_support::HANG_GUARD, saved)
         .await
         .unwrap()
         .unwrap();
     assert!(progress_path(&registry, ONE).exists());
-    rig.planes.mail_source.close();
+    assigned::close_service(&rig.planes);
     let _ = continue_reply.send(());
     drop(writer);
-    assert!(timeout(crate::test_support::HANG_GUARD, reader.recv())
+    assert!(timeout(cerebellum::test_support::HANG_GUARD, reader.recv())
         .await
         .unwrap()
         .is_none());
@@ -876,14 +874,14 @@ async fn a_cancelled_draw_cannot_write_after_mail_answers() {
     let (writer, mut reader) = rig
         .start(frame(BASAL, 1, REQUEST, draw(ONE, 2, Json::Null)))
         .await;
-    timeout(crate::test_support::HANG_GUARD, reading)
+    timeout(cerebellum::test_support::HANG_GUARD, reading)
         .await
         .unwrap()
         .unwrap();
     rig.dispatch(
         Frame::build(
             FrameType::Cancel,
-            crate::control_flags(),
+            cerebellum::control_flags(),
             BASAL,
             1,
             1,
@@ -944,14 +942,14 @@ async fn check_mail_after_pause(interrupt: bool) {
         let (writer, mut reader) = rig
             .start(frame(BASAL, 11, REQUEST, draw(ONE, 2, position.clone())))
             .await;
-        timeout(crate::test_support::HANG_GUARD, entered)
+        timeout(cerebellum::test_support::HANG_GUARD, entered)
             .await
             .unwrap()
             .unwrap();
         rig.dispatch(
             Frame::build(
                 FrameType::Cancel,
-                crate::control_flags(),
+                cerebellum::control_flags(),
                 BASAL,
                 1,
                 11,
@@ -995,11 +993,11 @@ async fn the_real_writer_rechecks_authority_after_the_last_async_read() {
         let registry = first().await;
         let rig = served(&registry, vec![sample("a", 1, 10)], 12_000);
         rig.wait_ready().await;
-        let (ready, enqueue) = rig.planes.mail_source.before_queue.hold();
+        let (ready, enqueue) = assigned::before_queue(&rig.planes).hold();
         let (_writer, mut reader) = rig
             .start(frame(BASAL, 1, REQUEST, draw(ONE, 2, Json::Null)))
             .await;
-        timeout(crate::test_support::HANG_GUARD, ready)
+        timeout(cerebellum::test_support::HANG_GUARD, ready)
             .await
             .unwrap()
             .unwrap();
@@ -1262,7 +1260,7 @@ async fn source_state_reports_only_the_missing_permission_observed_by_the_check(
 async fn source_state_watch_counts_only_until_its_first_frame() {
     let registry = first().await;
     let rig = served(&registry, vec![], 12_000);
-    let health = &rig.planes.health;
+    let health = abilities::health(&rig.planes);
     let (writer, mut reader) = mpsc::channel(1);
     let filler = frame(DESKTOP, 1, "mail.source_state_watch", json!({}));
     writer.try_send(filler.clone()).unwrap();
@@ -1271,7 +1269,7 @@ async fn source_state_watch_counts_only_until_its_first_frame() {
         &writer,
     )
     .await;
-    timeout(crate::test_support::HANG_GUARD, async {
+    timeout(cerebellum::test_support::HANG_GUARD, async {
         while health.oldest_in_flight_instant().is_none() {
             tokio::task::yield_now().await;
         }
@@ -1315,7 +1313,7 @@ async fn plain_mail_refusals_keep_their_bytes_and_send_only_one_answer() {
         let response = recv(&mut reader).await;
         assert_eq!(response.header.ty, FrameType::Response);
         assert_eq!(response.body, expected);
-        assert!(timeout(crate::test_support::HANG_GUARD, reader.recv())
+        assert!(timeout(cerebellum::test_support::HANG_GUARD, reader.recv())
             .await
             .unwrap()
             .is_none());
@@ -1323,7 +1321,7 @@ async fn plain_mail_refusals_keep_their_bytes_and_send_only_one_answer() {
 
     let registry = first().await;
     let rig = served(&registry, vec![], 12_000);
-    rig.planes.mail_source.close();
+    assigned::close_service(&rig.planes);
     let (writer, reader) = rig
         .start(frame(DESKTOP, 1, "mail.source_addresses", json!({})))
         .await;
@@ -1357,7 +1355,7 @@ async fn plain_mail_refusals_keep_their_bytes_and_send_only_one_answer() {
     let (writer, reader) = rig
         .start(frame(BASAL, 1, REQUEST, draw(ONE, 2, Json::Null)))
         .await;
-    timeout(crate::test_support::HANG_GUARD, saved)
+    timeout(cerebellum::test_support::HANG_GUARD, saved)
         .await
         .unwrap()
         .unwrap();
@@ -1366,7 +1364,7 @@ async fn plain_mail_refusals_keep_their_bytes_and_send_only_one_answer() {
     only_answer(writer, reader, TIMEOUT).await;
     assert!(continue_reply.send(()).is_err());
     assert!(
-        timeout(crate::test_support::HANG_GUARD, queued_reader.recv())
+        timeout(cerebellum::test_support::HANG_GUARD, queued_reader.recv())
             .await
             .unwrap()
             .is_none()
@@ -1416,7 +1414,15 @@ async fn knock(rig: &Rig, channel: u16, module: &str, target: RouteTarget) -> Fr
         call_mode: None,
     };
     let body = serde_json::to_vec(&bind).unwrap();
-    let request = Frame::build(FrameType::Request, crate::control_flags(), 0, 0, 1, body).unwrap();
+    let request = Frame::build(
+        FrameType::Request,
+        cerebellum::control_flags(),
+        0,
+        0,
+        1,
+        body,
+    )
+    .unwrap();
     let (_writer, mut reader) = rig.start(request).await;
     recv(&mut reader).await
 }
@@ -1511,6 +1517,9 @@ async fn no_other_part_and_no_other_surface_is_let_in_for_mail() {
     ] {
         let refused = knock(&rig, channel, module, target).await;
         assert_eq!(refused.header.ty, FrameType::Error, "{module} {channel}");
-        assert!(rig.planes.routes.get(channel, 1).is_none(), "{module}");
+        assert!(
+            abilities::routes(&rig.planes).get(channel, 1).is_none(),
+            "{module}"
+        );
     }
 }

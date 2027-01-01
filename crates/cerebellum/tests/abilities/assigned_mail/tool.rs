@@ -14,7 +14,11 @@ use subc_protocol::{
 };
 use tokio::{sync::oneshot, time::timeout};
 
-use crate::{
+use cerebellum::for_tests::abilities::{
+    self,
+    mail::assigned::{self, Marks},
+};
+use cerebellum::{
     journal::call_records::{CallRecords, InMemoryCallRecordStorage},
     AcceptedBindFacts, HealthState, Planes,
 };
@@ -76,7 +80,7 @@ fn program(planes: &Planes) -> AcceptedBindFacts {
         .with_parent_state(Some(ParentState::Linked));
     let mut run = route("basal", Some(stamp.clone()));
     run.call_mode = CallMode::Codemode;
-    run.with_codemode_head(&planes.routes.run_head(&stamp).unwrap())
+    run.with_codemode_head(&assigned::active_head(planes, &stamp))
 }
 
 struct Fixture {
@@ -88,36 +92,27 @@ struct Fixture {
 
 impl Fixture {
     fn new(registry: &Registry, letters: Vec<Letter>) -> Self {
-        Self::with_marks(
-            registry,
-            letters,
-            crate::private_content::PrivateContent::in_memory(),
-        )
+        Self::with_marks(registry, letters, Marks::in_memory())
     }
 
-    fn with_marks(
-        registry: &Registry,
-        letters: Vec<Letter>,
-        marks: crate::private_content::PrivateContent,
-    ) -> Self {
+    fn with_marks(registry: &Registry, letters: Vec<Letter>, marks: Marks) -> Self {
         let Trial { raw, worker, .. } = trial_with(letters);
-        let mut planes = crate::isolated_test_planes(&Arc::new(HealthState::new()));
-        Arc::get_mut(&mut planes.management)
-            .unwrap()
-            .abilities
-            .ability_grants = Some(registry.store());
-        planes.mail_address = Some(Arc::new(worker));
-        planes.assigned_mail = Some(clocked_config(
-            MachineId::parse(Registry::MACHINE).unwrap(),
-            registry.home().to_owned(),
-            NOW,
-        ));
+        let mut planes = abilities::isolated_test_planes(&Arc::new(HealthState::new()));
+        abilities::abilities_mut(&mut planes).ability_grants = Some(registry.store());
+        assigned::install_readers(
+            &mut planes,
+            worker,
+            clocked_config(
+                MachineId::parse(Registry::MACHINE).unwrap(),
+                registry.home().to_owned(),
+                NOW,
+            ),
+            marks,
+        );
         let file = InMemoryCallRecordStorage::new();
-        planes.calls = Arc::new(CallRecords::open(Box::new(file.clone()), NOW));
+        assigned::set_records(&mut planes, CallRecords::open(Box::new(file.clone()), NOW));
         let initial_file = file.contents();
-        planes.private_content = Arc::new(marks);
-        planes.activity = cerebellum_core::activity::ActivityLog::in_memory();
-        planes.routes.insert(HEAD, 1, head(A));
+        abilities::routes(&planes).insert(HEAD, 1, head(A));
         Self {
             planes: Arc::new(planes),
             raw,
@@ -141,10 +136,10 @@ impl Fixture {
     async fn on(&self, channel: u16, arguments: Json, key: &str) -> Json {
         let frame = request(channel, arguments, key);
         let (writer, mut rx) = tokio::sync::mpsc::channel(16);
-        crate::handle_frame_for_test(frame, &writer, &self.planes)
+        cerebellum::handle_frame_for_test(frame, &writer, &self.planes)
             .await
             .unwrap();
-        let reply = timeout(crate::test_support::HANG_GUARD, rx.recv())
+        let reply = timeout(cerebellum::test_support::HANG_GUARD, rx.recv())
             .await
             .unwrap()
             .unwrap();
@@ -155,7 +150,7 @@ impl Fixture {
 fn request(channel: u16, arguments: Json, key: &str) -> Frame {
     Frame::build(
         FrameType::Request,
-        crate::control_flags(),
+        cerebellum::control_flags(),
         channel,
         1,
         u64::from(CORR.fetch_add(1, Ordering::Relaxed)),
@@ -192,7 +187,7 @@ fn refused(reply: &Json, code: &str) {
 async fn served_mail_tool_checks_the_catalog_pin_before_reading() {
     let registry = first().await;
     let fixture = Fixture::new(&registry, vec![sample("a", 1, 10)]);
-    let tool = crate::tool_provider::assigned_mail_definition();
+    let tool = assigned::assigned_mail_definition();
     let pin = tool.schema_pin().encode().unwrap();
     for (schema_pin, expected) in [
         ("not-a-pin", FrameType::Error),
@@ -201,7 +196,7 @@ async fn served_mail_tool_checks_the_catalog_pin_before_reading() {
         let body = json!({"name":"mail_apple","arguments":list_args(2),"schema_pin":schema_pin});
         let frame = Frame::build(
             FrameType::Request,
-            crate::control_flags(),
+            cerebellum::control_flags(),
             HEAD,
             1,
             u64::from(CORR.fetch_add(1, Ordering::Relaxed)),
@@ -209,10 +204,10 @@ async fn served_mail_tool_checks_the_catalog_pin_before_reading() {
         )
         .unwrap();
         let (writer, mut replies) = tokio::sync::mpsc::channel(16);
-        crate::handle_frame_for_test(frame, &writer, &fixture.planes)
+        cerebellum::handle_frame_for_test(frame, &writer, &fixture.planes)
             .await
             .unwrap();
-        let reply = timeout(crate::test_support::HANG_GUARD, replies.recv())
+        let reply = timeout(cerebellum::test_support::HANG_GUARD, replies.recv())
             .await
             .unwrap()
             .unwrap();
@@ -294,7 +289,7 @@ async fn a_fonsos_program_can_read_but_no_other_caller_can_even_look_up_an_assig
     .enumerate()
     {
         let channel = 20 + index as u16;
-        fixture.planes.routes.insert(channel, 1, facts);
+        abilities::routes(&fixture.planes).insert(channel, 1, facts);
         let reply = fixture
             .on(channel, json!({"account":"untrusted"}), "same-read-key")
             .await;
@@ -304,10 +299,7 @@ async fn a_fonsos_program_can_read_but_no_other_caller_can_even_look_up_an_assig
     }
     assert_eq!(registry.calls(), calls);
     assert!(fixture.events().is_empty());
-    fixture
-        .planes
-        .routes
-        .insert(40, 1, program(&fixture.planes));
+    abilities::routes(&fixture.planes).insert(40, 1, program(&fixture.planes));
     assert_eq!(
         list_refs(&fixture.on(40, list_args(2), "same-read-key").await).len(),
         1
@@ -405,7 +397,7 @@ async fn a_reference_cannot_cross_owners_or_assignments() {
     let fixture = Fixture::new(&registry, vec![sample("a", 1, 10)]);
     let page = fixture.call(list_args(2)).await;
     let key = list_refs(&page)[0];
-    fixture.planes.routes.insert(41, 1, head(B));
+    abilities::routes(&fixture.planes).insert(41, 1, head(B));
     fixture.events();
     let mut into_other = open_args(2, key);
     into_other["assignment_id"] = json!(TWO);
@@ -652,7 +644,7 @@ async fn a_failed_private_mark_withholds_the_entire_reply() {
     let parent = registry.home().join("marks-location");
     std::fs::write(&parent, "not a directory").unwrap();
     let mark_path = parent.join("private-content.json");
-    let marks = crate::private_content::PrivateContent::open(mark_path);
+    let marks = Marks::at(mark_path);
     let fixture = Fixture::with_marks(&registry, vec![sample("a", 1, 10)], marks);
     refused(&fixture.call(list_args(2)).await, "source_unavailable");
     assert!(fixture.events().contains(&Event::Fact(1, Fact::Headers)));
@@ -671,7 +663,7 @@ fn hold_read(
             if *event == Event::Fact(1, fact) {
                 if let Some(enter) = enter.take() {
                     let _ = enter.send(());
-                    let _ = proceed.recv_timeout(crate::test_support::HANG_GUARD);
+                    let _ = proceed.recv_timeout(cerebellum::test_support::HANG_GUARD);
                 }
             }
             None
@@ -684,15 +676,18 @@ fn hold_queue(planes: &Planes) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
     let (enter, entered) = oneshot::channel();
     let (release, proceed) = oneshot::channel();
     let barrier = std::sync::Mutex::new(Some((enter, proceed)));
-    *planes.egress_deadlines.stored_test_barrier.lock().unwrap() = Some(Arc::new(move |_| {
-        let pair = barrier.lock().unwrap().take();
-        Box::pin(async move {
-            if let Some((enter, proceed)) = pair {
-                let _ = enter.send(());
-                let _ = proceed.await;
-            }
-        })
-    }));
+    assigned::set_stored_barrier(
+        planes,
+        Arc::new(move |_| {
+            let pair = barrier.lock().unwrap().take();
+            Box::pin(async move {
+                if let Some((enter, proceed)) = pair {
+                    let _ = enter.send(());
+                    let _ = proceed.await;
+                }
+            })
+        }),
+    );
     (entered, release)
 }
 
@@ -704,12 +699,12 @@ fn start(
     let planes = Arc::clone(planes);
     let writer = writer.clone();
     tokio::spawn(async move {
-        let _ = crate::handle_frame_for_test(frame, &writer, &planes).await;
+        let _ = cerebellum::handle_frame_for_test(frame, &writer, &planes).await;
     })
 }
 
 async fn done<T>(receive: impl std::future::Future<Output = T>) -> T {
-    timeout(crate::test_support::HANG_GUARD, receive)
+    timeout(cerebellum::test_support::HANG_GUARD, receive)
         .await
         .expect("wire fixture stalled")
 }
@@ -718,14 +713,14 @@ async fn cancel(planes: &Planes, frame: &Frame, writer: &tokio::sync::mpsc::Send
     let header = &frame.header;
     let stop = Frame::build(
         FrameType::Cancel,
-        crate::control_flags(),
+        cerebellum::control_flags(),
         header.channel,
         header.epoch,
         header.corr,
         vec![],
     )
     .unwrap();
-    crate::handle_frame_for_test(stop, writer, planes)
+    cerebellum::handle_frame_for_test(stop, writer, planes)
         .await
         .unwrap();
 }
@@ -842,7 +837,7 @@ async fn a_lost_connection_does_not_leave_private_content_for_a_repeated_key() {
     let registry = first().await;
     let mark_path = registry.home().join("private-content").join("marks.json");
     std::fs::create_dir(mark_path.parent().unwrap()).unwrap();
-    let marks = crate::private_content::PrivateContent::open(mark_path.clone());
+    let marks = Marks::at(mark_path.clone());
     let fixture = Fixture::with_marks(
         &registry,
         vec![Letter {
@@ -878,11 +873,8 @@ async fn a_lost_connection_does_not_leave_private_content_for_a_repeated_key() {
     );
     assert!(fixture.events().contains(&Event::Fact(1, Fact::Content)));
     assert!(fixture.file.contents() == fixture.initial_file);
-    assert!(fixture
-        .planes
-        .activity
-        .flush(crate::test_support::HANG_GUARD));
-    let activity = fixture.planes.activity.lines();
+    assert!(assigned::activity(&fixture.planes).flush(cerebellum::test_support::HANG_GUARD));
+    let activity = assigned::activity(&fixture.planes).lines();
     assert!(activity.contains(A) && activity.contains("open") && activity.contains("list"));
     assert!(activity.contains("\"items\":1"));
     let data = std::fs::read_to_string(mark_path).unwrap();
