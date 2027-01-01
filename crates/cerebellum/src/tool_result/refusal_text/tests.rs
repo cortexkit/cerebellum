@@ -126,6 +126,18 @@ fn a_mail_ability_stopped_by_the_limit_says_who_can_lift_it() {
 }
 
 #[test]
+fn a_no_from_the_person_says_that_nothing_happened() {
+    assert_eq!(
+        told(json!({"outcome": "declined"})),
+        "The user declined, so nothing was done."
+    );
+    assert_eq!(
+        told(json!({"outcome": "ability_setup_declined"})),
+        "The system asked the user for permission to this app's data, and the user declined or didn't answer, so nothing was read or changed. Don't try again unless the user asks for it."
+    );
+}
+
+#[test]
 fn every_text_is_plain_and_ends_as_a_sentence() {
     let causes = CANCEL_CAUSES
         .iter()

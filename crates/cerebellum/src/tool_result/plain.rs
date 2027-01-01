@@ -129,6 +129,8 @@ fn outcome_line(code: &str, object: &Map<String, Value>) -> Option<String> {
         "ability_deadline" => {
             crate::ability_catalog::wording::refusal_text(code)?.message.into()
         }
+        "declined" => "The user declined, so nothing was done.".into(),
+        "ability_setup_declined" => "The system asked the user for permission to this app's data, and the user declined or didn't answer, so nothing was read or changed. Don't try again unless the user asks for it.".into(),
         "ability_mail_limited" => "The user limited you to the mail assigned to you, so this mail ability isn't available to you. Only the user can lift the limit, in Alfonso.".into(),
         "ability_mail_limit_unknown" => "Browser and Computer Use couldn't check whether your mail access is limited, so it did nothing. Try again in a few minutes.".into(),
         "ability_out_of_reach" if object.get("detail").and_then(|d| text_of(d, "kind")) == Some("site") => {

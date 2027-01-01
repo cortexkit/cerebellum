@@ -503,8 +503,14 @@ fn walk_shape(
             return Err(bad("unknown member"));
         }
         for key in schema["required"].as_array().expect("required members") {
-            if !object.contains_key(key.as_str().expect("required member name")) {
-                return Err(bad("missing member"));
+            let key = key.as_str().expect("required member name");
+            if !object.contains_key(key) {
+                // The schema's own word, so it can be named. An unknown member
+                // can't: a request may have private text in that place.
+                return Err(SchemaValidationError::Shape(ValidationError::new(
+                    key,
+                    "missing member",
+                )));
             }
         }
         for (key, value) in object {
