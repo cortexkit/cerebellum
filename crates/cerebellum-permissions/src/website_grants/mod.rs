@@ -1636,7 +1636,7 @@ mod tests {
         // Signing in and paying are offered only together, as full access.
         assert_eq!(
             question.body["params"]["prompt"],
-            "Fonso's own browser: allow Full site access, including sign-in and payment forms?"
+            "In its own browser. Everything you can do there, including signing in, paying, sending and posting."
         );
         // Answered from a phone, so its deadline is the phone one, not the
         // five minutes an application-control question gets.
@@ -1761,7 +1761,7 @@ mod tests {
         );
         assert_eq!(
             question.body["params"]["prompt"],
-            "Fonso's own browser: allow Full site access, including sign-in and payment forms?"
+            "In its own browser. Everything you can do there, including signing in, paying, sending and posting."
         );
         answer_browser_grant(&websites, &question, BrowserGrantChoice::SiteThirtyMinutes).await;
         let store = websites.unified_agent_grants().unwrap();
@@ -1784,7 +1784,7 @@ mod tests {
         assert_eq!(reply["severity_ceiling"]["name"], "mutate_reversible");
         assert_eq!(
             question.unwrap().body["params"]["prompt"],
-            "Fonso's own browser: allow Edit access?"
+            "In its own browser. It can read, click and fill in fields. It asks again before it sends a form, as far as the browser can tell. Clicks and typing can already save something on some sites."
         );
 
         // A tier at or below what the hazards imply changes neither the
@@ -1803,7 +1803,7 @@ mod tests {
         assert_eq!(reply["severity_ceiling"]["tier"], 2);
         assert_eq!(
             question.unwrap().body["params"]["prompt"],
-            "Fonso's own browser: allow Browse access?"
+            "In its own browser. It can read pages and use ordinary links and buttons. A click can already save something on some sites."
         );
     }
 

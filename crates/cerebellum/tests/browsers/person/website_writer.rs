@@ -15,11 +15,7 @@ const SITE: &str = "allow_30m";
 const ALWAYS: &str = "allow_origin_always";
 const PUBLIC: &str = "allow_all_sites_30m";
 const PUBLIC_ALWAYS: &str = "allow_all_sites_always";
-const FULL_DETAIL: &str =
-    "Full site access: Read, click, fill in forms and make lasting changes. This includes saving, sending, posting and submitting sign-in forms, payment forms and forms the browser can't fully check.";
-const TIMED_NOTE: &str = " Ends early if Browser and Computer Use restarts.";
-const DOMAIN_NOTE: &str = " Only over HTTPS on the standard port (443).";
-const WARNING: &str = "A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds.";
+const FULL_PROMPT: &str = "In your Chrome, signed in as you. Everything you can do there, including signing in, paying, sending and posting.";
 
 fn rows(store: &AgentGrants) -> Vec<AgentGrant> {
     store.live_rows(None, store.now_ms()).unwrap()
@@ -104,59 +100,28 @@ async fn full_site_uses_the_peer_choices_in_the_text_subject_and_answer() {
         let card = fixture.planes.test_consent().raised("el_site_1").unwrap();
         assert_full_subject(&card, expected, false);
 
-        let public_fact = json!({"label":"Edit on all public websites",
-            "value":"Browse, type and change form fields. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms."});
+        assert_eq!(request["facts"], json!([]));
         assert_eq!(
-            request["facts"].as_array().unwrap().contains(&public_fact),
-            groups
+            request["title"],
+            "Let this Fonso do everything on app.example.com?"
         );
-        // Only the public Edit alternative brings the warning about how
-        // sites respond; Full site access alone does not.
-        assert_eq!(
-            request["facts"]
-                .as_array()
-                .unwrap()
-                .contains(&json!({"label":"Warning","value":WARNING})),
-            groups
-        );
-        assert!(request["facts"].as_array().unwrap().contains(&json!({
-            "label":"Full site access on the sites named on this card",
-            "value":FULL_DETAIL.strip_prefix("Full site access: ").unwrap()
-        })));
-        let prompt = if groups {
-            "Your Chrome: allow Full site access on the sites named on this card, including sign-in and payment forms, or Edit on all public websites?"
-        } else {
-            "Your Chrome: allow Full site access, including sign-in and payment forms?"
-        };
-        assert_eq!(request["prompt"], prompt);
+        assert_eq!(request["prompt"], FULL_PROMPT);
         let site = if groups { 2 } else { 0 };
-        assert_eq!(
-            request["options"][site]["label"],
-            "Allow on app.example.com for up to 30 minutes, without subdomains"
-        );
-        assert_eq!(
-            request["options"][site + 1]["label"],
-            "Always allow on example.com and its subdomains"
-        );
-        assert_eq!(
-            request["options"][site]["detail"],
-            format!("{FULL_DETAIL}{TIMED_NOTE}")
-        );
+        assert_eq!(request["options"][site]["label"], "Allow for 30 minutes");
+        assert!(request["options"][site].get("detail").is_none());
+        assert_eq!(request["options"][site + 1]["label"], "Always allow");
         assert_eq!(
             request["options"][site + 1]["detail"],
-            format!("{FULL_DETAIL}{DOMAIN_NOTE}")
+            "Also on example.com and its subdomains."
         );
         if groups {
-            let public = "Edit: Browse, type and change form fields. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms.";
+            let public = "There it can type, but not send.";
             assert_eq!(request["options"][0]["group"], "danger");
             assert_eq!(
                 request["options"][0]["label"],
-                "Allow on all public websites for up to 30 minutes"
+                "Allow on all public websites for 30 minutes"
             );
-            assert_eq!(
-                request["options"][0]["detail"],
-                format!("{public}{TIMED_NOTE}")
-            );
+            assert_eq!(request["options"][0]["detail"], public);
             assert_eq!(request["options"][1]["group"], "danger");
             assert_eq!(
                 request["options"][1]["label"],
@@ -267,12 +232,15 @@ async fn website_escalation_headline_uses_live_browse_grants() {
         let [card] = cards.as_slice() else {
             panic!("{case:?}: expected one card: {cards:?}");
         };
-        let prompt = if escalation {
-            "Your Chrome: increase access to Edit?"
-        } else {
-            "Your Chrome: allow Edit access?"
-        };
-        assert_eq!(card["prompt"], prompt, "{case:?}");
+        assert_eq!(card["title"], "Let this Fonso type on app.example.com?");
+        assert_eq!(
+            card["prompt"]
+                .as_str()
+                .unwrap()
+                .contains("So far it can only browse there."),
+            escalation,
+            "{case:?}"
+        );
     }
 }
 
@@ -309,29 +277,20 @@ async fn long_chrome_host_discloses_the_exact_site_and_the_distinct_always_scope
         assert_eq!(ids(card), [SITE, ALWAYS]);
         crate::consent_card::core_verdict(card).unwrap();
         assert_eq!(card["target"]["label"], origin);
+        assert_eq!(card["title"], "Let this Fonso do everything on this site?");
+        assert_eq!(card["facts"], json!([{"label":"Sites","value":exact}]));
         let options = &card["options"];
-        assert_eq!(
-            options[0]["label"],
-            "Allow for up to 30 minutes on the sites named below"
-        );
-        assert_eq!(
-            options[0]["detail"],
-            format!("{FULL_DETAIL}{TIMED_NOTE}\nSites without their subdomains: {exact}")
-        );
+        assert_eq!(options[0]["label"], "Allow for 30 minutes");
+        assert!(options[0].get("detail").is_none());
+        assert_eq!(options[1]["label"], "Always allow");
         let expected = if port.is_empty() {
             assert_eq!(
-                options[1]["label"],
-                "Always allow on example.com and its subdomains"
+                options[1]["detail"],
+                "Also on example.com and its subdomains."
             );
-            assert_eq!(options[1]["detail"], format!("{FULL_DETAIL}{DOMAIN_NOTE}"));
             GrantSubject::Domain("example.com".into())
         } else {
-            assert_eq!(options[1]["label"], "Always allow on the sites named below");
-            // The exact site keeps its unusual port and gets no 443 note.
-            assert_eq!(
-                options[1]["detail"],
-                format!("{FULL_DETAIL}\nSites without their subdomains: {exact}")
-            );
+            assert!(options[1].get("detail").is_none());
             GrantSubject::Origin(origin)
         };
         let grants = rows(&store);
@@ -503,9 +462,9 @@ async fn domain_browse_and_exact_full_coexist_in_either_answer_order_and_across_
             assert_eq!(
                 cards[0]["options"][if choice == SITE { 0 } else { 1 }]["label"],
                 if choice == SITE {
-                    "Allow on app.example.com for up to 30 minutes, without subdomains"
+                    "Allow for 30 minutes"
                 } else {
-                    "Always allow on example.com and its subdomains"
+                    "Always allow"
                 }
             );
             let card = fixture

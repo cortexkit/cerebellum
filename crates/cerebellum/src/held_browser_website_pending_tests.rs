@@ -281,14 +281,11 @@ async fn a_waiting_website_card_tells_the_agent_only_the_request_and_the_next_st
         );
         let options = card["options"].as_array().unwrap();
         let site = options.iter().find(|o| o["id"] == "allow_30m").unwrap();
-        assert_eq!(
-            site["label"],
-            "Allow on asked.example.net for up to 30 minutes, without subdomains"
-        );
-        assert_eq!(site["detail"], "Full site access: Read, click, fill in forms and make lasting changes. This includes saving, sending, posting and submitting sign-in forms, payment forms and forms the browser can't fully check. Ends early if Browser and Computer Use restarts.");
+        assert_eq!(site["label"], "Allow for 30 minutes");
+        assert!(site.get("detail").is_none());
         assert_eq!(
             card["prompt"],
-            "Fonso's own browser: allow Full site access on the sites named on this card, including sign-in and payment forms, or Edit on all public websites?",
+            "In its own browser. Everything you can do there, including signing in, paying, sending and posting.",
             "{surface:?}"
         );
         // Nothing is granted while the card waits: only the earlier grant.

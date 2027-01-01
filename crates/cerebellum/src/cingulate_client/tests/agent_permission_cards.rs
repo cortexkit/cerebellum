@@ -19,11 +19,11 @@ fn holder(head: bool) -> GrantHolder {
     }
 }
 
-fn exported() -> Vec<(String, FixtureCard)> {
+fn exported(windows_backup: bool) -> Vec<(String, FixtureCard)> {
     let mut result = Vec::new();
     for head in [true, false] {
         let prefix = if head { "head" } else { "worker" };
-        for (kind, name, body, deadline) in cards_with_standing(head) {
+        for (kind, name, body, deadline) in cards_with_standing_for_capture(head, windows_backup) {
             result.push((
                 format!("{prefix}-{name}"),
                 request_for(kind, &body, deadline),
@@ -83,7 +83,7 @@ fn exported() -> Vec<(String, FixtureCard)> {
     }
     for head in [true, false] {
         let prefix = if head { "head" } else { "worker" };
-        for (kind, name, body, deadline) in cards_with_standing(head) {
+        for (kind, name, body, deadline) in cards_with_standing_for_capture(head, windows_backup) {
             if matches!(kind, CardKind::LoginCapture | CardKind::LoginImport) {
                 let card = request_for(kind, &body, deadline).for_features(
                     crate::cingulate_client::features::CingulateFeatures {
@@ -124,11 +124,29 @@ fn exported() -> Vec<(String, FixtureCard)> {
 #[test]
 fn exported_permission_cards_match_goldens_and_fail_closed() {
     use sha2::{Digest, Sha256};
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+    let default = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/agent-permission-cards");
-    let write = std::env::var_os("CEREBELLUM_WRITE_AGENT_PERMISSION_CARDS").is_some();
+    let output = std::env::var_os("CEREBELLUM_WRITE_AGENT_PERMISSION_CARDS");
+    let write = output.is_some();
+    let dir = match output.as_deref() {
+        Some(path) if path != "1" => std::path::Path::new(path),
+        _ => default.as_path(),
+    };
+    let windows_backup = !write && cfg!(all(windows, windows_agent_browser_reviewed));
+    if write {
+        let (_, card) = exported(true)
+            .into_iter()
+            .find(|(name, _)| name == "head-login-capture.json")
+            .unwrap();
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(
+            dir.join("head-login-capture-windows-release.json"),
+            format!("{}\n", serde_json::to_string_pretty(&card.params).unwrap()),
+        )
+        .unwrap();
+    }
     let mut sums = String::new();
-    let cards = exported();
+    let cards = exported(windows_backup);
     assert_eq!(cards.len(), 32);
     for (name, card) in cards {
         assert_eq!(
@@ -159,21 +177,14 @@ fn exported_permission_cards_match_goldens_and_fail_closed() {
                     assert_eq!(option["group"], "danger", "{name}: {id}");
                 }
                 if option["group"] == "danger" {
-                    assert!(
-                        option["detail"]
-                            .as_str()
-                            .is_some_and(|detail| !detail.trim().is_empty()),
-                        "{name}: {id} needs a danger explanation"
-                    );
-                    assert_eq!(
-                        option["detail"],
-                        match id {
-                            "computer_always" => "Covers every app except terminals, including taking over your mouse and keyboard.",
-                            "computer_30m" => "Covers every app, including taking over your mouse and keyboard. In a terminal, this Fonso can run any command as you.",
-                            "allow_all_sites_30m" => "Edit: Browse, type and change form fields. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms. Ends early if Browser and Computer Use restarts.",
-                            _ => "Edit: Browse, type and change form fields. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms.",
-                        }
-                    );
+                    // Website answers carry a second line only if the answer gives less access.
+                    let expected = match id {
+                        "computer_always" => Some("Every other app, with your mouse and keyboard."),
+                        "computer_30m" => Some("Every app, with your mouse and keyboard. In a terminal it can run any command as you."),
+                        _ if card.params["title"].as_str().unwrap().contains(" do everything on ") => Some("There it can type, but not send."),
+                        _ => None,
+                    };
+                    assert_eq!(option["detail"].as_str(), expected, "{name}: {id}");
                 }
                 if name.starts_with("worker-") {
                     assert!(!id.contains("always"), "{name}: {id}");
@@ -182,13 +193,11 @@ fn exported_permission_cards_match_goldens_and_fail_closed() {
         }
         let bytes = format!("{}\n", serde_json::to_string_pretty(&card.params).unwrap());
         let shared_path = dir.join(&name);
-        let windows_capture = uses_windows_capture_golden(card.kind);
+        let windows_capture = windows_backup && uses_windows_capture_golden(card.kind);
         let windows_head = dir.join("head-login-capture-windows-release.json");
         let is_head_capture = name == "head-login-capture.json";
         if write && !windows_capture {
             std::fs::write(&shared_path, &bytes).unwrap();
-        } else if write && is_head_capture {
-            std::fs::write(&windows_head, &bytes).unwrap();
         }
         let shared = std::fs::read_to_string(shared_path).unwrap();
         let expected = if windows_capture {
@@ -196,13 +205,11 @@ fn exported_permission_cards_match_goldens_and_fail_closed() {
             if is_head_capture {
                 windows
             } else {
-                // The worker and single-use exports share the Browser fact,
+                // The worker and single-use exports share the Windows prompt,
                 // but every other field is still pinned by their original files.
                 let mut params: Value = serde_json::from_str(&shared).unwrap();
                 let windows: Value = serde_json::from_str(&windows).unwrap();
-                assert_eq!(params["facts"][2]["label"], "Browser");
-                assert_eq!(windows["facts"][2]["label"], "Browser");
-                params["facts"][2]["value"] = windows["facts"][2]["value"].clone();
+                params["prompt"] = windows["prompt"].clone();
                 format!("{}\n", serde_json::to_string_pretty(&params).unwrap())
             }
         } else {

@@ -73,7 +73,7 @@ fn a_strangers_name_stands_in_the_value_exactly_as_in_the_english() {
 }
 
 #[test]
-fn a_hostile_name_is_the_same_in_every_text_of_its_card() {
+fn a_hostile_name_is_cleaned_and_kept_out_of_the_prompt_and_answers() {
     let samples = samples::all();
     let sample = samples
         .iter()
@@ -81,22 +81,14 @@ fn a_hostile_name_is_the_same_in_every_text_of_its_card() {
     let body = &sample.unwrap().body;
     let name = body["params"]["target"]["label"].as_str().unwrap();
     assert_ne!(name, samples::HOSTILE_NAME);
-    let named = [
-        ("/prompt", "/words/prompt"),
-        ("/options/0/label", "/words/options/allow_30m/label"),
-        ("/options/1/label", "/words/options/allow_always/label"),
-    ];
-    for (english, words) in named {
-        let english = body["params"].pointer(english).unwrap().as_str().unwrap();
-        assert!(english.contains(name), "{english}");
-        assert_eq!(body.pointer(words).unwrap()["values"]["app"], name);
-    }
+    assert!(body["params"]["title"].as_str().unwrap().contains(name));
+    assert_eq!(body["words"]["title"]["values"]["app"], name);
+    assert!(!body["params"]["prompt"].as_str().unwrap().contains(name));
+    assert!(!body["params"]["options"].to_string().contains(name));
 }
 
-/// The names of the sites with their subdomains come first in the texts. The scope of the
-/// card keeps the order of the request.
 #[test]
-fn a_mixed_list_of_sites_changes_its_order_only_in_the_texts() {
+fn only_the_sites_with_subdomains_are_named_in_the_lasting_answer() {
     let samples = samples::all();
     let sample = samples
         .iter()
@@ -114,18 +106,21 @@ fn a_mixed_list_of_sites_changes_its_order_only_in_the_texts() {
         "http://localhost:3000, example.com, example.org and 10.0.0.5"
     );
     let always = &params["options"][1];
+    assert_eq!(always["label"], "Always allow");
     assert_eq!(
-        always["label"],
-        "Always allow on example.com and example.org and their subdomains, and on http://localhost:3000 and 10.0.0.5 without subdomains"
+        always["detail"],
+        "Also on the subdomains of example.com and example.org."
     );
     let words = &sample.unwrap().body["words"]["options"]["allow_origin_always"];
     assert_eq!(
-        words["local_label"]["values"],
+        words["detail"]["values"],
         json!({
-            "domains": {"names": ["example.com", "example.org"], "total": 2},
-            "sites": {"names": ["http://localhost:3000", "10.0.0.5"], "total": 2},
-            "where": "this_computer"
+            "sites": {"names": ["example.com", "example.org"], "total": 2},
         })
+    );
+    assert_eq!(
+        words["local_label"]["values"],
+        json!({"where": "this_computer"})
     );
 }
 

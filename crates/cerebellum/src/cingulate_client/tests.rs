@@ -34,7 +34,13 @@ const GOLDEN_CALL_KEY: &str = "pf:card-golden";
 /// One card per original builder and its call-site deadline. The ability
 /// turn-on card has its own vector and tests with the ability offer builder.
 fn todays_cards() -> Vec<(CardKind, &'static str, Value, Duration)> {
-    cards_with_standing(true)
+    todays_cards_with_windows_capture(cfg!(all(windows, windows_agent_browser_reviewed)))
+}
+
+fn todays_cards_with_windows_capture(
+    windows_backup: bool,
+) -> Vec<(CardKind, &'static str, Value, Duration)> {
+    cards_with_standing_for_capture(true, windows_backup)
 }
 
 #[test]
@@ -57,10 +63,7 @@ fn every_generic_card_fact_uses_plain_words() {
                         "{name}: {label} contains {forbidden}: {value}"
                     );
                 }
-                if !matches!(
-                    label,
-                    "New location" | "Profiles affected" | "Browser launched"
-                ) {
+                if !matches!(label, "New location" | "Started") {
                     assert!(
                         !value
                             .split(|c: char| !c.is_ascii_alphanumeric())
@@ -88,6 +91,13 @@ fn every_generic_card_fact_uses_plain_words() {
 }
 
 fn cards_with_standing(standing: bool) -> Vec<(CardKind, &'static str, Value, Duration)> {
+    cards_with_standing_for_capture(standing, cfg!(all(windows, windows_agent_browser_reviewed)))
+}
+
+fn cards_with_standing_for_capture(
+    standing: bool,
+    windows_backup: bool,
+) -> Vec<(CardKind, &'static str, Value, Duration)> {
     use crate::authorization::{HazardClass, Severity};
     use crate::computer_grants::{AppIdentity, GrantNeed};
     use crate::consent_card::{Urgency, LOGIN_CARD_LIFETIME};
@@ -245,13 +255,18 @@ fn cards_with_standing(standing: bool) -> Vec<(CardKind, &'static str, Value, Du
         (
             CardKind::LoginImport,
             "login-import.json",
-            cerebellum_browser::for_tests::import_question("https://x.com", "x.com", &[presence]),
+            cerebellum_browser::for_tests::import_question(
+                "https://x.com",
+                "x.com",
+                &[presence],
+                None,
+            ),
             LOGIN_CARD_LIFETIME,
         ),
         (
             CardKind::LoginCapture,
             "login-capture.json",
-            crate::login_capture::consent_question(&capture),
+            cerebellum_browser::login_capture::sample_capture_question(&capture, windows_backup),
             LOGIN_CARD_LIFETIME,
         ),
         (
@@ -306,18 +321,13 @@ fn request_for(kind: CardKind, body: &Value, deadline: Duration) -> FixtureCard 
 }
 
 #[test]
-fn every_legacy_generic_card_has_a_question_prompt_and_short_label() {
+fn legacy_generic_cards_keep_their_facts_on_the_wire() {
     let mut kinds = Vec::new();
     for (kind, name, body, deadline) in todays_cards()
         .into_iter()
         .filter(|(kind, ..)| *kind != CardKind::SecretUse)
     {
         let request = request_for(kind, &body, deadline);
-        let prompt = request.params["prompt"].as_str().unwrap();
-        let title = request.params["title"].as_str().unwrap();
-        assert!(prompt.ends_with('?'), "{name}: prompt is not a question");
-        assert!(!title.contains('?'), "{name}: title contains a question");
-        assert!(title.chars().count() <= 40, "{name}: title is too long");
         assert_eq!(request.params["facts"], body["params"]["facts"], "{name}");
         kinds.push(kind);
     }
@@ -328,6 +338,39 @@ fn every_legacy_generic_card_has_a_question_prompt_and_short_label() {
             .collect::<Vec<_>>(),
         "a generic card kind was not checked"
     );
+}
+
+#[test]
+fn website_and_app_cards_keep_their_authorization_fields() {
+    use cerebellum_core::artifact_bytes::sha256_hex;
+
+    // Hashes of the previously shipped requests with only presentation fields removed.
+    let pins = [
+        (
+            CardKind::WebsiteAccessInCall,
+            "6b024bb93c27c790df9983c817767fdc7b911526d6c859cf8d3d9072932c7128",
+        ),
+        (
+            CardKind::AppControl,
+            "0bc4a528edb2a131d423e2613d0fea2d3e3e08dc152f5a1cd778ec80672d98fd",
+        ),
+    ];
+    let cards = todays_cards();
+    for (kind, pin) in pins {
+        let (_, name, body, deadline) = cards.iter().find(|(actual, ..)| *actual == kind).unwrap();
+        let mut params = request_for(kind, body, *deadline).params;
+        let fields = params.as_object_mut().unwrap();
+        for field in ["title", "prompt", "facts"] {
+            fields.remove(field);
+        }
+        for option in fields.get_mut("options").unwrap().as_array_mut().unwrap() {
+            let option = option.as_object_mut().unwrap();
+            for field in ["label", "local_label", "detail"] {
+                option.remove(field);
+            }
+        }
+        assert_eq!(sha256_hex(params.to_string().as_bytes()), pin, "{name}");
+    }
 }
 
 /// The params as the reverse elicitation lane (see `mod.rs`) sent them: the
@@ -506,17 +549,43 @@ fn uses_windows_capture_golden(kind: CardKind) -> bool {
 /// Each kind's request, pinned as the exact bytes sent. `SHA256SUMS` pins
 /// the shared files; key-bound Windows compares to its own login capture file. Run with
 /// `CEREBELLUM_WRITE_CINGULATE_CARD_GOLDENS=1` to rewrite them after a
-/// deliberate change to a card.
+/// deliberate change, or set it to an output directory for a read-only checkout.
 #[test]
 fn every_legacy_card_kind_matches_its_golden() {
     const DIR: &str = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/tests/fixtures/cingulate-consent-cards-v1"
     );
-    let write = std::env::var_os("CEREBELLUM_WRITE_CINGULATE_CARD_GOLDENS").is_some();
+    let output = std::env::var_os("CEREBELLUM_WRITE_CINGULATE_CARD_GOLDENS");
+    let write = output.is_some();
+    let dir = match output.as_deref() {
+        Some(path) if path != "1" => std::path::Path::new(path),
+        _ => std::path::Path::new(DIR),
+    };
+    if write {
+        let (kind, _, body, deadline) = todays_cards_with_windows_capture(true)
+            .into_iter()
+            .find(|(kind, ..)| *kind == CardKind::LoginCapture)
+            .unwrap();
+        let request = request_for(kind, &body, deadline);
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(
+            dir.join("login-capture-windows-release.json"),
+            format!(
+                "{}\n",
+                serde_json::to_string_pretty(&request.params).unwrap()
+            ),
+        )
+        .unwrap();
+    }
     let mut sums = String::new();
     let mut kinds = Vec::new();
-    for (kind, name, body, deadline) in todays_cards() {
+    let cases = if write {
+        todays_cards_with_windows_capture(false)
+    } else {
+        todays_cards()
+    };
+    for (kind, name, body, deadline) in cases {
         if kind == CardKind::UserBrowserSite {
             assert_eq!(deadline, Duration::from_secs(120));
         }
@@ -525,14 +594,13 @@ fn every_legacy_card_kind_matches_its_golden() {
             "{}\n",
             serde_json::to_string_pretty(&request.params).unwrap()
         );
-        let golden_name = if uses_windows_capture_golden(kind) {
+        let golden_name = if !write && uses_windows_capture_golden(kind) {
             "login-capture-windows-release.json"
         } else {
             name
         };
-        let path = std::path::Path::new(DIR).join(golden_name);
+        let path = dir.join(golden_name);
         if write {
-            std::fs::create_dir_all(DIR).unwrap();
             std::fs::write(&path, &rendered).unwrap();
         }
         let pinned = std::fs::read_to_string(&path)
@@ -544,7 +612,7 @@ fn every_legacy_card_kind_matches_its_golden() {
         let shared = if golden_name == name {
             pinned
         } else {
-            std::fs::read_to_string(std::path::Path::new(DIR).join(name)).unwrap()
+            std::fs::read_to_string(dir.join(name)).unwrap()
         };
         use sha2::{Digest, Sha256};
         let digest: String = Sha256::digest(shared.as_bytes())
@@ -559,7 +627,7 @@ fn every_legacy_card_kind_matches_its_golden() {
         legacy_card_kinds().collect::<Vec<_>>(),
         "a legacy card kind has no golden"
     );
-    let sums_path = std::path::Path::new(DIR).join("SHA256SUMS");
+    let sums_path = dir.join("SHA256SUMS");
     if write {
         std::fs::write(&sums_path, &sums).unwrap();
     }

@@ -528,11 +528,8 @@ async fn an_always_answer_survives_a_module_restart() {
             "deny"
         ]
     );
-    assert_eq!(
-        params["options"][0]["label"],
-        format!("Allow {APP} for 30 minutes")
-    );
-    assert_eq!(params["options"][1]["label"], format!("Always allow {APP}"));
+    assert_eq!(params["options"][0]["label"], "Allow for 30 minutes");
+    assert_eq!(params["options"][1]["label"], "Always allow");
     assert_eq!(params["options"][4]["effect"], "decline");
     assert_eq!(admission.persisted, Some(Ok(())));
     let mut reply = json!({"outcome":"completed"});
@@ -904,28 +901,15 @@ async fn takeover_is_asked_separately_and_no_app_grant_satisfies_it() {
         ["allow_once", "computer_30m", "computer_always", "deny"]
     );
     assert!(takeover["params"].get("app").is_none());
-    // Pinned byte for byte: the apps show these unchanged. The headline asks the
-    // question; the Covers row has to name both uses of the grant, fronting an
-    // application for keystrokes and driving the real pointer.
+    // The title asks the question; the text below it discloses fronting an app,
+    // typing, moving the pointer, and how the person can stop it.
+    assert_eq!(
+        takeover["params"]["title"],
+        "Let this Fonso use your mouse and keyboard?"
+    );
     assert_eq!(
         takeover["params"]["prompt"],
-        "Allow control of your mouse and keyboard?"
-    );
-    let fact = |label: &str| {
-        takeover["params"]["facts"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|fact| fact["label"] == label)
-            .map(|fact| fact["value"].clone())
-    };
-    assert_eq!(
-        fact("Covers"),
-        Some(json!("Bringing apps to the front, typing into them and moving your real pointer, in any app on the screen."))
-    );
-    assert_eq!(
-        fact("To stop"),
-        Some(json!("Move your mouse or press a key."))
+        "It can bring any app to the front, type, and move your pointer. Move the mouse or press a key to stop it."
     );
     assert!(grants.holds(&attested, &GrantNeed::Takeover));
     assert!(grants.holds(&caller("conversation-2", true), &GrantNeed::Takeover));
@@ -1120,10 +1104,10 @@ fn need_for(code: &InjectedCode) -> GrantNeed {
 }
 
 fn question_message(question: &Value) -> String {
-    question["params"]["facts"].to_string()
+    question["params"]["prompt"].as_str().unwrap().to_owned()
 }
 
-const SIGNATURE_CHANGED: &str = "digital signature has changed since you allowed it";
+const SIGNATURE_CHANGED: &str = "This app's signature has changed since you allowed it.";
 
 /// Both grant lifetimes retain the verified app code-signing requirement and
 /// admit that app for the same agent in later conversations without asking again.

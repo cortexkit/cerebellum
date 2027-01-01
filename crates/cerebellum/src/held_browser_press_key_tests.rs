@@ -144,6 +144,7 @@ async fn rollback_browse_dispatches_tab_but_a_held_editing_key_needs_edit() {
                 &session,
                 browser_consent::WebsiteTiming::InAdvance,
                 approvals,
+                None,
             )
             .unwrap();
         let (actual, _) = browser_consent::raise(
@@ -208,9 +209,15 @@ async fn rollback_browse_dispatches_tab_but_a_held_editing_key_needs_edit() {
             );
             let request = consent.cards().pop().unwrap();
             assert!(
+                request["prompt"]
+                    .as_str()
+                    .unwrap()
+                    .contains("It can read, click and fill in fields."),
+                "{request}"
+            );
+            assert!(
                 request["options"].as_array().unwrap().iter().any(|option| {
-                    option["id"] == "allow_30m"
-                        && option["detail"] == "Edit: Browse, type and change form fields. Ends early if Browser and Computer Use restarts."
+                    option["id"] == "allow_30m" && option["label"] == "Allow for 30 minutes"
                 }),
                 "{request}"
             );

@@ -1619,8 +1619,8 @@ async fn an_approval_card_shows_the_cleaned_name() {
         assert_eq!(questions.len(), 1, "{running:?}");
         let card = &questions[0]["params"];
         assert_eq!(
-            card["prompt"],
-            format!("Allow access to {shown}?"),
+            card["title"],
+            format!("Let this Fonso use {shown}?"),
             "{card}"
         );
         // The identity the approval binds stays as it was.
@@ -1659,8 +1659,8 @@ async fn an_open_app_card_shows_the_cleaned_name() {
         let questions = carrier.questions();
         assert_eq!(questions.len(), 1, "{installed:?}: {reply}");
         assert_eq!(
-            questions[0]["params"]["prompt"],
-            format!("Allow access to {shown}?")
+            questions[0]["params"]["title"],
+            format!("Let this Fonso use {shown}?")
         );
     }
 }

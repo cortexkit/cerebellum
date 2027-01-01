@@ -546,7 +546,7 @@ fn the_question_names_the_site_account_and_login_store() {
     // consent is the one Cingulate gives the card when it is raised.
     assert!(question.get("id").is_none(), "{question}");
     assert_eq!(
-        question["params"]["prompt"],
+        question["params"]["title"],
         "Save your ollama.com login in the Credential Vault?"
     );
     assert_eq!(question["params"]["urgency"], "high");
@@ -558,13 +558,16 @@ fn the_question_names_the_site_account_and_login_store() {
     assert_eq!(facts[0], json!({"label": "Account", "value": "work"}));
     let text = facts.to_string();
     assert_eq!(
-        facts[3],
+        facts[2],
         json!({"label": "Storage", "value": "In the Credential Vault on this computer."})
     );
-    assert!(
-        text.contains("Some sites allow one sign-in at a time; signing in here may sign you out of this site in your other browsers."),
-        "{text}"
-    );
+    let prompt = question["params"]["prompt"].as_str().unwrap();
+    let expected = "You sign in yourself, in a new browser window. Some sites then sign you out in your other browsers. Your own browser is not touched.";
+    if cfg!(all(windows, windows_agent_browser_reviewed)) {
+        assert_eq!(prompt, format!("{expected} On Windows, the temporary sign-in folder isn't excluded from backup programs other than Windows' own, for the few minutes it exists."));
+    } else {
+        assert_eq!(prompt, expected);
+    }
     assert!(!text.contains("ck auth"), "{text}");
     assert!(!question.to_string().contains("insula"), "{question}");
 }

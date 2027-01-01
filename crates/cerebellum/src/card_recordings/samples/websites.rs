@@ -15,10 +15,23 @@ const EVERY: &[BrowserGrantChoice] = &[
 const SITE: &[BrowserGrantChoice] = &[SiteThirtyMinutes, OriginAlways];
 
 pub(super) fn cards() -> Vec<Sample> {
+    let cedar = cerebellum_permissions::consent_card::Fonso::named("agent-cedar", "Cedar");
     let own = |name, origins: &[&str], site, choices, escalation, reach: &Reach, embedded| Sample {
         name,
         kind: Some(CardKind::WebsiteAccessInCall),
-        body: website_offer::sample_question(origins, site, choices, escalation, reach, embedded),
+        body: website_offer::sample_question(
+            origins,
+            site,
+            choices,
+            escalation,
+            reach,
+            embedded,
+            if name == "website-exact" {
+                None
+            } else {
+                cedar.as_ref()
+            },
+        ),
     };
     let yours = |name, origin, site: WebsiteAccessOffer, choices, escalation| Sample {
         name,
@@ -29,6 +42,7 @@ pub(super) fn cards() -> Vec<Sample> {
             website_offer::public_of(site, choices),
             choices,
             escalation,
+            cedar.as_ref(),
         ),
     };
     let unsaid = &Reach::Unsaid;

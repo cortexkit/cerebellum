@@ -1019,7 +1019,7 @@ async fn held_approval_and_an_ordinary_next_browser_call_do_not_deadlock() {
     let card = &script.calls()[0].1;
     assert_eq!(
         card["prompt"],
-        "Your Chrome: allow Full site access, including sign-in and payment forms?"
+        "In your Chrome, signed in as you. Everything you can do there, including signing in, paying, sending and posting."
     );
     assert_eq!(
         card["scope"],
@@ -1658,10 +1658,7 @@ mod waiting_site_card {
         };
         assert_eq!(
             card["prompt"],
-            match case {
-                Case::Mixed => "Your Chrome: allow Full site access on the sites named on this card, including sign-in and payment forms, or Edit on all public websites?",
-                Case::Partial => "Your Chrome: switch to Full site access, including sign-in and payment forms?",
-            },
+            "In your Chrome, signed in as you. Everything you can do there, including signing in, paying, sending and posting.",
             "{case:?}"
         );
         assert_eq!(
@@ -1671,11 +1668,8 @@ mod waiting_site_card {
         );
         let options = card["options"].as_array().unwrap();
         let site = options.iter().find(|o| o["id"] == "allow_30m").unwrap();
-        assert_eq!(
-            site["label"],
-            "Allow on example.com for up to 30 minutes, without subdomains"
-        );
-        assert_eq!(site["detail"], "Full site access: Read, click, fill in forms and make lasting changes. This includes saving, sending, posting and submitting sign-in forms, payment forms and forms the browser can't fully check. Ends early if Browser and Computer Use restarts.");
+        assert_eq!(site["label"], "Allow for 30 minutes");
+        assert!(site.get("detail").is_none());
         assert_eq!(
             options.iter().any(|o| o["id"] == "allow_all_sites_30m"),
             case == Case::Mixed,

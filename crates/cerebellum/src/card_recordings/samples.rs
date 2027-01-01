@@ -286,6 +286,7 @@ fn login_cards() -> Vec<Sample> {
                 "https://shop.example",
                 "shop.example",
                 &browsers,
+                cerebellum_permissions::consent_card::Fonso::named("agent-cedar", "Cedar").as_ref(),
             ),
         },
         Sample {
@@ -295,6 +296,7 @@ fn login_cards() -> Vec<Sample> {
                 "https://shop.example",
                 "shop.example",
                 &browsers[7..8],
+                None,
             ),
         },
         Sample {
@@ -335,12 +337,12 @@ fn browser_cards() -> Vec<Sample> {
         Sample {
             name: "browser-profiles-moved",
             kind: Some(CardKind::ProfileReidentification),
-            body: crate::management::sample_rebind_question("/home/ada/browser/profiles", 3, false),
+            body: crate::management::sample_rebind_question("/home/ada/browser/profiles", 3),
         },
         Sample {
             name: "browser-profiles-moved-on-windows",
             kind: Some(CardKind::ProfileReidentification),
-            body: crate::management::sample_rebind_question("C:\\ada\\browser\\profiles", 1, true),
+            body: crate::management::sample_rebind_question("C:\\ada\\browser\\profiles", 1),
         },
         stuck(
             "stuck-browser",

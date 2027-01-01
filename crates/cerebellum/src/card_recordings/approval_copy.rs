@@ -1,0 +1,157 @@
+use serde_json::{json, Value};
+
+use super::samples;
+use crate::cingulate_client::card::CardKind;
+
+#[test]
+fn the_approved_examples_show_the_whole_question_and_short_answers() {
+    let cards = samples::all();
+    let check = |name, title, prompt, facts: Value, answers: &[(&str, Option<&str>)]| {
+        let body = &cards.iter().find(|card| card.name == name).unwrap().body["params"];
+        assert_eq!(body["title"], title, "{name}");
+        assert_eq!(body["prompt"], prompt, "{name}");
+        assert_eq!(body["facts"], facts, "{name}");
+        let shown: Vec<_> = body["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|option| (option["label"].as_str().unwrap(), option["detail"].as_str()))
+            .collect();
+        assert_eq!(shown, answers, "{name}");
+    };
+    let whole_computer = (
+        "Allow the whole computer for 30 minutes",
+        Some(
+            "Every app, with your mouse and keyboard. In a terminal it can run any command as you.",
+        ),
+    );
+    let apart_from_terminals = (
+        "Always allow the whole computer, except terminals",
+        Some("Every other app, with your mouse and keyboard."),
+    );
+    let deny = ("Don't allow", None);
+    let timed = ("Allow for 30 minutes", None);
+    let site_always = ("Always allow", Some("Also on its subdomains."));
+    check(
+        "app-for-a-named-fonso",
+        "Let Cedar use Editor?",
+        "It can read this app and act in it.",
+        json!([{"label":"Publisher","value":"Example Publisher"}, {"label":"App","value":"com.example.Editor"}]),
+        &[
+            timed,
+            ("Always allow", None),
+            whole_computer,
+            apart_from_terminals,
+            deny,
+        ],
+    );
+    check("mouse-and-keyboard-for-a-named-fonso", "Let Cedar use your mouse and keyboard?",
+        "It can bring any app to the front, type, and move your pointer. Move the mouse or press a key to stop it.", json!([]),
+        &[("Allow once", None), whole_computer, apart_from_terminals, deny]);
+    check("your-chrome-browse", "Let Cedar browse example.com?",
+        "In your Chrome, signed in as you. It can read pages and use ordinary links and buttons. A click can already save something on some sites.", json!([]),
+        &[timed, site_always, ("Allow on all public websites for 30 minutes", None), ("Always allow on all public websites", None), deny]);
+    check("your-chrome-full", "Let Cedar do everything on example.com?",
+        "In your Chrome, signed in as you. Everything you can do there, including signing in, paying, sending and posting.", json!([]),
+        &[timed, site_always, deny]);
+}
+
+fn uses_phrase(words: &Value, codes: &[&str]) -> bool {
+    words["code"]
+        .as_str()
+        .is_some_and(|code| codes.contains(&code))
+        || words["of"]
+            .as_array()
+            .is_some_and(|parts| parts.iter().any(|part| uses_phrase(part, codes)))
+}
+
+fn occurrences(text: &str, name: &str) -> usize {
+    text.match_indices(name)
+        .filter(|&(start, _)| {
+            let before = text[..start].chars().next_back();
+            let mut after = text[start + name.len()..].chars();
+            let next = after.next();
+            // A host embedded inside a longer host is not another mention of it.
+            !before.is_some_and(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_'))
+                && !next.is_some_and(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
+                && !(next == Some('.') && after.next().is_some_and(char::is_alphanumeric))
+        })
+        .count()
+}
+
+#[test]
+fn the_recorded_approval_cards_put_the_question_in_the_title_without_repeating_names() {
+    for sample in samples::all() {
+        if !matches!(
+            sample.kind,
+            Some(
+                CardKind::WebsiteAccessInCall
+                    | CardKind::WebsiteAccessInAdvance
+                    | CardKind::UserBrowserSite
+                    | CardKind::AppControl
+                    | CardKind::Takeover
+                    | CardKind::LoginImport
+                    | CardKind::LoginCapture
+                    | CardKind::ProfileReidentification
+                    | CardKind::StuckProfileClearance
+            )
+        ) {
+            continue;
+        }
+        let params = &sample.body["params"];
+        let words = &sample.body["words"];
+        let title = params["title"].as_str().unwrap();
+        let prompt = params["prompt"].as_str().unwrap();
+        assert!(title.ends_with('?'), "{}: {title}", sample.name);
+        assert!(
+            !prompt.ends_with('?') && !prompt.contains(['\n', '\r']),
+            "{}: {prompt}",
+            sample.name
+        );
+        let values = &words["title"]["values"];
+        let names = values["sites"]["names"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .chain(std::iter::once(&values["app"]))
+            .chain(std::iter::once(&values["site"]));
+        for name in names.filter_map(Value::as_str) {
+            assert_eq!(
+                occurrences(title, name),
+                1,
+                "{}: {title}: {name}",
+                sample.name
+            );
+            let prompt_exception = uses_phrase(
+                &words["prompt"],
+                &["card_mouse_app_front", "card_shared_runtime"],
+            );
+            assert!(
+                occurrences(prompt, name) <= usize::from(prompt_exception),
+                "{}: {prompt}: {name}",
+                sample.name
+            );
+            for option in params["options"].as_array().unwrap() {
+                let id = option["id"].as_str().unwrap();
+                for field in ["label", "local_label", "detail"] {
+                    let Some(text) = option[field].as_str() else {
+                        continue;
+                    };
+                    let detail_exception = field == "detail"
+                        && uses_phrase(
+                            &words["options"][id][field],
+                            &[
+                                "card_site_subdomains_some",
+                                "card_site_subdomains_of_domains",
+                            ],
+                        );
+                    assert!(
+                        occurrences(text, name) <= usize::from(detail_exception),
+                        "{}: {text}: {name}",
+                        sample.name
+                    );
+                }
+            }
+        }
+    }
+}

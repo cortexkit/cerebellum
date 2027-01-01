@@ -1961,13 +1961,15 @@ async fn suffix_localhost_and_ip_cards_remain_host_only() {
                         .iter()
                         .find(|option| option["id"] == "allow_origin_always")
                         .unwrap();
-                    assert_eq!(
-                        always["label"],
-                        format!("Always allow on {scope_label}, without subdomains"),
+                    assert_eq!(always["label"], "Always allow", "{question}");
+                    assert!(always.get("detail").is_none());
+                    assert!(
+                        question["params"]["title"]
+                            .as_str()
+                            .unwrap()
+                            .ends_with(&format!(" {scope_label}?")),
                         "{question}"
                     );
-                    let text = question.to_string();
-                    assert!(!text.contains("and its subdomains"), "{text}");
                 },
             )
             .await;

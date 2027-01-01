@@ -2782,6 +2782,8 @@ async fn serve_browser_with_consent_inner(
             return planes.browser.finish_reply(capability.name(), reply);
         }
     };
+    let holder = permission_scope::minting_holder(facts);
+    let fonso = Box::pin(planes.management.card_fonso(holder.as_ref())).await;
     let mut session = match planes.consent.session(&live).await {
         Ok(session) => session,
         Err(error) => {
@@ -2803,9 +2805,13 @@ async fn serve_browser_with_consent_inner(
             .management
             .decide_website_reach(&mut question, session.features());
         Box::pin(reach).await;
-        planes
-            .management
-            .freeze_browser_offer(&mut question, &session, timing, approvals)?;
+        planes.management.freeze_browser_offer(
+            &mut question,
+            &session,
+            timing,
+            approvals,
+            fonso.as_ref(),
+        )?;
         browser_consent::raise(
             &planes.management,
             &planes.consent,

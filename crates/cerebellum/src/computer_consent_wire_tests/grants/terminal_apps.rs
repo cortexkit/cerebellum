@@ -38,18 +38,10 @@ impl VaultRoute for Names {
 
 #[tokio::test]
 async fn a_terminals_card_says_that_the_fonso_can_run_commands() {
-    for (app, named, said) in [
-        (
-            TERMINAL,
-            true,
-            Some("In a terminal, Cedar can run any command as you."),
-        ),
-        (
-            TERMINAL,
-            false,
-            Some("In a terminal, this Fonso can run any command as you."),
-        ),
-        (EDITOR, true, None),
+    for (app, named, terminal) in [
+        (TERMINAL, true, true),
+        (TERMINAL, false, true),
+        (EDITOR, true, false),
     ] {
         let service = CardService::new();
         let mut planes = app_planes();
@@ -75,13 +67,18 @@ async fn a_terminals_card_says_that_the_fonso_can_run_commands() {
             "allow_30m",
         )
         .await;
-        let facts = params["facts"].as_array().unwrap();
-        let commands: Vec<_> = facts
-            .iter()
-            .filter(|fact| fact["label"] == "Commands")
-            .map(|fact| fact["value"].as_str().unwrap())
-            .collect();
-        assert_eq!(commands, Vec::from_iter(said), "{app}");
+        let warning = "In a terminal it can run any command as you.";
+        let title = params["title"].as_str().unwrap();
+        assert!(title.starts_with(if named {
+            "Let Cedar use "
+        } else {
+            "Let this Fonso use "
+        }));
+        assert_eq!(
+            params["prompt"].as_str().unwrap().contains(warning),
+            terminal,
+            "{app}"
+        );
         // The whole-computer choice includes the terminal warning when the
         // app-specific card doesn't.
         let options = params["options"].as_array().unwrap();
@@ -89,11 +86,11 @@ async fn a_terminals_card_says_that_the_fonso_can_run_commands() {
             .iter()
             .find(|option| option["id"] == "computer_30m")
             .unwrap();
-        let covers = "Covers every app, including taking over your mouse and keyboard.";
-        let expected = if said.is_none() {
-            format!("{covers} In a terminal, Cedar can run any command as you.")
-        } else {
+        let covers = "Every app, with your mouse and keyboard.";
+        let expected = if terminal {
             covers.to_owned()
+        } else {
+            format!("{covers} {warning}")
         };
         assert_eq!(whole["detail"], expected, "{app}");
     }

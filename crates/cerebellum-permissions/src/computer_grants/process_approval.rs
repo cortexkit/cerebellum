@@ -12,7 +12,6 @@ use super::{
     Subject,
 };
 use crate::agent_grants::GrantHolder;
-use crate::consent_card::Phrase;
 use crate::permission_scope::ScopeKey;
 use cerebellum_computer::platform::ProcessGrant;
 use cerebellum_core::clock::MonoInstant;
@@ -32,16 +31,6 @@ pub enum ProcessApprovalReason {
     FilesCanChange,
     /// The program runs many different apps.
     SharedRuntime,
-}
-
-impl ProcessApprovalReason {
-    /// The line under the choice on the card.
-    pub(super) fn warning(self) -> Phrase {
-        match self {
-            Self::FilesCanChange => Phrase::OtherProgramsCanChangeIt,
-            Self::SharedRuntime => super::shared_runtimes::WARNING,
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

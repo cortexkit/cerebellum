@@ -10,7 +10,6 @@
 //! files, its published manifest or its package index.
 
 use super::AppCode;
-use crate::consent_card::{Fonso, Phrase};
 use cerebellum_computer::platform::windows_principal::Principal;
 
 /// The operating systems whose apps are identified in different ways.
@@ -495,13 +494,6 @@ pub fn is_terminal(identity: &str, code: &dyn AppCode) -> bool {
     code.program_name().map_or(true, |name| {
         recognised(System::CURRENT, identity, name.as_deref())
     })
-}
-
-/// What a terminal's card says in addition to every other app's.
-pub(super) fn warning(fonso: Option<&Fonso>) -> Phrase {
-    Phrase::TerminalRunsCommands {
-        fonso: fonso.cloned(),
-    }
 }
 
 /// A terminal as this computer's system identifies it, for tests of the rules.

@@ -182,6 +182,12 @@ impl FleetIdentity {
     pub async fn name(&self, agent_id: &str) -> Option<String> {
         read_name(self.opener.as_ref(), agent_id).await
     }
+
+    /// Fetch the current name for display only. An absent name never prevents asking.
+    pub async fn card_fonso(&self, holder: &crate::agent_grants::GrantHolder) -> Option<Fonso> {
+        let id = holder.agent_id();
+        Fonso::named(id, &self.name(id).await?)
+    }
 }
 
 async fn read_name(opener: &dyn Opener, agent_id: &str) -> Option<String> {

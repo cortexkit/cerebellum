@@ -63,7 +63,7 @@ impl Fixture {
         let session = self.planes.consent.session(&live).await.unwrap();
         self.planes
             .management
-            .freeze_browser_offer(&mut question, &session, timing, settings)
+            .freeze_browser_offer(&mut question, &session, timing, settings, None)
             .unwrap();
         let card = timing
             .build(&question.body, question.deadline, None)

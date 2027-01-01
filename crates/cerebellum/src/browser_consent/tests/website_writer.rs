@@ -144,52 +144,30 @@ async fn full_site_card_only_freezes_and_accepts_the_choices_the_peer_can_show()
             &[(FIRST, Some("example.org"))],
         );
         assert_eq!(
-            card["prompt"],
-            if groups {
-                "Fonso's own browser: allow Full site access on the sites named on this card, including sign-in and payment forms, or Edit on all public websites?"
-            } else {
-                "Fonso's own browser: allow Full site access, including sign-in and payment forms?"
-            }
+            card["title"],
+            "Let this Fonso do everything on app.example.org?"
         );
-        let full = "Read, click, fill in forms and make lasting changes. This includes saving, sending, posting and submitting sign-in forms, payment forms and forms the browser can't fully check.";
-        assert_eq!(
-            card["facts"][0],
-            json!({"label":"Full site access on the sites named on this card","value":full})
-        );
-        // The public Edit alternative brings the warning about how sites
-        // respond; a card offering only Full site access has none.
-        let mut facts =
-            vec![json!({"label":"Full site access on the sites named on this card","value":full})];
-        if groups {
-            facts.push(json!({"label":"Edit on all public websites","value":"Browse, type and change form fields. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms."}));
-            facts.push(json!({"label":"Warning","value":"A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds."}));
-        }
-        assert_eq!(card["facts"], json!(facts));
-        let public = "Edit: Browse, type and change form fields. The Fonso needs separate approval for actions the browser recognizes as saving, sending, posting or submitting forms.";
+        assert_eq!(card["prompt"], "In its own browser. Everything you can do there, including signing in, paying, sending and posting.");
+        assert_eq!(card["facts"], json!([]));
         for option in card["options"].as_array().unwrap() {
             let (label, detail) = match option["id"].as_str().unwrap() {
-                SITE => (
-                    "Allow on app.example.org for up to 30 minutes, without subdomains".to_string(),
-                    format!(
-                        "Full site access: {full} Ends early if Browser and Computer Use restarts."
-                    ),
-                ),
+                SITE => ("Allow for 30 minutes", None),
                 ALWAYS => (
-                    "Always allow on example.org and its subdomains".to_string(),
-                    format!("Full site access: {full} Only over HTTPS on the standard port (443)."),
+                    "Always allow",
+                    Some("Also on example.org and its subdomains."),
                 ),
                 PUBLIC => (
-                    "Allow on all public websites for up to 30 minutes".to_string(),
-                    format!("{public} Ends early if Browser and Computer Use restarts."),
+                    "Allow on all public websites for 30 minutes",
+                    Some("There it can type, but not send."),
                 ),
                 PUBLIC_ALWAYS => (
-                    "Always allow on all public websites".to_string(),
-                    public.to_string(),
+                    "Always allow on all public websites",
+                    Some("There it can type, but not send."),
                 ),
                 _ => continue,
             };
             assert_eq!(option["label"], label);
-            assert_eq!(option["detail"], detail);
+            assert_eq!(option["detail"].as_str(), detail);
         }
         // Only the option-group capability varies here. The route that
         // receives the answer still vouches for its acceptance time, so a
@@ -247,6 +225,7 @@ impl Fixture {
             &session,
             timing,
             self.planes.approval_settings(),
+            None,
         )?;
         if peer_changes {
             self.service.report_features(Some(
@@ -399,23 +378,20 @@ async fn multi_site_options_show_exact_sites_and_each_distinct_always_scope() {
             (SECOND, Some("example.net")),
         ],
     );
-    assert_eq!(card["options"][0]["label"], "Allow on app.example.org, http://private.example.org:8080, checkout.example.org and shop.example.net for up to 30 minutes, without subdomains");
-    assert_eq!(card["options"][1]["label"], "Always allow on example.org and example.net and their subdomains, and on http://private.example.org:8080 without subdomains");
-    assert_eq!(card["prompt"], "Fonso's own browser: allow Browse access?");
+    assert_eq!(card["title"], "Let this Fonso browse these 4 sites?");
     assert_eq!(
-        card["options"][0]["detail"],
-        "Browse: Read pages and click ordinary links and buttons. Ends early if Browser and Computer Use restarts."
+        card["facts"],
+        json!([{"label":"Sites","value":"app.example.org, http://private.example.org:8080, checkout.example.org and shop.example.net"}])
     );
-    // The HTTP site on port 8080 keeps its own scheme and port, so the 443
-    // rule names only the entries that include subdomains.
+    assert_eq!(card["options"][0]["label"], "Allow for 30 minutes");
+    assert!(card["options"][0].get("detail").is_none());
+    assert_eq!(card["options"][1]["label"], "Always allow");
     assert_eq!(
         card["options"][1]["detail"],
-        "Browse: Read pages and click ordinary links and buttons. Entries that include subdomains: only over HTTPS on the standard port (443)."
+        "Also on example.org and example.net and their subdomains."
     );
-    assert!(card["facts"].as_array().unwrap().contains(&json!({"label":"Warning",
-        "value":"A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds."})));
-    // Only the texts name the subdomains first. What is filed and what is saved keep the
-    // order of the request.
+    assert_eq!(card["prompt"], "In its own browser. It can read pages and use ordinary links and buttons. A click can already save something on some sites.");
+    // The title can summarize several hosts, but the filed and saved scopes keep the request order.
     assert_eq!(card["scope"]["origins"], json!(origins));
     let subjects = [
         GrantSubject::Domain("example.org".into()),
@@ -464,33 +440,24 @@ async fn long_site_lists_stay_complete_on_the_choice_that_grants_them() {
         &expected,
     );
     let common = sites[..sites.len() - 1].join(", ");
-    let terms = "Full site access: Read, click, fill in forms and make lasting changes. This includes saving, sending, posting and submitting sign-in forms, payment forms and forms the browser can't fully check.";
-    for (index, label, note, sites) in [
-        (
-            0,
-            "Allow for up to 30 minutes on the sites named below",
-            " Ends early if Browser and Computer Use restarts.",
-            format!("Sites without their subdomains: {common} and app.example.org"),
-        ),
-        (
-            1,
-            "Always allow on the sites named below",
-            " Entries that include subdomains: only over HTTPS on the standard port (443).",
-            format!(
-                "Sites with their subdomains: example.org\nSites without their subdomains: {} and {}",
-                sites[..sites.len() - 2].join(", "),
-                sites[sites.len() - 2]
-            ),
-        ),
-    ] {
-        let option = &card["options"][index];
-        assert!(
-            option["label"].as_str().unwrap().chars().count() <= 200,
-            "overlong choice {index}"
-        );
-        assert_eq!(option["label"], label);
-        assert_eq!(option["detail"], format!("{terms}{note}\n{sites}"));
-    }
+    assert_eq!(
+        card["title"],
+        format!(
+            "Let this Fonso do everything on these {} sites?",
+            sites.len()
+        )
+    );
+    assert_eq!(
+        card["facts"],
+        json!([{"label":"Sites","value":format!("{common} and app.example.org")} ])
+    );
+    assert_eq!(card["options"][0]["label"], "Allow for 30 minutes");
+    assert!(card["options"][0].get("detail").is_none());
+    assert_eq!(card["options"][1]["label"], "Always allow");
+    assert_eq!(
+        card["options"][1]["detail"],
+        "Also on example.org and its subdomains."
+    );
     fixture.settle_choice("long", ALWAYS).await;
     let rows = fixture.writer_rows();
     assert_eq!(rows.len(), sites.len());
@@ -505,45 +472,33 @@ async fn long_site_lists_stay_complete_on_the_choice_that_grants_them() {
 }
 
 #[test]
-fn website_choice_uses_the_whole_label_budget_before_moving_scope_to_detail() {
+fn website_title_uses_the_whole_character_budget_before_moving_sites_to_a_row() {
     use crate::website_access::WebsiteAccessOffer;
-    use crate::website_grants::website_offer::{website_option, Counts, Scopes, Subdomains};
-    use crate::website_grants::BrowserGrantChoice;
-    for (choice, prefix, suffix, note) in [
-        (
-            BrowserGrantChoice::SiteThirtyMinutes,
-            "Allow on ",
-            " for up to 30 minutes, without subdomains",
-            " Ends early if Browser and Computer Use restarts.",
-        ),
-        (
-            BrowserGrantChoice::OriginAlways,
-            "Always allow on ",
-            ", without subdomains",
-            "",
-        ),
-    ] {
-        let render = |scopes: &str| {
-            json!(website_option(
-                choice,
-                Scopes::exact(&[scopes.to_owned()]),
-                Subdomains::None,
-                WebsiteAccessOffer::Browse,
-                Counts::Unsaid,
-            ))
-        };
-        let scope = "é".repeat(200 - prefix.len() - suffix.len());
-        assert_eq!(render(&scope)["label"], format!("{prefix}{scope}{suffix}"));
-        let over = format!("{scope}x");
-        let option = render(&over);
-        assert!(option["label"].as_str().unwrap().chars().count() <= 200);
-        assert_eq!(
-            option["detail"],
-            format!(
-                "Browse: Read pages and click ordinary links and buttons.{note}\nSites without their subdomains: {over}"
-            )
+    use crate::website_grants::website_offer::website_access_copy;
+    use cerebellum_permissions::consent_card::words::WhichBrowser;
+
+    let render = |name: &str| {
+        let (title, _, facts) = website_access_copy(
+            WhichBrowser::Own,
+            WebsiteAccessOffer::Browse,
+            false,
+            &[format!("https://{name}")],
+            None,
+            false,
         );
-    }
+        (title.english().to_owned(), json!(facts))
+    };
+    let prefix = "Let this Fonso browse ";
+    let name = "é".repeat(200 - prefix.len() - 1);
+    assert_eq!(render(&name), (format!("{prefix}{name}?"), json!([])));
+    let over = format!("{name}x");
+    assert_eq!(
+        render(&over),
+        (
+            "Let this Fonso browse this site?".into(),
+            json!([{"label": "Sites", "value": over}]),
+        )
+    );
 }
 
 #[tokio::test]
@@ -643,24 +598,28 @@ async fn website_escalation_headline_uses_live_browse_grants() {
         fixture.raised("headline");
         let reply = fixture.request_sites(&[FIRST], 3, &[]).await;
         assert_eq!(reply["ask_id"], "headline", "{case:?}: {reply}");
-        let prompt = if escalation {
-            "Fonso's own browser: increase access to Edit?"
-        } else {
-            "Fonso's own browser: allow Edit access?"
-        };
-        assert_eq!(fixture.request_params(0)["prompt"], prompt, "{case:?}");
+        let card = fixture.request_params(0);
+        assert_eq!(card["title"], "Let this Fonso type on app.example.org?");
+        assert_eq!(
+            card["prompt"]
+                .as_str()
+                .unwrap()
+                .contains("So far it can only browse there."),
+            escalation,
+            "{case:?}"
+        );
     }
 }
 
 #[tokio::test]
 async fn escalation_headlines_name_edit_and_full_without_offering_public_for_full_demands() {
-    for (tier, hazards, offered, label) in [
-        (3, &[][..], 3, "Edit"),
-        (4, &[][..], 4, "Full site access"),
-        (2, &FULL_HAZARDS[..1], 4, "Full site access"),
-        (2, &FULL_HAZARDS[1..2], 4, "Full site access"),
-        (2, &FULL_HAZARDS[2..], 4, "Full site access"),
-        (2, &FULL_HAZARDS[..], 4, "Full site access"),
+    for (tier, hazards, offered) in [
+        (3, &[][..], 3),
+        (4, &[][..], 4),
+        (2, &FULL_HAZARDS[..1], 4),
+        (2, &FULL_HAZARDS[1..2], 4),
+        (2, &FULL_HAZARDS[2..], 4),
+        (2, &FULL_HAZARDS[..], 4),
     ] {
         let fixture = Fixture::new(false);
         fixture.writer_settings(ByLevel, true);
@@ -682,8 +641,8 @@ async fn escalation_headlines_name_edit_and_full_without_offering_public_for_ful
                 &[(FIRST, Some("example.org"))],
             );
             assert_eq!(
-                card["prompt"],
-                "Fonso's own browser: switch to Full site access, including sign-in and payment forms?"
+                card["title"],
+                "Let this Fonso do everything on app.example.org?"
             );
         } else {
             assert_offer(
@@ -697,9 +656,7 @@ async fn escalation_headlines_name_edit_and_full_without_offering_public_for_ful
             );
             assert_eq!(
                 card["prompt"],
-                format!(
-                    "Fonso's own browser: increase access to {label} on the sites named on this card, or {label} on all public websites?"
-                )
+                "In its own browser. So far it can only browse there. It can read, click and fill in fields. It asks again before it sends a form, as far as the browser can tell. Clicks and typing can already save something on some sites."
             );
         }
         fixture.settle_choice("escalate", SITE).await;
@@ -774,6 +731,7 @@ mod effect {
                     &session,
                     timing,
                     self.planes.approval_settings(),
+                    None,
                 )
                 .unwrap();
             self.service.then(

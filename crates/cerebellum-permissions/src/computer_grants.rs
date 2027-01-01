@@ -3275,10 +3275,10 @@ fn question_body_for_scope(
     #[cfg(takeover_timed_approval_reviewed)] timed_takeover: Option<&timed_takeover::Question>,
 ) -> Value {
     use crate::consent_card::*;
-    let (title, prompt, target, deadline) = match need {
+    let (title, target, deadline) = match need {
         GrantNeed::App { display_name, .. } => (
-            Phrase::AllowAppControl,
-            Phrase::AskForApp {
+            Phrase::CardAppQuestion {
+                fonso: fonso.cloned(),
                 app: Name::of_app(display_name),
             },
             Target {
@@ -3288,8 +3288,9 @@ fn question_body_for_scope(
             APP_QUESTION_DEADLINE,
         ),
         GrantNeed::Takeover => (
-            Phrase::AllowMouseAndKeyboard,
-            Phrase::AskForMouseAndKeyboard,
+            Phrase::CardMouseKeyboardQuestion {
+                fonso: fonso.cloned(),
+            },
             Target {
                 kind: TargetKind::Machine,
                 label: Phrase::YourMouseAndKeyboard.into(),
@@ -3299,40 +3300,53 @@ fn question_body_for_scope(
     };
     let scope = grant_scope(need, identity);
     #[cfg(takeover_timed_approval_reviewed)]
-    let (title, prompt, target, scope) = match timed_takeover {
-        Some(question) => question.card_fields(),
-        None => (title, prompt, target, scope),
+    let (title, target, scope) = match timed_takeover {
+        Some(question) => question.card_fields(fonso),
+        None => (title, target, scope),
     };
     let grants = cards::render_options(
         need,
         offered,
-        fonso,
         #[cfg(takeover_timed_approval_reviewed)]
-        timed_takeover.map(timed_takeover::Question::app),
+        timed_takeover.is_some(),
     );
-    let mut facts = if signature_changed {
-        vec![Fact::new(
-            Phrase::ApplicationChanged,
-            Phrase::SignatureHasChanged,
-        )]
-    } else {
-        vec![]
-    };
+    let mut facts = Vec::new();
+    let mut prompt = Vec::new();
+    if signature_changed {
+        prompt.push(Phrase::CardAppSignatureChanged);
+    }
     match need {
         GrantNeed::App {
             bundle_identity,
+            display_name,
             code,
-            ..
         } => {
             facts.extend(code.provenance().facts(bundle_identity));
-            facts.push(Fact::new(Phrase::Covers, Phrase::ReadingAndActingInApp));
+            prompt.push(Phrase::CardAppAccess);
             if need.is_terminal() {
-                facts.push(Fact::new(Phrase::Commands, terminal_apps::warning(fonso)));
+                prompt.push(Phrase::CardTerminalAccess);
+            }
+            #[cfg(any(windows, test, permission_fixtures))]
+            let reason = offered
+                .contains(&process_approval::ALLOW_RUNNING_APP)
+                .then(|| code.process_approval_reason());
+            #[cfg(any(windows, test, permission_fixtures))]
+            if reason == Some(process_approval::ProcessApprovalReason::FilesCanChange) {
+                prompt.push(Phrase::CardAppFilesCanChange);
+            }
+            let runtime = offered.contains(&ALLOW_30M) && need.is_shared_runtime();
+            #[cfg(any(windows, test, permission_fixtures))]
+            let runtime =
+                runtime || reason == Some(process_approval::ProcessApprovalReason::SharedRuntime);
+            if runtime {
+                prompt.push(Phrase::CardSharedRuntime {
+                    app: Name::of_app(display_name),
+                });
             }
         }
         GrantNeed::Takeover => {
             #[cfg(not(takeover_timed_approval_reviewed))]
-            let covers = Phrase::FrontAndPointerInAnyApp;
+            let covers = Phrase::CardMouseKeyboardAccess;
             #[cfg(takeover_timed_approval_reviewed)]
             facts.extend(
                 timed_takeover
@@ -3342,14 +3356,13 @@ fn question_body_for_scope(
             #[cfg(takeover_timed_approval_reviewed)]
             let covers = timed_takeover
                 .map(timed_takeover::Question::disclosure)
-                .unwrap_or(Phrase::FrontAndPointerInAnyApp);
-            facts.push(Fact::new(Phrase::Covers, covers));
-            facts.push(Fact::new(Phrase::ToStop, Phrase::TouchMouseOrKeyboard));
+                .unwrap_or(Phrase::CardMouseKeyboardAccess);
+            prompt.extend([covers, Phrase::CardMouseStop]);
         }
     }
     ConsentCard {
         title: title.into(),
-        prompt: prompt.into(),
+        prompt: Said::sentences(prompt.into_iter().map(Said::from)),
         target,
         facts,
         grants,
@@ -3483,14 +3496,12 @@ mod consent_card_tests {
         assert_eq!(
             body["params"].to_string(),
             concat!(
-                r#"{"default":"deny","expires_in_ms":300000,"facts":["#,
-                r#"{"label":"Covers","value":"Bringing apps to the front, typing into them and moving your real pointer, in any app on the screen."},"#,
-                r#"{"label":"To stop","value":"Move your mouse or press a key."}],"kind":"consent","late_execution":"execute","material_damage":true,"on_expiry":"deny","options":["#,
-                r#"{"effect":"grant","id":"allow_once","label":"Allow your mouse and keyboard once, only for this one action"},"#,
-                r#"{"detail":"Covers every app, including taking over your mouse and keyboard. In a terminal, this Fonso can run any command as you.","effect":"grant","group":"danger","id":"computer_30m","label":"Allow the whole computer for 30 minutes"},"#,
-                r#"{"detail":"Covers every app except terminals, including taking over your mouse and keyboard.","effect":"grant","group":"danger","id":"computer_always","label":"Always allow the whole computer, except terminals"},"#,
-                r#"{"effect":"decline","id":"deny","label":"Don't allow"}],"prompt":"Allow control of your mouse and keyboard?","scope":{"takeover":"machine"},"#,
-                r#""target":{"kind":"machine","label":"your mouse and keyboard"},"title":"Allow mouse and keyboard control","urgency":"high"}"#,
+                r#"{"default":"deny","expires_in_ms":300000,"facts":[],"kind":"consent","late_execution":"execute","material_damage":true,"on_expiry":"deny","options":["#,
+                r#"{"effect":"grant","id":"allow_once","label":"Allow once"},"#,
+                r#"{"detail":"Every app, with your mouse and keyboard. In a terminal it can run any command as you.","effect":"grant","group":"danger","id":"computer_30m","label":"Allow the whole computer for 30 minutes"},"#,
+                r#"{"detail":"Every other app, with your mouse and keyboard.","effect":"grant","group":"danger","id":"computer_always","label":"Always allow the whole computer, except terminals"},"#,
+                r#"{"effect":"decline","id":"deny","label":"Don't allow"}],"prompt":"It can bring any app to the front, type, and move your pointer. Move the mouse or press a key to stop it.","scope":{"takeover":"machine"},"#,
+                r#""target":{"kind":"machine","label":"your mouse and keyboard"},"title":"Let this Fonso use your mouse and keyboard?","urgency":"high"}"#,
             ),
         );
     }

@@ -188,19 +188,14 @@ async fn default_isolated_planes_record_user_browser_answers_in_unified_store() 
     assert!(row.expires_at_ms.is_some());
     assert_eq!(row.card_ref.as_deref(), Some("el_site_1"));
     assert_eq!(row.max_level, 2);
+    assert_eq!(cards[0]["options"][0]["label"], "Allow for 30 minutes");
+    assert_eq!(cards[0]["options"][1]["label"], "Always allow");
+    // An HTTP site keeps its scheme and Always doesn't include subdomains.
     assert_eq!(
-        cards[0]["options"][0]["label"],
-        "Allow on http://127.0.0.1:53967 for up to 30 minutes, without subdomains"
+        cards[0]["title"],
+        "Let this Fonso browse http://127.0.0.1:53967?"
     );
-    assert_eq!(
-        cards[0]["options"][1]["label"],
-        "Always allow on http://127.0.0.1:53967, without subdomains"
-    );
-    // An HTTP site keeps its scheme and is never described as HTTPS on 443.
-    assert_eq!(
-        cards[0]["options"][1]["detail"],
-        "Browse: Read pages and click ordinary links and buttons."
-    );
+    assert!(cards[0]["options"][1].get("detail").is_none());
     assert!(row.hazards.is_empty());
 }
 
@@ -845,10 +840,7 @@ async fn user_site_upgrade_keeps_id_and_temporary_replacement_expires_on_the_ela
     let first = rows(&fixture).remove(0);
     assert_eq!(first.expires_at_ms, Some(1_801_000));
     assert_eq!(first.max_level, 2);
-    assert_eq!(
-        cards[0]["options"][0]["label"],
-        "Allow on example.com:8443 for up to 30 minutes, without subdomains"
-    );
+    assert_eq!(cards[0]["options"][0]["label"], "Allow for 30 minutes");
     let (reply, cards) = fixture
         .call(
             1,
@@ -858,15 +850,13 @@ async fn user_site_upgrade_keeps_id_and_temporary_replacement_expires_on_the_ela
         .await;
     assert_eq!(reply["outcome"], "ok", "{reply}");
     assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0]["options"][1]["label"], "Always allow");
+    // An exact site on an unusual port doesn't include subdomains.
     assert_eq!(
-        cards[0]["options"][1]["label"],
-        "Always allow on example.com:8443, without subdomains"
+        cards[0]["title"],
+        "Let this Fonso do everything on example.com:8443?"
     );
-    // An exact site on an unusual port gets no note about port 443.
-    assert_eq!(
-        cards[0]["options"][1]["detail"],
-        "Full site access: Read, click, fill in forms and make lasting changes. This includes saving, sending, posting and submitting sign-in forms, payment forms and forms the browser can't fully check."
-    );
+    assert!(cards[0]["options"][1].get("detail").is_none());
     let upgraded = rows(&fixture);
     assert_eq!(upgraded.len(), 1);
     assert_eq!(upgraded[0].id, first.id);
@@ -1791,13 +1781,10 @@ async fn by_level_browse_covers_ordinary_clicks_and_edit_covers_typing() {
         assert_eq!(cards.len(), 1);
         assert_eq!(rows(&fixture)[0].max_level, 2);
         assert_eq!(cards[0]["scope"]["severity_tier"], 2);
+        assert_eq!(cards[0]["options"][0]["label"], "Allow for 30 minutes");
         assert_eq!(
-            cards[0]["options"][0]["label"],
-            "Allow on example.com for up to 30 minutes, without subdomains"
-        );
-        assert_eq!(
-            cards[0]["options"][0]["detail"],
-            "Browse: Read pages and click ordinary links and buttons. Ends early if Browser and Computer Use restarts."
+            cards[0]["prompt"],
+            "In your Chrome, signed in as you. It can read pages and use ordinary links and buttons. A click can already save something on some sites."
         );
         let ordinary_click = click(&tab, &snapshot, &reference(&snapshot, "Go"));
         let (clicked, cards) = fixture.call(1, ordinary_click.clone(), "deny").await;
@@ -1809,7 +1796,7 @@ async fn by_level_browse_covers_ordinary_clicks_and_edit_covers_typing() {
         let (clicked, cards) = fixture.call(1, reversible_click, decision).await;
         assert_eq!(clicked["outcome"], "ok", "{clicked}");
         assert_eq!(cards.len(), 1);
-        assert_eq!(cards[0]["prompt"], "Your Chrome: increase access to Edit?");
+        assert_eq!(cards[0]["prompt"], "In your Chrome, signed in as you. So far it can only browse there. It can read, click and fill in fields. It asks again before it sends a form, as far as the browser can tell. Clicks and typing can already save something on some sites.");
         assert_eq!(cards[0]["scope"]["severity_tier"], 3);
         assert_eq!(rows(&fixture).len(), 1);
         assert_eq!(rows(&fixture)[0].max_level, 3);

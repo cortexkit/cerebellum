@@ -67,11 +67,11 @@ async fn timed_takeover_card_discloses_the_app_and_duration_without_the_agent_id
     let card = approve(&service, &grants, &context, &editor(), &booted()).await;
     assert_eq!(
         card["title"],
-        "Allow mouse control in Example Editor for 30 minutes"
+        "Let this Fonso use your mouse in Example Editor for 30 minutes?"
     );
     assert_eq!(
         card["prompt"],
-        "Allow use of your mouse in Example Editor for 30 minutes?"
+        "Example Editor may come to the front. Move the mouse or press a key to stop it."
     );
     assert_eq!(
         card["target"],
@@ -85,17 +85,7 @@ async fn timed_takeover_card_discloses_the_app_and_duration_without_the_agent_id
         publisher_and_app(&card),
         ["Fixture Publisher", "com.example.Editor"]
     );
-    assert_eq!(
-        card["facts"][2],
-        json!({
-            "label": "Covers",
-            "value": "This covers the use of your mouse in Example Editor for the next 30 minutes. This app may come to the front during that time."
-        })
-    );
-    assert_eq!(
-        card["options"][0]["label"],
-        "Allow in Example Editor for 30 minutes"
-    );
+    assert_eq!(card["options"][0]["label"], "Allow for 30 minutes");
     assert!(!card
         .to_string()
         .contains(context.caller.agent_project_id.as_str()));
@@ -127,10 +117,7 @@ async fn takeover_without_advertised_elapsed_time_allows_only_one_action() {
         };
         let body = serde_json::from_slice::<Value>(&card.body).unwrap();
         let options = body["params"]["options"].as_array().unwrap();
-        assert_eq!(
-            options[0]["label"],
-            "Allow your mouse and keyboard once, only for this one action"
-        );
+        assert_eq!(options[0]["label"], "Allow once");
         assert!(options.iter().all(|option| option["id"] != COMPUTER_30M));
         assert!(service.answer(
             card.header.corr,
