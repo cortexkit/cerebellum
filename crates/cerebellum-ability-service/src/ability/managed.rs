@@ -85,6 +85,8 @@ impl MailComputer {
 
 impl Abilities {
     pub fn new(ability_grants: Option<Arc<crate::ability_grants::AbilityGrants>>) -> Self {
+        #[cfg(ability_fixtures)]
+        std::hint::black_box(crate::FIXTURES_MARKER);
         Self {
             abilities: Arc::default(),
             ability_grants,

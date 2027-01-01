@@ -200,6 +200,7 @@ fn sources() -> BTreeMap<String, String> {
     let mut found = BTreeMap::new();
     for sources in [
         "../cerebellum/src",
+        "../cerebellum-ability-service/src",
         "../cerebellum-browser/src",
         "../cerebellum-chrome/src",
         "src",

@@ -694,7 +694,10 @@ async fn no_text_of_an_unknown_window_gets_out() {
         out.push_str(&serde_json::to_string(&health).unwrap());
     }
     // No digits here: the ids in this text are random hexadecimal numbers.
-    assert!(!out.contains("planted") && !out.contains("window-text"), "{out}");
+    assert!(
+        !out.contains("planted") && !out.contains("window-text"),
+        "{out}"
+    );
 }
 
 type Call = Result<Vec<u8>, VaultReachError>;

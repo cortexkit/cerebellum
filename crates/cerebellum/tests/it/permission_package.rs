@@ -36,7 +36,7 @@ fn a_test_build_of_the_program_holds_the_markers_that_a_release_is_searched_for(
         .take_while(|line| *line != ")")
         .map(str::trim)
         .collect();
-    assert_eq!(markers.len(), 5, "one for each library with fixtures");
+    assert_eq!(markers.len(), 6, "one for each library with fixtures");
     let program = std::fs::read(env!("CARGO_BIN_EXE_ck-cerebellum")).unwrap();
     for marker in markers {
         assert!(marker.len() > 30);

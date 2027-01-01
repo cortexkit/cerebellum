@@ -121,12 +121,18 @@ fn module_product_code_cannot_name_desktop_fixtures() {
     for file in files.iter().filter(|file| !test_only.contains(file)) {
         let code = source_scan::shipped_code(&std::fs::read_to_string(file).unwrap());
         let lines: Vec<_> = (1..).zip(code.lines()).collect();
+        let mut named = "";
         for (line, word) in source_scan::tokens(&lines) {
-            if word == "for_tests" {
+            // scripts/lib/call-scope-scan.py knows the two conditions under which the
+            // module may name the fixtures of the abilities, and that a release refuses both.
+            if word == "for_tests" && named != "cerebellum_ability_service" {
                 found.push(format!(
                     "{}:{line}",
                     file.strip_prefix(&src).unwrap().display()
                 ));
+            }
+            if word != "::" {
+                named = word;
             }
         }
     }
