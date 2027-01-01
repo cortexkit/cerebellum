@@ -203,7 +203,8 @@ fn inventory(position: u64, rows: &[(&str, u64, bool)]) -> Value {
     let rows: Vec<_> = rows.iter().map(|(owner, revision, restricted)| json!({
         "agent_id": owner, "restriction_revision": revision.to_string(), "broad_access_restricted": restricted,
     })).collect();
-    json!({"restrictions": rows, "log_position": position.to_string(), "sync_state": "current"})
+    json!({"restrictions": rows, "log_position": position.to_string(), "sync_state": "current",
+        "fleet_id": crate::fleet_permissions::tests::FLEET})
 }
 
 fn access(position: u64, revision: u64, restricted: bool, residence: &str, counter: u64) -> Value {
@@ -387,6 +388,16 @@ const FROZEN: &[(&str, &[u8], &str)] = &[
         "re-restricted",
         include_bytes!("fixtures/restrictions-re-restricted.json"),
         "e9b3bbf30e3ac09c1cacee64757ec0ad487cbd841fb733c1bdcabdb8da3698fb",
+    ),
+    (
+        "shared",
+        include_bytes!("fixtures/restrictions-shared.json"),
+        "4d398f92511ef4e6115689447741fcfb0f4108d0eb75ff99d3d9dbde7dfbfaf0",
+    ),
+    (
+        "offline",
+        include_bytes!("fixtures/restrictions-offline.json"),
+        "e28bce61d12f60778b4153403705989a532361bc2ea0271e174ef3b4aff1034c",
     ),
 ];
 

@@ -49,7 +49,13 @@ struct Published {
 
 impl Published {
     fn no_current_list(&self) -> bool {
-        self.inventory.as_ref().is_none_or(|list| list.offline())
+        self.inventory.as_ref().is_none_or(|list| {
+            list.offline()
+                || self
+                    .member
+                    .as_ref()
+                    .is_some_and(|member| !list.of_group(member))
+        })
     }
 }
 
