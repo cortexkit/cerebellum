@@ -110,7 +110,7 @@ fn the_approved_examples_show_the_whole_question_and_short_answers() {
         json!([]), &[timed, site_always, deny]);
     check(
         "website-exact",
-        "Let Cedar type on http://localhost:3000?",
+        "Let this Fonso type on http://localhost:3000?",
         EDIT,
         json!([]),
         &[timed, ("Always allow", None), deny],
@@ -175,7 +175,6 @@ fn the_approved_examples_show_the_whole_question_and_short_answers() {
         json!([{"label":"Safari", "value":"can't be copied from Safari"}, {"label":"From", "value":"A browser on this computer."}]),
         &[("I'll sign in myself", None), deny],
     );
-    #[cfg(not(all(windows, windows_agent_browser_reviewed)))]
     check(
         "login-capture",
         "Save your shop.example login in the Credential Vault?",

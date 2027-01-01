@@ -26,10 +26,9 @@ pub(super) fn cards() -> Vec<Sample> {
             escalation,
             reach,
             embedded,
-            if name == "website-exact" {
-                None
-            } else {
-                cedar.as_ref()
+            match name {
+                "website-exact" | "website-with-a-local-page-for-an-unnamed-fonso" => None,
+                _ => cedar.as_ref(),
             },
         ),
     };
@@ -131,6 +130,15 @@ pub(super) fn cards() -> Vec<Sample> {
             true,
         ),
         own(
+            "website-with-a-local-page-for-an-unnamed-fonso",
+            one,
+            Edit,
+            SITE,
+            false,
+            unsaid,
+            true,
+        ),
+        own(
             "website-exact",
             &["http://localhost:3000"],
             Edit,
@@ -167,8 +175,26 @@ pub(super) fn cards() -> Vec<Sample> {
             false,
         ),
         own(
+            "websites-of-two-domains",
+            &["https://shop.example.com", "https://help.example.org"],
+            Edit,
+            SITE,
+            false,
+            unsaid,
+            false,
+        ),
+        own(
             "websites-one-with-subdomains",
             &["https://example.com", "http://localhost:3000"],
+            Edit,
+            SITE,
+            false,
+            unsaid,
+            false,
+        ),
+        own(
+            "website-too-long",
+            &[&format!("https://{0}.{0}.{0}.example.org", "a".repeat(60))],
             Edit,
             SITE,
             false,

@@ -671,6 +671,15 @@ choice! {
 }
 
 choice! {
+    /// Whether a sentence speaks about one site or several. It is a choice and not a
+    /// number, because an app refuses a number that its sentence doesn't show.
+    SiteCount {
+        One = "one",
+        Several = "several",
+    }
+}
+
+choice! {
     /// What a listed permission allows, including partial access from older versions.
     PermissionAccess {
         Browse = "browse",
@@ -1297,12 +1306,6 @@ phrases! {
     CardSiteOwnBrowser = "card_site_own_browser", SENTENCE,
         "First text below a website approval card's title when the Fonso uses its own browser.":
         "In its own browser.",
-    CardSitePublicBrowseNotType = "card_site_public_browse_not_type", SENTENCE,
-        "Second line of an all-public-websites answer when the title asks for Edit but the answer covers Browse only.":
-        "There it can browse, but not type.",
-    CardSitePublicBrowseOnly = "card_site_public_browse_only", SENTENCE,
-        "Second line of an all-public-websites answer when the title asks for Full but the answer covers Browse only.":
-        "There it can only browse.",
     CardSitePublicTypeNotSend = "card_site_public_type_not_send", SENTENCE,
         "Second line of an all-public-websites answer when the title asks for Full but the answer covers Edit only.":
         "There it can type, but not send.",
@@ -1310,11 +1313,14 @@ phrases! {
         "Title of a website approval card with the names of all sites. With no fonso use 'this Fonso'; access is Browse, Edit or Full.":
         approval::website_question(fonso, *access, sites),
     CardSiteQuestionCount { fonso: Option<Fonso>, access: SiteAccess, count: u64 } = "card_site_question_count", TITLE,
-        "Title of a website approval card when the names won't fit and stand in a separate row. With no fonso use 'this Fonso'; access is Browse, Edit or Full.":
-        approval::website_question(fonso, *access, &approval::site_count(*count)),
-    CardSiteSubdomains { count: u64 } = "card_site_subdomains", SENTENCE,
-        "Second line of a lasting site answer which covers the subdomains of all sites. Use its for one, their for more than one.":
-        if *count == 1 { "Also on its subdomains." } else { "Also on their subdomains." },
+        "Title of a website approval card for two or more sites when the names won't fit and stand in a separate row. With no fonso use 'this Fonso'; access is Browse, Edit or Full.":
+        approval::website_question(fonso, *access, &format_args!("these {count} sites")),
+    CardSiteQuestionThis { fonso: Option<Fonso>, access: SiteAccess } = "card_site_question_this", TITLE,
+        "Title of a website approval card for one site whose name won't fit and stands in a separate row. With no fonso use 'this Fonso'; access is Browse, Edit or Full.":
+        approval::website_question(fonso, *access, &"this site"),
+    CardSiteSubdomains { sites: SiteCount } = "card_site_subdomains", SENTENCE,
+        "Second line of a lasting site answer which covers the subdomains of all sites. Use its for one site, their for several.":
+        match sites { SiteCount::One => "Also on its subdomains.", SiteCount::Several => "Also on their subdomains." },
     CardSiteSubdomainsOfDomains { domains: Names } = "card_site_subdomains_of_domains", SENTENCE,
         "Second line of a lasting site answer that includes named domains and their subdomains, not only the hosts requested. Use its for one, their for more than one.":
         format!("Also on {domains} and {} subdomains.", if domains.0.len() == 1 { "its" } else { "their" }),

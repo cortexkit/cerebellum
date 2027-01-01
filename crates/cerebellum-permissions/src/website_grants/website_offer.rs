@@ -11,7 +11,7 @@ use crate::cingulate_client::card::GrantCardRequest;
 use crate::cingulate_client::desk::{DeskSession, Ending};
 use crate::cingulate_client::features::CingulateFeatures;
 use crate::computer_grants::ApprovalSettings;
-use crate::consent_card::words::{Names, SiteAccess, Where, WhichBrowser};
+use crate::consent_card::words::{Names, SiteAccess, SiteCount, Where, WhichBrowser};
 use crate::consent_card::{
     ConsentCard, ConsentOption, Fact, Fonso, LateExecution, Phrase, Said, Target, TargetKind,
     Urgency,
@@ -417,10 +417,16 @@ pub fn website_access_copy(
     let (title, facts) = match title {
         Some(title) => (title, vec![]),
         None => (
-            Phrase::CardSiteQuestionCount {
-                fonso: fonso.clone(),
-                access,
-                count: names.len() as u64,
+            match names.len() as u64 {
+                1 => Phrase::CardSiteQuestionThis {
+                    fonso: fonso.clone(),
+                    access,
+                },
+                count => Phrase::CardSiteQuestionCount {
+                    fonso: fonso.clone(),
+                    access,
+                    count,
+                },
             }
             .into(),
             vec![Fact::new(Phrase::CardSites, site_names(names))],
@@ -489,23 +495,20 @@ pub fn website_option(
         }
     };
     let detail = if choice.all_sites() {
-        use WebsiteAccessOffer::{Browse, Edit, Full};
-        match (
-            site,
-            public.expect("public terms for an offered public choice"),
-        ) {
-            (Edit, Browse) => Some(Phrase::CardSitePublicBrowseNotType),
-            (Full, Browse) => Some(Phrase::CardSitePublicBrowseOnly),
-            (Full, Edit) => Some(Phrase::CardSitePublicTypeNotSend),
-            _ => None,
-        }
+        // No yes for all public websites includes sending forms.
+        let typing_only =
+            site == WebsiteAccessOffer::Full && public == Some(WebsiteAccessOffer::Edit);
+        typing_only.then_some(Phrase::CardSitePublicTypeNotSend)
     } else if choice == BrowserGrantChoice::OriginAlways {
         let scopes = Scopes::always(origins);
         let exact = Scopes::exact(origins).sites;
         match Subdomains::of_scopes(&scopes) {
             Subdomains::None => None,
             Subdomains::All if scopes.domains == exact => Some(Phrase::CardSiteSubdomains {
-                count: scopes.domains.len() as u64,
+                sites: match scopes.domains.len() {
+                    1 => SiteCount::One,
+                    _ => SiteCount::Several,
+                },
             }),
             Subdomains::Some if scopes.domains.iter().all(|domain| exact.contains(domain)) => {
                 Names::any(scopes.domains).map(|sites| Phrase::CardSiteSubdomainsSome { sites })
@@ -684,9 +687,7 @@ mod tests {
         for (site, public, detail) in [
             (Browse, Browse, None),
             (Edit, Edit, None),
-            (Edit, Browse, Some("There it can browse, but not type.")),
             (Full, Edit, Some("There it can type, but not send.")),
-            (Full, Browse, Some("There it can only browse.")),
         ] {
             for (choice, label) in [
                 (

@@ -187,6 +187,18 @@ fn computer_cards() -> Vec<Sample> {
             None,
         ),
         card(
+            "running-shared-runtime-without-a-readable-name",
+            published(
+                "\u{200b}",
+                "\u{200b}",
+                Some("Example Publisher"),
+                ProcessApprovalReason::SharedRuntime,
+            ),
+            &running,
+            false,
+            None,
+        ),
+        card(
             "running-terminal",
             app("Ghostty", terminal),
             &running,
@@ -270,13 +282,16 @@ fn login_cards() -> Vec<Sample> {
         ),
         presence("Arc", "unsupported", 0, None),
     ];
-    let capture = |login_url: &str, fetch_url: &str| {
-        crate::login_capture::consent_question(&crate::login_capture::CaptureRequest {
+    // A Windows build that contains the Fonso browser says one more sentence. Every
+    // system makes both cards here.
+    let capture = |login_url: &str, fetch_url: &str, windows_backup| {
+        let request = crate::login_capture::CaptureRequest {
             credential_domain: "shop.example".into(),
             account: "work".into(),
             fetch_url: fetch_url.into(),
             login_url: login_url.into(),
-        })
+        };
+        crate::login_capture::sample_capture_question(&request, windows_backup)
     };
     vec![
         Sample {
@@ -302,7 +317,12 @@ fn login_cards() -> Vec<Sample> {
         Sample {
             name: "login-capture",
             kind: Some(CardKind::LoginCapture),
-            body: capture("https://shop.example/login", "https://shop.example/"),
+            body: capture("https://shop.example/login", "https://shop.example/", false),
+        },
+        Sample {
+            name: "login-capture-on-windows",
+            kind: Some(CardKind::LoginCapture),
+            body: capture("https://shop.example/login", "https://shop.example/", true),
         },
         Sample {
             name: "login-capture-with-other-pages",
@@ -310,6 +330,7 @@ fn login_cards() -> Vec<Sample> {
             body: capture(
                 "https://accounts.shop.example/login",
                 "https://shop.example/orders?id=1234",
+                false,
             ),
         },
     ]
@@ -400,10 +421,6 @@ pub(super) fn all() -> Vec<Sample> {
             }),
     );
     cards.extend(abilities::cards());
-    // A Windows build that contains the Fonso browser says one more sentence about
-    // capturing a login. Its card is in `login-capture-windows-release.json`.
-    #[cfg(all(windows, windows_agent_browser_reviewed))]
-    cards.retain(|sample| sample.kind != Some(CardKind::LoginCapture));
     cards
 }
 

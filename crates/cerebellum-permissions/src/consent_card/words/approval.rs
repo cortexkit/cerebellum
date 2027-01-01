@@ -18,11 +18,3 @@ pub(super) fn website_question(
     };
     format!("Let {} {action} {sites}?", who(fonso))
 }
-
-pub(super) fn site_count(count: u64) -> String {
-    if count == 1 {
-        "this site".into()
-    } else {
-        format!("these {count} sites")
-    }
-}
