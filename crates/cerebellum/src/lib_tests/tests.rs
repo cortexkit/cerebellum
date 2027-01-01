@@ -3722,6 +3722,13 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
             manifest.as_object_mut().unwrap().remove("display_name"),
             Some(json!("Browser and Computer Use"))
         );
+        // Naming the queries that go on answering came later, too. Only a build
+        // with the Mail source has one.
+        let watches = manifest
+            .as_object_mut()
+            .unwrap()
+            .remove("operation_delivery");
+        assert_eq!(watches.is_some(), cfg!(mail_source_reviewed));
         // So does the project's own name, added later still.
         assert_eq!(
             manifest.as_object_mut().unwrap().remove("module_name"),
