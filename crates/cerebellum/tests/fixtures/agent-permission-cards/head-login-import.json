@@ -1,12 +1,7 @@
 {
   "default": "deny",
   "expires_in_ms": 1800000,
-  "facts": [
-    {
-      "label": "Copied from",
-      "value": "A browser on this computer."
-    }
-  ],
+  "facts": [],
   "kind": "consent",
   "late_execution": "execute",
   "material_damage": true,

@@ -9,10 +9,6 @@
     {
       "label": "Opened after sign-in",
       "value": "ollama.com/settings"
-    },
-    {
-      "label": "Storage",
-      "value": "In the Credential Vault on this computer."
     }
   ],
   "kind": "consent",

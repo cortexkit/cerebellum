@@ -23,7 +23,7 @@
       "label": "Don't allow"
     }
   ],
-  "prompt": "Keeps 3 browser profiles. Only Fonso browser profiles are affected.",
+  "prompt": "Keeps 3 browser profiles.",
   "requester_ref": "pf:card-golden",
   "scope": {
     "generation": 7,

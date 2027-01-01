@@ -1738,16 +1738,6 @@
       "about": "First text below a website approval card's title when the Fonso uses its own browser."
     },
     {
-      "code": "card_site_public_browse_not_type",
-      "as": "sentence",
-      "about": "Second line of an all-public-websites answer when the title asks for Edit but the answer covers Browse only."
-    },
-    {
-      "code": "card_site_public_browse_only",
-      "as": "sentence",
-      "about": "Second line of an all-public-websites answer when the title asks for Full but the answer covers Browse only."
-    },
-    {
       "code": "card_site_public_type_not_send",
       "as": "sentence",
       "about": "Second line of an all-public-websites answer when the title asks for Full but the answer covers Edit only."
@@ -1781,7 +1771,7 @@
     {
       "code": "card_site_question_count",
       "as": "title",
-      "about": "Title of a website approval card when the names won't fit and stand in a separate row. With no fonso use 'this Fonso'; access is Browse, Edit or Full.",
+      "about": "Title of a website approval card for two or more sites when the names won't fit and stand in a separate row. With no fonso use 'this Fonso'; access is Browse, Edit or Full.",
       "values": [
         {
           "name": "access",
@@ -1805,13 +1795,39 @@
       ]
     },
     {
-      "code": "card_site_subdomains",
-      "as": "sentence",
-      "about": "Second line of a lasting site answer which covers the subdomains of all sites. Use its for one, their for more than one.",
+      "code": "card_site_question_this",
+      "as": "title",
+      "about": "Title of a website approval card for one site whose name won't fit and stands in a separate row. With no fonso use 'this Fonso'; access is Browse, Edit or Full.",
       "values": [
         {
-          "name": "count",
-          "type": "count"
+          "name": "access",
+          "type": "choice",
+          "options": [
+            "browse",
+            "edit",
+            "full"
+          ]
+        },
+        {
+          "name": "fonso",
+          "type": "thing",
+          "of": "fonso",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "card_site_subdomains",
+      "as": "sentence",
+      "about": "Second line of a lasting site answer which covers the subdomains of all sites. Use its for one site, their for several.",
+      "values": [
+        {
+          "name": "sites",
+          "type": "choice",
+          "options": [
+            "one",
+            "several"
+          ]
         }
       ]
     },

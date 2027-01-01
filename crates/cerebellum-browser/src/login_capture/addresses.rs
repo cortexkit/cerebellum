@@ -1,4 +1,4 @@
-//! The addresses a "Save a login" card shows beside the site: where the person
+//! The addresses a save-login card shows beside the site: where the person
 //! will type the password, and which page is opened as them afterwards. The
 //! Fonso chose both, so the person has to see them where the site's name
 //! doesn't say it already.

@@ -1453,7 +1453,7 @@
         "label": "Don't allow"
       }
     ],
-    "prompt": "Keeps 3 browser profiles. Only Fonso browser profiles are affected.",
+    "prompt": "Keeps 3 browser profiles.",
     "scope": {
       "generation": 7,
       "new_identity": {
@@ -1496,7 +1496,7 @@
         "label": "Don't allow"
       }
     ],
-    "prompt": "Keeps 1 browser profile. Only Fonso browser profiles are affected.",
+    "prompt": "Keeps 1 browser profile.",
     "scope": {
       "generation": 7,
       "new_identity": {
@@ -1864,10 +1864,6 @@
       {
         "label": "Account",
         "value": "work"
-      },
-      {
-        "label": "Storage",
-        "value": "In the Credential Vault on this computer."
       }
     ],
     "kind": "consent",
@@ -1898,6 +1894,43 @@
     "title": "Save your shop.example login in the Credential Vault?",
     "urgency": "high"
   },
+  "login-capture-on-windows": {
+    "default": "deny",
+    "expires_in_ms": 1800000,
+    "facts": [
+      {
+        "label": "Account",
+        "value": "work"
+      }
+    ],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "effect": "grant",
+        "id": "allow",
+        "label": "Allow"
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't allow"
+      }
+    ],
+    "prompt": "You sign in yourself, in a new browser window. Some sites then sign you out in your other browsers. On Windows, the temporary sign-in folder isn't excluded from backup programs other than Windows' own, for the few minutes it exists.",
+    "scope": {
+      "account": "work",
+      "credential_domain": "shop.example"
+    },
+    "target": {
+      "kind": "site",
+      "label": "shop.example"
+    },
+    "title": "Save your shop.example login in the Credential Vault?",
+    "urgency": "high"
+  },
   "login-capture-with-other-pages": {
     "default": "deny",
     "expires_in_ms": 1800000,
@@ -1913,10 +1946,6 @@
       {
         "label": "Opened after sign-in",
         "value": "shop.example/orders?id=…"
-      },
-      {
-        "label": "Storage",
-        "value": "In the Credential Vault on this computer."
       }
     ],
     "kind": "consent",
@@ -1954,10 +1983,6 @@
       {
         "label": "Safari",
         "value": "can't be copied from Safari"
-      },
-      {
-        "label": "Copied from",
-        "value": "A browser on this computer."
       }
     ],
     "kind": "consent",
@@ -2018,10 +2043,6 @@
       {
         "label": "Arc",
         "value": "can't be copied"
-      },
-      {
-        "label": "Copied from",
-        "value": "A browser on this computer."
       }
     ],
     "kind": "consent",
@@ -2420,6 +2441,46 @@
       "label": "Python"
     },
     "title": "Let this Fonso use Python?",
+    "urgency": "high"
+  },
+  "running-shared-runtime-without-a-readable-name": {
+    "default": "deny",
+    "expires_in_ms": 1800000,
+    "facts": [
+      {
+        "label": "Publisher",
+        "value": "Example Publisher"
+      },
+      {
+        "label": "App",
+        "value": "unknown"
+      }
+    ],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "effect": "grant",
+        "id": "allow_running_app",
+        "label": "Allow until it closes"
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't allow"
+      }
+    ],
+    "prompt": "It can read this app and act in it. Different apps can run in an app without a readable name. Your yes covers all of them.",
+    "scope": {
+      "app": "​"
+    },
+    "target": {
+      "kind": "app",
+      "label": "an app without a readable name"
+    },
+    "title": "Let this Fonso use an app without a readable name?",
     "urgency": "high"
   },
   "running-terminal": {
@@ -3490,6 +3551,51 @@
     "title": "Let Cedar type on example.com?",
     "urgency": "high"
   },
+  "website-too-long": {
+    "default": "deny",
+    "expires_in_ms": 1800000,
+    "facts": [
+      {
+        "label": "Sites",
+        "value": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.example.org"
+      }
+    ],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "effect": "grant",
+        "id": "allow_30m",
+        "label": "Allow for 30 minutes"
+      },
+      {
+        "detail": "Also on example.org and its subdomains.",
+        "effect": "grant",
+        "id": "allow_origin_always",
+        "label": "Always allow"
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't allow"
+      }
+    ],
+    "prompt": "In its own browser. It can read, click and fill in fields. It asks again before it sends a form, as far as the browser can tell. Clicks and typing can already save something on some sites.",
+    "scope": {
+      "origins": [
+        "https://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.example.org"
+      ],
+      "tier": 3
+    },
+    "target": {
+      "kind": "site",
+      "label": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.example.org"
+    },
+    "title": "Let Cedar type on this site?",
+    "urgency": "high"
+  },
   "website-with-a-local-page": {
     "default": "deny",
     "expires_in_ms": 1800000,
@@ -3528,6 +3634,46 @@
       "label": "example.com"
     },
     "title": "Let Cedar type on example.com?",
+    "urgency": "high"
+  },
+  "website-with-a-local-page-for-an-unnamed-fonso": {
+    "default": "deny",
+    "expires_in_ms": 1800000,
+    "facts": [],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "effect": "grant",
+        "id": "allow_30m",
+        "label": "Allow for 30 minutes"
+      },
+      {
+        "detail": "Also on its subdomains.",
+        "effect": "grant",
+        "id": "allow_origin_always",
+        "label": "Always allow"
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't allow"
+      }
+    ],
+    "prompt": "In its own browser. It can read, click and fill in fields. It asks again before it sends a form, as far as the browser can tell. The page also shows content from your own network. This Fonso would see that, too. Clicks and typing can already save something on some sites.",
+    "scope": {
+      "origins": [
+        "https://example.com"
+      ],
+      "tier": 3
+    },
+    "target": {
+      "kind": "site",
+      "label": "example.com"
+    },
+    "title": "Let this Fonso type on example.com?",
     "urgency": "high"
   },
   "websites-exact": {
@@ -3664,6 +3810,47 @@
       "label": "example.com and shop.example.com"
     },
     "title": "Let Cedar type on example.com and shop.example.com?",
+    "urgency": "high"
+  },
+  "websites-of-two-domains": {
+    "default": "deny",
+    "expires_in_ms": 1800000,
+    "facts": [],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "effect": "grant",
+        "id": "allow_30m",
+        "label": "Allow for 30 minutes"
+      },
+      {
+        "detail": "Also on example.com and example.org and their subdomains.",
+        "effect": "grant",
+        "id": "allow_origin_always",
+        "label": "Always allow"
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't allow"
+      }
+    ],
+    "prompt": "In its own browser. It can read, click and fill in fields. It asks again before it sends a form, as far as the browser can tell. Clicks and typing can already save something on some sites.",
+    "scope": {
+      "origins": [
+        "https://shop.example.com",
+        "https://help.example.org"
+      ],
+      "tier": 3
+    },
+    "target": {
+      "kind": "site",
+      "label": "shop.example.com and help.example.org"
+    },
+    "title": "Let Cedar type on shop.example.com and help.example.org?",
     "urgency": "high"
   },
   "websites-one-with-subdomains": {

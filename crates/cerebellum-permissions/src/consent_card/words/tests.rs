@@ -215,6 +215,7 @@ fn sources() -> BTreeMap<String, String> {
 
 /// Older senders still use these phrases, even if current cards no longer do.
 const SUPERSEDED_CARD_PHRASES: &[&str] = &[
+    "ABrowserOnThisComputer",
     "AccessOnListedSites",
     "AccessOnPublicSites",
     "AllowAccessInYourChrome",
@@ -258,8 +259,10 @@ const SUPERSEDED_CARD_PHRASES: &[&str] = &[
     "DomainsAre",
     "EndsEarlyAfterARestart",
     "FixTheFonsoBrowser",
+    "From",
     "FrontAndPointerInAnyApp",
     "InANewEmptyWindow",
+    "InYourLoginStore",
     "KeepsProfiles",
     "LastBrowserNotConfirmedClosed",
     "Limit",
@@ -268,6 +271,7 @@ const SUPERSEDED_CARD_PHRASES: &[&str] = &[
     "NamedAccessCovers",
     "NoCookieIsRead",
     "NumberOfProfiles",
+    "OnlyFonsoProfiles",
     "OnlyOverHttps",
     "OtherBrowsers",
     "OtherProgramsCanChangeIt",
@@ -281,6 +285,7 @@ const SUPERSEDED_CARD_PHRASES: &[&str] = &[
     "Site",
     "SiteCanSaveByItself",
     "SitesAre",
+    "Storage",
     "SubdomainsOnlyOverHttps",
     "TerminalRunsCommands",
     "ToStop",

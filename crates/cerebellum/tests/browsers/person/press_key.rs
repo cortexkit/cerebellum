@@ -309,9 +309,10 @@ async fn press_key_enter_discloses_sign_in_and_honors_the_submitters_destination
     for card in &cards {
         assert_eq!(card["scope"]["hazards"], json!(HazardClass::ALL));
         assert!(
-            card["options"][0]["detail"].as_str().unwrap().contains(
-                "submitting sign-in forms, payment forms and forms the browser can't fully check"
-            ),
+            card["prompt"]
+                .as_str()
+                .unwrap()
+                .contains("including signing in, paying, sending and posting"),
             "{card}"
         );
     }

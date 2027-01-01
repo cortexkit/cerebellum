@@ -636,7 +636,7 @@ async fn public_browse_and_named_site_edit_remain_independent() {
     assert_eq!(refused["reason"], "consent_declined", "{refused}");
     assert_eq!(refused["input_dispatched"], false, "{refused}");
     assert_eq!(cards.len(), 1, "the other origin needs its own Edit grant");
-    assert_eq!(cards[0]["facts"][1], json!({"label":"Site","value":OTHER}));
+    assert_eq!(cards[0]["target"]["label"], OTHER);
     let state = fixture.state.lock().unwrap();
     assert_eq!(state.inputs, CHECKED_TYPING);
     assert!(!state.commands[before_denial..]

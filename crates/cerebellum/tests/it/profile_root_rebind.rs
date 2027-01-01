@@ -912,7 +912,7 @@ async fn management_wire_allows_rebinding_the_recreated_root() {
         question["params"]["facts"][0]["value"],
         fs::canonicalize(root.path()).unwrap().display().to_string()
     );
-    assert_eq!(question["params"]["facts"][1]["value"], "1");
+    assert_eq!(question["params"]["prompt"], "Keeps 1 browser profile.");
     assert_eq!(question["params"]["kind"], "consent");
     assert_eq!(question["params"]["default"], "deny");
     assert_eq!(question["params"]["on_expiry"], "deny");

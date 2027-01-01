@@ -2019,7 +2019,7 @@ mod tests {
         assert_eq!(plan.presence()[1].reason, Some("unreadable"));
         let card = plan.question("agent");
         assert_eq!(
-            card["params"]["facts"][1]["value"],
+            card["params"]["facts"][0]["value"],
             "can't read saved logins"
         );
         assert_eq!(plan.decide(Some("transfer:chrome")).outcome, "transferred");
