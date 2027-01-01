@@ -10,6 +10,7 @@ use cerebellum_ability::{
     notes::{read_field_until, DeskError, Field, NotesDesk},
     Token,
 };
+use cerebellum_desktop::computer_capability::try_notes_field_turn;
 use cerebellum_macos::apple_notes::{
     Container, NoteFacts, NotesError, NotesProcess, NotesWords, MODULE_CAN_SEND,
 };
@@ -21,7 +22,6 @@ use crate::{
         Refusal,
     },
     ability_source::Source,
-    computer_capability::try_notes_field_turn,
     mail_address::{
         permission::{MailPermission, Question},
         State,

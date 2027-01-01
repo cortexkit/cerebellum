@@ -69,11 +69,11 @@ fn refusal_text(code: &str, approval_lost: bool) -> Option<String> {
     #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
     let text = text.or_else(|| {
         let remedy = match code {
-            "screen_locked" => crate::computer_capability::screen_locked_reply()["remedy"]
+            "screen_locked" => cerebellum_desktop::computer_capability::screen_locked_reply()["remedy"]
                 .as_str()
                 .map(str::to_owned),
             "accessibility_permission_unavailable" => Some(
-                crate::computer_capability::permissions::running_accessibility_regrant_remedy(),
+                cerebellum_desktop::computer_capability::permissions::running_accessibility_regrant_remedy(),
             ),
             "permission_missing" => Some(
                 cerebellum_permissions::ability_grants::card_text::NOTES_PERMISSION_REMEDY.into(),

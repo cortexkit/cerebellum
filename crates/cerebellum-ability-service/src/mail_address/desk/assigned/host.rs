@@ -20,7 +20,8 @@ pub(crate) async fn attended_worker(
     process: MailProcess,
     machine: &MachineId,
 ) -> Option<(Arc<MailWorker>, Value)> {
-    let source = AppleMail::new(Arc::new(Native), Arc::default()).for_attended_pair(process);
+    let source =
+        AppleMail::new(Arc::new(Native::attended()), Arc::default()).for_attended_pair(process);
     let mail = Arc::new(MailWorker::start(source).ok()?);
     // The registry needs a real picker ID to assign an account. The same
     // worker must prove the whole fixture before any of the routes can read.

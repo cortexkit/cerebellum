@@ -11,7 +11,10 @@ mod tests;
 
 #[derive(Clone, Copy)]
 #[cfg_attr(
-    not(any(test, target_os = "macos")),
+    not(any(
+        test,
+        all(target_os = "macos", any(mail_source_reviewed, feature = "desk-probe"))
+    )),
     allow(
         dead_code,
         reason = "only the native reader or its tests can see every account kind"

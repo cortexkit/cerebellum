@@ -791,12 +791,27 @@ pub(super) async fn run_change_worker(
     }
 }
 
+/// A test that installs no fake adapter gets the same answer as on a host without
+/// Mail, and never reaches the real one. That includes the tests of other crates,
+/// for which this crate isn't compiled as a test. The attended Photoshop check is
+/// built with the fixtures too. It says first where its pictures go.
+#[cfg(target_os = "macos")]
+fn reaches_real_apps(_args: &CommandArgs) -> bool {
+    #[cfg(all(feature = "desk-probe", not(test)))]
+    if matches!(
+        _args,
+        CommandArgs::PhotoshopDocuments | CommandArgs::PhotoshopExport(_)
+    ) && crate::photoshop_export::desk::PICTURES_HOME.get().is_some()
+    {
+        return true;
+    }
+    !cfg!(any(test, ability_fixtures))
+}
+
 async fn run_adapter(_context: Context, _args: CommandArgs) -> Outcome {
     #[cfg(target_os = "macos")]
     {
-        // A unit test that installs no fake adapter gets the same answer here
-        // as on a host without Mail, and never reaches the real one.
-        if cfg!(test) {
+        if !reaches_real_apps(&_args) {
             return Outcome::Refused("internal_error");
         }
         match _args {
