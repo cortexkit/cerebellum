@@ -249,7 +249,7 @@ impl MailWorker {
         use super::apple::{AppleMail, Native};
 
         let pauses = Arc::default();
-        let source = AppleMail::new(Arc::new(Native), Arc::clone(&pauses));
+        let source = AppleMail::new(Arc::new(Native::default()), Arc::clone(&pauses));
         Self::start(source).map(|worker| worker.counting(pauses))
     }
 

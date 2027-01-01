@@ -83,9 +83,9 @@ pub struct InvocationServices {
     pub browser: own_browser::BrowserServices,
     pub store_reader: Arc<crate::ability::AbilityPlane>,
     pub apps: Arc<cerebellum_desktop::computer_capability::apps::Apps>,
-    pub computer: Option<Arc<crate::computer_capability::RunningComputerPlane>>,
+    pub computer: Option<Arc<cerebellum_desktop::computer_capability::RunningComputerPlane>>,
     #[cfg(all(any(test, ability_fixtures), target_os = "macos"))]
-    scripted_computer: Option<Arc<crate::computer_capability::ScriptedComputerPlane>>,
+    scripted_computer: Option<Arc<cerebellum_desktop::computer_capability::ScriptedComputerPlane>>,
     #[cfg(all(ability_fixtures, target_os = "macos"))]
     desktop_fixture: bool,
 }
@@ -97,7 +97,7 @@ impl InvocationServices {
         browser: own_browser::BrowserServices,
         store_reader: Arc<crate::ability::AbilityPlane>,
         apps: Arc<cerebellum_desktop::computer_capability::apps::Apps>,
-        computer: Option<Arc<crate::computer_capability::RunningComputerPlane>>,
+        computer: Option<Arc<cerebellum_desktop::computer_capability::RunningComputerPlane>>,
     ) -> Self {
         Self {
             host,
@@ -116,7 +116,7 @@ impl InvocationServices {
     #[cfg(all(any(test, ability_fixtures), target_os = "macos"))]
     pub(crate) fn set_scripted_computer(
         &mut self,
-        plane: Option<Arc<crate::computer_capability::ScriptedComputerPlane>>,
+        plane: Option<Arc<cerebellum_desktop::computer_capability::ScriptedComputerPlane>>,
     ) {
         self.scripted_computer = plane;
     }
@@ -614,7 +614,8 @@ async fn plane(
                     "the computer plane could not be built on this host",
                 ));
             };
-            let Some(servable) = crate::computer_capability::servable(capability) else {
+            let Some(servable) = cerebellum_desktop::computer_capability::servable(capability)
+            else {
                 return BlockReply::answer(Answer::Abort(Ending::from_code(
                     "ability_action_not_allowed",
                 )));
@@ -659,7 +660,7 @@ async fn plane(
                     picks,
                 )
                 .await;
-            use crate::computer_capability::ability_reach::ReachTarget;
+            use cerebellum_desktop::computer_capability::ability_reach::ReachTarget;
             let expected = match resolution {
                 Ok(ReachTarget::Ready(expected)) => expected,
                 Ok(ReachTarget::Invalid(value)) => {

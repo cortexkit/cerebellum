@@ -48,8 +48,6 @@ use cerebellum_core::{
     principal::principal_label,
     runtime::error::ModuleError,
 };
-#[cfg(any(target_os = "macos", ability_package_host_reviewed))]
-use cerebellum_desktop::computer_capability;
 #[cfg(any(test, mail_command_worker, all(ability_fixtures, mail_reviewed)))]
 use cerebellum_permissions::consent_card;
 #[cfg(ability_package_host_reviewed)]

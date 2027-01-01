@@ -10,6 +10,7 @@ use cerebellum_ability::{
     notes::{read_field_until, DeskError, Field, NotesDesk},
     Token,
 };
+use cerebellum_desktop::computer_capability::try_notes_field_turn;
 use cerebellum_macos::apple_notes::{
     Container, NoteFacts, NotesError, NotesProcess, NotesWords, MODULE_CAN_SEND,
 };
@@ -21,7 +22,6 @@ use crate::{
         Refusal,
     },
     ability_source::Source,
-    computer_capability::try_notes_field_turn,
     mail_address::{
         permission::{MailPermission, Question},
         State,
@@ -44,11 +44,6 @@ pub(crate) use changes::turns as change_turns;
 pub(crate) struct NotesSource(Worker<Question>);
 
 pub(crate) fn source() -> Result<Arc<NotesSource>, Refusal> {
-    // The native reader can start Notes and ask for Automation permission.
-    // Whole-module fixtures must use their scripted reader instead.
-    if cfg!(all(ability_fixtures, not(test))) {
-        return Err(Refusal::SourceFailed);
-    }
     static SOURCE: OnceLock<Result<Arc<NotesSource>, Refusal>> = OnceLock::new();
     SOURCE
         .get_or_init(|| {

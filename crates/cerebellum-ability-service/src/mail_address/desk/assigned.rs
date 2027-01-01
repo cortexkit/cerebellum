@@ -77,7 +77,8 @@ mod measurement {
         _preflight: Preflight,
         limit: Duration,
     ) -> Result<Measurement, &'static str> {
-        let source = AppleMail::new(Arc::new(Native), Arc::default()).for_attended_process(process);
+        let source = AppleMail::new(Arc::new(Native::attended()), Arc::default())
+            .for_attended_process(process);
         let worker = MailWorker::start(source).map_err(|_| "could not start the Mail worker")?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()

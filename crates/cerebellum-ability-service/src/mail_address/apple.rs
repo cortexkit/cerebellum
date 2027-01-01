@@ -11,7 +11,7 @@ pub(super) mod assigned;
 pub(super) mod for_tests;
 #[cfg(all(
     target_os = "macos",
-    any(test, ability_fixtures, mail_source_reviewed, feature = "desk-probe")
+    any(test, mail_source_reviewed, feature = "desk-probe")
 ))]
 mod native;
 pub(crate) mod raw;

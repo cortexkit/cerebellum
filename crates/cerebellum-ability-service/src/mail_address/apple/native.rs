@@ -24,7 +24,18 @@ use super::{
 
 use crate::email_rules::mail_threads::Threads;
 
-pub(in crate::mail_address) struct Native;
+#[derive(Default)]
+pub(in crate::mail_address) struct Native {
+    attended: bool,
+}
+
+#[cfg(all(feature = "desk-probe", not(test)))]
+impl Native {
+    /// For a check beside which a person sits and which names the Mail it means.
+    pub(in crate::mail_address) fn attended() -> Self {
+        Self { attended: true }
+    }
+}
 
 impl From<MailError> for EventError {
     fn from(error: MailError) -> Self {
@@ -77,16 +88,13 @@ fn property<T, U>(value: AccountProperty<T>, convert: impl FnOnce(T) -> U) -> Pr
 impl RawMail for Native {
     type Process = MailProcess;
 
-    #[cfg(not(any(test, ability_fixtures)))]
     fn process(&self, deadline: Instant) -> Result<MailProcess, EventError> {
+        // No test may look at the running Mail of the person at this computer,
+        // neither this crate's nor another's that is built with the fixtures.
+        if cfg!(any(test, ability_fixtures)) && !self.attended {
+            return Err(EventError::NotRunning);
+        }
         Ok(MailProcess::running(deadline)?)
-    }
-
-    // Fixture reads must not inspect the operator's running Mail, even when
-    // the platform crate was built as an ordinary dependency.
-    #[cfg(any(test, ability_fixtures))]
-    fn process(&self, _: Instant) -> Result<MailProcess, EventError> {
-        Err(EventError::NotRunning)
     }
 
     fn worker_threads(&self, mail: MailProcess, deadline: Instant) -> Option<Threads> {
@@ -261,7 +269,7 @@ mod tests {
     fn a_test_build_reaches_neither_mail_nor_the_macos_question() {
         let deadline = Instant::now() + Duration::from_secs(2);
         assert!(matches!(
-            Native.process(deadline),
+            Native::default().process(deadline),
             Err(EventError::NotRunning)
         ));
     }

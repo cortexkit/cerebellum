@@ -282,7 +282,9 @@ pub mod runtime {
     #[cfg(all(ability_package_host_reviewed, target_os = "macos"))]
     pub fn scripted_computer(
         mut services: crate::ability_runtime::InvocationServices,
-        plane: Option<std::sync::Arc<crate::computer_capability::ScriptedComputerPlane>>,
+        plane: Option<
+            std::sync::Arc<cerebellum_desktop::computer_capability::ScriptedComputerPlane>,
+        >,
     ) -> crate::ability_runtime::InvocationServices {
         services.set_scripted_computer(plane);
         services
