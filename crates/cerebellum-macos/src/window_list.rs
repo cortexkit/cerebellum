@@ -325,7 +325,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "manual latency measurement using CoreFoundation only"]
+    #[ignore = "measurement: latency of a direct and a bounded read, with CoreFoundation only"]
     fn compare_direct_and_bounded_read_cost() {
         static READER: Reader = Reader::new();
         const READS: u32 = 500;
