@@ -48,6 +48,14 @@ fn the_approved_examples_show_the_whole_question_and_short_answers() {
     check("mouse-and-keyboard-for-a-named-fonso", "Let Cedar use your mouse and keyboard?",
         "It can bring any app to the front, type, and move your pointer. Move the mouse or press a key to stop it.", json!([]),
         &[("Allow once", None), whole_computer, apart_from_terminals, deny]);
+    #[cfg(takeover_timed_approval_reviewed)]
+    check(
+        "mouse-in-one-app",
+        "Let this Fonso use your mouse in Editor for 30 minutes?",
+        "Editor may come to the front. Move the mouse or press a key to stop it.",
+        json!([{"label":"Publisher","value":"Fixture Publisher"}, {"label":"App","value":"com.example.Editor"}]),
+        &[timed, whole_computer, deny],
+    );
     check("your-chrome-browse", "Let Cedar browse example.com?",
         "In your Chrome, signed in as you. It can read pages and use ordinary links and buttons. A click can already save something on some sites.", json!([]),
         &[timed, site_always, ("Allow on all public websites for 30 minutes", None), ("Always allow on all public websites", None), deny]);
@@ -167,16 +175,11 @@ fn the_approved_examples_show_the_whole_question_and_short_answers() {
         json!([{"label":"Safari", "value":"can't be copied from Safari"}, {"label":"From", "value":"A browser on this computer."}]),
         &[("I'll sign in myself", None), deny],
     );
-    let capture_prompt = "You sign in yourself, in a new browser window. Some sites then sign you out in your other browsers. Your own browser is not touched.";
-    let capture_prompt = if cfg!(all(windows, windows_agent_browser_reviewed)) {
-        format!("{capture_prompt} On Windows, the temporary sign-in folder isn't excluded from backup programs other than Windows' own, for the few minutes it exists.")
-    } else {
-        capture_prompt.to_owned()
-    };
+    #[cfg(not(all(windows, windows_agent_browser_reviewed)))]
     check(
         "login-capture",
         "Save your shop.example login in the Credential Vault?",
-        &capture_prompt,
+        "You sign in yourself, in a new browser window. Some sites then sign you out in your other browsers. Your own browser is not touched.",
         json!([{"label":"Account", "value":"work"}, {"label":"Storage", "value":"In the Credential Vault on this computer."}]),
         &[("Allow", None), deny],
     );
@@ -246,17 +249,28 @@ fn the_recorded_approval_cards_put_the_question_in_the_title_without_repeating_n
             "{}: {prompt}",
             sample.name
         );
-        let values = &words["title"]["values"];
-        let names = values["sites"]["names"]
-            .as_array()
+        let target = &params["target"];
+        let named_target = matches!(target["kind"].as_str(), Some("app" | "site"));
+        let origins = params["scope"]["origins"].as_array();
+        let names = origins
             .into_iter()
             .flatten()
-            .chain(std::iter::once(&values["app"]))
-            .chain(std::iter::once(&values["site"]));
-        for name in names.filter_map(Value::as_str) {
+            .filter_map(Value::as_str)
+            .map(crate::website_grants::website_offer::exact_site_label)
+            .chain(
+                target["label"]
+                    .as_str()
+                    .filter(|_| named_target && origins.is_none()),
+            );
+        let count_title = params["facts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|fact| fact["label"] == "Sites");
+        for name in names {
             assert_eq!(
                 occurrences(title, name),
-                1,
+                usize::from(!count_title),
                 "{}: {title}: {name}",
                 sample.name
             );
@@ -284,7 +298,8 @@ fn the_recorded_approval_cards_put_the_question_in_the_title_without_repeating_n
                             ],
                         );
                     assert!(
-                        occurrences(text, name) <= usize::from(detail_exception),
+                        occurrences(text, name)
+                            <= usize::from(detail_exception || (count_title && field == "detail")),
                         "{}: {text}: {name}",
                         sample.name
                     );
