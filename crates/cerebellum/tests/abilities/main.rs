@@ -4,3 +4,4 @@ mod ability;
 mod assigned_mail;
 mod catalog;
 mod mail_restrictions;
+mod readers;

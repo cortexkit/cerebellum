@@ -1,4 +1,4 @@
-use std::{path::Path, time::Instant};
+use std::{io, path::Path, time::Instant};
 
 use cerebellum_ability::{
     helper_server::{Server, SystemClock, Transport},
@@ -12,10 +12,11 @@ use tokio::{
 };
 
 use super::*;
-use crate::ability_grants::card_text::store_options;
+use cerebellum_ability_service::ability_source::UnitKind;
 use cerebellum_ability_service::for_tests::ability_helper::{
     assert_calls, choice, choice_store, cut, Calls,
 };
+use cerebellum_permissions::ability_grants::card_text::store_options;
 
 const COMMIT: &str = "choice-page-test";
 
@@ -94,10 +95,7 @@ impl Transport for BlockingTransport {
 
 async fn offer(choices: Vec<ScopeChoice>) -> (Result<Vec<ScopeChoice>, PickError>, Calls) {
     let mut planes = fixture(Arc::new(FakeStatus::default()), Platform::MacOs);
-    let abilities = Arc::get_mut(&mut planes.management)
-        .unwrap()
-        .abilities
-        .reader_mut();
+    let abilities = abilities_mut(&mut planes).reader_mut();
     let calls = Calls::default();
     stores::set_helper(
         abilities,
@@ -107,11 +105,12 @@ async fn offer(choices: Vec<ScopeChoice>) -> (Result<Vec<ScopeChoice>, PickError
             calls: calls.clone(),
         }),
     );
-    let result = abilities
+    let result = cerebellum::for_tests::abilities::abilities(&planes)
+        .abilities
         .offer_choices(
-            &planes.activity,
+            activity(&planes),
             &facts("prefrontal"),
-            Arc::new(TerminalArbiter::new(request(json!({"method":"fixture"})))),
+            Arc::new(reader_terminal(request(json!({"method":"fixture"})))),
             Token::Calendar,
             PickRequest::Grant,
             Vec::new(),

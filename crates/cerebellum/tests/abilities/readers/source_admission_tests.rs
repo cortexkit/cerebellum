@@ -1,14 +1,14 @@
 use super::*;
-use crate::TerminalCause;
+use cerebellum::TerminalCause;
 use cerebellum_ability::items::GroupKind;
 
 #[tokio::test]
 async fn a_mail_dispatch_gives_back_its_hold_on_error_panic_and_cancellation() {
-    use crate::{
-        ability_grants::{turn_on::AbilityVersion, AbilityGrants, GrantRow, Picks, Stamp},
-        test_support::HANG_GUARD,
-    };
+    use cerebellum::test_support::HANG_GUARD;
     use cerebellum_ability::package::{builtin_manifest, parse_builtin};
+    use cerebellum_permissions::ability_grants::{
+        turn_on::AbilityVersion, AbilityGrants, GrantRow, Picks, Stamp,
+    };
 
     enum Ending {
         Error,
@@ -80,7 +80,7 @@ async fn a_mail_dispatch_gives_back_its_hold_on_error_panic_and_cancellation() {
         let dispatch = tokio::spawn(async move {
             let args = json!({});
             let read = StoreCall::prepare(Token::Mail, "mailboxes.list", &args, None).unwrap();
-            let gate = Arc::new(TerminalArbiter::new(request(json!({}))));
+            let gate = Arc::new(reader_terminal(request(json!({}))));
             reader
                 .read_guarded(gate, read, &waiting, || {
                     assert_eq!(waiting.mail_call().unwrap().in_flight_for_test(), 2);
@@ -140,14 +140,12 @@ async fn contact_choice_names_and_private_ids_do_not_enter_the_log() {
         },
         Platform::MacOs,
     );
-    let choices = planes
-        .management
-        .abilities
+    let choices = abilities(&planes)
         .abilities
         .offer_choices(
-            &planes.activity,
+            activity(&planes),
             &facts("prefrontal"),
-            Arc::new(TerminalArbiter::new(request(json!({})))),
+            Arc::new(reader_terminal(request(json!({})))),
             Token::Contacts,
             PickRequest::Grant,
             Vec::new(),
@@ -176,11 +174,11 @@ async fn a_route_closed_during_a_read_delivers_nothing() {
         Platform::MacOs,
     );
     let request_body = list(Token::Calendar, 100);
-    let gate = Arc::new(TerminalArbiter::new(request(request_body.clone())));
+    let gate = Arc::new(reader_terminal(request(request_body.clone())));
     let route = flow();
     let run = dispatch(
-        &planes.management.abilities.abilities,
-        &planes.browser,
+        &abilities(&planes).abilities,
+        browser(&planes),
         &route,
         CALL,
         request_body.as_object().unwrap(),
@@ -188,7 +186,10 @@ async fn a_route_closed_during_a_read_delivers_nothing() {
     );
     tokio::pin!(run);
     tokio::select! { biased; _=&mut run=>panic!("read did not park"), _=block.started.notified()=>{} }
-    assert!(gate.stop(TerminalCause::RouteClosed));
+    assert!(cerebellum::for_tests::abilities::readers::stop(
+        &gate,
+        TerminalCause::RouteClosed
+    ));
     drop(release);
     assert!(matches!(run.await, Ok(None)));
 }
@@ -197,20 +198,17 @@ async fn a_route_closed_during_a_read_delivers_nothing() {
 async fn stop_before_read_starts_no_source() {
     let (mut planes, source) = setup(Data::default(), Platform::MacOs);
     let request_body = list(Token::Calendar, 100);
-    let gate = Arc::new(TerminalArbiter::new(request(request_body.clone())));
+    let gate = Arc::new(reader_terminal(request(request_body.clone())));
     let stop = gate.clone();
-    stores::before_read(
-        Arc::get_mut(&mut planes.management)
-            .unwrap()
-            .abilities
-            .reader_mut(),
-        move || {
-            assert!(stop.stop(TerminalCause::Cancelled));
-        },
-    );
+    stores::before_read(abilities_mut(&mut planes).reader_mut(), move || {
+        assert!(cerebellum::for_tests::abilities::readers::stop(
+            &stop,
+            TerminalCause::Cancelled
+        ));
+    });
     let result = dispatch(
-        &planes.management.abilities.abilities,
-        &planes.browser,
+        &abilities(&planes).abilities,
+        browser(&planes),
         &flow(),
         CALL,
         request_body.as_object().unwrap(),
@@ -226,19 +224,17 @@ async fn a_call_stopped_in_the_queue_never_calls_source() {
     let (planes, source) = setup(Data::default(), Platform::MacOs);
     let unit = unit_in(&planes, Token::Calendar).unwrap();
     let holder = unit
-        .arrive_for_test(Arc::new(TerminalArbiter::new(request(
-            json!({"method":CALL}),
-        ))))
+        .arrive_for_test(Arc::new(reader_terminal(request(json!({"method":CALL})))))
         .unwrap()
         .wait()
         .await
         .unwrap();
     let request_body = list(Token::Calendar, 100);
     let route = flow();
-    let gate = Arc::new(TerminalArbiter::new(request(request_body.clone())));
+    let gate = Arc::new(reader_terminal(request(request_body.clone())));
     let run = dispatch(
-        &planes.management.abilities.abilities,
-        &planes.browser,
+        &abilities(&planes).abilities,
+        browser(&planes),
         &route,
         CALL,
         request_body.as_object().unwrap(),
@@ -247,7 +243,10 @@ async fn a_call_stopped_in_the_queue_never_calls_source() {
     tokio::pin!(run);
     tokio::select! {biased; _=&mut run=>panic!("call did not queue"), _=tokio::task::yield_now()=>{} }
     assert!(unit.has_users_for_test(2));
-    assert!(gate.stop(TerminalCause::Cancelled));
+    assert!(cerebellum::for_tests::abilities::readers::stop(
+        &gate,
+        TerminalCause::Cancelled
+    ));
     tokio::time::advance(std::time::Duration::from_millis(250)).await;
     assert!(matches!(run.await, Ok(None)));
     assert!(unit.has_users_for_test(1));
@@ -323,17 +322,15 @@ async fn source_refusals_keep_their_reply_codes() {
 async fn unsupported_os_refuses_before_the_busy_unit_and_status_omits_its_tokens() {
     let source = Arc::new(FakeStatus::default());
     let mut planes = fixture(source.clone(), Platform::MacOs);
-    let management = Arc::get_mut(&mut planes.management).unwrap();
-    management.abilities.abilities = Arc::new(stores::plane_with_version(
+    let management = abilities_mut(&mut planes);
+    management.abilities = Arc::new(stores::plane_with_version(
         Platform::MacOs,
         source.clone(),
         false,
     ));
     let unit = unit_in(&planes, Token::Calendar).unwrap();
     let holder = unit
-        .arrive_for_test(Arc::new(TerminalArbiter::new(request(
-            json!({"method":CALL}),
-        ))))
+        .arrive_for_test(Arc::new(reader_terminal(request(json!({"method":CALL})))))
         .unwrap()
         .wait()
         .await
