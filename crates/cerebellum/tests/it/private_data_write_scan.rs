@@ -119,7 +119,8 @@ fn prepared_test_entry_does_not_tighten_operator_state() {
     let source = std::fs::read_to_string(workspace.join("crates/cerebellum/src/lib.rs"))
         .expect("read production entry points");
     let code = source_scan::shipped_code(&source);
-    let prepared = function_body(&code, "pub async fn run_entry_prepared_for_test");
+    let test_only = source_scan::test_source(&source);
+    let prepared = function_body(&test_only, "pub async fn run_entry_prepared_for_test");
     assert!(
         !prepared.contains("record_private_state_tightening"),
         "prepared test entry must not tighten the operator's live state"
@@ -144,7 +145,8 @@ fn prepared_test_entry_does_not_write_the_engram_catalog() {
     let source = std::fs::read_to_string(workspace.join("crates/cerebellum/src/lib.rs"))
         .expect("read production entry points");
     let code = source_scan::shipped_code(&source);
-    let prepared = function_body(&code, "pub async fn run_entry_prepared_for_test");
+    let test_only = source_scan::test_source(&source);
+    let prepared = function_body(&test_only, "pub async fn run_entry_prepared_for_test");
     assert!(
         !prepared.contains("record_engram_catalog_write"),
         "prepared test entry must not write the operator's backup catalog"

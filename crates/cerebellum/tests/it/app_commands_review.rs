@@ -295,6 +295,10 @@ const NOT_IN_A_BUILD: &[(&str, &str)] = &[
         "tests the pre-merge planner, including which suites an email rules change selects",
     ),
     (
+        "scripts/lib/test-helper-cfg-scan.py",
+        "names a test switch of the app commands",
+    ),
+    (
         "scripts/lib/test-support-gate.sh",
         "runs tests with the key for tests",
     ),
