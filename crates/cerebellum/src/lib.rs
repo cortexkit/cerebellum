@@ -147,7 +147,7 @@ pub use cerebellum_browser::launch_recovery;
 mod legacy_activity_files;
 pub use cerebellum_browser::login_capture;
 mod login_fill_consent;
-#[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+#[cfg(any(mail_command_worker, all(any(test, module_fixtures), mail_reviewed)))]
 use cerebellum_ability_service::mail_rule_save;
 pub use cerebellum_browser::login_import;
 pub mod management;

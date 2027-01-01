@@ -50,10 +50,10 @@ const BLOCK_MUTATION_BEGUN: u8 = 4;
 
 /// A checked attempt belongs to one arbiter and may take the mark only once.
 /// The caller can discard it if a blocking check outlasts its cleanup cutoff.
-#[cfg(any(mail_command_worker, test, organizer_changes_reviewed))]
+#[cfg(any(mail_command_worker, test, module_fixtures, organizer_changes_reviewed))]
 struct CheckedMutation(Arc<TerminalArbiter>, Result<(), MutationDenied>);
 
-#[cfg(any(mail_command_worker, test, organizer_changes_reviewed))]
+#[cfg(any(mail_command_worker, test, module_fixtures, organizer_changes_reviewed))]
 impl crate::ability::call::CheckedMutation for CheckedMutation {
     fn begin(self: Box<Self>, cutoff: tokio::time::Instant) -> Result<(), MutationDenied> {
         if tokio::time::Instant::now() >= cutoff {
@@ -143,7 +143,10 @@ impl DispatchGate {
         }
     }
 
-    #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
+    #[cfg(any(
+        mail_command_worker,
+        all(any(test, module_fixtures), any_app_commands_reviewed)
+    ))]
     pub(crate) fn ordinary_grants_live(&self) -> bool {
         let grants = self.1.lock().unwrap().clone();
         grants.is_none_or(|grants| grants.ordinary_grants_live())
@@ -224,7 +227,7 @@ pub(crate) struct TerminalState {
     on_terminal: Vec<TerminalHook>,
     /// Told, when the terminal is chosen, whether a stop chose it.
     reply_watchers: Vec<tokio::sync::oneshot::Sender<bool>>,
-    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    #[cfg(any(mail_command_worker, all(any(test, module_fixtures), mail_reviewed)))]
     mail_draft_possible: bool,
 }
 
@@ -280,7 +283,10 @@ pub struct TerminalArbiter {
     host_command: std::sync::atomic::AtomicBool,
     admitted_mail_command: std::sync::Mutex<Option<stored::AdmittedCommand>>,
     /// Whether this call's Mail card saved a rule, which its reply must say.
-    #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
+    #[cfg(any(
+        mail_command_worker,
+        all(any(test, module_fixtures), any_app_commands_reviewed)
+    ))]
     pub(crate) rule_save: crate::mail_rule_save::RuleSave,
     #[cfg(test)]
     pub(crate) picture_text_boundary_bytes_for_test: std::sync::OnceLock<usize>,
@@ -431,7 +437,7 @@ impl TerminalArbiter {
                 picture_text_receipt: None,
                 on_terminal: Vec::new(),
                 reply_watchers: Vec::new(),
-                #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+                #[cfg(any(mail_command_worker, all(any(test, module_fixtures), mail_reviewed)))]
                 mail_draft_possible: false,
             }),
             request,
@@ -447,7 +453,7 @@ impl TerminalArbiter {
             route_namespace: std::sync::atomic::AtomicUsize::new(0),
             host_command: std::sync::atomic::AtomicBool::new(false),
             admitted_mail_command: Default::default(),
-            #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+            #[cfg(any(mail_command_worker, all(any(test, module_fixtures), mail_reviewed)))]
             rule_save: Default::default(),
             #[cfg(test)]
             picture_text_boundary_bytes_for_test: std::sync::OnceLock::new(),
@@ -466,17 +472,20 @@ impl TerminalArbiter {
         self.host_command.store(true, Ordering::Release);
     }
 
-    #[cfg(any(mail_command_worker, test, organizer_changes_reviewed))]
+    #[cfg(any(mail_command_worker, test, module_fixtures, organizer_changes_reviewed))]
     pub(crate) fn stop_cause(&self) -> Option<TerminalCause> {
         self.state.lock().unwrap().cause
     }
 
-    #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
+    #[cfg(any(
+        mail_command_worker,
+        all(any(test, module_fixtures), any_app_commands_reviewed)
+    ))]
     pub(crate) fn request_identity(&self) -> (u16, u32, u64) {
         request_id(&self.request)
     }
 
-    #[cfg(any(mail_command_worker, test, organizer_changes_reviewed))]
+    #[cfg(any(mail_command_worker, test, module_fixtures, organizer_changes_reviewed))]
     fn check_mutation(self: Arc<Self>, cutoff: tokio::time::Instant) -> CheckedMutation {
         let result = self.gate.check_mutation(Some(cutoff));
         CheckedMutation(self, result)

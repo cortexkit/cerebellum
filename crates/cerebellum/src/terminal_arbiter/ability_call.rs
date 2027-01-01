@@ -96,17 +96,20 @@ impl AbilityCall for TerminalArbiter {
         )))
     }
 
-    #[cfg(any(mail_command_worker, test, organizer_changes_reviewed))]
+    #[cfg(any(mail_command_worker, test, module_fixtures, organizer_changes_reviewed))]
     fn stop_cause(&self) -> Option<cerebellum_core::call::TerminalCause> {
         TerminalArbiter::stop_cause(self)
     }
 
-    #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
+    #[cfg(any(
+        mail_command_worker,
+        all(any(test, module_fixtures), any_app_commands_reviewed)
+    ))]
     fn request_identity(&self) -> Option<(u16, u32, u64)> {
         Some(TerminalArbiter::request_identity(self))
     }
 
-    #[cfg(any(mail_command_worker, test, organizer_changes_reviewed))]
+    #[cfg(any(mail_command_worker, test, module_fixtures, organizer_changes_reviewed))]
     fn check_mutation(
         self: std::sync::Arc<Self>,
         cutoff: tokio::time::Instant,
@@ -115,12 +118,15 @@ impl AbilityCall for TerminalArbiter {
         Ok(Box::new(TerminalArbiter::check_mutation(self, cutoff)))
     }
 
-    #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
+    #[cfg(any(
+        mail_command_worker,
+        all(any(test, module_fixtures), any_app_commands_reviewed)
+    ))]
     fn ordinary_grants_live(&self) -> bool {
         self.gate.ordinary_grants_live()
     }
 
-    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    #[cfg(any(mail_command_worker, all(any(test, module_fixtures), mail_reviewed)))]
     fn reserve_mail_event(
         &self,
         cutoff: tokio::time::Instant,
@@ -148,17 +154,17 @@ impl AbilityCall for TerminalArbiter {
         Ok(reserved)
     }
 
-    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    #[cfg(any(mail_command_worker, all(any(test, module_fixtures), mail_reviewed)))]
     fn mail_make_did_not_reach(&self) {
         self.state.lock().unwrap().mail_draft_possible = false;
     }
 
-    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    #[cfg(any(mail_command_worker, all(any(test, module_fixtures), mail_reviewed)))]
     fn rule_save(&self) -> Option<&crate::mail_rule_save::RuleSave> {
         Some(&self.rule_save)
     }
 
-    #[cfg(all(test, mail_reviewed))]
+    #[cfg(all(any(test, module_fixtures), mail_reviewed))]
     fn mail_evidence_for_test(&self) -> (bool, bool) {
         use std::sync::atomic::Ordering;
 
@@ -168,7 +174,7 @@ impl AbilityCall for TerminalArbiter {
         )
     }
 
-    #[cfg(all(test, mail_reviewed))]
+    #[cfg(all(any(test, module_fixtures), mail_reviewed))]
     fn track_consent_for_test(
         &self,
         desk: std::sync::Arc<crate::cingulate_client::desk::ConsentDesk>,

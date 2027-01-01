@@ -21,7 +21,7 @@ impl AdmittedCommand {
         _state: &super::TerminalState,
         _reply: &mut serde_json::Value,
     ) {
-        #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+        #[cfg(any(mail_command_worker, all(any(test, module_fixtures), mail_reviewed)))]
         if _state.mail_draft_possible {
             _reply["residual_message"] = serde_json::json!(true);
             _reply["message"] = serde_json::json!(
@@ -60,20 +60,23 @@ impl TerminalArbiter {
             mail::CommandText::uncertain(command.sends)
         } else {
             mail::CommandText::stopped({
-                #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+                #[cfg(any(mail_command_worker, all(any(test, module_fixtures), mail_reviewed)))]
                 let warning = (full["residual_message"] == true).then(|| {
                     crate::ability_use::host_command::mail::residual_warning(command.sends)
                 });
-                #[cfg(not(any(mail_command_worker, all(test, mail_reviewed))))]
+                #[cfg(not(any(
+                    mail_command_worker,
+                    all(any(test, module_fixtures), mail_reviewed)
+                )))]
                 let warning = None;
                 warning
             })
         };
         // The worker did not choose this reply. Take one snapshot of the rule
         // so the safe copy and its flags describe the same state.
-        #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+        #[cfg(any(mail_command_worker, all(any(test, module_fixtures), mail_reviewed)))]
         let rule = Some(self.rule_save.disclosure());
-        #[cfg(not(any(mail_command_worker, all(test, mail_reviewed))))]
+        #[cfg(not(any(mail_command_worker, all(any(test, module_fixtures), mail_reviewed))))]
         let rule = None;
         let policy = mail::Policy::for_stopped_command(full, text, rule);
         let safe =
