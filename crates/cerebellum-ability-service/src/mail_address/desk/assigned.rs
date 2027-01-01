@@ -21,7 +21,7 @@ mod host;
     mail_source_reviewed,
     not(test)
 ))]
-pub(crate) use host::{attended_worker, PositionFile};
+pub use host::{attended_worker, PositionFile};
 
 /// Do not ask the account question unless passive permission was confirmed.
 pub fn preflight(

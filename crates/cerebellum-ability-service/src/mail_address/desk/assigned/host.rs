@@ -16,7 +16,7 @@ use crate::mail_address::{
     MailWorker,
 };
 
-pub(crate) async fn attended_worker(
+pub async fn attended_worker(
     process: MailProcess,
     machine: &MachineId,
 ) -> Option<(Arc<MailWorker>, Value)> {
@@ -34,20 +34,20 @@ pub(crate) async fn attended_worker(
     Some((mail, picker))
 }
 
-pub(crate) struct PositionFile(Directory);
+pub struct PositionFile(Directory);
 
 impl PositionFile {
     const FILE: &str = "desk-positions.json";
 
-    pub(crate) fn open(home: &Path) -> Option<Self> {
+    pub fn open(home: &Path) -> Option<Self> {
         Some(Self(Directory::open(home).ok()??))
     }
 
-    pub(crate) fn read(&self) -> io::Result<Option<Vec<u8>>> {
+    pub fn read(&self) -> io::Result<Option<Vec<u8>>> {
         self.0.read(Self::FILE, 2_048)
     }
 
-    pub(crate) fn replace(&self, bytes: &[u8]) -> io::Result<()> {
+    pub fn replace(&self, bytes: &[u8]) -> io::Result<()> {
         self.0.replace(Self::FILE, bytes)
     }
 }

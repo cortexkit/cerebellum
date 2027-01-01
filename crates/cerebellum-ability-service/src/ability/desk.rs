@@ -1363,7 +1363,7 @@ fn person_confirms(mut answer: impl BufRead, question: &mut impl Write) -> Verdi
 /// Exercise the signed macOS personal-information and Full Disk Access helpers.
 /// Failures never carry input or item data.
 #[cfg(target_os = "macos")]
-pub(crate) fn run(gate: DeskGate) -> std::process::ExitCode {
+pub fn run(gate: DeskGate) -> std::process::ExitCode {
     use std::{
         io::{self, IsTerminal},
         process::ExitCode,

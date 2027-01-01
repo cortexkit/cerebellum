@@ -65,6 +65,11 @@ opt-level = 3
 [profile.test]
 debug = "line-tables-only"
 
+# Faults are in our own code. The line tables of everything else took the
+# program close to that limit.
+[profile.test.package."*"]
+debug = false
+
 # The Windows Chrome checks exercise private code in the library test
 # executable, optimized like a release, but never in a packaging directory. The
 # tests need fixtures from the module and its libraries,

@@ -26,7 +26,7 @@ stand_in xcrun '
 echo sent >> "$SCRATCH/sent"
 n=$(wc -l < "$SCRATCH/sent")
 while [[ ! -e "$SCRATCH/answers/$((n))" ]]; do n=$((n - 1)); done
-source "$SCRATCH/answers/$((n))"'
+exec bash "$SCRATCH/answers/$((n))"'
 
 offline='echo "Error: HTTPError(statusCode: nil, error: Error Domain=NSURLErrorDomain Code=-1009)" >&2; exit 1'
 busy='echo "Error: HTTP status code: 503. statusCode: Optional(503)" >&2; exit 1'

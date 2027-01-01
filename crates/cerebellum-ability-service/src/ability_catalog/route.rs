@@ -33,7 +33,7 @@ pub trait MailOpener: CatalogOpener {
     ) -> OpenedAck<'a>;
 }
 
-pub(crate) type OpenedAck<'a> =
+pub type OpenedAck<'a> =
     Pin<Box<dyn Future<Output = Result<PreparedAck, CallError>> + Send + 'a>>;
 
 pub(crate) struct AckHandoff(oneshot::Sender<Frame>, Frame);

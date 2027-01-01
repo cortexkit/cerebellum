@@ -34,7 +34,9 @@ python3 "$fixture" --scan-release "$plain_host"
 cargo test --locked --release -p cerebellum-native-host --features bridge-test-identities \
   --test real_browser_ci --no-run --message-format=json > "$coord/host.json"
 host=$(python3 "$artifact" ck-cerebellum-native-host < "$coord/host.json")
-cargo test --locked --release -p cerebellum --features bridge-test-identities \
+# This test drives the service through its fixtures. Release builds leave those
+# out, so it uses the optimized profile that has them, as on Windows.
+cargo test --locked --profile test-optimized -p cerebellum --features bridge-test-identities \
   --test bridge_peer_ci --no-run --message-format=json > "$coord/cargo.json"
 daemon=$(python3 "$artifact" bridge_peer_ci < "$coord/cargo.json")
 server=$(python3 "$artifact" ck-cerebellum < "$coord/cargo.json")
