@@ -152,7 +152,7 @@ standalone_source_plans() {
     browser_own_golden browser_session_wire browsers conformance flow_live it scope_revocation_live shutdown_endings || return 1
   expect_source_suites crates/cerebellum-chrome/src/user_browser_bridge/session.rs \
     bridge_peer_ci browser_own_golden browser_session_wire browsers conformance flow_live it scope_revocation_live shutdown_endings || return 1
-  expect_source_suites crates/cerebellum-ability-service/src/mail_rule_save.rs conformance it || return 1
+  expect_source_suites crates/cerebellum-ability-service/src/mail_rule_save.rs abilities conformance it || return 1
   local ability_plan path
   for path in crates/cerebellum-ability-service/src/mail_rule_save.rs \
     crates/cerebellum/ability_reviews.rs crates/windows-agent-browser-review.rs; do
@@ -188,13 +188,13 @@ standalone_source_plans() {
   expect_source_suites crates/cerebellum/src/terminal_arbiter/desktop_launch.rs \
     browser_own_golden browser_session_wire browsers conformance desktop flow_live hardware_observer_health it scope_revocation_live shutdown_endings || return 1
   expect_source_suites crates/cerebellum/src/planes.rs \
-    browser_own_golden browser_session_wire browsers computer_grant_store_health conformance desktop durable_permissions flow_live format_floor hardware_observer_health it mail_privacy scope_revocation_live shutdown_endings || return 1
+    abilities browser_own_golden browser_session_wire browsers computer_grant_store_health conformance desktop durable_permissions flow_live format_floor hardware_observer_health it mail_privacy scope_revocation_live shutdown_endings || return 1
   expect_source_suites crates/cerebellum-permissions/src/website_grants/mod.rs \
     browsers conformance flow_live it scope_revocation_live || return 1
   expect_source_suites crates/cerebellum-browser/src/profile/managed/mod.rs \
     browser_own_golden browser_session_wire browsers conformance flow_live format_floor it scope_revocation_live || return 1
   expect_source_suites crates/cerebellum-ability-service/src/ability/managed.rs \
-    conformance flow_live it mail_privacy photoshop_privacy scope_revocation_live || return 1
+    abilities conformance flow_live it mail_privacy photoshop_privacy scope_revocation_live || return 1
   expect_source_suites crates/cerebellum/src/scope_watch.rs \
     browsers conformance flow_live it registration_live scope_revocation_live shutdown_endings || return 1
   expect_source_suites crates/cerebellum-browser/src/login_capture/vault_wire.rs \
@@ -207,10 +207,10 @@ standalone_source_plans() {
     conformance flow_live it manifest_flag registration_live scope_revocation_live vault_deposit_live || return 1
   expect_source_suites crates/cerebellum/src/new_module.rs conformance it || return 1
   expect_source_suites crates/cerebellum-macos/src/event_tap.rs hardware_observer_health || return 1
-  expect_source_suites crates/cerebellum-ability-service/src/ability_helper.rs ability_helper_signing conformance it || return 1
-  expect_source_suites crates/cerebellum-ability-service/src/ability_helper/macos.rs ability_helper_signing conformance it || return 1
+  expect_source_suites crates/cerebellum-ability-service/src/ability_helper.rs abilities ability_helper_signing conformance it || return 1
+  expect_source_suites crates/cerebellum-ability-service/src/ability_helper/macos.rs abilities ability_helper_signing conformance it || return 1
   expect_source_suites crates/cerebellum-ability-service/src/ability_helper/macos_tests/shared_fixture.rs \
-    ability_helper_signing conformance it || return 1
+    abilities ability_helper_signing conformance it || return 1
   expect_source_suites crates/cerebellum/tests/ability_helper_signing.rs ability_helper_signing it || return 1
   expect_source_suites crates/cerebellum-permissions/src/test_support/hang_guard.rs \
     ability_helper_signing conformance it mail_privacy photoshop_privacy || return 1
@@ -294,16 +294,16 @@ crates/cerebellum-core/src/peer_route.rs browser_own_golden browser_session_wire
 crates/cerebellum-core/src/person_wait.rs conformance it registration_live
 crates/cerebellum-core/src/wall_time.rs browser_own_golden browser_session_wire browsers conformance flow_live it scope_revocation_live shutdown_endings
 crates/cerebellum/src/cingulate_daemon.rs browser_own_golden browser_session_wire browsers conformance flow_live it mail_privacy photoshop_privacy scope_revocation_live
-crates/cerebellum-ability-service/src/ability/choices.rs conformance it mail_privacy photoshop_privacy
-crates/cerebellum-permissions/src/ability_catalog/reader.rs conformance it
-crates/cerebellum/src/ability_tests/catalog/service_fixture.rs conformance it
-crates/cerebellum-permissions/src/ability_catalog/test_packages.rs conformance it
-crates/cerebellum-permissions/src/ability_catalog/reconcile/mod.rs browser_own_golden browser_session_wire browsers conformance desktop flow_live it manifest_flag photoshop_privacy scope_revocation_live shutdown_endings
-crates/cerebellum-permissions/src/ability_catalog/reconcile/resolve.rs conformance it photoshop_privacy
-crates/cerebellum-permissions/src/ability_catalog/reconcile/resolve/packaged.rs conformance it
-crates/cerebellum-permissions/src/ability_grants/invocation/commit.rs browser_own_golden browser_session_wire browsers conformance desktop flow_live it mail_privacy photoshop_privacy
-crates/cerebellum-permissions/src/ability_grants/tests/invocation.rs browser_own_golden browser_session_wire browsers conformance flow_live it photoshop_privacy
-crates/cerebellum-ability-service/src/ability/managed.rs conformance flow_live it mail_privacy photoshop_privacy scope_revocation_live
+crates/cerebellum-ability-service/src/ability/choices.rs abilities conformance it mail_privacy photoshop_privacy
+crates/cerebellum-permissions/src/ability_catalog/reader.rs abilities conformance it
+crates/cerebellum/src/ability_tests/catalog/service_fixture.rs abilities conformance it
+crates/cerebellum-permissions/src/ability_catalog/test_packages.rs abilities conformance it
+crates/cerebellum-permissions/src/ability_catalog/reconcile/mod.rs abilities browser_own_golden browser_session_wire browsers conformance desktop flow_live it manifest_flag photoshop_privacy scope_revocation_live shutdown_endings
+crates/cerebellum-permissions/src/ability_catalog/reconcile/resolve.rs abilities conformance it photoshop_privacy
+crates/cerebellum-permissions/src/ability_catalog/reconcile/resolve/packaged.rs abilities conformance it
+crates/cerebellum-permissions/src/ability_grants/invocation/commit.rs abilities browser_own_golden browser_session_wire browsers conformance desktop flow_live it mail_privacy photoshop_privacy
+crates/cerebellum-permissions/src/ability_grants/tests/invocation.rs abilities browser_own_golden browser_session_wire browsers conformance flow_live it photoshop_privacy
+crates/cerebellum-ability-service/src/ability/managed.rs abilities conformance flow_live it mail_privacy photoshop_privacy scope_revocation_live
 crates/cerebellum-permissions/src/agent_grants/agent_names.rs browser_own_golden browser_session_wire browsers conformance desktop durable_permissions flow_live hardware_observer_health it scope_revocation_live
 crates/cerebellum-permissions/src/agent_grants/app_use_approval.rs browser_own_golden browser_session_wire browsers conformance desktop durable_permissions flow_live hardware_observer_health it scope_revocation_live
 crates/cerebellum-permissions/src/agent_grants/app_use_approval/operator_confirm.rs browser_own_golden browser_session_wire browsers conformance desktop durable_permissions flow_live hardware_observer_health it scope_revocation_live
@@ -320,7 +320,7 @@ crates/cerebellum/src/card_recordings/words.rs browser_own_golden browser_sessio
 crates/cerebellum-permissions/src/cingulate_client/desk/test_support.rs browser_own_golden browser_session_wire browsers conformance flow_live it mail_privacy photoshop_privacy scope_revocation_live
 crates/cerebellum-permissions/src/cingulate_client/desk/tests.rs browser_own_golden browser_session_wire browsers conformance flow_live it mail_privacy photoshop_privacy scope_revocation_live
 crates/cerebellum-permissions/src/cingulate_client/desk/website/effect.rs browser_own_golden browser_session_wire browsers conformance flow_live it mail_privacy photoshop_privacy scope_revocation_live
-crates/cerebellum-permissions/src/cingulate_client/live_call.rs ability_helper_signing bridge_peer_ci browser_own_golden browser_session_wire browsers computer_grant_store_health conformance desktop doctor doctor_windows durable_permissions flow_live format_floor hardware_observer_health it mail_privacy photoshop_privacy manifest_flag registration_live scope_revocation_live shutdown_endings vault_deposit_live windows_chrome_devtools_pipe
+crates/cerebellum-permissions/src/cingulate_client/live_call.rs abilities ability_helper_signing bridge_peer_ci browser_own_golden browser_session_wire browsers computer_grant_store_health conformance desktop doctor doctor_windows durable_permissions flow_live format_floor hardware_observer_health it mail_privacy photoshop_privacy manifest_flag registration_live scope_revocation_live shutdown_endings vault_deposit_live windows_chrome_devtools_pipe
 crates/cerebellum-permissions/src/computer_grants/approval_settings.rs browsers computer_grant_store_health conformance desktop durable_permissions flow_live format_floor it
 crates/cerebellum/src/computer_consent_wire_tests/grants/mod.rs computer_grant_store_health conformance desktop durable_permissions flow_live format_floor it
 crates/cerebellum/src/computer_consent_wire_tests/grants/process.rs computer_grant_store_health conformance desktop durable_permissions flow_live format_floor it
@@ -332,7 +332,7 @@ crates/cerebellum-permissions/src/consent_drain/answers/own_cards.rs browser_own
 crates/cerebellum/src/consent_drain/tests/passes.rs browser_own_golden browser_session_wire browsers conformance flow_live it scope_revocation_live shutdown_endings
 crates/cerebellum-permissions/src/deleted_fonso/ended.rs browsers conformance it
 crates/cerebellum-permissions/src/email_rules.rs browser_own_golden browser_session_wire browsers conformance flow_live it mail_privacy
-crates/cerebellum-permissions/src/email_rules/mail_threads.rs conformance it mail_privacy
+crates/cerebellum-permissions/src/email_rules/mail_threads.rs abilities conformance it mail_privacy
 crates/cerebellum-permissions/src/fleet_permissions/budgets.rs browser_own_golden browser_session_wire browsers conformance desktop flow_live it
 crates/cerebellum-permissions/src/fleet_permissions/operations.rs conformance it
 crates/cerebellum/src/fleet_permissions/route.rs conformance it
@@ -349,7 +349,7 @@ crates/cerebellum/src/control/health_tests.rs conformance it
 crates/cerebellum-permissions/src/health_sentences.rs browsers conformance it
 crates/cerebellum/src/tests/grant_recovery.rs browser_own_golden browser_session_wire browsers conformance durable_permissions flow_live it scope_revocation_live
 crates/cerebellum/src/management.rs browser_own_golden browser_session_wire browsers conformance flow_live it scope_revocation_live
-crates/cerebellum/src/module_runtime.rs conformance flow_live it
+crates/cerebellum/src/module_runtime.rs abilities conformance flow_live it
 crates/cerebellum/src/module_runtime/revokes.rs conformance flow_live it
 crates/cerebellum/src/module_runtime/shared_bus.rs conformance flow_live it
 crates/cerebellum-permissions/src/shared_bus.rs conformance flow_live it
@@ -360,9 +360,9 @@ crates/cerebellum/src/website_access_tests/removed.rs conformance it
 crates/cerebellum-permissions/src/permission_scope/correlations.rs browser_own_golden browser_session_wire browsers conformance flow_live it registration_live scope_revocation_live shutdown_endings
 crates/cerebellum-permissions/src/permission_scope/key.rs browser_own_golden browser_session_wire browsers conformance flow_live it registration_live scope_revocation_live shutdown_endings
 crates/cerebellum-permissions/src/permissions/revoke.rs browser_own_golden browser_session_wire browsers conformance flow_live it
-crates/cerebellum/src/terminal_arbiter/permission_tests.rs browser_own_golden browser_session_wire browsers computer_grant_store_health conformance desktop durable_permissions flow_live format_floor it photoshop_privacy scope_revocation_live shutdown_endings
-crates/cerebellum/src/durable_formats.rs browser_own_golden browser_session_wire browsers computer_grant_store_health conformance durable_permissions flow_live format_floor it photoshop_privacy scope_revocation_live
-crates/cerebellum/src/test_support/live_call.rs browser_own_golden browser_session_wire browsers conformance flow_live format_floor it mail_privacy photoshop_privacy scope_revocation_live
+crates/cerebellum/src/terminal_arbiter/permission_tests.rs abilities browser_own_golden browser_session_wire browsers computer_grant_store_health conformance desktop durable_permissions flow_live format_floor it photoshop_privacy scope_revocation_live shutdown_endings
+crates/cerebellum/src/durable_formats.rs abilities browser_own_golden browser_session_wire browsers computer_grant_store_health conformance durable_permissions flow_live format_floor it photoshop_privacy scope_revocation_live
+crates/cerebellum/src/test_support/live_call.rs abilities browser_own_golden browser_session_wire browsers conformance flow_live format_floor it mail_privacy photoshop_privacy scope_revocation_live
 crates/cerebellum-permissions/src/test_support/permission.rs ability_helper_signing conformance it mail_privacy photoshop_privacy
 crates/cerebellum-permissions/src/website_grants/mod.rs browsers conformance flow_live it scope_revocation_live
 crates/cerebellum-permissions/src/website_grants/website_offer.rs browser_own_golden browser_session_wire browsers conformance flow_live it scope_revocation_live
