@@ -1,4 +1,9 @@
 use super::*;
+use super::{
+    confirmations::reached,
+    list_mark::{mark_file, marked_rig_at, membership, MEMBER},
+    offline::{live_reply, offline},
+};
 use crate::{
     ability::CommandHarness,
     ability_use::host_command::mail::tests::{Fake, Step, Step::*},
@@ -281,6 +286,89 @@ fn when(fake: &mut Fake, stage: Step, change: impl Fn() + std::marker::Send + Sy
         }
         None
     }));
+}
+
+async fn marked_command(desk: &crate::fleet_permissions::tests::Desk, peer: &Peer) -> Rig {
+    membership(desk, Some(MEMBER)).await;
+    let home = Arc::new(ScratchDir::new("ordinary-mail-command"));
+    let setup = AbilityGrants::at_data_home(home.path(), Some("hardware".into()));
+    CommandHarness::save_existing(&setup, OWNER);
+    drop(setup);
+    peer.inventory(inventory(1, &[]));
+    peer.access(OWNER, access(1, 0, false, "here", 0));
+    let rig = marked_rig_at(desk, home, peer.clone(), true, None);
+    reached(|| mark_file(&rig).exists()).await;
+    rig
+}
+
+#[tokio::test]
+async fn w1_marked_draft_and_send_do_not_wait_for_the_live_answer_on_either_watch() {
+    for closed in [false, true] {
+        for (action, event, status) in [("create_draft", Save, "created"), ("send", Send, "sent")] {
+            let desk = crate::fleet_permissions::tests::Desk::new();
+            let peer = Peer::default();
+            let rig = marked_command(&desk, &peer).await;
+            let fake = Fake::sole_owner();
+            let command = call(&rig, &fake);
+            command.allow_send().await;
+            peer.inventory(offline(2, &[]));
+            live_reply(&peer, OWNER, Reply::Silent);
+            if closed {
+                rig.lease.update(Update::Closed);
+            }
+            let began = Instant::now();
+            let reply = command.call(action, Some("offline-command")).await;
+            assert_eq!(reply["result"]["status"], status, "{reply}");
+            assert!(fake.steps().contains(&event));
+            // The command runs on real threads. Waiting for the live answer would
+            // take 19 seconds, so a slow machine has room here.
+            assert!(
+                began.elapsed() < Duration::from_secs(5),
+                "{action}: {reply}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn w16_reopened_watch_after_offline_draft_keeps_the_c10_receipt() {
+    let mut baseline = None;
+    for without_hub in [false, true] {
+        let desk = crate::fleet_permissions::tests::Desk::new();
+        let peer = Peer::default();
+        let rig = marked_command(&desk, &peer).await;
+        let mut fake = Fake::sole_owner();
+        let lease = rig.lease.0.clone();
+        let endpoint = peer.clone();
+        fake.after_issue = Some(Arc::new(move |step| {
+            assert_eq!(step, Save);
+            endpoint.inventory(inventory(3, &[]));
+            endpoint.access(OWNER, access(3, 0, false, "here", 0));
+            lease.update(if without_hub {
+                Update::Opened
+            } else {
+                Update::MarkerChanged
+            });
+            None
+        }));
+        let command = call(&rig, &fake);
+        command.allow_send().await;
+        if without_hub {
+            peer.inventory(offline(2, &[]));
+            live_reply(&peer, OWNER, Reply::Silent);
+            rig.lease.update(Update::Closed);
+        }
+        let reply = command.call("create_draft", Some("c10-receipt")).await;
+        assert_eq!(fake.steps().iter().filter(|&&step| step == Save).count(), 1);
+        assert_eq!(reply["result"], json!({"status":"created"}), "{reply}");
+        assert_eq!(reply["message"], "The draft was created.");
+        assert!(reply.get("retryable").is_none());
+        if let Some(baseline) = &baseline {
+            assert_eq!(&reply, baseline);
+        } else {
+            baseline = Some(reply);
+        }
+    }
 }
 
 #[tokio::test]

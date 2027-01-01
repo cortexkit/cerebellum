@@ -1,0 +1,195 @@
+[
+  {
+    "caller": "desktop",
+    "case": "two-accounts",
+    "reply": {
+      "result": {
+        "addresses": [
+          {
+            "account_name": "a",
+            "address": "billing@example.com",
+            "address_id": "69713b26159175905419360dced4178096c3ebf10db287e7364a88faad73b6d3",
+            "can_assign": true
+          },
+          {
+            "account_name": "b",
+            "address": "receipts@example.com",
+            "address_id": "8e4007021ff4f57197f69fb4692a396af585e3c96e57d9f2c3215f555415533e",
+            "can_assign": true
+          }
+        ],
+        "source": "apple_mail"
+      }
+    },
+    "request": {
+      "method": "mail.source_addresses",
+      "params": {}
+    }
+  },
+  {
+    "caller": "registry",
+    "case": "two-accounts-registry",
+    "reply": {
+      "result": {
+        "addresses": [
+          {
+            "account_name": "a",
+            "address": "billing@example.com",
+            "address_id": "69713b26159175905419360dced4178096c3ebf10db287e7364a88faad73b6d3",
+            "can_assign": true
+          },
+          {
+            "account_name": "b",
+            "address": "receipts@example.com",
+            "address_id": "8e4007021ff4f57197f69fb4692a396af585e3c96e57d9f2c3215f555415533e",
+            "can_assign": true
+          }
+        ],
+        "source": "apple_mail"
+      }
+    },
+    "request": {
+      "method": "mail.source_addresses",
+      "params": {}
+    }
+  },
+  {
+    "caller": "desktop",
+    "case": "duplicate-address",
+    "reply": {
+      "result": {
+        "addresses": [
+          {
+            "account_name": "Office",
+            "account_names": [
+              "Office",
+              "Office"
+            ],
+            "address": "billing@example.com",
+            "address_id": "69713b26159175905419360dced4178096c3ebf10db287e7364a88faad73b6d3",
+            "can_assign": false,
+            "count": 2,
+            "reason": "twice"
+          },
+          {
+            "account_name": "Office",
+            "account_names": [
+              "Office",
+              "Office"
+            ],
+            "address": "billing@example.com",
+            "address_id": "e2c65e519b0db11cea26b99542393a8a69cc4befc5f2707e104675f1604c41a5",
+            "can_assign": false,
+            "count": 2,
+            "reason": "twice"
+          }
+        ],
+        "source": "apple_mail"
+      }
+    },
+    "request": {
+      "method": "mail.source_addresses",
+      "params": {}
+    }
+  },
+  {
+    "caller": "desktop",
+    "case": "renamed-account",
+    "reply": {
+      "result": {
+        "addresses": [
+          {
+            "account_name": "Orders",
+            "address": "billing@example.com",
+            "address_id": "69713b26159175905419360dced4178096c3ebf10db287e7364a88faad73b6d3",
+            "can_assign": true
+          },
+          {
+            "account_name": "Office",
+            "address": "billing@example.com",
+            "address_id": "e2c65e519b0db11cea26b99542393a8a69cc4befc5f2707e104675f1604c41a5",
+            "can_assign": true
+          }
+        ],
+        "source": "apple_mail"
+      }
+    },
+    "request": {
+      "method": "mail.source_addresses",
+      "params": {}
+    }
+  },
+  {
+    "caller": "desktop",
+    "case": "unreadable-account",
+    "reply": {
+      "result": {
+        "addresses": [
+          {
+            "account_name": "Orders",
+            "address": "billing@example.com",
+            "address_id": "69713b26159175905419360dced4178096c3ebf10db287e7364a88faad73b6d3",
+            "can_assign": false,
+            "reason": "not_readable"
+          }
+        ],
+        "source": "apple_mail"
+      }
+    },
+    "request": {
+      "method": "mail.source_addresses",
+      "params": {}
+    }
+  },
+  {
+    "caller": "desktop",
+    "case": "permission-not-requested",
+    "reply": {
+      "error": {
+        "code": "source_unavailable",
+        "detail": {
+          "permission": "automation",
+          "reason": "permission_missing",
+          "retryable": true
+        },
+        "message": "Apple Mail can't be read right now. Try again in a few minutes."
+      }
+    },
+    "request": {
+      "method": "mail.source_addresses",
+      "params": {}
+    }
+  },
+  {
+    "caller": "desktop",
+    "case": "mail-closed",
+    "reply": {
+      "error": {
+        "code": "source_unavailable",
+        "detail": {
+          "reason": "mail_closed",
+          "retryable": true
+        },
+        "message": "Apple Mail can't be read right now. Try again in a few minutes."
+      }
+    },
+    "request": {
+      "method": "mail.source_addresses",
+      "params": {}
+    }
+  },
+  {
+    "caller": "desktop",
+    "case": "no-accounts",
+    "reply": {
+      "result": {
+        "addresses": [],
+        "source": "apple_mail"
+      }
+    },
+    "request": {
+      "method": "mail.source_addresses",
+      "params": {}
+    }
+  }
+]

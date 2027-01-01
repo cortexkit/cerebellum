@@ -1,0 +1,178 @@
+[
+  {
+    "caller": "registry",
+    "case": "registry-cannot-list-abilities",
+    "reply": {
+      "code": "principal_denied",
+      "message": "this caller may call only its own Mail operation, not 'ability_access.list'"
+    },
+    "request": {
+      "method": "ability_access.list",
+      "params": {
+        "agent_id": "agent_0123456789abcdef"
+      }
+    }
+  },
+  {
+    "caller": "registry",
+    "case": "registry-cannot-call-mail.next_batch",
+    "reply": {
+      "error": {
+        "code": "principal_denied",
+        "message": "This caller cannot use this Mail operation."
+      }
+    },
+    "request": {
+      "method": "mail.next_batch",
+      "params": {
+        "accepted_position": null,
+        "assignment_id": "first-assignment",
+        "revision": "2"
+      }
+    }
+  },
+  {
+    "caller": "registry",
+    "case": "registry-cannot-call-mail.source_state",
+    "reply": {
+      "error": {
+        "code": "principal_denied",
+        "message": "This caller cannot use this Mail operation."
+      }
+    },
+    "request": {
+      "method": "mail.source_state",
+      "params": {
+        "assignment_id": "first-assignment",
+        "revision": "2"
+      }
+    }
+  },
+  {
+    "caller": "registry",
+    "case": "registry-cannot-call-mail.source_state_watch",
+    "reply": {
+      "error": {
+        "code": "principal_denied",
+        "message": "This caller cannot use this Mail operation."
+      }
+    },
+    "request": {
+      "method": "mail.source_state_watch",
+      "params": {}
+    }
+  },
+  {
+    "caller": "registry",
+    "case": "registry-cannot-call-mail.gap_seen",
+    "reply": {
+      "error": {
+        "code": "principal_denied",
+        "message": "This caller cannot use this Mail operation."
+      }
+    },
+    "request": {
+      "method": "mail.gap_seen",
+      "params": {
+        "assignment_id": "first-assignment",
+        "expected_revision": "2",
+        "gap_id": "previous-gap"
+      }
+    }
+  },
+  {
+    "caller": "automations",
+    "case": "automations-cannot-list-abilities",
+    "reply": {
+      "code": "principal_denied",
+      "message": "this caller may call only its own Mail operation, not 'ability_access.list'"
+    },
+    "request": {
+      "method": "ability_access.list",
+      "params": {
+        "agent_id": "agent_0123456789abcdef"
+      }
+    }
+  },
+  {
+    "caller": "automations",
+    "case": "automations-cannot-call-mail.source_addresses",
+    "reply": {
+      "error": {
+        "code": "principal_denied",
+        "message": "This caller cannot use this Mail operation."
+      }
+    },
+    "request": {
+      "method": "mail.source_addresses",
+      "params": {}
+    }
+  },
+  {
+    "caller": "automations",
+    "case": "automations-cannot-call-mail.source_state",
+    "reply": {
+      "error": {
+        "code": "principal_denied",
+        "message": "This caller cannot use this Mail operation."
+      }
+    },
+    "request": {
+      "method": "mail.source_state",
+      "params": {
+        "assignment_id": "first-assignment",
+        "revision": "2"
+      }
+    }
+  },
+  {
+    "caller": "automations",
+    "case": "automations-cannot-call-mail.source_state_watch",
+    "reply": {
+      "error": {
+        "code": "principal_denied",
+        "message": "This caller cannot use this Mail operation."
+      }
+    },
+    "request": {
+      "method": "mail.source_state_watch",
+      "params": {}
+    }
+  },
+  {
+    "caller": "automations",
+    "case": "automations-cannot-call-mail.gap_seen",
+    "reply": {
+      "error": {
+        "code": "principal_denied",
+        "message": "This caller cannot use this Mail operation."
+      }
+    },
+    "request": {
+      "method": "mail.gap_seen",
+      "params": {
+        "assignment_id": "first-assignment",
+        "expected_revision": "2",
+        "gap_id": "previous-gap"
+      }
+    }
+  },
+  {
+    "caller": "desktop",
+    "case": "desktop-cannot-draw",
+    "reply": {
+      "error": {
+        "code": "principal_denied",
+        "message": "This caller cannot use this Mail operation."
+      }
+    },
+    "request": {
+      "method": "mail.next_batch",
+      "params": {
+        "accepted_position": null,
+        "assignment_id": "first-assignment",
+        "revision": "2"
+      }
+    }
+  }
+]

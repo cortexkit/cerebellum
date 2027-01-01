@@ -1,0 +1,99 @@
+[
+  {
+    "caller": "desktop",
+    "case": "ready",
+    "reply": {
+      "result": {
+        "assignment_id": "first-assignment",
+        "last_checked_ms": 12000,
+        "next_check_ms": 72000,
+        "revision": "2",
+        "state": {
+          "code": "ok"
+        }
+      }
+    },
+    "request": {
+      "method": "mail.source_state",
+      "params": {
+        "assignment_id": "first-assignment",
+        "revision": "2"
+      }
+    }
+  },
+  {
+    "caller": "desktop",
+    "case": "gap",
+    "reply": {
+      "result": {
+        "assignment_id": "first-assignment",
+        "gap": {
+          "assignment_id": "first-assignment",
+          "from_ms": null,
+          "gap_id": "mg-AAAAAAAAAAAAAAAAAAAAAQ",
+          "revision": "2",
+          "to_ms": 12000
+        },
+        "last_checked_ms": 12000,
+        "next_check_ms": 72000,
+        "revision": "2",
+        "state": {
+          "code": "ok"
+        }
+      }
+    },
+    "request": {
+      "method": "mail.source_state",
+      "params": {
+        "assignment_id": "first-assignment",
+        "revision": "2"
+      }
+    }
+  },
+  {
+    "caller": "desktop",
+    "case": "mail-closed-with-gap",
+    "reply": {
+      "result": {
+        "assignment_id": "first-assignment",
+        "gap": {
+          "assignment_id": "first-assignment",
+          "from_ms": null,
+          "gap_id": "mg-AAAAAAAAAAAAAAAAAAAAAQ",
+          "revision": "2",
+          "to_ms": 12000
+        },
+        "last_checked_ms": 12000,
+        "next_check_ms": null,
+        "revision": "2",
+        "state": {
+          "code": "mail_closed"
+        }
+      }
+    },
+    "request": {
+      "method": "mail.source_state",
+      "params": {
+        "assignment_id": "first-assignment",
+        "revision": "2"
+      }
+    }
+  },
+  {
+    "caller": "desktop",
+    "case": "assignment-not-current",
+    "reply": {
+      "error": {
+        "code": "assignment_not_current",
+        "message": "Read the current assignment before checking this address."
+      }
+    },
+    "request": {
+      "method": "mail.source_state",
+      "params": {
+        "assignment_id": "first-assignment",
+        "revision": "1"
+      }
+    }
+  }
+]

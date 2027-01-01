@@ -293,6 +293,10 @@ async fn send(stream: &mut TcpStream, ty: FrameType, channel: u16, corr: u64, bo
 }
 
 fn seed(home: &Path) {
+    seed_read(home, B, HARDWARE);
+}
+
+pub(super) fn seed_read(home: &Path, owner: &str, hardware: &str) {
     use cerebellum_ability::{
         package::{builtin_manifest, parse_builtin},
         tokens::Token,
@@ -303,9 +307,9 @@ fn seed(home: &Path) {
     let grants = home.join("cortexkit/cerebellum/journal/ability-grants.json");
     std::fs::create_dir_all(grants.parent().unwrap()).unwrap();
     std::fs::write(grants, serde_json::to_vec(&json!({"format":1,"rows":[{
-        "agent_id":B,"ability":MAIL,"reach":version.reach,"reach_digest":version.reach_digest,
+        "agent_id":owner,"ability":MAIL,"reach":version.reach,"reach_digest":version.reach_digest,
         "acts_allowed":false,"picks":{"apps":[],"sites":[],"stores":{(Token::Mail.as_str()):["first"]}},
-        "granted_at_ms":1,"machine_uuid":HARDWARE
+        "granted_at_ms":1,"machine_uuid":hardware
     }]})).unwrap()).unwrap();
 }
 

@@ -620,15 +620,7 @@ impl AbilityGrants {
     }
 
     pub fn mail_write_pending(&self) -> bool {
-        self.lock().is_ok_and(|state| {
-            let mail = &state.mail;
-            mail.disk.needs_repair()
-                || mail.disk.condition.allows()
-                    && mail.owners.iter().any(|(id, owner)| {
-                        owner.applied.is_some_and(|row| !mail.disk.durable(id, row))
-                    })
-                || mail.lifts.values().any(|lift| mail.lift_ready(lift))
-        })
+        self.lock().is_ok_and(|state| state.mail.write_pending())
     }
 
     /// Read the last published fault without taking the grant lock or touching disk.
@@ -667,6 +659,18 @@ impl AbilityGrants {
             }
         }
         result
+    }
+}
+
+impl Limits {
+    pub(super) fn write_pending(&self) -> bool {
+        self.disk.needs_repair()
+            || self.disk.condition.allows()
+                && self
+                    .owners
+                    .iter()
+                    .any(|(id, owner)| owner.applied.is_some_and(|row| !self.disk.durable(id, row)))
+            || self.lifts.values().any(|lift| self.lift_ready(lift))
     }
 }
 
