@@ -652,7 +652,7 @@ async fn the_open_questions_name_the_program_the_sentence_and_the_time() {
 /// a program, and looks for it in everything that leaves this part.
 #[tokio::test(start_paused = true)]
 async fn no_text_of_an_unknown_window_gets_out() {
-    const PLANTED: &str = "planted-window-text-4711";
+    const PLANTED: &str = "planted-window-text";
     #[cfg(all(permission_notice_reviewed, not(target_os = "macos")))]
     let planes = crate::isolated_test_planes(&Arc::new(crate::HealthState::new()));
     #[cfg(all(permission_notice_reviewed, not(target_os = "macos")))]
@@ -693,7 +693,8 @@ async fn no_text_of_an_unknown_window_gets_out() {
         let health = crate::control::health_report(&planes.health, &planes.routes, Some(&planes));
         out.push_str(&serde_json::to_string(&health).unwrap());
     }
-    assert!(!out.contains("planted") && !out.contains("4711"), "{out}");
+    // No digits here: the ids in this text are random hexadecimal numbers.
+    assert!(!out.contains("planted") && !out.contains("window-text"), "{out}");
 }
 
 type Call = Result<Vec<u8>, VaultReachError>;
