@@ -212,7 +212,7 @@ async fn rollback_browse_dispatches_tab_but_a_held_editing_key_needs_edit() {
                 request["prompt"]
                     .as_str()
                     .unwrap()
-                    .contains("It can read, click and fill in fields."),
+                    .contains("If you allow it, it can read, click and fill in fields."),
                 "{request}"
             );
             assert!(
