@@ -356,7 +356,7 @@ async fn serve(
     };
     enum Answer {
         Plain(Vec<u8>),
-        Checked(NoticeResponse),
+        Checked(Box<NoticeResponse>),
     }
     let unavailable = || {
         if operation == Operation::Batch {
@@ -374,9 +374,9 @@ async fn serve(
             Request::State(args) => source.state(args).await,
             Request::Gap(args) => source.gap_seen(args, end, permit_open.clone()).await,
             Request::Batch(notice) => {
-                return Answer::Checked(
+                return Answer::Checked(Box::new(
                     Box::pin(source.next_batch(notice, end, permit_open.clone())).await,
-                )
+                ))
             }
             Request::Watch => unreachable!("watch routed separately"),
         })

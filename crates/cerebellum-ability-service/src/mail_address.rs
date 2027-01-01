@@ -30,11 +30,26 @@ pub mod automation;
 #[cfg(any(test, ability_fixtures))]
 pub(crate) mod for_tests;
 // `ck doctor` checks the saved progress in every build that has a doctor.
-#[cfg(any(test, unix, all(windows, windows_agent_browser_reviewed)))]
+#[cfg(any(
+    test,
+    ability_fixtures,
+    unix,
+    all(windows, windows_agent_browser_reviewed)
+))]
 mod batches;
-#[cfg(any(test, unix, all(windows, windows_agent_browser_reviewed)))]
+#[cfg(any(
+    test,
+    ability_fixtures,
+    unix,
+    all(windows, windows_agent_browser_reviewed)
+))]
 mod progress_check;
-#[cfg(any(test, unix, all(windows, windows_agent_browser_reviewed)))]
+#[cfg(any(
+    test,
+    ability_fixtures,
+    unix,
+    all(windows, windows_agent_browser_reviewed)
+))]
 #[path = "mail_address/source/progress/directory.rs"]
 mod progress_directory;
 #[cfg(any(unix, all(windows, windows_agent_browser_reviewed)))]
@@ -81,10 +96,20 @@ pub use worker::MailWorker;
 pub const ASSIGNED_READ: &str = "mail.read/v1";
 
 /// Last UTC millisecond that both the notice reader and the message reader accept.
-#[cfg(any(test, unix, all(windows, windows_agent_browser_reviewed)))]
+#[cfg(any(
+    test,
+    ability_fixtures,
+    unix,
+    all(windows, windows_agent_browser_reviewed)
+))]
 const LAST_MAIL_MS: u64 = 253_402_300_799_999;
 /// Mail needs about 2.5 seconds for the facts of this many mails.
-#[cfg(any(test, unix, all(windows, windows_agent_browser_reviewed)))]
+#[cfg(any(
+    test,
+    ability_fixtures,
+    unix,
+    all(windows, windows_agent_browser_reviewed)
+))]
 pub(crate) const PAGE_SIZE: usize = 25;
 /// In practice a call mostly runs out of time first.
 #[cfg(any(

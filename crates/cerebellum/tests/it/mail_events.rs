@@ -641,9 +641,9 @@ fn mail_events_never_make_macos_ask_and_no_test_reaches_the_question() {
     assert_eq!(
         users("ask_permission"),
         [
+            "crates/cerebellum-ability-service/src/ability_use/host_command/mail/native.rs",
             "crates/cerebellum-macos/src/apple_mail/inbox.rs",
             "crates/cerebellum-macos/src/apple_mail/tests.rs",
-            "crates/cerebellum-ability-service/src/ability_use/host_command/mail/native.rs",
             "crates/cerebellum/src/management_dispatch/permission_request/mail.rs",
         ]
     );
@@ -729,13 +729,13 @@ fn only_the_production_entry_and_the_attended_programs_open_apple_events() {
     assert_eq!(
         users("open_events_for_attended_check"),
         [
+            DESK_CHECK,
             SWITCH,
             SEAM,
             NOTES_SEAM,
             INBOX_PROBE,
             NOTES_CHECK,
             PHOTOSHOP_CHECK,
-            DESK_CHECK
         ]
     );
     // The Photoshop check looks for the approval before it does anything else.
