@@ -69,12 +69,13 @@ fn refusal_text(code: &str, approval_lost: bool) -> Option<String> {
     #[cfg(all(notes_reviewed, organizer_changes_reviewed))]
     let text = text.or_else(|| {
         let remedy = match code {
-            "screen_locked" => cerebellum_desktop::computer_capability::screen_locked_reply()["remedy"]
+            "screen_locked" => cerebellum_desktop::computer_capability::screen_locked_reply()
+                ["remedy"]
                 .as_str()
                 .map(str::to_owned),
-            "accessibility_permission_unavailable" => Some(
-                cerebellum_desktop::computer_capability::permissions::running_accessibility_regrant_remedy(),
-            ),
+            "accessibility_permission_unavailable" => {
+                Some(cerebellum_desktop::computer_capability::permissions::missing_control_remedy())
+            }
             "permission_missing" => Some(
                 cerebellum_permissions::ability_grants::card_text::NOTES_PERMISSION_REMEDY.into(),
             ),
@@ -94,6 +95,16 @@ fn refusal_text(code: &str, approval_lost: bool) -> Option<String> {
         _ => "Nothing was changed. Something went wrong before the change was made.",
     });
     Some(format!("{text}{APPROVAL_NOT_SAVED}"))
+}
+
+/// The person already allowed what a change needs, so asking them again would be
+/// wrong: say what happens next instead.
+pub(crate) fn say_restart(reply: &mut Value, sentence: &str) {
+    let lost = reply["message"]
+        .as_str()
+        .is_some_and(|text| text.ends_with(APPROVAL_NOT_SAVED));
+    let lost = if lost { APPROVAL_NOT_SAVED } else { "" };
+    reply["message"] = json!(format!("Nothing was changed. {sentence}{lost}"));
 }
 
 /// `None` for the codes that Apple Mail also answers with. They mean the same
@@ -179,7 +190,7 @@ fn message(code: &str) -> Option<&'static str> {
             "Nothing was changed. Notes didn't answer. Wait a few seconds, then read the note or list the folders before trying again."
         }
         "ticks_not_read" => {
-            "Nothing was changed. You read this note without its lists and ticks, so it isn't sure what the change would touch. Read it again with `notes.get` until `ticks` is `read`, then use that `revision`."
+            "Nothing was changed. You read this note without its lists and ticks, so it isn't sure what the change would touch. Read it again with `notes.get`. If `ticks` is `read` then, use that `revision`. If it isn't after two tries, ask the person to open this note in Notes: a window of Notes may be waiting there for an answer."
         }
         _ => return None,
     })

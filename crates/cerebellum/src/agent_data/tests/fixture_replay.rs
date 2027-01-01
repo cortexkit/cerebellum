@@ -3,6 +3,7 @@
 use super::*;
 use crate::private_content_marks_tests::{bind_tool_scope, head_stamp, query_scopes};
 use cerebellum_core::format_floor::{module_directory, FORMAT_FLOOR_FILE};
+use serde::Deserialize;
 use std::{fs, io::ErrorKind};
 
 const SESSION: &str = "probe";

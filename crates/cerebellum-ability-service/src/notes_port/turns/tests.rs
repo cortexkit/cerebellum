@@ -200,6 +200,22 @@ async fn notes_first_inspect_never_writes_and_plain_revision_allows_only_delete(
 }
 
 #[tokio::test]
+async fn notes_edit_without_the_control_permission_names_it() {
+    let (source, fake) = arrange(Write::Exact);
+    fake.lock().unwrap().may_read_fields = false;
+    for op in ["notes.append", "notes.edit"] {
+        let out = source.inspect(request(op, false), deadline(), gate()).await;
+        assert!(matches!(
+            out,
+            Err(ChangeStop::SourceRefused(
+                "accessibility_permission_unavailable"
+            ))
+        ));
+    }
+    assert_eq!(fake.lock().unwrap().writes, 0);
+}
+
+#[tokio::test]
 async fn notes_plan_and_field_refusals_do_not_issue_a_write() {
     use cerebellum_ability::notes::{ListItem, ListKind};
 

@@ -78,6 +78,7 @@ impl Control {
 pub(super) struct Fake {
     pub(super) field: Field,
     pub(super) has_field: bool,
+    pub(super) may_read_fields: bool,
     selected: String,
     folder: Option<String>,
     shared: Option<bool>,
@@ -220,6 +221,14 @@ impl ChangeDesk for Fake {
     fn text(&mut self, _: &str, _: Clock) -> Result<String, ChangeStop> {
         Ok(self.field.text.clone())
     }
+    fn field_permission(&self) -> Result<(), ChangeStop> {
+        if self.may_read_fields {
+            Ok(())
+        } else {
+            Err(refused("accessibility_permission_unavailable"))
+        }
+    }
+
     fn field_turn(&mut self, _: Clock) -> Result<(), ChangeStop> {
         Ok(())
     }
@@ -281,6 +290,7 @@ pub(super) fn arrange_with_reads(
     let fake = Arc::new(StdMutex::new(Fake {
         field: field("Milk"),
         has_field: true,
+        may_read_fields: true,
         selected: "n".into(),
         folder: Some("raw".into()),
         shared: Some(false),

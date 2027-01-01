@@ -44,7 +44,7 @@ pub fn helper_executable(module: &std::path::Path, kind: UnitKind) -> Option<Pat
     Some(helper_directory(module, kind)?.join(helper_identifier(kind)))
 }
 
-const STOP_POLL: Duration = Duration::from_millis(250);
+pub(crate) const STOP_POLL: Duration = Duration::from_millis(250);
 
 pub type HelperFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 

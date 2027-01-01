@@ -479,6 +479,18 @@ pub fn running_accessibility_regrant_remedy() -> String {
     accessibility_regrant_remedy(std::env::consts::OS, running_macos_version())
 }
 
+/// What the person does so that this program may control another app, for a
+/// refusal outside Computer Use. Naming the steps matters there: no guide opens.
+pub fn missing_control_remedy() -> String {
+    #[cfg(target_os = "macos")]
+    return missing_permission_remedy(
+        PermissionService::Accessibility,
+        running_accessibility_pane_name(),
+    );
+    #[cfg(not(target_os = "macos"))]
+    running_accessibility_regrant_remedy()
+}
+
 /// What to do on Windows when a permission or an accessibility read is refused.
 const WINDOWS_PERMISSION_REMEDY: &str = "On Windows, run Browser and Computer Use and the app without administrator rights in the same \
      desktop session, then restart Browser and Computer Use with `ck module restart cerebellum`. If the app still can't \

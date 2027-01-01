@@ -518,7 +518,31 @@ impl AbilityPlane {
         if self.os_unsupported(token) {
             return Err(PickError::unavailable(token.as_str(), "os_unsupported"));
         }
+        #[cfg(notes_reviewed)]
+        let again = matches!(
+            &operation,
+            ReadOperation::OfferChoices { request, .. } | ReadOperation::OfferReady(request)
+                if token == Token::Notes && request.allows_setup()
+        )
+        .then(|| operation.clone());
         let result = self.read(token, gate.clone(), operation, || Ok(())).await;
+        #[cfg(notes_reviewed)]
+        let result = match (result, again) {
+            (Err(Refusal::NotesPermission), Some(operation)) => {
+                match crate::notes_port::question_state() {
+                    Ok(question) => {
+                        let again = self.read(token, gate.clone(), operation, || Ok(()));
+                        Box::pin(crate::notes_port::question::finish_offer(
+                            &question, &gate, again,
+                        ))
+                        .await
+                    }
+                    Err(refusal) => Err(refusal),
+                }
+            }
+            (Err(Refusal::NotesPermission), None) => Err(Refusal::Unavailable("setup_needed")),
+            (result, _) => result,
+        };
         let (how, count) = match &result {
             _ if gate.stopped() => ("stopped", None),
             Err(error) => (error.wire().0, None),

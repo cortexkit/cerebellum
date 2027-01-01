@@ -52,6 +52,39 @@ impl Planes {
         }
     }
 
+    /// The same answer that Computer Use gives when the person has allowed it to
+    /// control apps and only a restart is missing. It plans that restart.
+    async fn pending_restart(&self, cancel: crate::CancelHandle) -> Option<String> {
+        #[cfg(target_os = "macos")]
+        {
+            let plane = self.computer.as_deref().ok()?;
+            let mut reply = serde_json::json!({
+                "outcome": "accessibility_permission_unavailable",
+                "remedy": "",
+            });
+            let planned = Box::pin(crate::permission_setup::restart::explain_pending_restart(
+                plane,
+                &self.permission_setup.restart,
+                cerebellum_computer::capability::ComputerCapability::ReadState,
+                &mut reply,
+                &cancel,
+                |permission, seen| async move {
+                    self.permission_setup
+                        .restart
+                        .saw(self, &[(permission, seen)])
+                        .await
+                },
+            ))
+            .await;
+            planned.then(|| reply["remedy"].as_str().unwrap_or_default().to_owned())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            drop(cancel);
+            None
+        }
+    }
+
     pub(crate) fn ability_services<'a>(
         &'a self,
         frame: &'a Frame,
@@ -80,6 +113,7 @@ impl Planes {
                     crate::permission_setup::reader_observation(feature, reply)
                 });
             }),
+            pending_restart: Box::new(move |cancel| Box::pin(self.pending_restart(cancel))),
             routes: self.routes.clone(),
             unowned_call: Box::new(|| {
                 crate::terminal_arbiter::ability_call::unowned_ability_call(frame.clone())

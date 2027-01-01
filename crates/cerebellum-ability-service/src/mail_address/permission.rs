@@ -31,6 +31,10 @@ impl Question {
         }
     }
 
+    pub(crate) fn state(&self) -> Arc<automation::Question> {
+        Arc::clone(&self.question)
+    }
+
     pub(crate) fn is_pending(&self) -> bool {
         self.question.is_pending()
     }

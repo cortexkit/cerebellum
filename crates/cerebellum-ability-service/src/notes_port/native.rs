@@ -23,6 +23,7 @@ use crate::{
     },
     ability_source::Source,
     mail_address::{
+        automation,
         permission::{MailPermission, Question},
         State,
     },
@@ -41,19 +42,30 @@ pub(crate) use changes::change_for_probe;
 #[cfg(organizer_changes_reviewed)]
 pub(crate) use changes::turns as change_turns;
 
-pub(crate) struct NotesSource(Worker<Question>);
+pub(crate) struct NotesSource {
+    worker: Worker<Question>,
+    question: Arc<automation::Question>,
+}
 
 pub(crate) fn source() -> Result<Arc<NotesSource>, Refusal> {
     static SOURCE: OnceLock<Result<Arc<NotesSource>, Refusal>> = OnceLock::new();
     SOURCE
         .get_or_init(|| {
-            Worker::start(Question::for_store(
-                Arc::new(Permission),
-                "notes-permission",
-            ))
-            .map(|worker| Arc::new(NotesSource(worker)))
+            let question = Question::for_store(Arc::new(Permission), "notes-permission");
+            let state = question.state();
+            Worker::start(question).map(|worker| {
+                Arc::new(NotesSource {
+                    worker,
+                    question: state,
+                })
+            })
         })
         .clone()
+}
+
+/// Whether macOS is asking the person right now. It never asks by itself.
+pub(crate) fn question_state() -> Result<Arc<automation::Question>, Refusal> {
+    source().map(|source| Arc::clone(&source.question))
 }
 
 struct Permission;
@@ -88,7 +100,7 @@ impl Source for NotesSource {
             return Err(Refusal::SourceFailed);
         }
         let runtime = Handle::try_current().map_err(|_| Refusal::SourceFailed)?;
-        self.0.run(move |question| {
+        self.worker.run(move |question| {
             let ReadRequest {
                 operation, gate, ..
             } = request;

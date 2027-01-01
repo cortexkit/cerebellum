@@ -182,3 +182,23 @@ fn every_reason_of_the_approval_policy_has_its_code() {
         }
     }
 }
+
+#[test]
+fn a_permission_that_waits_for_a_restart_is_not_asked_for_again() {
+    for approval_lost in [false, true] {
+        let mut refusal = Refusal::new("accessibility_permission_unavailable");
+        refusal.approval_lost = approval_lost;
+        let mut reply = refusal.reply();
+        say_restart(&mut reply, "You have already allowed this.");
+        assert_eq!(
+            reply,
+            json!({
+                "outcome": "accessibility_permission_unavailable",
+                "message": format!(
+                    "Nothing was changed. You have already allowed this.{}",
+                    if approval_lost { APPROVAL_NOT_SAVED } else { "" }
+                ),
+            })
+        );
+    }
+}

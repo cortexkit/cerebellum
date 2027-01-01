@@ -115,6 +115,7 @@ pub(super) enum ReadStage {
     Data,
 }
 
+#[cfg_attr(notes_reviewed, derive(Clone))]
 pub(crate) enum ReadOperation {
     Preflight,
     #[cfg(any(test, ability_fixtures))]

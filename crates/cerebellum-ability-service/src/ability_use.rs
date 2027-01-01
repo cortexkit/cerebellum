@@ -48,6 +48,14 @@ pub struct LookupServices<'a> {
 
 type ConsentContext<'a> = dyn Fn() -> crate::computer_grants::ConsentContext + Send + Sync + 'a;
 type Observe<'a> = dyn Fn(cerebellum_core::permission_feature::Feature, &Value) + Send + Sync + 'a;
+/// What to tell the Fonso when the person already gave the control permission
+/// and only a restart is missing. `None` when the permission itself is missing.
+type PendingRestart<'a> = dyn Fn(
+        CancelHandle,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send + 'a>>
+    + Send
+    + Sync
+    + 'a;
 type CancelFor<'a> =
     dyn Fn(cerebellum_core::call::RequestId) -> Option<CancelHandle> + Send + Sync + 'a;
 type HoldMove<'a> =
@@ -71,6 +79,7 @@ pub struct Services<'a> {
     pub spawn_filing: fn(cerebellum_permissions::cingulate_client::route::BoxFuture<'static, ()>),
     pub agent_grants: &'a Arc<crate::agent_grants::AgentGrants>,
     pub observe: Box<Observe<'a>>,
+    pub pending_restart: Box<PendingRestart<'a>>,
     pub routes: Arc<dyn crate::ability::routes::AbilityRoutes>,
     pub unowned_call: Box<dyn Fn() -> Arc<dyn AbilityCall> + Send + Sync + 'a>,
     pub flow_consent_refusal: fn(&str) -> Value,
@@ -445,6 +454,14 @@ pub async fn handle<'a, 'services>(
     #[cfg(any(mail_command_worker, all(any(test, ability_fixtures), mail_reviewed)))]
     if let Some(rule) = rule {
         rule.disclose(&mut reply);
+    }
+    #[cfg(any(test, ability_fixtures, organizer_changes_reviewed))]
+    if reply["outcome"] == "accessibility_permission_unavailable" {
+        if let Some(cancel) = call.cancel.clone() {
+            if let Some(sentence) = (planes.pending_restart)(cancel).await {
+                organizer::replies::say_restart(&mut reply, &sentence);
+            }
+        }
     }
     if let Some(feature) = audit.setup_feature {
         (planes.observe)(feature, &reply);

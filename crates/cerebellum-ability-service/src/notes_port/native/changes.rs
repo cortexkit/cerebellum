@@ -24,7 +24,7 @@ fn native_turns() -> Result<Arc<NotesTurns>, Refusal> {
             Arc::new(NotesTurns::new(move |job| {
                 let runtime = Handle::try_current().map_err(|_| refused("internal_error"))?;
                 source
-                    .0
+                    .worker
                     .submit(move |question, pause| {
                         if pause.holds(Instant::now()) {
                             job.refuse(refused("notes_unresponsive"));
@@ -181,6 +181,10 @@ impl ChangeDesk for NativeChange {
 
     fn text(&mut self, id: &str, end: Instant) -> Result<String, ChangeStop> {
         self.0.text(id, end).map_err(map_refusal)
+    }
+
+    fn field_permission(&self) -> Result<(), ChangeStop> {
+        field_permission()
     }
 
     fn field_turn(&mut self, end: Instant) -> Result<Self::FieldTurn, ChangeStop> {
