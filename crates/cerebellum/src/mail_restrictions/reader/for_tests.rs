@@ -318,13 +318,14 @@ impl Rig {
 
     #[cfg(all(app_commands_reviewed, mail_reviewed))]
     pub(crate) fn marker_update(&self) -> impl Fn() + Send + Sync + 'static {
-        let update = self.watch_updater();
-        move || update(Update::MarkerChanged)
+        let lease = Lease(self.lease.0.clone());
+        move || lease.update(Update::MarkerChanged)
     }
 
     #[cfg(all(app_commands_reviewed, mail_reviewed))]
     pub(crate) fn watch_updater(&self) -> impl Fn(Update) + Send + Sync + 'static {
-        let lease = Lease(self.lease.0.clone());
+        // The rig owns the watch; dropping the updater must not end it.
+        let lease = Arc::clone(&self.lease.0);
         move |update| lease.update(update)
     }
 
