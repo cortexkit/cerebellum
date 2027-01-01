@@ -7,6 +7,7 @@
 //! the manifest's `provides` list.
 
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 
 pub mod connector_evidence {
     pub use crate::connector_evidence::*;
@@ -35,7 +36,7 @@ use crate::management_dispatch::mail_source as mail;
 use subc_protocol::manifest::CapabilityDeclarations;
 use subc_protocol::manifest::{
     BuildGitShaAbsenceReason, Concurrency, ExecutionMode, IdentityScope, ManagementOperation,
-    ManagementOperationKind, ModuleManifest, ProviderRole, Tool,
+    ManagementOperationKind, ModuleManifest, OperationDelivery, ProviderRole, Tool,
 };
 use subc_protocol::manifest::{
     ManifestProvenance, SelfSignalDeclaration, SelfSignalEffect, SelfSignalKind, SignalAnchor,
@@ -468,6 +469,16 @@ pub(crate) fn build_with_provenance(
     build_with_browser_config_and_provenance(module_id, false, provenance)
 }
 
+/// The management queries that go on answering. Connected Devices passes their later
+/// answers to a phone only when they are named here.
+fn operation_delivery() -> BTreeMap<String, OperationDelivery> {
+    #[cfg(mail_source_reviewed)]
+    let watches = [(mail::WATCH.to_owned(), OperationDelivery::WATCH)];
+    #[cfg(not(mail_source_reviewed))]
+    let watches = [];
+    BTreeMap::from(watches)
+}
+
 fn provider_declarations() -> ProviderDeclarations {
     use crate::management_dispatch::ability_access::{CHOICES, GRANT, LIST, REVOKE};
 
@@ -612,6 +623,7 @@ fn provider_manifest(
         // Sandboxed catalog abilities count as Cerebellum's own code.
         .hosts_third_party_code(false)
         .provider_declarations(Some(provider_declarations()))
+        .operation_delivery(operation_delivery())
         // Connected Devices delivers signed permission records to the modules
         // that declare this role, and only the kinds that they name.
         .role_declarations(
@@ -1540,6 +1552,11 @@ mod tests {
         }
         for configured in [false, true] {
             let manifest = build_with_browser_config("cerebellum", configured);
+            // Without this a paired phone gets the first answer and no later one.
+            assert_eq!(
+                manifest.is_watch_operation("mail.source_state_watch"),
+                keyed
+            );
             let capabilities = manifest.capabilities.unwrap();
             assert_eq!(
                 capabilities
