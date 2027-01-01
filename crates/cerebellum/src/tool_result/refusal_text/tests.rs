@@ -121,7 +121,7 @@ fn a_mail_ability_stopped_by_the_limit_says_who_can_lift_it() {
     );
     assert_eq!(
         told(json!({"outcome": "ability_mail_limit_unknown", "retryable": true})),
-        "Browser and Computer Use couldn't check whether your mail access is limited, so it did nothing. Try again in a few minutes."
+        "Browser and Computer Use couldn't check whether your mail access is limited, so it did nothing. Try again in a few minutes. If it still can't then, ask the user to update CortexKit."
     );
 }
 
