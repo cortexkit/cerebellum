@@ -8,8 +8,7 @@
 
 use std::time::{Duration, Instant};
 
-use objc2_core_foundation::{CFArray, CFDictionary, CFNumber, CFString, CFType};
-use objc2_core_graphics::{CGWindowListCopyWindowInfo, CGWindowListOption};
+use objc2_core_graphics::CGWindowListOption;
 
 use super::inbox_probe::{mails, raw_value, Mails, RawValue};
 use super::{wire, MailError, MailProcess, OutgoingMessage};
@@ -301,44 +300,25 @@ impl MailProcess {
     /// Mail's windows on the screen in every layer, front to back. This sends no
     /// event, and reads no title or image, so it needs no permission.
     pub fn screen_windows(&self) -> Option<Vec<ScreenWindow>> {
-        objc2::rc::autoreleasepool(|_| {
-            let windows = CGWindowListCopyWindowInfo(CGWindowListOption::OptionOnScreenOnly, 0)?;
-            // SAFETY: the window list is documented as an array of dictionaries
-            // keyed by strings; the cast only names that type for reading.
-            let windows: &CFArray<CFDictionary<CFString, CFType>> =
-                unsafe { windows.cast_unchecked() };
+        let pid = self.process.pid();
+        crate::window_list::read(CGWindowListOption::OptionOnScreenOnly, 0, move |windows| {
             let mut found = Vec::new();
-            for index in 0..windows.len() {
-                let window = windows.get(index)?;
-                if number(&window, "kCGWindowOwnerPID") != Some(f64::from(self.process.pid())) {
+            for window in windows.iter() {
+                if window.number("kCGWindowOwnerPID") != Some(f64::from(pid)) {
                     continue;
                 }
-                let bounds = window
-                    .get(&CFString::from_static_str("kCGWindowBounds"))?
-                    .downcast::<CFDictionary>()
-                    .ok()?;
-                // SAFETY: window bounds are documented as a dictionary with the
-                // string keys X, Y, Width and Height.
-                let bounds: &CFDictionary<CFString, CFType> = unsafe { bounds.cast_unchecked() };
+                let [width, height] = window.size()?;
                 found.push(ScreenWindow {
-                    id: number(&window, "kCGWindowNumber")? as u32,
-                    layer: number(&window, "kCGWindowLayer")? as i32,
-                    width: number(bounds, "Width")? as u32,
-                    height: number(bounds, "Height")? as u32,
-                    transparent: number(&window, "kCGWindowAlpha").is_some_and(|a| a <= 0.0),
+                    id: window.number("kCGWindowNumber")? as u32,
+                    layer: window.number("kCGWindowLayer")? as i32,
+                    width: width as u32,
+                    height: height as u32,
+                    transparent: window.number("kCGWindowAlpha").is_some_and(|a| a <= 0.0),
                 });
             }
             Some(found)
         })
     }
-}
-
-fn number(fields: &CFDictionary<CFString, CFType>, key: &'static str) -> Option<f64> {
-    fields
-        .get(&CFString::from_static_str(key))?
-        .downcast::<CFNumber>()
-        .ok()?
-        .as_f64()
 }
 
 pub(super) fn reply_value(reply: &Desc) -> Result<Option<RawValue>, Failure> {

@@ -12,6 +12,7 @@ use block2::RcBlock;
 use objc2::msg_send;
 use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::{AnyClass, AnyObject};
+use objc2_core_graphics::CGWindowListOption;
 use objc2_foundation::{NSArray, NSError, NSString, NSURL};
 
 #[derive(Debug, Clone)]
@@ -397,7 +398,9 @@ pub fn inspect_running_application(
     {
         return Err("running_application_changed".into());
     }
-    let has_window = process_has_window(pid);
+    // Reopen uses a negative observation to decide whether to send another
+    // request. An unreadable list is not evidence that the app has no window.
+    let has_window = process_has_window(pid).ok_or("window_list_unavailable")?;
     verify_bundle_process(path, pid, start_time_micros)?;
     Ok(ApplicationOpenResult {
         pid,
@@ -565,7 +568,7 @@ pub fn open_application_with_admission(
     let now = Instant::now();
     let deadline = now + bounded_wait(now, window_timeout, ready_deadline);
     let has_window = loop {
-        if process_has_window(pid) {
+        if process_has_window(pid).ok_or("window_list_unavailable")? {
             break true;
         }
         if Instant::now() >= deadline {
@@ -662,40 +665,22 @@ fn bounded_wait(now: Instant, stage_timeout: Duration, ready_deadline: Instant) 
     stage_timeout.min(ready_deadline.saturating_duration_since(now))
 }
 
-#[link(name = "CoreGraphics", kind = "framework")]
-extern "C" {
-    fn CGWindowListCopyWindowInfo(option: u32, relative: u32) -> *mut NSArray<AnyObject>;
-}
 #[link(name = "System")]
 extern "C" {
     fn responsibility_get_pid_responsible_for_pid(pid: i32) -> i32;
 }
 
-fn process_has_window(pid: u32) -> bool {
-    autoreleasepool(|_| {
-        // SAFETY: Copy returns an owned CFArray, toll-free bridged to NSArray.
-        // Window metadata (owner pid and layer only) is readable without TCC.
-        let windows = unsafe { Retained::from_raw(CGWindowListCopyWindowInfo(16, 0)) };
-        let Some(windows) = windows else {
-            return false;
-        };
-        let owner = NSString::from_str("kCGWindowOwnerPID");
-        let layer = NSString::from_str("kCGWindowLayer");
-        windows.iter().any(|window| {
-            let owner: Option<Retained<AnyObject>> =
-                unsafe { msg_send![&*window, objectForKey: &*owner] };
-            let layer: Option<Retained<AnyObject>> =
-                unsafe { msg_send![&*window, objectForKey: &*layer] };
-            match (owner, layer) {
-                (Some(owner), Some(layer)) => {
-                    let owner: u32 = unsafe { msg_send![&*owner, unsignedIntValue] };
-                    let layer: i32 = unsafe { msg_send![&*layer, intValue] };
-                    owner == pid && layer == 0
-                }
-                _ => false,
-            }
-        })
-    })
+fn process_has_window(pid: u32) -> Option<bool> {
+    crate::window_list::read(
+        CGWindowListOption::ExcludeDesktopElements,
+        0,
+        move |windows| {
+            Some(windows.iter().any(|window| {
+                window.integer("kCGWindowOwnerPID") == Some(i64::from(pid))
+                    && window.integer("kCGWindowLayer") == Some(0)
+            }))
+        },
+    )
 }
 
 /// Attribution probe: a LaunchServices app should be responsible for itself,

@@ -8,7 +8,7 @@ use objc2_core_foundation::{
     CFArray, CFBoolean, CFData, CFDictionary, CFNumber, CFPreferencesAppSynchronize,
     CFPreferencesCopyAppValue, CFRetained, CFString, CFType,
 };
-use objc2_core_graphics::{CGWindowListCopyWindowInfo, CGWindowListOption};
+use objc2_core_graphics::CGWindowListOption;
 
 type InputSource = CFType;
 
@@ -311,57 +311,37 @@ pub fn select_keyboard_layout_for_probe(identifier: &str, disable: Option<&str>)
 /// macOS ask the person for it. `None` when the window server gives no list
 /// or an entry without an owner.
 pub fn window_owners() -> Option<Vec<(u32, String)>> {
-    let windows = CGWindowListCopyWindowInfo(CGWindowListOption::OptionAll, 0)?;
-    // SAFETY: the window list is documented as an array of dictionaries keyed
-    // by strings; the cast only names that element type for reading.
-    let windows: &CFArray<CFDictionary<CFString, CFType>> = unsafe { windows.cast_unchecked() };
-    // Every session has some window, at least the menu bar.
-    if windows.is_empty() {
-        return None;
-    }
-    let pid_key = CFString::from_static_str("kCGWindowOwnerPID");
-    let name_key = CFString::from_static_str("kCGWindowOwnerName");
-    windows
-        .iter()
-        .map(|window| {
-            let pid = window
-                .get(&pid_key)?
-                .downcast::<CFNumber>()
-                .ok()?
-                .as_i64()?;
-            // An application without a name has no such entry.
-            let name = window
-                .get(&name_key)
-                .and_then(|name| name.downcast::<CFString>().ok())
-                .map(|name| name.to_string())
-                .unwrap_or_default();
-            Some((u32::try_from(pid).ok()?, name))
-        })
-        .collect()
+    crate::window_list::read(CGWindowListOption::OptionAll, 0, |windows| {
+        let windows = windows.iter();
+        // Every session has some window, at least the menu bar.
+        if windows.len() == 0 {
+            return None;
+        }
+        windows
+            .map(|window| {
+                let pid = u32::try_from(window.integer("kCGWindowOwnerPID")?).ok()?;
+                Some((pid, window.owner_name().unwrap_or_default()))
+            })
+            .collect()
+    })
 }
 
 /// The window-server layer of every on-screen window the process owns. Needs
 /// no permission. `None` when the window server gives no list or an entry
 /// without an owner or layer: that says nothing about this process's windows.
 pub fn on_screen_window_layers(pid: u32) -> Option<Vec<i64>> {
-    let windows = CGWindowListCopyWindowInfo(CGWindowListOption::OptionOnScreenOnly, 0)?;
-    // SAFETY: the window list is documented as an array of dictionaries keyed
-    // by strings; the cast only names that element type for reading.
-    let windows: &CFArray<CFDictionary<CFString, CFType>> = unsafe { windows.cast_unchecked() };
-    // Every session shows some window, at least the menu bar.
-    if windows.is_empty() {
-        return None;
-    }
-    let owner_key = CFString::from_static_str("kCGWindowOwnerPID");
-    let layer_key = CFString::from_static_str("kCGWindowLayer");
-    let mut layers = Vec::new();
-    for window in windows.iter() {
-        let number = |key: &CFString| -> Option<i64> {
-            window.get(key)?.downcast::<CFNumber>().ok()?.as_i64()
-        };
-        if number(&owner_key)? == i64::from(pid) {
-            layers.push(number(&layer_key)?);
+    crate::window_list::read(CGWindowListOption::OptionOnScreenOnly, 0, move |windows| {
+        let windows = windows.iter();
+        // Every session shows some window, at least the menu bar.
+        if windows.len() == 0 {
+            return None;
         }
-    }
-    Some(layers)
+        let mut layers = Vec::new();
+        for window in windows {
+            if window.integer("kCGWindowOwnerPID")? == i64::from(pid) {
+                layers.push(window.integer("kCGWindowLayer")?);
+            }
+        }
+        Some(layers)
+    })
 }

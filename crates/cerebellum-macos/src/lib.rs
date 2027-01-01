@@ -263,6 +263,8 @@ mod vision_text;
 mod window_identity;
 #[cfg(all(target_os = "macos", feature = "computer-use"))]
 mod window_image;
+#[cfg(all(target_os = "macos", feature = "computer-use"))]
+mod window_list;
 #[cfg(all(target_os = "macos", feature = "computer-use", feature = "desk-probe"))]
 pub use pointer_probe::{
     pointer_helper_startup_sample, PointerHelperStartupSample, PointerHelperState,
