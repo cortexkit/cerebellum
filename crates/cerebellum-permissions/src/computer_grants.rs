@@ -1079,6 +1079,8 @@ impl ConsentContext {
         Self::new(caller, None, Arc::new(AlwaysOpenRoute), drain, None)
     }
 
+    /// The fixture-free integration test builds this library as a normal
+    /// dependency and uses this setter only to shorten the wait.
     pub fn with_park_limit(mut self, park_limit: Duration) -> Self {
         self.park_limit = park_limit;
         self
@@ -2483,6 +2485,7 @@ impl ComputerGrants {
     /// Remember that the person refused `bundle` for `conversation_key`, as a
     /// "deny for this conversation" answer would. For test fixtures.
     #[doc(hidden)]
+    #[cfg(any(test, permission_fixtures))]
     pub fn remember_conversation_app_deny_for_test(&self, conversation_key: &str, bundle: &str) {
         lock(&self.state)
             .conversation_app_denies
@@ -2492,6 +2495,7 @@ impl ComputerGrants {
     /// Whether a refusal of `bundle` is remembered for `conversation_key`.
     /// For tests.
     #[doc(hidden)]
+    #[cfg(any(test, permission_fixtures))]
     pub fn remembers_conversation_app_deny_for_test(
         &self,
         conversation_key: &str,

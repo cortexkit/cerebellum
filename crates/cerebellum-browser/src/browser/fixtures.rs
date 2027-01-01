@@ -1,9 +1,62 @@
-use super::{BrowserPlane, BrowserToolDefinition, ContextState};
+use super::{BrowserPlane, BrowserToolDefinition, ContextState, GrantStore, LateEvent};
 use crate::snapshot_store::{RefCandidate, RefResolution, SnapshotError};
 use cerebellum_core::identity::RouteIdentity;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::Mutex;
 
 pub(super) mod refusals;
 pub use refusals::browser_error_replies;
+
+impl BrowserPlane {
+    /// Supply fixture grants without replacing the plane's session gate.
+    pub fn with_grants_installed(mut self, mut grants: GrantStore) -> Self {
+        // Other grants change nothing about what the person has said no to.
+        if let Ok(previous) = self.grants.try_lock() {
+            grants = grants.with_declined_sites(Arc::clone(previous.declined_sites()));
+        }
+        self.grants = Arc::new(Mutex::new(grants));
+        self
+    }
+
+    pub async fn queue_event(&self, identity: &RouteIdentity, event: LateEvent) {
+        let mut state = self.state.lock().await;
+        state
+            .late_events
+            .entry(identity.conversation_key.clone())
+            .or_default()
+            .push_back(event);
+    }
+
+    #[doc(hidden)]
+    pub fn activity_lines_for_test(&self) -> String {
+        assert!(self.activity.flush(Duration::from_secs(2)));
+        self.activity.lines()
+    }
+
+    pub async fn snapshot_pin_count_for_test(
+        &self,
+        identity: &RouteIdentity,
+        snapshot_id: &str,
+    ) -> usize {
+        self.state
+            .lock()
+            .await
+            .contexts
+            .get(&identity.conversation_key)
+            .map(|context| context.snapshots.pin_count(snapshot_id))
+            .unwrap_or_default()
+    }
+
+    pub async fn text_snapshot_pin_count_for_test(
+        &self,
+        identity: &RouteIdentity,
+        snapshot_id: &str,
+    ) -> usize {
+        self.snapshot_pin_count_for_test(identity, snapshot_id)
+            .await
+    }
+}
 
 pub fn browser_tool_definitions_with(
     additional: Vec<BrowserToolDefinition>,

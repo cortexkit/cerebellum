@@ -10,7 +10,10 @@ use std::time::{Duration, Instant};
 const MAX_EVENTS: usize = 16_384;
 
 #[derive(Clone, Default)]
-pub struct Trace(Arc<Mutex<Buffer>>, Option<&'static str>);
+pub struct Trace(
+    Arc<Mutex<Buffer>>,
+    #[cfg(any(test, feature = "spawn-test-fixtures"))] Option<&'static str>,
+);
 
 #[derive(Default)]
 struct Buffer {
@@ -33,6 +36,7 @@ tokio::task_local! {
 }
 
 impl Trace {
+    #[cfg(any(test, feature = "spawn-test-fixtures"))]
     #[doc(hidden)]
     pub fn panic_on_successful_step_for_test(mut self, step: &'static str) -> Self {
         self.1 = Some(step);
@@ -183,6 +187,9 @@ impl Step {
         };
         let mut buffer = trace.0.lock().unwrap();
         let start = buffer.pending.remove(&id).unwrap();
+        #[cfg(not(any(test, feature = "spawn-test-fixtures")))]
+        let _ = successful_result;
+        #[cfg(any(test, feature = "spawn-test-fixtures"))]
         if successful_result && trace.1 == Some(start.step) {
             // Panic at completion without poisoning the trace during unwind.
             drop(buffer);

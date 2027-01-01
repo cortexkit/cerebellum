@@ -40,6 +40,7 @@ pub fn park_clock() -> Option<ParkClock> {
 
 /// The wall clock the handle fixtures read, so their clock matches the one
 /// minting used.
+#[cfg(any(test, feature = "test-support"))]
 pub fn wall_clock_ms_for_test() -> u64 {
     wall_clock_ms()
 }

@@ -27,13 +27,16 @@ mod tool_dispatch;
 
 use control::*;
 use management_dispatch::*;
+#[cfg(any(test, module_fixtures))]
 use planes::isolated_test_planes;
 pub use planes::{JournalPersistence, PlaneJournalStorage, Planes};
 pub use runtime::bind_facts::{AcceptedBindFacts, RouteBindings};
 use runtime::clock::wall_clock_ms;
+#[cfg(any(test, module_fixtures))]
 pub use runtime::clock::wall_clock_ms_for_test;
 pub use runtime::error::ModuleError;
 use runtime::replies::{send, send_route_error, send_tool_response, tool_response_frame};
+#[cfg(any(test, module_fixtures))]
 pub use tool_dispatch::handle_browser_consent_deadline_for_test;
 use tool_dispatch::*;
 #[cfg(test)]
@@ -1159,6 +1162,7 @@ fn is_operator_operation(name: &str) -> bool {
 
 /// The dispatch predicate, exposed so a test can compare the surface reporter
 /// against it directly rather than against a copy of its rules.
+#[cfg(any(test, module_fixtures))]
 pub fn dispatchable_tool_for_test(name: &str, browser_configured: bool) -> Option<&str> {
     dispatchable_tool_with_browser(name, browser_configured)
 }
@@ -1954,6 +1958,7 @@ pub async fn run_entry() -> Result<(), ModuleError> {
 /// For child-process tests, which need a running module that owns sessions to
 /// tear down without launching real browsers.
 #[doc(hidden)]
+#[cfg(any(test, module_fixtures))]
 pub async fn run_entry_prepared_for_test(
     connection_file_path: PathBuf,
     browser: BrowserConfig,
@@ -3084,6 +3089,7 @@ fn decode_hello_ack(
 /// Only wait: it is the one served capability that needs no release review of
 /// its own, so admitting it here stands in for nothing production withholds.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(test, module_fixtures))]
 pub fn test_admitted_computer_capabilities() -> Arc<std::collections::BTreeSet<String>> {
     Arc::new(std::iter::once("computer.wait".to_string()).collect())
 }
@@ -3930,6 +3936,7 @@ async fn dispatch_bound_route(
 }
 
 #[doc(hidden)]
+#[cfg(any(test, module_fixtures))]
 pub async fn present_browser_handoff_for_test(
     planes: &Planes,
     identity: &RouteIdentity,
@@ -3939,6 +3946,7 @@ pub async fn present_browser_handoff_for_test(
 }
 
 #[doc(hidden)]
+#[cfg(any(test, module_fixtures))]
 pub async fn resume_browser_handoff_for_test(planes: &Planes, identity: &RouteIdentity) -> Value {
     resume_browser_handoff(planes, identity).await
 }
@@ -4006,6 +4014,7 @@ fn should_say_no_handle(reply: &Value) -> bool {
         })
 }
 
+#[cfg(any(test, module_fixtures))]
 pub use image_handles::mint_image_handle_for_test;
 
 async fn send_invalid_request_response(
@@ -4109,10 +4118,12 @@ fn parse_subc_arg(args: impl IntoIterator<Item = OsString>) -> Result<PathBuf, M
 // to exercise the real handlers without a live subc daemon.
 // ---------------------------------------------------------------------------
 
+#[cfg(any(test, module_fixtures))]
 pub struct ModuleConfigForTest {
     pub module_id: String,
 }
 
+#[cfg(any(test, module_fixtures))]
 pub async fn send_hello_for_test(
     writer: &mpsc::Sender<Frame>,
     config: &ModuleConfigForTest,
@@ -4141,6 +4152,7 @@ pub async fn send_hello_for_test(
 /// Build an eligible HELLO fixture with the browser-plane pins as the single
 /// top-level manifest extension. Production status-only HELLOs use the normal
 /// typed protocol manifest path above when no release inputs are bound.
+#[cfg(any(test, module_fixtures))]
 pub async fn send_hello_with_browser_plane_pins_for_test(
     writer: &mpsc::Sender<Frame>,
     module_id: &str,
@@ -4249,6 +4261,7 @@ fn take_over_restored_data() {
     }
 }
 
+#[cfg(any(test, module_fixtures))]
 pub async fn handle_control_request_for_test(
     frame: Frame,
     writer: &mpsc::Sender<Frame>,
@@ -4258,6 +4271,7 @@ pub async fn handle_control_request_for_test(
     handle_control_request(frame, writer, health_state, &route_bindings, None).await
 }
 
+#[cfg(any(test, module_fixtures))]
 pub async fn handle_control_request_for_test_with_bindings(
     frame: Frame,
     writer: &mpsc::Sender<Frame>,
@@ -4269,6 +4283,7 @@ pub async fn handle_control_request_for_test_with_bindings(
 
 /// The principal a test bind carries when it stands for a session's calls:
 /// The supervising module, the only caller admitted to act in a conversation.
+#[cfg(any(test, module_fixtures))]
 pub fn session_caller_principal_for_test() -> Option<subc_protocol::Principal> {
     Some(subc_protocol::Principal::Reserved {
         module_id: cerebellum_core::principal::SESSION_CALLER_MODULE_ID.to_string(),
@@ -4279,6 +4294,7 @@ pub fn session_caller_principal_for_test() -> Option<subc_protocol::Principal> {
 ///
 /// Older fixtures invoke only the data-plane helper, so this lets them exercise
 /// the real bound-route path without weakening the production handler.
+#[cfg(any(test, module_fixtures))]
 fn install_test_bind(route_bindings: &Arc<RouteBindings>, frame: &Frame) {
     let identity = subc_protocol::BindIdentity::new("test", "test-session".to_string());
     route_bindings.insert(
@@ -4305,6 +4321,7 @@ fn install_test_bind(route_bindings: &Arc<RouteBindings>, frame: &Frame) {
     );
 }
 
+#[cfg(any(test, module_fixtures))]
 pub fn install_browser_test_bind(
     route_bindings: &Arc<RouteBindings>,
     channel: u16,
@@ -4332,6 +4349,7 @@ pub fn install_browser_test_bind(
     );
 }
 
+#[cfg(any(test, module_fixtures))]
 pub fn install_browser_unattested_project_test_bind(
     route_bindings: &Arc<RouteBindings>,
     channel: u16,
@@ -4365,6 +4383,7 @@ pub fn install_browser_unattested_project_test_bind(
 /// `send_session_caller_not_admitted`), so only this one can reach the
 /// missing-facts refusal.
 #[doc(hidden)]
+#[cfg(any(test, module_fixtures))]
 pub fn install_browser_direct_test_bind(
     route_bindings: &Arc<RouteBindings>,
     channel: u16,
@@ -4394,6 +4413,7 @@ pub fn browser_plane_with_shared_grants_for_test(
 
 /// One frame through the wire loop's handler, then the call-record work it
 /// handed off, so a test observes the journal the frame settled.
+#[cfg(any(test, module_fixtures))]
 pub async fn handle_frame_for_test(
     frame: Frame,
     writer: &mpsc::Sender<Frame>,
@@ -4406,6 +4426,7 @@ pub async fn handle_frame_for_test(
 
 /// The tool path with a route stamped `scope_ref`, for fixtures whose captures
 /// have to mint screenshot handles.
+#[cfg(any(test, module_fixtures))]
 pub async fn handle_tool_request_for_test_with_planes_scoped(
     frame: Frame,
     writer: &mpsc::Sender<Frame>,
@@ -4453,6 +4474,7 @@ pub async fn handle_tool_request_for_test_with_planes_scoped(
     .await
 }
 
+#[cfg(any(test, module_fixtures))]
 pub async fn handle_tool_request_for_test_with_planes(
     frame: Frame,
     writer: &mpsc::Sender<Frame>,
@@ -4462,6 +4484,7 @@ pub async fn handle_tool_request_for_test_with_planes(
     handle_tool_request_for_test_with_existing_planes(frame, writer, planes).await
 }
 
+#[cfg(any(test, module_fixtures))]
 pub async fn handle_tool_request_for_test_with_existing_planes(
     frame: Frame,
     writer: &mpsc::Sender<Frame>,
@@ -4487,6 +4510,7 @@ pub async fn handle_tool_request_for_test_with_existing_planes(
     }
 }
 
+#[cfg(any(test, module_fixtures))]
 pub async fn handle_tool_request_for_test(
     frame: Frame,
     writer: &mpsc::Sender<Frame>,
@@ -4507,6 +4531,7 @@ pub async fn handle_tool_request_for_test(
 ///
 /// Lets a test state which capabilities this build's release gates admit,
 /// including none, which is what an unbound release resolves to.
+#[cfg(any(test, module_fixtures))]
 pub async fn handle_tool_request_for_test_admitting(
     frame: Frame,
     writer: &mpsc::Sender<Frame>,
@@ -4531,6 +4556,7 @@ pub async fn handle_tool_request_for_test_admitting(
 /// `cerebellum.jsonc` names an executable. `Planes::new` installs a browser
 /// config with the executable unset, so it cannot mint the
 /// `browser_not_configured` arm; this can.
+#[cfg(any(test, module_fixtures))]
 pub async fn handle_tool_request_for_test_unconfigured_browser(
     frame: Frame,
     writer: &mpsc::Sender<Frame>,
@@ -4554,6 +4580,7 @@ pub async fn handle_tool_request_for_test_unconfigured_browser(
     handle_tool_request_for_test_with_existing_planes(frame, writer, &planes).await
 }
 
+#[cfg(any(test, module_fixtures))]
 pub async fn handle_tool_request_for_test_with_bindings(
     frame: Frame,
     writer: &mpsc::Sender<Frame>,

@@ -2942,6 +2942,7 @@ impl InvocationToken {
         Self { id: id.into() }
     }
 
+    #[cfg(any(test, browser_fixtures))]
     pub fn for_test(id: impl Into<String>) -> Self {
         Self::from_trusted_invocation(id)
     }
@@ -2962,6 +2963,7 @@ impl JournalReservationHandle {
         }
     }
 
+    #[cfg(any(test, browser_fixtures))]
     pub fn for_test(invocation: &InvocationToken, id: impl Into<String>) -> Self {
         Self::from_recorded_reservation(invocation, id)
     }
@@ -2985,6 +2987,7 @@ impl DispatchCommitmentToken {
         }
     }
 
+    #[cfg(any(test, browser_fixtures))]
     pub fn for_test(
         invocation: &InvocationToken,
         reservation: &JournalReservationHandle,

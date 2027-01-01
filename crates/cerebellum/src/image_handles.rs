@@ -195,6 +195,7 @@ pub(crate) fn mint_reply(
 
 /// Mint through the production path for wire fixtures. Reuse the bind's stamp
 /// when it names the capture scope, so a fixture cannot lose the real epoch.
+#[cfg(any(test, module_fixtures))]
 pub fn mint_image_handle_for_test(
     planes: &crate::Planes,
     facts: &crate::AcceptedBindFacts,
@@ -467,6 +468,7 @@ impl ImageHandles {
 
     /// Inspect retained fixture bytes without claiming live daemon authority.
     #[doc(hidden)]
+    #[cfg(any(test, module_fixtures))]
     pub fn resolve_for_test(&self, handle: &str, refs: &[&str], now_ms: u64) -> Option<Resolved> {
         self.read_entry(handle, now_ms, |entry| {
             refs.contains(&entry.scope.scope_ref.as_str())

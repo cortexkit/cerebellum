@@ -21,6 +21,7 @@ macro_rules! delegate_cdp_operations {
             }
         }
 
+        #[cfg(any(test, browser_fixtures))]
         fn connection_metadata(&mut self) -> crate::browser::navigation::ConnectionMetadata {
             self.cdp_driver()
                 .map(|driver| driver.connection_metadata())

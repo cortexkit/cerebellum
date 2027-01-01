@@ -178,6 +178,7 @@ pub use cerebellum_core::journal::{JournalPersistence, PlaneJournalStorage};
 /// The planes the tool-request test helpers drive: `Planes::new`'s short test
 /// browser config, with in-memory stores. A durable plane would write the
 /// launch journal into the operator's data home, where real browser profiles live.
+#[cfg(any(test, module_fixtures))]
 pub(super) fn isolated_test_planes(health_state: &Arc<HealthState>) -> Planes {
     let planes = Planes::with_browser_config_journaling(
         Arc::clone(health_state),
@@ -191,6 +192,7 @@ pub(super) fn isolated_test_planes(health_state: &Arc<HealthState>) -> Planes {
 
 impl Planes {
     #[doc(hidden)]
+    #[cfg(any(test, module_fixtures))]
     pub fn activity_lines_for_test(&self) -> String {
         assert!(self.activity.flush(Duration::from_secs(2)));
         self.activity.lines()
@@ -358,6 +360,7 @@ impl Planes {
     /// Build isolated planes over a scripted consent service and a private
     /// registry. No journal or grant store is opened under the operator's home.
     #[doc(hidden)]
+    #[cfg(test)]
     pub fn with_cingulate_for_test(
         health: Arc<HealthState>,
         browser_config: Option<BrowserConfig>,
@@ -369,6 +372,7 @@ impl Planes {
     }
 
     /// Isolated test planes with short browser deadlines and no executable.
+    #[cfg(any(test, module_fixtures, feature = "test-support"))]
     pub fn new(health: Arc<HealthState>) -> Self {
         Self::with_browser_config_journaling(
             health,
@@ -395,11 +399,13 @@ impl Planes {
         planes
     }
 
+    #[cfg(any(test, module_fixtures, feature = "test-support"))]
     pub(super) fn short_test_browser_config() -> BrowserConfig {
         crate::browser_config::short_test_browser_config()
     }
 
     /// Build explicitly configured fixture planes with a durable journal.
+    #[cfg(any(test, module_fixtures))]
     pub fn with_browser_config(
         health: Arc<HealthState>,
         browser_config: Option<BrowserConfig>,

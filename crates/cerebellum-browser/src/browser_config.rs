@@ -12,6 +12,7 @@ pub enum BrowserSurface {
 }
 
 #[doc(hidden)]
+#[cfg(any(test, browser_fixtures))]
 pub fn short_test_browser_config() -> BrowserConfig {
     BrowserConfig {
         executable_path: None,

@@ -2565,6 +2565,7 @@ pub(super) use cerebellum_browser::browser::budgets::BROWSER_CONSENT_PARK_LIMIT;
 /// Exercise the production dispatch with a shorter inline wait, without changing
 /// the lifetime of the question that must still accept a late answer.
 #[doc(hidden)]
+#[cfg(any(test, module_fixtures))]
 pub async fn handle_browser_consent_deadline_for_test(
     frame: Frame,
     writer: &mpsc::Sender<Frame>,

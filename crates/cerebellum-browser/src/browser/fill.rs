@@ -912,6 +912,7 @@ impl BrowserPlane {
     /// Shorten the window after a fill, for tests that cannot wait ten
     /// minutes.
     #[doc(hidden)]
+    #[cfg(any(test, browser_fixtures))]
     pub fn with_fill_window_for_test(mut self, cap: Duration) -> Self {
         self.fill_window_cap = cap;
         self
@@ -924,6 +925,7 @@ impl BrowserPlane {
 
     /// Whether this tab is in a fill window, for tests.
     #[doc(hidden)]
+    #[cfg(any(test, browser_fixtures))]
     pub async fn fill_window_open_for_test(&self, identity: &RouteIdentity) -> bool {
         self.state
             .lock()

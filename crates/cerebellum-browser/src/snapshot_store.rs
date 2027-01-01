@@ -573,6 +573,7 @@ impl BrowserSnapshotStore {
         }
     }
 
+    #[cfg(any(test, browser_fixtures))]
     pub fn pin_count(&self, id: &str) -> usize {
         self.records
             .get(id)
