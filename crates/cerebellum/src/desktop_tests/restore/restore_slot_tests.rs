@@ -1777,10 +1777,7 @@ async fn an_unconfirmed_release_requests_no_restore_and_replies_restore_failed()
         assert_eq!(reply["outcome"], "restore_failed");
         assert_eq!(reply["detail"]["held_state"], "unknown");
         assert_eq!(reply["fronting"]["restore"], "failed");
-        assert!(reply["remedy"]
-            .as_str()
-            .unwrap()
-            .starts_with("Mail was left"));
+        assert!(reply["remedy"].as_str().unwrap().contains(" Mail was left"));
         assert_eq!(releases.load(SeqCst), lock_releases);
     }
 }
@@ -2003,7 +2000,14 @@ async fn a_write_refused_at_its_deadline_keeps_historical_wording_after_cancel()
     let reply: Value = serde_json::from_slice(&reply.body).unwrap();
     assert_eq!(reply["outcome"], "restore_failed");
     let remedy = reply["remedy"].as_str().unwrap();
-    assert_eq!(remedy, crate::computer::dispatch::LATE_RESTORE_REMEDY);
+    // Nobody knows whether the cancelled action ran, and the reply says so first.
+    assert_eq!(
+        remedy,
+        format!(
+            "read the state before retrying. {}",
+            crate::computer::dispatch::LATE_RESTORE_REMEDY
+        )
+    );
     let give_up = std::time::Instant::now() + crate::test_support::HANG_GUARD;
     while releases.load(SeqCst) == 0 {
         assert!(
