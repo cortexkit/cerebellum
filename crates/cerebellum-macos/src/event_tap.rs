@@ -319,6 +319,7 @@ fn recover_hardware_observer(
 }
 
 /// How often the observer checks its tap while an action or reading uses it.
+#[cfg(target_os = "macos")]
 const OBSERVER_CHECK: std::time::Duration = std::time::Duration::from_millis(10);
 
 /// How long after the last question the observer goes on checking.
