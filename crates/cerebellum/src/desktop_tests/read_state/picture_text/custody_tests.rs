@@ -1976,7 +1976,7 @@ fn assert_boundary_matches_ordinary(read: &BoundaryRead, ordinary: &BoundaryRead
     assert!(receipt.matches_removed_projection(read.reply.header.ty, &body));
     assert!(!receipt.contains_committed_text(&body));
     let mut control = ordinary.body();
-    assert_eq!(body["fronting"]["restore"], "restored");
+    assert_eq!(body["structuredContent"]["fronting"]["restore"], "restored");
     // Independent captures allocate different picture IDs and mint different
     // handles. Verify each handle survived, then align only those identifiers.
     assert_eq!(
@@ -2055,7 +2055,10 @@ async fn managed_picture_text_boundary_preserves_the_ordinary_reply_at_the_limit
     let below = boundary_read(&management, true, true, padding - 1, BoundaryChange::None).await;
     assert_eq!(below.disclosed_bytes, result::MAX_RESULT_BYTES - 1);
     assert_eq!(below.reply.body.len(), below.disclosed_bytes);
-    assert_eq!(below.body()["fronting"]["restore"], "restored");
+    assert_eq!(
+        below.body()["structuredContent"]["fronting"]["restore"],
+        "restored"
+    );
     let receipt = below.receipt.get().unwrap();
     check_delivered_supplement(&below.body(), receipt, FixtureDelivery::Direct);
     below.assert_retained(Some(receipt.original_len()));

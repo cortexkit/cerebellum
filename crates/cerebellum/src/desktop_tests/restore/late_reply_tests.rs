@@ -22,7 +22,7 @@ async fn reply(program: bool, negotiated: bool, outcome: &str, late: Late) -> (V
     let frame = request(
         if program { 9 } else { 8 },
         3,
-        json!({"name":"computer_use", "arguments":{"action":"keys", "keys":"Tab"}}),
+        json!({"name":"computer_use", "arguments":{"action":"keys", "keys":["Tab"]}}),
     );
     if program {
         bind_head(&planes).await;
@@ -53,7 +53,11 @@ async fn reply(program: bool, negotiated: bool, outcome: &str, late: Late) -> (V
     let (writer, mut replies) = mpsc::channel(8);
     let (proxy, outgoing) = mpsc::channel(8);
     let (before, encoded) = tokio::sync::oneshot::channel();
-    let body = json!({"outcome":outcome, "state_text":"Original application state."});
+    let body = if outcome == "completed" {
+        json!({"outcome":outcome, "state_text":"Original application state."})
+    } else {
+        json!({"outcome":outcome})
+    };
     let worker = RESULT_BIND.scope(
         Some(("computer_use".into(), facts)),
         crate::codemode::CALL_DETAIL.scope(
@@ -67,8 +71,10 @@ async fn reply(program: bool, negotiated: bool, outcome: &str, late: Late) -> (V
                     Late::Background => {
                         use crate::computer_capability::call::DesktopCall;
                         terminal.observe_background_front(Box::new(|body| {
-                            let original = body["state_text"].as_str().unwrap_or_default();
-                            body["state_text"] = json!(format!("{original}\n{LANDED}\n{RETURNED}"));
+                            let prefix = body["state_text"]
+                                .as_str()
+                                .map_or_else(String::new, |original| format!("{original}\n"));
+                            body["state_text"] = json!(format!("{prefix}{LANDED}\n{RETURNED}\n"));
                         }));
                     }
                     Late::Release => {
@@ -100,6 +106,9 @@ async fn reply(program: bool, negotiated: bool, outcome: &str, late: Late) -> (V
         ),
     );
     let end = tokio::time::Instant::now() + crate::test_support::HANG_GUARD;
+    #[cfg(target_os = "macos")]
+    let answered =
+        crate::computer_capability::call::DesktopCall::background_watch_answered(terminal.as_ref());
     run_arbitrated_route(
         worker,
         outgoing,
@@ -113,6 +122,8 @@ async fn reply(program: bool, negotiated: bool, outcome: &str, late: Late) -> (V
     )
     .await;
     let frame = replies.try_recv().unwrap();
+    #[cfg(target_os = "macos")]
+    assert!(answered.load(std::sync::atomic::Ordering::Acquire));
     assert_eq!(frame.header.ty, FrameType::Response);
     let unchanged = encoded.await.unwrap() == frame.body;
     let body = serde_json::from_slice(&frame.body).unwrap();
@@ -139,21 +150,29 @@ async fn late_background_landing_reaches_success_unknown_and_refused_replies() {
     for program in [false, true] {
         for outcome in ["completed", "dispatch_outcome_unknown", "blocked_menu_item"] {
             let (body, _) = reply(program, true, outcome, Late::Background).await;
-            let expected = format!("Original application state.\n{LANDED}\n{RETURNED}");
+            let prefix = if outcome == "completed" {
+                "Original application state.\n"
+            } else {
+                ""
+            };
+            let expected = format!("{prefix}{LANDED}\n{RETURNED}\n");
             assert_eq!(body["structuredContent"]["outcome"], outcome);
             assert_eq!(body["structuredContent"]["state_text"], expected);
             assert!(text(&body).contains(&expected));
             assert!(body.get("state_text").is_none());
             if outcome == "blocked_menu_item" {
                 assert_eq!(body["errorCode"], outcome);
-                assert_eq!(body["refused"]["by"], "policy");
+                assert_eq!(
+                    body["refused"],
+                    json!(result::RefusedReply::new(result::RefusedBy::Policy))
+                );
             }
         }
     }
     let (plain, _) = reply(false, false, "completed", Late::Background).await;
     assert_eq!(
         plain["state_text"],
-        format!("Original application state.\n{LANDED}\n{RETURNED}")
+        format!("Original application state.\n{LANDED}\n{RETURNED}\n")
     );
     assert!(plain.get("content").is_none());
 }
@@ -181,7 +200,11 @@ async fn late_restore_failure_replaces_the_worker_outcome_and_error_class() {
             assert_eq!(body["errorCode"], "restore_failed");
             assert_eq!(body["isError"], true);
             assert!(body.get("refused").is_none());
-            assert!(text(&body).contains("switch back to the application you were using"));
+            let remedy = body["structuredContent"]["remedy"].as_str().unwrap();
+            assert!(!remedy.is_empty());
+            assert!(text(&body)
+                .to_ascii_lowercase()
+                .contains(&remedy.to_ascii_lowercase()));
         }
     }
 }

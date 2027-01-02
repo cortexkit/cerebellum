@@ -34,9 +34,11 @@ use cerebellum_core::reply_notes::{Posted, INPUT_POSTED};
 #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
 use sha2::{Digest, Sha256};
 
+mod late;
 mod plain;
 mod refused;
 pub(crate) use cerebellum_core::refusal_text;
+pub(crate) use late::rebuild_late_reply;
 #[cfg(test)]
 #[path = "tool_result/refusal_text/tests.rs"]
 mod refusal_text_tests;
@@ -67,15 +69,85 @@ pub(crate) fn image_handle_note(note: String) {
     let _ = IMAGE_HANDLE_NOTE.try_with(|slot| *slot.borrow_mut() = Some(note));
 }
 
-/// Whether this reply's text carries the settlement note. It is left out
-/// only when this call asked to omit it and the reply is a person's-browser
-/// reply that reports an unconfirmed settlement; every other reply prints
-/// whatever it reports.
-fn settlement_note(object: &Map<String, Value>) -> bool {
-    let omitted = SETTLEMENT_NOTE_OMITTED.try_with(Cell::get).unwrap_or(false);
-    !(omitted
-        && object.get("browser").and_then(Value::as_str) == Some("user")
-        && object.get("settled").and_then(Value::as_bool) == Some(false))
+/// Wording inputs owned by the worker's task-local scopes, not by the reply.
+/// The arbiter can leave the scopes behind before adding terminal facts.
+#[derive(Default)]
+pub(crate) struct ProjectionNotes {
+    posted: Option<Posted>,
+    omit_settlement: bool,
+    returned_tab: bool,
+    app_use: Option<String>,
+    image_handle: Option<String>,
+}
+
+impl ProjectionNotes {
+    pub(crate) fn current() -> Self {
+        Self {
+            posted: INPUT_POSTED
+                .try_with(|posted| posted.get().copied())
+                .ok()
+                .flatten(),
+            omit_settlement: SETTLEMENT_NOTE_OMITTED.try_with(Cell::get).unwrap_or(false),
+            returned_tab: RETURNED_BROWSER_TAB.try_with(|()| ()).is_ok(),
+            app_use: APP_USE_NOTE
+                .try_with(|slot| slot.borrow().clone())
+                .ok()
+                .flatten(),
+            image_handle: IMAGE_HANDLE_NOTE
+                .try_with(|slot| slot.borrow().clone())
+                .ok()
+                .flatten(),
+        }
+    }
+
+    fn sent_unconfirmed(&self, code: Option<&str>) -> Option<Posted> {
+        // Input that went out but wasn't seen to arrive is no failure: an agent
+        // that takes it for one sends it a second time.
+        self.posted.filter(|_| code == Some("delivery_unconfirmed"))
+    }
+
+    fn error<'a>(&self, object: &'a Map<String, Value>) -> Option<&'a str> {
+        let code = object.get("outcome").and_then(Value::as_str);
+        code.filter(|code| !is_success(code) && self.sent_unconfirmed(Some(code)).is_none())
+    }
+
+    fn text(&self, object: &Map<String, Value>, late_restore: Option<&str>) -> Vec<String> {
+        let mut content = Vec::new();
+        if let Some(body) = plain::body(object).filter(|body| !body.trim().is_empty()) {
+            content.push(body);
+        }
+        let settlement_note = !(self.omit_settlement
+            && object.get("browser").and_then(Value::as_str) == Some("user")
+            && object.get("settled").and_then(Value::as_bool) == Some(false));
+        let mut facts = plain::facts(
+            object,
+            login_notice(object),
+            settlement_note,
+            self.sent_unconfirmed(object.get("outcome").and_then(Value::as_str)),
+        );
+        if self.returned_tab {
+            facts.insert(0, "The tab was returned and left open in Chrome.".into());
+        }
+        if let Some(note) = late_restore.filter(|note| {
+            !content
+                .iter()
+                .any(|text| text.lines().any(|line| line == *note))
+        }) {
+            facts.push(note.into());
+        }
+        facts.extend(self.app_use.iter().chain(&self.image_handle).cloned());
+        if !facts.is_empty() {
+            content.push(facts.join("\n"));
+        }
+        content
+    }
+}
+
+fn fallback_text(error: Option<&str>) -> String {
+    match error {
+        Some(code) => plain::sentence(&code.replace('_', " ")),
+        None => GENERIC_SUCCESS_FALLBACK.into(),
+    }
 }
 
 fn notice(id: Option<&str>, reason: &str) -> String {
@@ -191,7 +263,7 @@ fn login_notice(object: &Map<String, Value>) -> Option<String> {
     })
 }
 
-fn project(reply: Value) -> ToolResult {
+fn project(reply: Value, notes: &ProjectionNotes) -> ToolResult {
     let Some(object) = reply.as_object() else {
         // Every provider reply is an object. Anything else has no fields to
         // describe: a non-empty string is shown as itself, and any other value
@@ -202,48 +274,16 @@ fn project(reply: Value) -> ToolResult {
         };
         return ToolResult::new(vec![ContentPart::text(text)]);
     };
-    let code = object.get("outcome").and_then(Value::as_str);
-    // Input that went out but wasn't seen to arrive is no failure: an agent that
-    // takes it for one sends it a second time.
-    let sent_unconfirmed = (code == Some("delivery_unconfirmed"))
-        .then(|| INPUT_POSTED.try_with(|posted| posted.get().copied()).ok())
-        .flatten()
-        .flatten();
-    let error = code.filter(|code| !is_success(code) && sent_unconfirmed.is_none());
+    let error = notes.error(object);
     // The text parts are the whole model view: a reader shows only them, and
     // keeps structuredContent for programs. They are written as sentences and
     // short lines, never as JSON (see `plain`).
-    let mut content = Vec::new();
-    if let Some(body) = plain::body(object).filter(|body| !body.trim().is_empty()) {
-        content.push(ContentPart::text(body));
-    }
+    let mut content: Vec<_> = notes
+        .text(object, None)
+        .into_iter()
+        .map(ContentPart::text)
+        .collect();
     let projected_image = object.get("image").map(image_projection);
-    let mut facts = plain::facts(
-        object,
-        login_notice(object),
-        settlement_note(object),
-        sent_unconfirmed,
-    );
-    if RETURNED_BROWSER_TAB.try_with(|()| ()).is_ok() {
-        facts.insert(0, "The tab was returned and left open in Chrome.".into());
-    }
-    if let Some(note) = APP_USE_NOTE
-        .try_with(|slot| slot.borrow().clone())
-        .ok()
-        .flatten()
-    {
-        facts.push(note);
-    }
-    if let Some(note) = IMAGE_HANDLE_NOTE
-        .try_with(|slot| slot.borrow().clone())
-        .ok()
-        .flatten()
-    {
-        facts.push(note);
-    }
-    if !facts.is_empty() {
-        content.push(ContentPart::text(facts.join("\n")));
-    }
     let image = projected_image.and_then(|(image, note)| {
         if let Some(note) = note {
             content.push(ContentPart::text(note));
@@ -256,10 +296,7 @@ fn project(reply: Value) -> ToolResult {
         ContentPart::Text { text } => !text.trim().is_empty(),
         _ => false,
     }) {
-        content.push(ContentPart::text(match error {
-            Some(code) => plain::sentence(&code.replace('_', " ")),
-            _ => GENERIC_SUCCESS_FALLBACK.to_string(),
-        }));
+        content.push(ContentPart::text(fallback_text(error)));
     }
     let mut structured = object.clone();
     if object.get("browser").and_then(Value::as_str) == Some("user") {
@@ -468,7 +505,7 @@ fn finish_picture_text_response(
         return encoding_fallback(response);
     }
 
-    // Keep the full envelope: ToolResult does not model the arbiter's fronting report.
+    // Keep the full envelope while removing only the receipted text.
     let mut body = std::mem::take(&mut response.body);
     body.clear();
     let written = serde_json::to_writer(&mut body, &reply);
@@ -630,6 +667,14 @@ pub(crate) fn encode_with_held(
     reply: Value,
     held: Option<result::HeldReply>,
 ) -> Result<Vec<u8>, ModuleError> {
+    encode_with_notes(reply, held, &ProjectionNotes::current())
+}
+
+pub(crate) fn encode_with_notes(
+    reply: Value,
+    held: Option<result::HeldReply>,
+    notes: &ProjectionNotes,
+) -> Result<Vec<u8>, ModuleError> {
     #[cfg(test)]
     let reply = {
         let mut reply = reply;
@@ -639,7 +684,7 @@ pub(crate) fn encode_with_held(
         }
         reply
     };
-    let mut result = project(reply);
+    let mut result = project(reply, notes);
     if let Some(held) = held {
         result.is_error = None;
         result.error_code = None;
@@ -674,6 +719,10 @@ pub(crate) fn encode_with_held(
         structured.truncate(len);
         body.truncate(len);
     }
+    encode_bounded(result)
+}
+
+fn encode_bounded(mut result: ToolResult) -> Result<Vec<u8>, ModuleError> {
     loop {
         let bytes = serde_json::to_vec(&result).map_err(ModuleError::Json)?;
         if bytes.len() < result::MAX_RESULT_BYTES {
@@ -2390,8 +2439,10 @@ mod tests {
 
     #[test]
     fn interrupted_handoff_notice_covers_window_close_and_restart() {
-        let result =
-            project(json!({"outcome":"handoff_interrupted","origin":"https://example.test"}));
+        let result = project(
+            json!({"outcome":"handoff_interrupted","origin":"https://example.test"}),
+            &ProjectionNotes::current(),
+        );
         assert!(result.content.iter().any(|part| matches!(part, ContentPart::Text { text } if text.lines().any(|line| line == "The sign-in handoff on https://example.test ended early: its window was closed, or Browser and Computer Use restarted. Navigate to the page to see whether the person is signed in. If not, call present again."))));
     }
 

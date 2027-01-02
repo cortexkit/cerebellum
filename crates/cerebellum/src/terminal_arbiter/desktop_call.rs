@@ -74,6 +74,11 @@ impl DesktopCall for TerminalArbiter {
     }
 
     #[cfg(target_os = "macos")]
+    fn background_watch_answered(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        Arc::clone(&self.replied_to_caller)
+    }
+
+    #[cfg(target_os = "macos")]
     fn observe_background_front(
         &self,
         disclose: crate::computer_capability::call::BackgroundFrontDisclosure,

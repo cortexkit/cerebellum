@@ -219,6 +219,7 @@ pub(crate) struct TerminalState {
     pub(crate) background_front:
         Option<crate::computer_capability::call::BackgroundFrontDisclosure>,
     pub(crate) settlement: Option<PendingSettlement>,
+    pub(crate) reply_projection_notes: Option<crate::tool_result::ProjectionNotes>,
     #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
     pub(crate) picture_text_receipt:
         Option<crate::computer_capability::picture_slot::PictureTextReceiptCell>,
@@ -283,6 +284,8 @@ pub struct TerminalArbiter {
     pub(crate) late_watch_observer: std::sync::Mutex<Option<LateWatchObserver>>,
     pub(crate) fronting_domain: std::sync::atomic::AtomicUsize,
     pub(crate) route_namespace: std::sync::atomic::AtomicUsize,
+    #[cfg(target_os = "macos")]
+    replied_to_caller: Arc<std::sync::atomic::AtomicBool>,
     host_command: std::sync::atomic::AtomicBool,
     admitted_mail_command: std::sync::Mutex<Option<stored::AdmittedCommand>>,
     /// Whether this call's Mail card saved a rule, which its reply must say.
@@ -436,6 +439,7 @@ impl TerminalArbiter {
                 stopped_typing: None,
                 #[cfg(target_os = "macos")]
                 background_front: None,
+                reply_projection_notes: None,
                 restore: None,
                 settlement: None,
                 #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
@@ -456,6 +460,8 @@ impl TerminalArbiter {
             late_watch_observer: std::sync::Mutex::new(None),
             fronting_domain: std::sync::atomic::AtomicUsize::new(0),
             route_namespace: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(target_os = "macos")]
+            replied_to_caller: Arc::default(),
             host_command: std::sync::atomic::AtomicBool::new(false),
             admitted_mail_command: Default::default(),
             #[cfg(any(mail_command_worker, all(any(test, module_fixtures), mail_reviewed)))]
@@ -1155,7 +1161,7 @@ pub(crate) async fn run_arbitrated_route(
     }
     #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
     let picture_text_receipt;
-    let (chosen, mut disclosure, silent, release, mut restore, pending) = {
+    let (chosen, mut disclosure, silent, release, mut restore, pending, projection_notes) = {
         let mut state = terminal.state.lock().unwrap();
         #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
         {
@@ -1178,6 +1184,7 @@ pub(crate) async fn run_arbitrated_route(
             state.release.take(),
             TakenRestore::take(&mut state, &terminal),
             state.settlement.take(),
+            state.reply_projection_notes.take(),
         )
     };
     if let Some(SilentDecision::AgentDataOutcomeUnknown) = silent {
@@ -1313,33 +1320,48 @@ pub(crate) async fn run_arbitrated_route(
             restore.handoff(Some(Delivery::new(flushed)));
             receipt
         });
-        if let Some(held) = held {
-            chosen = rebuild_body(chosen, |body| {
-                if body["outcome"] == "dispatch_outcome_unknown" {
-                    body["detail"]["held_state"] = json!(held.name());
-                    if let Some(remedy) = stopped_typing {
-                        body["remedy"] = json!(remedy);
-                    }
-                }
-            });
-        }
         // Consent learns what the action itself did, before a failed restore
         // replaces the outcome naming it.
         terminal.finish_consent(&chosen);
-        if let (Some(restore), Some(decided)) = (&restore, decided) {
-            if chosen.header.ty == FrameType::Response {
-                chosen = rebuild_body(chosen, |body| restore.cell.disclose(body, decided));
-            }
-        }
         #[cfg(target_os = "macos")]
-        if chosen.header.ty == FrameType::Response {
-            let disclose = terminal.state.lock().unwrap().background_front.take();
-            if let Some(disclose) = disclose {
-                // Use the last confirmation available without waiting for
-                // the watcher, including when a stop chose the body while
-                // an accessibility call was still blocked.
-                chosen = rebuild_body(chosen, disclose);
-            }
+        let background = terminal.state.lock().unwrap().background_front.take();
+        #[cfg(not(target_os = "macos"))]
+        let background: Option<fn(&mut Value)> = None;
+        #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
+        let picture_text_pending = picture_text_receipt
+            .as_deref()
+            .is_some_and(|cell| cell.get().is_some());
+        #[cfg(not(any(test, feature = "desk-probe", macos_picture_text_reviewed)))]
+        let picture_text_pending = false;
+        let response = chosen.header.ty == FrameType::Response;
+        if held.is_some() || (response && (decided.is_some() || background.is_some())) {
+            chosen = crate::tool_result::rebuild_late_reply(
+                chosen,
+                projection_notes.as_ref(),
+                picture_text_pending,
+                |body| {
+                    if let Some(held) = held {
+                        if body["outcome"] == "dispatch_outcome_unknown" {
+                            body["detail"]["held_state"] = json!(held.name());
+                            if let Some(remedy) = stopped_typing {
+                                body["remedy"] = json!(remedy);
+                            }
+                        }
+                        crate::computer_capability::fronting::normalize_fronting_reply(body);
+                    }
+                    if response {
+                        if let (Some(restore), Some(decided)) = (&restore, decided) {
+                            restore.cell.disclose(body, decided);
+                            crate::computer_capability::fronting::normalize_fronting_reply(body);
+                        }
+                        if let Some(disclose) = background {
+                            // Use the last confirmation, without waiting for the
+                            // watcher or a blocked accessibility call to return.
+                            disclose(body);
+                        }
+                    }
+                },
+            );
         }
         let has_route_closed_outcome = |reply: &Frame| {
             serde_json::from_slice::<Value>(&reply.body)
@@ -1404,26 +1426,32 @@ pub(crate) async fn run_arbitrated_route(
                 if let Some(mut pending) = pending {
                     crate::tool_dispatch::record_reply(&chosen, &mut pending, &planes).await;
                 }
-                if let Some(mut check) = disclosure.take() {
-                    check.finish_arbitrated(&planes, &terminal.request);
-                    planes
-                        .egress_deadlines
-                        .send_stored(
-                            &writer,
-                            crate::egress::StoredReply {
-                                frame: chosen,
-                                check,
-                            },
-                            &planes,
-                            Some((terminal.delivery(), receipt, connection_end)),
-                        )
-                        .await
-                } else {
-                    planes
-                        .egress_deadlines
-                        .send_terminal(&writer, chosen, terminal.delivery(), receipt)
-                        .await
-                }
+                let deliver = Box::pin(async {
+                    if let Some(mut check) = disclosure.take() {
+                        check.finish_arbitrated(&planes, &terminal.request);
+                        planes
+                            .egress_deadlines
+                            .send_stored(
+                                &writer,
+                                crate::egress::StoredReply {
+                                    frame: chosen,
+                                    check,
+                                },
+                                &planes,
+                                Some((terminal.delivery(), receipt, connection_end)),
+                            )
+                            .await
+                    } else {
+                        planes
+                            .egress_deadlines
+                            .send_terminal(&writer, chosen, terminal.delivery(), receipt)
+                            .await
+                    }
+                });
+                #[cfg(target_os = "macos")]
+                let deliver = crate::egress::BACKGROUND_REPLY_ENQUEUED
+                    .scope(Arc::clone(&terminal.replied_to_caller), deliver);
+                deliver.await
             })
             .await;
         }

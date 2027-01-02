@@ -35,6 +35,19 @@ pub(crate) fn request_id(frame: &Frame) -> RequestId {
     (frame.header.channel, frame.header.epoch, frame.header.corr)
 }
 
+#[cfg(target_os = "macos")]
+tokio::task_local! {
+    pub(crate) static BACKGROUND_REPLY_ENQUEUED: Arc<std::sync::atomic::AtomicBool>;
+}
+
+fn enqueue_terminal(permit: mpsc::Permit<'_, Frame>, frame: Frame) {
+    // Close can arrive as soon as the writer takes this frame. Mark it here,
+    // not when the arbiter chooses it or after an async send returns.
+    #[cfg(target_os = "macos")]
+    let _ = BACKGROUND_REPLY_ENQUEUED.try_with(|answered| answered.store(true, Ordering::Release));
+    permit.send(frame);
+}
+
 static WRONG_LENGTHS: AtomicU64 = AtomicU64::new(0);
 
 /// Give a frame another body, and its header that body's length.
@@ -187,7 +200,12 @@ impl ConnectionDeadlines {
         self.stored_test_barrier(false).await;
         let Some(id) = id else {
             drop(ack);
-            return crate::send(writer, frame).await;
+            let permit = writer
+                .reserve()
+                .await
+                .map_err(|_| ModuleError::Message("egress channel closed".into()))?;
+            enqueue_terminal(permit, frame);
+            return Ok(());
         };
         debug_assert!(terminal_frame(&frame, id.request));
         self.attachments

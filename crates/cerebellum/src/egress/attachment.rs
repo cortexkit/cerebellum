@@ -71,12 +71,12 @@ impl Attachments {
             // Private replies do not pass through the connection writer and
             // have no flush receipt. Never attach to a queue we do not drain.
             drop(delivery);
-            permit.send(frame);
+            super::enqueue_terminal(permit, frame);
             return Ok(());
         }
         let previous = state.queued.insert(frame.body.as_ptr() as usize, delivery);
         debug_assert!(previous.is_none());
-        permit.send(frame);
+        super::enqueue_terminal(permit, frame);
         Ok(())
     }
 
