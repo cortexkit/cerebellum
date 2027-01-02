@@ -1,5 +1,6 @@
 use super::{
-    CachedReply, CallRecords, Inner, Key, RetainedReply, CACHE_MAX_BYTES, CACHE_MAX_REPLIES,
+    CachedReply, CallRecords, Inner, Key, KeyParts, RetainedReply, CACHE_MAX_BYTES,
+    CACHE_MAX_REPLIES,
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use flate2::{read::DeflateDecoder, write::DeflateEncoder, Compression};
@@ -255,11 +256,19 @@ impl CachedReply {
 impl Inner {
     // Both byte budgets share the same age/count order. Replacing a body in
     // place (packing or changing a withheld reply) must not refresh its age.
-    pub(super) fn set_cached(&mut self, key: &Key, reply: Option<CachedReply>, fresh: bool) {
+    pub(super) fn set_cached(
+        &mut self,
+        key: &dyn KeyParts,
+        reply: Option<CachedReply>,
+        fresh: bool,
+    ) {
         let Some(entry) = self.entries.get_mut(key) else {
             return;
         };
         let was_cached = entry.reply.is_some();
+        if !was_cached && reply.is_none() {
+            return;
+        }
         if let Some(old) = &entry.reply {
             self.cached_bytes.account(old, false);
         }
@@ -275,14 +284,16 @@ impl Inner {
         entry.reply = reply;
         if entry.reply.is_none() || fresh {
             if was_cached {
-                if self.cached.front() == Some(key) {
+                let same = |cached: &Key| cached.parts() == key.parts();
+                if self.cached.front().is_some_and(same) {
                     self.cached.pop_front();
-                } else if let Some(position) = self.cached.iter().position(|cached| cached == key) {
+                } else if let Some(position) = self.cached.iter().position(same) {
                     self.cached.remove(position);
                 }
             }
             entry.cached_at = entry.reply.as_ref().map(|_| Instant::now());
             if entry.reply.is_some() {
+                let (key, _) = self.entries.get_key_value(key).expect("the entry is there");
                 self.cached.push_back(key.clone());
             }
         }

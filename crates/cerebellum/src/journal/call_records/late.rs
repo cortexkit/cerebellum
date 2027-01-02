@@ -213,25 +213,17 @@ pub(super) fn incarnation() -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-pub(super) fn unacked(record: &CallRecord) -> bool {
-    record
-        .handoff
-        .as_ref()
-        .is_some_and(|handoff| !matches!(handoff.phase, Phase::Acked))
+pub(super) fn unacked(handoff: Option<&HeldHandoff>) -> bool {
+    handoff.is_some_and(|handoff| !matches!(handoff.phase, Phase::Acked))
 }
 
-fn event_id(
-    record: &CallRecord,
-    handoff: &HeldHandoff,
-    outcome: LateOutcome,
-    settled_at: u64,
-) -> String {
+fn event_id(key: &Key, handoff: &HeldHandoff, outcome: LateOutcome, settled_at: u64) -> String {
     // Hash a tuple, not concatenated strings: opaque identifiers can contain
     // separators, and two distinct settlements must not share a dedupe key.
     let bytes = serde_json::to_vec(&(
         "browser-handoff/v1",
-        &record.principal,
-        &record.call_key,
+        &*key.0,
+        &*key.1,
         &handoff.scope,
         &handoff.origin,
         outcome,
@@ -253,17 +245,26 @@ pub(super) fn next_seq(inner: &mut Inner, key: &Key) {
         .entries
         .get_mut(key)
         .expect("sequenced record exists")
-        .late_seq = Some(*head);
+        .late_seq = std::num::NonZeroU64::new(*head);
 }
 
 pub(super) fn reconcile(inner: &mut Inner, now_ms: u64) -> Vec<Key> {
     let mut ready = Vec::new();
     let mut keys = Vec::new();
     for (key, entry) in &mut inner.entries {
-        if reconcile_record(&mut entry.record, now_ms) {
-            ready.push(key.clone());
+        if entry
+            .record
+            .handoff
+            .as_ref()
+            .is_some_and(|held| matches!(held.phase, Phase::Pending))
+        {
+            let mut record = entry.record.to_record(key);
+            if reconcile_record(&mut record, now_ms) {
+                entry.record = Row::from_record(record, &mut inner.shared);
+                ready.push(key.clone());
+            }
         }
-        if let Some(settled_at) = result_time(&entry.record) {
+        if let Some(settled_at) = result_time(entry.record.handoff.as_deref()) {
             keys.push((settled_at, key.clone()));
         }
     }
@@ -274,8 +275,8 @@ pub(super) fn reconcile(inner: &mut Inner, now_ms: u64) -> Vec<Key> {
     ready
 }
 
-pub(super) fn result_time(record: &CallRecord) -> Option<u64> {
-    match record.handoff.as_ref()?.phase {
+pub(super) fn result_time(handoff: Option<&HeldHandoff>) -> Option<u64> {
+    match handoff?.phase {
         Phase::Result { settled_at, .. } | Phase::Expired { settled_at, .. } => Some(settled_at),
         Phase::Pending | Phase::Acked => None,
     }
@@ -309,8 +310,8 @@ pub(super) fn reconcile_record(record: &mut CallRecord, now_ms: u64) -> bool {
     true
 }
 
-fn wire_entry(record: &CallRecord) -> Option<LateEntry> {
-    let handoff = record.handoff.as_ref()?;
+fn wire_entry(key: &Key, handoff: Option<&HeldHandoff>) -> Option<LateEntry> {
+    let handoff = handoff?;
     let (kind, id, settled_at, result) = match &handoff.phase {
         Phase::Result {
             outcome,
@@ -323,7 +324,7 @@ fn wire_entry(record: &CallRecord) -> Option<LateEntry> {
             } else {
                 late_results::kinds::RESULT
             },
-            event_id(record, handoff, *outcome, *settled_at),
+            event_id(key, handoff, *outcome, *settled_at),
             *settled_at,
             Some(result_body(handoff, outcome.as_str())),
         ),
@@ -343,8 +344,8 @@ fn wire_entry(record: &CallRecord) -> Option<LateEntry> {
         &handoff.scope.owner,
         &handoff.scope.reference,
         handoff.scope.scope_epoch,
-        &record.principal,
-        &record.call_key,
+        &*key.0,
+        &*key.1,
         id,
         settled_at,
     );
@@ -386,7 +387,7 @@ pub(super) fn retire_ended_scopes(inner: &mut Inner) {
         .values()
         .flat_map(|entry| {
             [
-                entry.record.scope.as_ref(),
+                entry.record.scope(),
                 entry.record.handoff.as_ref().map(|held| &held.scope),
                 entry
                     .browser_hold
@@ -405,12 +406,12 @@ pub(super) fn retire_ended_scopes(inner: &mut Inner) {
     inner.ended_scopes = kept;
 }
 
-pub(super) fn settled_result(record: &CallRecord) -> Option<Value> {
+pub(super) fn settled_result(record: &Row) -> Option<Value> {
     let handoff = record.handoff.as_ref()?;
     let outcome = match handoff.phase {
         Phase::Pending => return None,
         Phase::Result { outcome, .. } => outcome.as_str(),
-        Phase::Expired { .. } | Phase::Acked => record.outcome.as_deref()?,
+        Phase::Expired { .. } | Phase::Acked => record.outcome_text()?,
     };
     Some(result_body(handoff, outcome))
 }
@@ -436,7 +437,7 @@ impl CallRecords {
         if let Some(entry) = inner
             .entries
             .get(key)
-            .and_then(|entry| wire_entry(&entry.record))
+            .and_then(|entry| wire_entry(key, entry.record.handoff.as_deref()))
         {
             self.events
                 .late_result(&entry.custodian, &entry.call_key, &entry.event_id, outcome);
@@ -456,7 +457,7 @@ impl CallRecords {
         if let Some(error) = &inner.broken {
             return Err(error.clone());
         }
-        let key = (principal.to_owned(), call_key.to_owned());
+        let key = Key::from((principal, call_key));
         let entry = inner
             .entries
             .get(&key)
@@ -466,7 +467,7 @@ impl CallRecords {
                 "the consent context has ended".into(),
             ));
         }
-        let mut record = entry.record.clone();
+        let mut record = entry.record.to_record(&key);
         let scope = record
             .scope
             .clone()
@@ -486,8 +487,9 @@ impl CallRecords {
             .as_ref()
             .and_then(|hold| hold.head_scope.as_ref())
             .is_some_and(|scope| inner.ended_scopes.contains(scope));
+        let row = Row::from_record(record, &mut inner.shared);
         let entry = inner.entries.get_mut(&key).unwrap();
-        entry.record = record;
+        entry.record = row;
         entry.ask_id = Some(ask_id.into());
         if head_ended {
             entry.clear_browser_request();
@@ -556,8 +558,9 @@ impl CallRecords {
     /// sending may begin and only the observed deposit result can settle it.
     pub(crate) fn begin_capture_deposit(&self, principal: &str, call_key: &str) -> bool {
         let mut inner = self.lock();
-        let key = (principal.to_owned(), call_key.to_owned());
-        let Some(entry) = inner.entries.get(&key) else {
+        let borrowed = (principal, call_key);
+        let key = &borrowed as &dyn KeyParts;
+        let Some(entry) = inner.entries.get(key) else {
             return false;
         };
         let Some(held) = entry.record.handoff.as_ref() else {
@@ -570,7 +573,7 @@ impl CallRecords {
         {
             return false;
         }
-        inner.entries.get_mut(&key).unwrap().held_dispatched = true;
+        inner.entries.get_mut(key).unwrap().held_dispatched = true;
         true
     }
 
@@ -614,7 +617,7 @@ impl CallRecords {
         let mut inner = self.lock();
         let mut keys = Vec::new();
         for (key, entry) in &mut inner.entries {
-            if entry.conversation_key == conversation {
+            if entry.is_conversation(conversation) {
                 entry.consent_ended = true;
                 if entry
                     .record
@@ -657,7 +660,7 @@ impl CallRecords {
         let mut consumed = false;
         for key in keys {
             if ending == ConsentEnding::Approved && inner.entries[&key].browser_resume.is_some() {
-                let record = inner.entries[&key].record.clone();
+                let record = inner.entries[&key].record.to_record(&key);
                 self.write(&mut inner, &record, now_ms)?;
                 let resume = inner
                     .entries
@@ -733,13 +736,13 @@ impl CallRecords {
         if let Some(error) = &inner.broken {
             return Err(error.clone());
         }
-        let key = (principal.to_owned(), call_key.to_owned());
+        let key = Key::from((principal, call_key));
         let mut record = inner
             .entries
             .get(&key)
             .ok_or_else(|| CallRecordError::Corrupt("held call has no record".into()))?
             .record
-            .clone();
+            .to_record(&key);
         let held = HeldHandoff {
             origin: origin.to_owned(),
             scope: scope.clone(),
@@ -749,8 +752,9 @@ impl CallRecords {
         };
         record.set_pending_handoff(held);
         self.write(&mut inner, &record, now_ms)?;
+        let row = Row::from_record(record, &mut inner.shared);
         let entry = inner.entries.get_mut(&key).expect("held record exists");
-        entry.record = record;
+        entry.record = row;
         // A new login/capture hold must still stop on scope end until its own
         // deposit starts. Claiming the earlier consent is not evidence that
         // the deposit has been sent.
@@ -761,7 +765,7 @@ impl CallRecords {
         if inner.ended_scopes.contains(&scope) {
             self.finish_held_locked(
                 &mut inner,
-                &(principal.into(), call_key.into()),
+                &Key::from((principal, call_key)),
                 LateOutcome::Scope(ScopeEnding::ScopeEnded),
                 now_ms,
             )?;
@@ -779,7 +783,7 @@ impl CallRecords {
         now_ms: u64,
     ) -> Result<(), CallRecordError> {
         let mut inner = self.lock();
-        let key = (principal.to_owned(), call_key.to_owned());
+        let key = Key::from((principal, call_key));
         self.finish_handoff_locked(&mut inner, &key, outcome, now_ms)
     }
 
@@ -803,7 +807,7 @@ impl CallRecords {
         let Some(entry) = inner.entries.get(key) else {
             return Ok(());
         };
-        let mut record = entry.record.clone();
+        let mut record = entry.record.to_record(key);
         let Some(handoff) = record.handoff.as_mut() else {
             return Ok(());
         };
@@ -837,14 +841,16 @@ impl CallRecords {
         // that event must be retried later.
         inner.entries.get_mut(key).unwrap().browser_hold = None;
         self.write(inner, &record, now_ms)?;
-        let result = settled_result(&record).expect("settled handoff has a result");
+        let row = Row::from_record(record, &mut inner.shared);
+        let result = settled_result(&row).expect("settled handoff has a result");
+        let outcome = row.outcome();
         let entry = inner.entries.get_mut(key).expect("settled record exists");
         entry.clear_browser_request();
-        entry.record = record;
+        entry.record = row;
         // A resend must not receive login_pending after its entry was acked:
         // that would create another hold with no remaining settlement to pull.
         if let Some(mut reply) = entry.reply.clone() {
-            reply.replace_result(&result, entry.record.outcome.clone());
+            reply.replace_result(&result, outcome);
             inner.set_cached(key, Some(reply), false);
             inner.trim_cached();
         }
@@ -898,9 +904,9 @@ impl CallRecords {
             } = handoff.phase
             {
                 if now_ms.saturating_sub(settled_at) >= RESULT_RETENTION_MS {
-                    let mut record = entry.record.clone();
+                    let mut record = entry.record.to_record(key);
                     record.handoff.as_mut().expect("handoff exists").phase = Phase::Expired {
-                        event_id: event_id(&entry.record, handoff, outcome, settled_at),
+                        event_id: event_id(key, handoff, outcome, settled_at),
                         settled_at,
                     };
                     expiring.push((key.clone(), record));
@@ -913,7 +919,7 @@ impl CallRecords {
                 .entries
                 .get_mut(&key)
                 .expect("expired record exists")
-                .record = record;
+                .record = Row::from_record(record, &mut inner.shared);
             next_seq(inner, &key);
         }
         let mut groups: HashMap<RetentionGroup, Vec<(u64, Key)>> = HashMap::new();
@@ -953,11 +959,11 @@ impl CallRecords {
             .get(key)
             .expect("acked record exists")
             .record
-            .clone();
+            .to_record(key);
         record.handoff.as_mut().expect("acked handoff exists").phase = Phase::Acked;
         self.write(inner, &record, now_ms)?;
         let entry = inner.entries.get_mut(key).expect("acked record exists");
-        entry.record = record;
+        entry.record = Row::from_record(record, &mut inner.shared);
         entry.late_seq = None;
         Self::release_resumed_reply(inner, key);
         Ok(())
@@ -989,9 +995,14 @@ impl CallRecords {
         let since = request.since.as_ref().map_or(0, |cursor| cursor.seq);
         let mut entries: Vec<_> = inner
             .entries
-            .values()
-            .filter(|entry| entry.record.principal == principal)
-            .filter_map(|entry| Some((entry.late_seq?, wire_entry(&entry.record)?)))
+            .iter()
+            .filter(|(key, _)| &*key.0 == principal)
+            .filter_map(|(key, entry)| {
+                Some((
+                    entry.late_seq?.get(),
+                    wire_entry(key, entry.record.handoff.as_deref())?,
+                ))
+            })
             .filter(|(seq, _)| *seq > since)
             .collect();
         entries.sort_by_key(|(seq, _)| *seq);
@@ -1061,9 +1072,11 @@ impl CallRecords {
         let keys: Vec<_> = inner
             .entries
             .iter()
-            .filter(|(_, entry)| {
-                entry.record.principal == principal
-                    && entry.late_seq.is_some_and(|seq| seq <= request.through.seq)
+            .filter(|(key, entry)| {
+                &*key.0 == principal
+                    && entry
+                        .late_seq
+                        .is_some_and(|seq| seq.get() <= request.through.seq)
             })
             .map(|(key, _)| key.clone())
             .collect();

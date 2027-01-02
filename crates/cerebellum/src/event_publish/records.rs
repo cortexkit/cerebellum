@@ -34,15 +34,32 @@ const MAX_BYTES: usize = 32 * 1024 * 1024;
 const HEADER_BYTES: usize = 16;
 
 enum LoadError {
+    Missing,
     Unreadable,
+    Oversized,
     Unrecognized,
     Damaged,
+}
+
+impl From<io::Error> for LoadError {
+    fn from(error: io::Error) -> Self {
+        if error.kind() == io::ErrorKind::NotFound {
+            Self::Missing
+        } else {
+            Self::Unreadable
+        }
+    }
 }
 
 struct Entry {
     written: u64,
     confirmed: u64,
-    bytes: Vec<u8>,
+    body: Body,
+}
+
+enum Body {
+    Disk(usize),
+    Memory(Vec<u8>),
 }
 
 impl Entry {
@@ -55,18 +72,23 @@ impl Entry {
     }
 
     fn size(&self) -> usize {
-        HEADER_BYTES + self.bytes.len()
+        HEADER_BYTES
+            + match &self.body {
+                Body::Disk(len) => *len,
+                Body::Memory(bytes) => bytes.len(),
+            }
     }
 
-    fn load(path: &Path, id: &str, cap: usize) -> Result<Self, LoadError> {
+    fn load(path: &Path, id: &str, cap: usize) -> Result<(Self, Vec<u8>), LoadError> {
+        if !fs::symlink_metadata(path)?.is_file() {
+            return Err(LoadError::Damaged);
+        }
         let mut contents = Vec::new();
-        File::open(path)
-            .map_err(|_| LoadError::Unreadable)?
+        File::open(path)?
             .take(cap as u64 + 1)
-            .read_to_end(&mut contents)
-            .map_err(|_| LoadError::Unreadable)?;
+            .read_to_end(&mut contents)?;
         if contents.len() > cap {
-            return Err(LoadError::Unreadable);
+            return Err(LoadError::Oversized);
         }
         if contents.len() <= HEADER_BYTES {
             return Err(LoadError::Damaged);
@@ -102,21 +124,22 @@ impl Entry {
         {
             return Err(LoadError::Damaged);
         }
-        Ok(Self {
+        let entry = Self {
             written,
             confirmed,
-            bytes,
-        })
+            body: Body::Disk(bytes.len()),
+        };
+        Ok((entry, bytes))
     }
 }
 
 pub(super) struct Records {
-    entries: HashMap<String, Entry>,
+    entries: HashMap<Arc<str>, Entry>,
     /// Files to keep until expiry, but never read back or replace in this run.
-    unreadable: HashMap<String, u64>,
+    unreadable: HashMap<Arc<str>, u64>,
     unreadable_bytes: u128,
     // Index each deadline once so repeated reads do not grow the index.
-    deadlines: BTreeSet<(u64, u64, String)>,
+    deadlines: BTreeSet<(u64, u64, Arc<str>)>,
     bytes: usize,
     max_count: usize,
     max_bytes: usize,
@@ -211,7 +234,9 @@ impl Records {
             };
             let entry = match file.file_type() {
                 _ if !valid_id(id) => Err(LoadError::Damaged),
-                Ok(kind) if kind.is_file() => Entry::load(&path, id, records.max_bytes),
+                Ok(kind) if kind.is_file() => {
+                    Entry::load(&path, id, records.max_bytes).map(|(entry, _)| entry)
+                }
                 Ok(_) => Err(LoadError::Damaged),
                 Err(_) => Err(LoadError::Unreadable),
             };
@@ -222,7 +247,12 @@ impl Records {
                     records.discard(&path, gauges);
                     continue;
                 }
-                Err(LoadError::Unrecognized | LoadError::Unreadable) => {
+                Err(
+                    LoadError::Unrecognized
+                    | LoadError::Unreadable
+                    | LoadError::Oversized
+                    | LoadError::Missing,
+                ) => {
                     gauges.display_disk_failures.fetch_add(1, Relaxed);
                     records.keep_unreadable(id, &file, gauges);
                     continue;
@@ -231,7 +261,7 @@ impl Records {
             if entry.deadline() <= now {
                 records.discard(&path, gauges);
             } else if records.fits_readable(id, entry.size()) {
-                records.track(id.to_owned(), entry);
+                records.track(id.into(), entry);
             } else {
                 // Only an externally enlarged store can start above these bounds.
                 gauges.failed(Failure::RecordCapacity);
@@ -265,9 +295,10 @@ impl Records {
             return;
         }
         let size = metadata.map_or(0, |metadata| metadata.len());
-        self.unreadable.insert(id.to_owned(), size);
+        let id: Arc<str> = id.into();
+        self.unreadable.insert(id.clone(), size);
         self.unreadable_bytes += u128::from(size);
-        self.deadlines.insert((deadline, written, id.to_owned()));
+        self.deadlines.insert((deadline, written, id));
     }
 
     pub(super) fn now(&self) -> u64 {
@@ -288,7 +319,7 @@ impl Records {
         }
     }
 
-    fn track(&mut self, id: String, entry: Entry) {
+    fn track(&mut self, id: Arc<str>, entry: Entry) {
         if let Some(previous) = self.entries.remove(&id) {
             self.deadlines
                 .remove(&(previous.deadline(), previous.written, id.clone()));
@@ -314,7 +345,7 @@ impl Records {
                 <= self.max_bytes as u128
     }
 
-    fn persist(&mut self, id: &str, entry: &Entry) -> io::Result<()> {
+    fn persist(&mut self, id: &str, written: u64, confirmed: u64, bytes: &[u8]) -> io::Result<()> {
         let Some(path) = self.path(id) else {
             return Ok(());
         };
@@ -334,10 +365,10 @@ impl Records {
             File::open(directory.parent().ok_or(io::ErrorKind::InvalidInput)?)?.sync_all()?;
             self.directory_synced = true;
         }
-        let mut encoded = Vec::with_capacity(entry.size());
-        encoded.extend_from_slice(&entry.written.to_le_bytes());
-        encoded.extend_from_slice(&entry.confirmed.to_le_bytes());
-        encoded.extend_from_slice(&entry.bytes);
+        let mut encoded = Vec::with_capacity(HEADER_BYTES + bytes.len());
+        encoded.extend_from_slice(&written.to_le_bytes());
+        encoded.extend_from_slice(&confirmed.to_le_bytes());
+        encoded.extend_from_slice(bytes);
         crate::private_content::write_atomically(&path, &encoded)
     }
 
@@ -381,29 +412,25 @@ impl Records {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         self.expire(now, gauges)?;
-        if self.unreadable.contains_key(&id) {
+        if self.unreadable.contains_key(id.as_str()) {
             // The reader already has this file's identifier. A retry of the same
             // call must not replace the record that identifier refers to.
             return Err(io::ErrorKind::AlreadyExists.into());
         }
         let (written, confirmed) = self
             .entries
-            .get(&id)
+            .get(id.as_str())
             .map_or((now, 0), |entry| (entry.written, entry.confirmed));
-        let entry = Entry {
-            written,
-            confirmed,
-            bytes,
-        };
-        if !self.fits(&id, entry.size()) {
+        let size = HEADER_BYTES + bytes.len();
+        if !self.fits(&id, size) {
             return Ok(false);
         }
-        if let Err(error) = self.persist(&id, &entry) {
+        if let Err(error) = self.persist(&id, written, confirmed, &bytes) {
             // A rename can succeed even if the subsequent directory sync fails.
             // Don't let a new, unindexed file get around the size bound.
             if let Some(path) = self.path(&id) {
-                if let Some(previous) = self.entries.get(&id) {
-                    if entry.size() > previous.size()
+                if let Some(previous) = self.entries.get(id.as_str()) {
+                    if size > previous.size()
                         && fs::symlink_metadata(&path)
                             .is_ok_and(|metadata| metadata.len() > previous.size() as u64)
                     {
@@ -415,7 +442,19 @@ impl Records {
             }
             return Err(error);
         }
-        self.track(id, entry);
+        let body = if self.directory.is_some() {
+            Body::Disk(bytes.len())
+        } else {
+            Body::Memory(bytes)
+        };
+        self.track(
+            id.into(),
+            Entry {
+                written,
+                confirmed,
+                body,
+            },
+        );
         self.update_held(gauges);
         Ok(true)
     }
@@ -425,27 +464,82 @@ impl Records {
         if self.expire(now, gauges).is_err() {
             gauges.display_disk_failures.fetch_add(1, Relaxed);
         }
-        self.entries
-            .get(id)
-            .filter(|entry| entry.deadline() > now)
-            .map(|entry| entry.bytes.clone())
-    }
-
-    pub(super) fn confirm_read(&mut self, id: &str, now: u64) -> io::Result<()> {
-        let Some(entry) = self
+        let entry = self
             .entries
             .get(id)
-            .filter(|entry| entry.confirmed == 0 && entry.deadline() > now)
+            .filter(|entry| entry.deadline() > now)?;
+        match &entry.body {
+            Body::Memory(bytes) => Some(bytes.clone()),
+            Body::Disk(_) => self.read_disk(id, gauges),
+        }
+    }
+
+    fn read_disk(&mut self, id: &str, gauges: &Gauges) -> Option<Vec<u8>> {
+        let entry = self.entries.get(id)?;
+        let path = self.path(id)?;
+        let directory_present = match check_private_directory(self.directory.as_deref()?) {
+            Ok(()) => true,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Err(_) => {
+                gauges.display_disk_failures.fetch_add(1, Relaxed);
+                self.writable = false;
+                return None;
+            }
+        };
+        let loaded = directory_present.then(|| Entry::load(&path, id, entry.size()));
+        match loaded {
+            // The file can already say that it was read when this entry doesn't:
+            // a save can fail after it replaced the file.
+            Some(Ok((disk, bytes)))
+                if (disk.written, disk.size()) == (entry.written, entry.size()) =>
+            {
+                return Some(bytes)
+            }
+            Some(Err(LoadError::Unreadable | LoadError::Unrecognized)) => {
+                gauges.display_disk_failures.fetch_add(1, Relaxed);
+                return None;
+            }
+            _ => {}
+        }
+        // An indexed file already passed validation. A missing or different
+        // file does not fulfill the outstanding pointer, and confirmation must
+        // not recreate it from stale data.
+        let (id, entry) = self.entries.remove_entry(id).unwrap();
+        self.deadlines
+            .remove(&(entry.deadline(), entry.written, id));
+        self.bytes -= entry.size();
+        gauges.display_damaged.fetch_add(1, Relaxed);
+        if directory_present {
+            self.discard(&path, gauges);
+        }
+        self.update_held(gauges);
+        None
+    }
+
+    pub(super) fn confirm_read(&mut self, id: &str, now: u64, gauges: &Gauges) -> io::Result<()> {
+        let Some((stored_id, entry)) = self
+            .entries
+            .get_key_value(id)
+            .filter(|(_, entry)| entry.confirmed == 0 && entry.deadline() > now)
         else {
             return Ok(());
         };
-        let confirmed = Entry {
-            written: entry.written,
-            confirmed: now.max(entry.written).max(1),
-            bytes: entry.bytes.clone(),
-        };
-        self.persist(id, &confirmed)?;
-        self.track(id.to_owned(), confirmed);
+        let stored_id = stored_id.clone();
+        let written = entry.written;
+        let confirmed = now.max(written).max(1);
+        let previous = entry.deadline();
+        if matches!(entry.body, Body::Disk(_)) {
+            let Some(bytes) = self.read_disk(id, gauges) else {
+                return Ok(());
+            };
+            self.persist(id, written, confirmed, &bytes)?;
+        }
+        let entry = self.entries.get_mut(id).unwrap();
+        entry.confirmed = confirmed;
+        self.deadlines
+            .remove(&(previous, written, stored_id.clone()));
+        self.deadlines
+            .insert((entry.deadline(), written, stored_id));
         Ok(())
     }
 }

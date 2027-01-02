@@ -517,7 +517,7 @@ impl Publisher {
             DisplayStore::Memory(records) => {
                 records.try_lock().map_err(|_| ()).and_then(|mut records| {
                     let now = records.now();
-                    records.confirm_read(&id, now).map_err(|_| ())
+                    records.confirm_read(&id, now, &self.gauges).map_err(|_| ())
                 })
             }
             DisplayStore::Disk(records) => records.confirm_read(id),

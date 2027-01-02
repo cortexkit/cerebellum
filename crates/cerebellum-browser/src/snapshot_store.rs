@@ -1097,8 +1097,8 @@ mod tests {
             decoded,
             "the picture was copied"
         );
-        assert_eq!(store.pin_count(&snapshot_id), 1);
         assert_eq!(crate::coordinate::encode_base64(pinned.image_bytes()), PNG);
+        assert_eq!(store.pin_count(&snapshot_id), 1);
     }
 
     #[test]

@@ -82,9 +82,13 @@ mod recovery;
 mod retained_reply;
 pub(crate) use retained_reply::PackAfterHandoff;
 use retained_reply::{CacheBytes, Packing};
+mod row;
+#[cfg(test)]
+mod row_tests;
 pub(crate) mod startup;
 pub(crate) use browser_resume::{BrowserHold, BrowserResume};
 pub use late::{ConsentEnding, HandoffEnding, HeldHandoff};
+use row::{Entry, Key, KeyParts, Local, LocalTool, Row, Shared, Word};
 
 /// The file name in the local call records directory.
 pub const CALL_RECORD_FILE: &str = "call_records.jsonl";
@@ -275,10 +279,6 @@ impl CallRecord {
         self.outcome = Some(outcome.into());
         self.refusal_reason = None;
         self.handoff = Some(held);
-    }
-
-    fn last_written_ms(&self) -> u64 {
-        self.settled_at_ms.unwrap_or(self.started_at_ms)
     }
 }
 
@@ -852,8 +852,8 @@ pub struct CallTicket {
 }
 
 impl CallTicket {
-    pub(crate) fn identity(&self) -> &(String, String) {
-        &self.key
+    pub(crate) fn identity(&self) -> (String, String) {
+        (self.key.0.to_string(), self.key.1.to_string())
     }
 
     pub(crate) fn started(&self) -> &std::sync::Arc<CallSnapshot> {
@@ -921,7 +921,7 @@ pub(crate) struct ReplayTool {
 }
 
 /// Route admission for the original action, not the action named on a retry.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum ReplayAction {
     /// There is no separate route admission for ability actions or for a
     /// flat request that could not be translated into an action.
@@ -1004,34 +1004,7 @@ pub fn withdraw_answer(snapshot: &CallSnapshot) -> Value {
     }
 }
 
-type Key = (String, String);
 type MailAdmission = Arc<std::sync::OnceLock<RecordedMail>>;
-
-#[derive(Debug)]
-struct Entry {
-    replay_tool: Option<ReplayTool>,
-    ability_grant: Option<KeptGrant>,
-    mail_admission: MailAdmission,
-    mail_reply_policy: Option<MailReplyPolicy>,
-    /// The permission of an ability call ended before its reply left.
-    ability_withheld: bool,
-    browser_resume: Option<BrowserResume>,
-    browser_hold: Option<BrowserHold>,
-    resumed_result: bool,
-    consent_ended: bool,
-    // Capture can start depositing after its held reply. Process-local only:
-    // pending captures restart as handoff_interrupted, without a dispatch mark.
-    held_dispatched: bool,
-    record: CallRecord,
-    conversation_key: String,
-    ask_id: Option<String>,
-    // A Cancel frame detached this call's card. If the process restarts before
-    // the matching Stop arrives, the card can stay open like any other detach.
-    cancelled_wait: Option<String>,
-    reply: Option<CachedReply>,
-    cached_at: Option<Instant>,
-    late_seq: Option<u64>,
-}
 
 impl Entry {
     fn snapshot(&self) -> CallSnapshot {
@@ -1040,24 +1013,24 @@ impl Entry {
         // an issued command's outcome.
         let withheld = self
             .record
-            .settled_at_ms
-            .and(self.mail_admission.get())
+            .settled_at_ms()
+            .and(self.mail())
             .and_then(RecordedMail::safe_reply)
             .and_then(|safe| match safe {
                 SafeReply::Withheld(body) => body["outcome"].as_str().map(str::to_owned),
                 SafeReply::Redacted(_) => None,
             });
         CallSnapshot {
-            scope: self.record.scope.clone(),
+            scope: self.record.scope().cloned(),
             state: self.record.state,
-            outcome: withheld.or_else(|| self.record.outcome.clone()),
-            refusal_reason: self.record.refusal_reason.clone(),
+            outcome: withheld.or_else(|| self.record.outcome()),
+            refusal_reason: self.record.refusal_reason(),
             ask_id: self.ask_id.clone(),
             // Withdraw has its own admission and does not check ability grants.
             reply: (!self
                 .replay_tool
                 .as_ref()
-                .is_some_and(ReplayTool::runs_under_grant))
+                .is_some_and(LocalTool::runs_under_grant))
             .then(|| self.reply.clone())
             .flatten(),
         }
@@ -1074,10 +1047,11 @@ struct Inner {
     retention_start_ms: u64,
     appended_since_compaction: usize,
     entries: HashMap<Key, Entry>,
+    shared: Shared,
     cached: VecDeque<Key>,
     cached_bytes: CacheBytes,
     incarnation: String,
-    late_heads: HashMap<String, u64>,
+    late_heads: HashMap<Word, u64>,
     handoffs: HashMap<String, Key>,
     ended_scopes: std::collections::HashSet<ScopeIdentity>,
 }
@@ -1182,31 +1156,40 @@ impl CallRecords {
         key: String,
         mail: crate::ability_grants::mail_limit::RecordedMail,
     ) {
-        if let Some(entry) = self.lock().entries.get_mut(&(principal, key)) {
+        if let Some(entry) = self
+            .lock()
+            .entries
+            .get_mut(&(principal.as_str(), key.as_str()) as &dyn KeyParts)
+        {
             if entry
                 .replay_tool
                 .as_ref()
-                .is_some_and(ReplayTool::runs_under_grant)
+                .is_some_and(LocalTool::runs_under_grant)
                 && entry.record.state == CallState::Started
             {
-                let _ = entry.mail_admission.set(mail);
+                if let Some(admission) = &entry.mail_admission {
+                    let _ = admission.set(mail);
+                }
             }
         }
     }
 
     pub(crate) fn bind_mail_reply_policy(
         &self,
-        key: &Key,
+        key: &(String, String),
         mail: &RecordedMail,
         policy: MailReplyPolicy,
     ) {
-        if let Some(entry) = self.lock().entries.get_mut(key) {
+        if let Some(entry) = self
+            .lock()
+            .entries
+            .get_mut(&(key.0.as_str(), key.1.as_str()) as &dyn KeyParts)
+        {
             if entry
-                .mail_admission
-                .get()
+                .mail()
                 .is_some_and(|original| original.same_call(mail))
             {
-                entry.mail_reply_policy = Some(policy);
+                entry.mail_reply_policy = Some(Box::new(policy));
             }
         }
     }
@@ -1215,16 +1198,17 @@ impl CallRecords {
     /// to be safe. Key reuse and reply eviction can happen after lookup.
     pub(crate) fn mail_payload(
         &self,
-        key: &Key,
+        key: &(String, String),
         mail: &RecordedMail,
         hold: Option<&ReplayHold>,
     ) -> MailPayload {
+        let borrowed = (key.0.as_str(), key.1.as_str());
+        let key = &borrowed as &dyn KeyParts;
         let mut inner = self.lock();
         Self::expire_reply(&mut inner, key);
         let Some(entry) = inner.entries.get(key).filter(|entry| {
             entry
-                .mail_admission
-                .get()
+                .mail()
                 .is_some_and(|original| original.same_call(mail))
         }) else {
             return MailPayload::Missing;
@@ -1240,17 +1224,23 @@ impl CallRecords {
         }
     }
 
-    pub(crate) fn keep_safe_mail_reply(&self, key: &Key, mail: &RecordedMail, template: Frame) {
+    pub(crate) fn keep_safe_mail_reply(
+        &self,
+        key: &(String, String),
+        mail: &RecordedMail,
+        template: Frame,
+    ) {
         let Some(safe) = mail.safe_reply() else {
             return;
         };
+        let borrowed = (key.0.as_str(), key.1.as_str());
+        let key = &borrowed as &dyn KeyParts;
         let mut inner = self.lock();
         Self::expire_reply(&mut inner, key);
         let Some(entry) = inner.entries.get_mut(key).filter(|entry| {
-            entry.record.settled_at_ms.is_some()
+            entry.record.settled_at_ms().is_some()
                 && entry
-                    .mail_admission
-                    .get()
+                    .mail()
                     .is_some_and(|original| original.same_call(mail))
         }) else {
             // Settlement reads the call's choice as well. If the key was reused,
@@ -1260,23 +1250,30 @@ impl CallRecords {
         if entry.reply.is_none() {
             return;
         }
-        let mut safe = CachedReply::for_mail(template, &safe, entry.record.outcome.clone());
+        let mut safe = CachedReply::for_mail(template, &safe, entry.record.outcome());
         let retained = Arc::make_mut(&mut safe.0);
-        retained.action = entry.replay_tool.as_ref().map(|tool| tool.action.clone());
+        retained.action = entry
+            .replay_tool
+            .as_ref()
+            .map(|tool| (*tool.action).clone());
         let fits = safe.0.frame.body.len() <= CACHE_MAX_REPLY_BYTES;
         inner.set_cached(key, fits.then_some(safe), false);
         inner.trim_cached();
     }
 
     pub(crate) fn bind_ability_grant(&self, principal: String, key: String, grant: KeptGrant) {
-        if let Some(entry) = self.lock().entries.get_mut(&(principal, key)) {
+        if let Some(entry) = self
+            .lock()
+            .entries
+            .get_mut(&(principal.as_str(), key.as_str()) as &dyn KeyParts)
+        {
             if entry
                 .replay_tool
                 .as_ref()
-                .is_some_and(ReplayTool::runs_under_grant)
+                .is_some_and(LocalTool::runs_under_grant)
                 && entry.record.state == CallState::Started
             {
-                entry.ability_grant = Some(grant);
+                entry.ability_grant = Some(Box::new(grant));
             }
         }
     }
@@ -1286,12 +1283,13 @@ impl CallRecords {
     /// The kept grant still answers a repeat of the call.
     pub(crate) fn withhold_ability_reply(&self, principal: String, key: String) {
         let mut inner = self.lock();
-        let key = (principal, key);
-        if let Some(entry) = inner.entries.get_mut(&key) {
+        let borrowed = (principal.as_str(), key.as_str());
+        let key = &borrowed as &dyn KeyParts;
+        if let Some(entry) = inner.entries.get_mut(key) {
             entry.ability_withheld = true;
             if let Some(mut reply) = entry.reply.clone() {
                 reply.withhold_ability();
-                inner.set_cached(&key, Some(reply), false);
+                inner.set_cached(key, Some(reply), false);
             }
         }
     }
@@ -1354,6 +1352,7 @@ impl CallRecords {
                 retention_start_ms: 0,
                 appended_since_compaction: 0,
                 entries: HashMap::new(),
+                shared: Shared::default(),
                 cached: VecDeque::new(),
                 cached_bytes,
                 incarnation: late::incarnation(),
@@ -1409,6 +1408,7 @@ impl CallRecords {
             retention_start_ms: now_ms,
             appended_since_compaction: 0,
             entries: HashMap::new(),
+            shared: Shared::default(),
             cached: VecDeque::new(),
             cached_bytes: CacheBytes::default(),
             incarnation: late::incarnation(),
@@ -1423,8 +1423,12 @@ impl CallRecords {
                 record.state = CallState::Unknown;
                 reconciled = true;
             }
-            let key = (record.principal.clone(), record.call_key.clone());
-            inner.entries.insert(key, Entry::from_disk(record));
+            let key = Key(
+                inner.shared.word(record.principal.clone()),
+                record.call_key.as_str().into(),
+            );
+            let row = Row::from_record(record, &mut inner.shared);
+            inner.entries.insert(key, Entry::new(row, None));
         }
         let records = Self {
             display: std::sync::OnceLock::new(),
@@ -1487,7 +1491,7 @@ impl CallRecords {
         inner.entries.retain(|key, entry| {
             Some(key) == keep
                 || entry.record.state == CallState::Started
-                || late::unacked(&entry.record)
+                || late::unacked(entry.record.handoff.as_deref())
                 || entry.record.last_written_ms().max(started) >= horizon
         });
         if inner.entries.len() > MAX_RECORDS {
@@ -1497,7 +1501,7 @@ impl CallRecords {
                 .filter(|(key, entry)| {
                     Some(*key) != keep
                         && entry.record.state != CallState::Started
-                        && !late::unacked(&entry.record)
+                        && !late::unacked(entry.record.handoff.as_deref())
                 })
                 .map(|(key, entry)| (entry.record.last_written_ms(), key.clone()))
                 .collect();
@@ -1513,6 +1517,7 @@ impl CallRecords {
             inner.cached.retain(|key| entries.contains_key(key));
             inner.rebuild_cache_bytes();
         }
+        inner.shared.prune();
         late::retire_ended_scopes(inner);
         dropped
     }
@@ -1556,23 +1561,28 @@ impl CallRecords {
     ) -> Result<(), CallRecordError> {
         let mut bytes = header(CALL_RECORD_VERSION);
         let replaced =
-            |key: &Key| incoming.is_some_and(|r| r.principal == key.0 && r.call_key == key.1);
-        let mut records: Vec<&CallRecord> = inner
+            |key: &Key| incoming.is_some_and(|r| r.principal == *key.0 && r.call_key == *key.1);
+        let mut records: Vec<_> = inner
             .entries
             .iter()
             .filter(|(key, _)| !replaced(key))
-            .map(|(_, entry)| &entry.record)
-            .chain(incoming)
+            .map(|(key, entry)| {
+                (
+                    (entry.record.started_at_ms, &*key.0, &*key.1),
+                    Some((key, &entry.record)),
+                )
+            })
             .collect();
-        records.sort_by(|left, right| {
-            (left.started_at_ms, &left.principal, &left.call_key).cmp(&(
-                right.started_at_ms,
-                &right.principal,
-                &right.call_key,
-            ))
-        });
-        for record in records {
-            bytes.extend(line(record)?);
+        if let Some(record) = incoming {
+            records.push((
+                (record.started_at_ms, &record.principal, &record.call_key),
+                None,
+            ));
+        }
+        records.sort_by_key(|(order, _)| *order);
+        for (_, row) in records {
+            let record = row.map(|(key, row)| row.to_record(key));
+            bytes.extend(line(record.as_ref().or(incoming).unwrap())?);
         }
         self.check_journal_write(inner, self.storage.replace(&bytes), incoming)?;
         inner.appended_since_compaction = 0;
@@ -1592,7 +1602,7 @@ impl CallRecords {
         self.check_journal_write(inner, self.storage.append(&bytes), Some(record))?;
         inner.appended_since_compaction += 1;
         if inner.appended_since_compaction >= MAX_RECORDS {
-            let key: Key = (record.principal.clone(), record.call_key.clone());
+            let key = Key::from((record.principal.as_str(), record.call_key.as_str()));
             Self::apply_retention(inner, now_ms, Some(&key));
             self.compact_with(inner, Some(record))?;
         }
@@ -1600,7 +1610,7 @@ impl CallRecords {
     }
 
     /// Drop a held reply that has outlived the cache's age bound.
-    fn expire_reply(inner: &mut Inner, key: &Key) {
+    fn expire_reply(inner: &mut Inner, key: &dyn KeyParts) {
         let Some(entry) = inner.entries.get_mut(key) else {
             return;
         };
@@ -1691,12 +1701,13 @@ impl CallRecords {
         if let Err(error) = self.try_recover(&mut inner, now_ms) {
             return Begin::Unavailable(error);
         }
-        let key: Key = (principal.to_string(), call_key.to_string());
-        Self::expire_reply(&mut inner, &key);
-        if let Some(entry) = inner.entries.get(&key) {
+        let borrowed = (principal, call_key);
+        let key = &borrowed as &dyn KeyParts;
+        Self::expire_reply(&mut inner, key);
+        if let Some(entry) = inner.entries.get(key) {
             // A runner head sees keys in its own stamped scope only. Treat
             // another scope's key as unknown before inspecting its caller.
-            if runner_head && entry.record.scope != scope {
+            if runner_head && entry.record.scope() != scope.as_ref() {
                 return Begin::ScopeMismatch;
             }
             // Carriers can act for multiple agents and conversations under
@@ -1706,10 +1717,10 @@ impl CallRecords {
             // so the dispatcher can check that agent's current ability grant.
             let matches_caller = match (&entry.replay_tool, &replay_tool) {
                 (Some(original), Some(caller)) => {
-                    entry.record.scope == scope
-                        && entry.conversation_key == conversation_key
-                        && original.name == caller.name
-                        && original.agent == caller.agent
+                    entry.record.scope() == scope.as_ref()
+                        && entry.is_conversation(conversation_key)
+                        && original.name.as_deref() == caller.name.as_deref()
+                        && original.agent.as_deref() == caller.agent.as_deref()
                         && entry.reply.as_ref().is_none_or(|reply| {
                             caller.name.is_some()
                                 && reply.action().is_some()
@@ -1718,24 +1729,25 @@ impl CallRecords {
                 }
                 // A reopened record can report that no body is retained, but
                 // a record lacking the wire caller's identity cannot replay.
-                (None, Some(_)) => entry.record.scope == scope && entry.reply.is_none(),
+                (None, Some(_)) => entry.record.scope() == scope.as_ref() && entry.reply.is_none(),
                 (Some(_), None) => false,
                 (None, None) => true,
             };
             if !matches_caller {
                 return Begin::ReplayRefused;
             }
-            if let Some(mail) = entry.mail_admission.get() {
-                if entry.record.settled_at_ms.is_some() && entry.reply.is_some() {
+            if let Some(mail) = entry.mail() {
+                if entry.record.settled_at_ms().is_some() && entry.reply.is_some() {
                     if let Some(tool) = &entry.replay_tool {
                         return Begin::MailReplay(Box::new(MailReplay {
                             mail: mail.clone(),
-                            action: tool.action.clone(),
-                            outcome: entry.record.outcome.clone(),
-                            kept: entry.ability_grant.clone(),
+                            action: (*tool.action).clone(),
+                            outcome: entry.record.outcome(),
+                            kept: entry.ability_grant.as_deref().cloned(),
                             policy: entry
                                 .mail_reply_policy
-                                .clone()
+                                .as_deref()
+                                .cloned()
                                 .unwrap_or_else(MailReplyPolicy::without_saved_policy),
                             found_at: tokio::time::Instant::now(),
                         }));
@@ -1743,7 +1755,7 @@ impl CallRecords {
                 }
             }
             return match entry.record.state {
-                CallState::Started | CallState::Asked if entry.record.settled_at_ms.is_none() => {
+                CallState::Started | CallState::Asked if entry.record.settled_at_ms().is_none() => {
                     Begin::InFlight
                 }
                 CallState::Unknown if entry.reply.is_none() => Begin::OutcomeUnknown,
@@ -1753,7 +1765,7 @@ impl CallRecords {
                 | CallState::Asked
                 | CallState::Unknown => match &entry.reply {
                     Some(reply)
-                        if entry.mail_admission.get().is_none()
+                        if entry.mail().is_none()
                             && replay_tool
                                 .as_ref()
                                 .is_some_and(ReplayTool::runs_under_grant) =>
@@ -1761,14 +1773,12 @@ impl CallRecords {
                         Begin::AbilityReplay(
                             reply.clone(),
                             entry.record.state,
-                            entry.ability_grant.clone(),
+                            entry.ability_grant.as_deref().cloned(),
                         )
                     }
-                    Some(reply) if entry.mail_admission.get().is_none() => {
-                        Begin::Replay(reply.clone())
-                    }
+                    Some(reply) if entry.mail().is_none() => Begin::Replay(reply.clone()),
                     _ => Begin::NotRetained {
-                        outcome: entry.record.outcome.clone(),
+                        outcome: entry.record.outcome(),
                     },
                 },
             };
@@ -1790,27 +1800,18 @@ impl CallRecords {
         if let Err(error) = self.write(&mut inner, &record, now_ms) {
             return Begin::Unavailable(error);
         }
-        let entry = Entry {
-            replay_tool,
-            ability_grant: None,
-            mail_admission: MailAdmission::default(),
-            mail_reply_policy: None,
-            ability_withheld: false,
-            browser_resume: None,
-            browser_hold: None,
-            resumed_result: false,
-            consent_ended: false,
-            held_dispatched: false,
-            record,
-            conversation_key: conversation_key.to_string(),
-            ask_id: None,
-            cancelled_wait: None,
-            reply: None,
-            cached_at: None,
-            late_seq: None,
-        };
+        let key = Key(inner.shared.word(record.principal.clone()), call_key.into());
+        let mail_admission = MailAdmission::default();
+        let entry = Entry::new(
+            Row::from_record(record, &mut inner.shared),
+            Some(Box::new(Local {
+                replay_tool: replay_tool.map(|tool| LocalTool::new(tool, &mut inner.shared)),
+                mail_admission: Some(mail_admission.clone()),
+                conversation_key: Some(inner.shared.word(conversation_key.to_owned())),
+                ..Local::default()
+            })),
+        );
         let started = std::sync::Arc::new(entry.snapshot());
-        let mail_admission = Arc::clone(&entry.mail_admission);
         inner.entries.insert(key.clone(), entry);
         Begin::Execute(CallTicket {
             key,
@@ -1841,22 +1842,27 @@ impl CallRecords {
         let mut guard = self.lock();
         let inner = &mut *guard;
         let entry = inner.entries.get_mut(&ticket.key)?;
-        if entry.resumed_result || !Arc::ptr_eq(&entry.mail_admission, &ticket.mail_admission) {
+        if entry.resumed_result
+            || !entry
+                .mail_admission
+                .as_ref()
+                .is_some_and(|admission| Arc::ptr_eq(admission, &ticket.mail_admission))
+        {
             return None;
         }
         if let Some(result) = late::settled_result(&entry.record) {
             // A fast resume may settle before the initial held reply is cached.
             // Preserve that ending instead of caching an already-obsolete hold.
             settlement.state = entry.record.state;
-            settlement.outcome = entry.record.outcome.clone();
-            settlement.refusal_reason = entry.record.refusal_reason.clone();
+            settlement.outcome = entry.record.outcome();
+            settlement.refusal_reason = entry.record.refusal_reason();
             if let Some(reply) = settlement.reply.as_mut() {
                 reply.replace_result(&result, settlement.outcome.clone());
             }
         } else if let Some((state, outcome)) = entry
             .record
             .handoff
-            .as_ref()
+            .as_deref()
             .and_then(HeldHandoff::pending_call)
         {
             // A durable hold takes precedence over the first reply's outcome:
@@ -1870,10 +1876,7 @@ impl CallRecords {
                 .as_ref()
                 .and_then(|held| held.consent.clone());
         }
-        let safe = entry
-            .mail_admission
-            .get()
-            .and_then(RecordedMail::safe_reply);
+        let safe = entry.mail().and_then(RecordedMail::safe_reply);
         if let (Some(safe), Some(reply)) = (&safe, settlement.reply.as_mut()) {
             let gate = reply.0.packing.gate();
             *reply = CachedReply::for_mail(
@@ -1886,12 +1889,9 @@ impl CallRecords {
             );
             Arc::make_mut(&mut reply.0).packing.delay_until(gate);
         }
-        entry.record.state = settlement.state;
-        entry.record.outcome = settlement.outcome;
-        entry.record.refusal_reason = settlement.refusal_reason;
-        entry.record.effect_status = settlement.effect_status;
-        entry.record.posts_returned = settlement.posts_returned;
-        entry.record.settled_at_ms = Some(now_ms);
+        entry
+            .record
+            .apply_settlement(&mut settlement, now_ms, &mut inner.shared);
         entry.ask_id = settlement.ask_id;
         if !entry
             .record
@@ -1901,7 +1901,7 @@ impl CallRecords {
         {
             entry.clear_browser_request();
         }
-        let record = entry.record.clone();
+        let record = entry.record.to_record(&ticket.key);
         let written = self.write(inner, &record, now_ms);
         if inner.entries[&ticket.key].ability_withheld {
             if let Some(reply) = settlement.reply.as_mut() {
@@ -1914,12 +1914,16 @@ impl CallRecords {
         {
             if let Some(entry) = inner.entries.get_mut(&ticket.key) {
                 let retained = Arc::make_mut(&mut reply.0);
-                retained.action = entry.replay_tool.as_ref().map(|tool| tool.action.clone());
-                retained.outcome = entry.record.outcome.clone();
+                retained.action = entry
+                    .replay_tool
+                    .as_ref()
+                    .map(|tool| (*tool.action).clone());
+                retained.outcome = entry.record.outcome();
                 inner.set_cached(&ticket.key, Some(reply), true);
             }
             inner.trim_cached();
         }
+        inner.entries.get_mut(&ticket.key)?.compact_local();
         Some(written)
     }
 
@@ -1940,7 +1944,11 @@ impl CallRecords {
     ) -> Option<Result<(), CallRecordError>> {
         let mut inner = self.lock();
         let entry = inner.entries.get_mut(&ticket.key)?;
-        if !Arc::ptr_eq(&entry.mail_admission, &ticket.mail_admission) {
+        if !entry
+            .mail_admission
+            .as_ref()
+            .is_some_and(|admission| Arc::ptr_eq(admission, &ticket.mail_admission))
+        {
             return None;
         }
         entry.clear_browser_request();
@@ -1948,8 +1956,9 @@ impl CallRecords {
             return None;
         }
         entry.record.state = CallState::Unknown;
-        entry.record.settled_at_ms = Some(now_ms);
-        let record = entry.record.clone();
+        entry.record.settle_at(now_ms);
+        let record = entry.record.to_record(&ticket.key);
+        entry.compact_local();
         Some(self.write(&mut inner, &record, now_ms))
     }
 
@@ -1959,19 +1968,16 @@ impl CallRecords {
         if let Some(error) = inner.broken.clone() {
             return Lookup::Unavailable(error);
         }
-        let key: Key = (principal.to_string(), call_key.to_string());
-        Self::expire_reply(&mut inner, &key);
-        if let Some(entry) = inner.entries.get(&key) {
+        let borrowed = (principal, call_key);
+        let key = &borrowed as &dyn KeyParts;
+        Self::expire_reply(&mut inner, key);
+        if let Some(entry) = inner.entries.get(key) {
             return Lookup::Own(entry.snapshot());
         }
         // A scope's owner withdrawing a call it did not raise names the
         // carrier and comes through [`Self::lookup_exact`] instead; here only
         // the principal that raised the call finds it.
-        if inner
-            .entries
-            .keys()
-            .any(|(_, recorded_key)| recorded_key == call_key)
-        {
+        if inner.entries.keys().any(|key| key.1.as_ref() == call_key) {
             return Lookup::OtherPrincipal;
         }
         Lookup::Unknown
@@ -1983,7 +1989,7 @@ impl CallRecords {
         let reply = self
             .lock()
             .entries
-            .get(&(principal.into(), call_key.into()))?
+            .get(&(principal, call_key) as &dyn KeyParts)?
             .reply
             .clone()?;
         Some(reply.0.packing.unpack(&reply.0.frame.body).into_owned())
@@ -1997,7 +2003,7 @@ impl CallRecords {
         mutate: impl FnOnce(&mut Frame, &mut usize),
     ) {
         let mut inner = self.lock();
-        let key = (principal.into(), call_key.into());
+        let key = Key::from((principal, call_key));
         let entry = inner.entries.get(&key).expect("settled keyed read");
         let mut reply = entry.reply.clone().expect("retained reply");
         let retained = Arc::make_mut(&mut reply.0);
@@ -2022,9 +2028,10 @@ impl CallRecords {
         if let Some(error) = inner.broken.clone() {
             return Lookup::Unavailable(error);
         }
-        let key: Key = (carrier.to_string(), call_key.to_string());
-        Self::expire_reply(&mut inner, &key);
-        match inner.entries.get(&key) {
+        let borrowed = (carrier, call_key);
+        let key = &borrowed as &dyn KeyParts;
+        Self::expire_reply(&mut inner, key);
+        match inner.entries.get(key) {
             Some(entry) => Lookup::Own(entry.snapshot()),
             None => Lookup::Unknown,
         }
@@ -2041,10 +2048,10 @@ impl CallRecords {
         let mut guard = self.lock();
         let inner = &mut *guard;
         for entry in inner.entries.values_mut() {
-            if entry.conversation_key == conversation_key {
+            if entry.is_conversation(conversation_key) {
                 entry.clear_browser_request();
             }
-            if entry.conversation_key == conversation_key && entry.reply.is_some() {
+            if entry.is_conversation(conversation_key) && entry.reply.is_some() {
                 entry.reply = None;
                 entry.cached_at = None;
             }
@@ -2444,7 +2451,8 @@ mod tests {
             let ticket = executed(records.begin("direct", key, "c", 1));
             records.settle(ticket, Settlement::from_reply(&reply(body), ran()), 2);
             let inner = records.lock();
-            let record = &inner.entries[&("direct".to_string(), key.to_string())].record;
+            let table_key = Key::from(("direct", key));
+            let record = inner.entries[&table_key].record.to_record(&table_key);
             assert_eq!(record.posts_returned, Some(2), "{key}");
             assert_eq!(record.outcome.as_deref(), Some("dispatch_failed"), "{key}");
         }

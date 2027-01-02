@@ -2868,6 +2868,7 @@ mod tests {
         let mut journal = DurableLaunchJournal::open(
             JournalConfig {
                 journal_retention_bytes: 64 * 1024,
+                journal_finished_history_bytes: 64 * 1024,
                 journal_max_entry_bytes: 32 * 1024,
             },
             storage.clone(),
@@ -2907,6 +2908,7 @@ mod tests {
         let reopened = DurableLaunchJournal::open(
             JournalConfig {
                 journal_retention_bytes: 64 * 1024,
+                journal_finished_history_bytes: 64 * 1024,
                 journal_max_entry_bytes: 32 * 1024,
             },
             storage,
@@ -2950,6 +2952,7 @@ mod tests {
         DurableLaunchJournal::open(
             JournalConfig {
                 journal_retention_bytes: 64 * 1024,
+                journal_finished_history_bytes: 64 * 1024,
                 journal_max_entry_bytes: 32 * 1024,
             },
             storage,
@@ -3545,6 +3548,7 @@ mod tests {
         let mut journal = DurableLaunchJournal::open(
             JournalConfig {
                 journal_retention_bytes: 64 * 1024,
+                journal_finished_history_bytes: 64 * 1024,
                 journal_max_entry_bytes: 32 * 1024,
             },
             storage,
@@ -3719,6 +3723,7 @@ mod tests {
         let mut journal = DurableLaunchJournal::open(
             JournalConfig {
                 journal_retention_bytes: 64 * 1024,
+                journal_finished_history_bytes: 64 * 1024,
                 journal_max_entry_bytes: 32 * 1024,
             },
             InMemoryJournalStorage::new(),
@@ -3761,6 +3766,7 @@ mod tests {
         let mut journal = DurableLaunchJournal::open(
             JournalConfig {
                 journal_retention_bytes: 64 * 1024,
+                journal_finished_history_bytes: 64 * 1024,
                 journal_max_entry_bytes: 32 * 1024,
             },
             InMemoryJournalStorage::new(),
@@ -3807,6 +3813,7 @@ mod tests {
         let mut journal = DurableLaunchJournal::open(
             JournalConfig {
                 journal_retention_bytes: 64 * 1024,
+                journal_finished_history_bytes: 64 * 1024,
                 journal_max_entry_bytes: 32 * 1024,
             },
             InMemoryJournalStorage::new(),
@@ -3897,6 +3904,7 @@ mod tests {
         let mut journal = DurableLaunchJournal::open(
             JournalConfig {
                 journal_retention_bytes: RETENTION_BOUND,
+                journal_finished_history_bytes: RETENTION_BOUND,
                 journal_max_entry_bytes: RETENTION_BOUND,
             },
             InMemoryJournalStorage::new(),
@@ -3923,11 +3931,69 @@ mod tests {
         assert!(journal.core.retained_descriptors().count() < CYCLES);
     }
 
+    #[cfg(not(windows))]
+    #[test]
+    fn finished_launch_history_does_not_spend_active_evidence_budget() {
+        use crate::browser_session::BrowserSessionTerminalOutcome::Closed;
+        let config = crate::browser_launch_service::launch_journal_config();
+        let legacy = JournalConfig {
+            journal_finished_history_bytes: config.journal_retention_bytes,
+            ..config
+        };
+        let storage = InMemoryJournalStorage::new();
+        let mut journal = DurableLaunchJournal::open(legacy, storage.clone()).unwrap();
+        let mut active = Vec::new();
+        let mut request = request();
+        for index in 0..280 {
+            request.launch_attempt_id = format!("fixture-launch-{index:04}");
+            let (sequence, _) = dispatch_attempt(&mut journal, &request);
+            if index % 2 == 0 {
+                active.push((sequence, journal.read_attempt(sequence).unwrap()));
+            } else {
+                journal
+                    .finalize_session(&request.launch_attempt_id, Closed)
+                    .unwrap();
+            }
+        }
+        let cap = config.journal_finished_history_bytes;
+        let active_bytes = journal.core.active_reserved_bytes();
+        assert!(active_bytes > cap);
+        assert!(journal.core.retained_bytes() - active_bytes > cap);
+        assert!(journal.read_attempt(2).is_ok());
+        drop(journal);
+
+        let mut journal = DurableLaunchJournal::open(config, storage).unwrap();
+        assert_eq!(journal.core.active_reserved_bytes(), active_bytes);
+        assert!(journal.core.retained_bytes() - active_bytes <= cap);
+        assert!(journal.read_attempt(2).is_err());
+        assert!(journal.read_attempt(280).is_ok());
+
+        for index in 280..420 {
+            request.launch_attempt_id = format!("fixture-launch-{index:04}");
+            dispatch_attempt(&mut journal, &request);
+            journal
+                .finalize_session(&request.launch_attempt_id, Closed)
+                .unwrap();
+        }
+        assert!(journal.read_attempt(280).is_err());
+        assert!(journal.read_attempt(420).is_ok());
+        assert!(journal.core.retained_bytes() - active_bytes <= cap);
+        assert_eq!(
+            journal.core.active_reservation_sequences().count(),
+            active.len()
+        );
+        for (sequence, audit) in active {
+            assert_eq!(journal.read_attempt(sequence).unwrap(), audit);
+            assert!(journal.active_launch_attempt(sequence).unwrap().is_some());
+        }
+    }
+
     #[test]
     fn failed_session_finalization_keeps_exact_charge_for_retry() {
         let mut journal = DurableLaunchJournal::open(
             JournalConfig {
                 journal_retention_bytes: 64 * 1024,
+                journal_finished_history_bytes: 64 * 1024,
                 journal_max_entry_bytes: 32 * 1024,
             },
             InMemoryJournalStorage::new(),
@@ -3972,6 +4038,7 @@ mod tests {
         let mut journal = DurableLaunchJournal::open(
             JournalConfig {
                 journal_retention_bytes: 64 * 1024,
+                journal_finished_history_bytes: 64 * 1024,
                 journal_max_entry_bytes: 32 * 1024,
             },
             InMemoryJournalStorage::new(),

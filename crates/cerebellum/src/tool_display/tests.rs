@@ -1574,12 +1574,8 @@ async fn seventy_thousand_ordinary_calls_write_records_with_bounded_tombstones()
         deliver(&planes, json!({"outcome":"ok"})).await;
         let state = planes.routes.display.state.lock().unwrap();
         assert!(
-            state.identities.len() <= 65_536,
-            "runner tombstones grew at call {index}"
-        );
-        assert!(
-            state.seen_local_keys.len() <= 65_536,
-            "local tombstones grew at call {index}"
+            state.recent_calls.len() <= 65_536 && state.recent_keys.len() <= 2 * 65_536,
+            "tombstones grew at call {index}"
         );
     }
     assert_eq!(planes.routes.display.recorded().len(), 70_000);
@@ -1590,18 +1586,26 @@ async fn seventy_thousand_ordinary_calls_write_records_with_bounded_tombstones()
         module_id: "runner".into(),
     })
     .unwrap();
-    assert_eq!(state.identities.len(), 65_536);
-    assert_eq!(state.seen_local_keys.len(), 65_536);
+    assert_eq!(state.recent_calls.len(), 65_536);
+    assert_eq!(state.recent_keys.len(), 2 * 65_536);
     assert!(!state
-        .identities
-        .contains(&(runner.clone(), "runner:4463".into())));
-    assert!(state.identities.contains(&(runner, "runner:4464".into())));
-    assert!(!state
-        .seen_local_keys
-        .contains(&(principal.clone(), "local:4463".into())));
+        .recent_keys
+        .contains(&recent_key(0, &runner, "runner:4463")));
     assert!(state
-        .seen_local_keys
-        .contains(&(principal, "local:4464".into())));
+        .recent_keys
+        .contains(&recent_key(0, &runner, "runner:4464")));
+    assert!(!state
+        .recent_keys
+        .contains(&recent_key(1, &principal, "local:4463")));
+    assert!(state
+        .recent_keys
+        .contains(&recent_key(1, &principal, "local:4464")));
+}
+
+#[test]
+fn recent_key_separates_pair_boundaries_and_identity_domains() {
+    assert_ne!(recent_key(0, "a:b", "c"), recent_key(0, "a", "b:c"));
+    assert_ne!(recent_key(0, "a", "b"), recent_key(1, "a", "b"));
 }
 
 #[tokio::test]
@@ -1612,8 +1616,7 @@ async fn an_active_call_remains_deduplicated_when_its_recent_tombstone_expires()
     assert!(planes.routes.display.arm(&request, &facts).is_some());
     {
         let mut state = planes.routes.display.state.lock().unwrap();
-        state.identities.clear();
-        state.seen_local_keys.clear();
+        state.recent_keys.clear();
     }
     assert!(planes.routes.display.arm(&request, &facts).is_none());
     assert_eq!(planes.routes.display.state.lock().unwrap().calls.len(), 1);

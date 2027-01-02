@@ -137,6 +137,7 @@ fn a_file_cut_at_any_byte_holds_every_complete_step() {
             FixtureCodec,
             JournalConfig {
                 journal_retention_bytes: 100_000,
+                journal_finished_history_bytes: 100_000,
                 journal_max_entry_bytes: 100,
             },
             InMemoryJournalStorage::from_snapshot(state),
@@ -168,6 +169,7 @@ fn the_step_after_an_unfinished_line_writes_the_older_form() {
         FixtureCodec,
         JournalConfig {
             journal_retention_bytes: 100_000,
+            journal_finished_history_bytes: 100_000,
             journal_max_entry_bytes: 100,
         },
         storage.clone(),

@@ -20,8 +20,10 @@ impl Recovery {
                 record: record.clone(),
                 before: inner
                     .entries
-                    .get(&(record.principal.clone(), record.call_key.clone()))
-                    .map(|entry| entry.record.clone()),
+                    .get_key_value(
+                        &(record.principal.as_str(), record.call_key.as_str()) as &dyn KeyParts
+                    )
+                    .map(|(key, entry)| entry.record.to_record(key)),
                 interrupted: None,
             }
         }))
@@ -42,30 +44,6 @@ pub(super) fn read_complete(
         storage.truncate_tail(complete)?;
     }
     Ok(Some(parsed))
-}
-
-impl Entry {
-    pub(super) fn from_disk(record: CallRecord) -> Self {
-        Self {
-            replay_tool: None,
-            ability_grant: None,
-            mail_admission: Default::default(),
-            mail_reply_policy: None,
-            ability_withheld: false,
-            browser_resume: None,
-            browser_hold: None,
-            resumed_result: false,
-            consent_ended: false,
-            held_dispatched: false,
-            record,
-            conversation_key: String::new(),
-            ask_id: None,
-            cancelled_wait: None,
-            reply: None,
-            cached_at: None,
-            late_seq: None,
-        }
-    }
 }
 
 impl CallRecords {
@@ -127,20 +105,23 @@ impl CallRecords {
             interrupted,
         }) = &mut recovery.0
         {
-            let key = (record.principal.clone(), record.call_key.clone());
+            let key = Key::from((record.principal.as_str(), record.call_key.as_str()));
             let last = rows
                 .iter()
                 .rev()
-                .find(|row| row.principal == key.0 && row.call_key == key.1);
+                .find(|row| row.principal == *key.0 && row.call_key == *key.1);
             if before.as_ref().is_some_and(|known| {
                 last.is_none_or(|saved| saved.started_at_ms != known.started_at_ms)
             }) {
                 return Err(conflict());
             }
             if last == Some(record) || interrupted.as_ref().is_some_and(|row| last == Some(row)) {
-                let current = inner.entries.get(&key).map(|entry| &entry.record);
-                if current != Some(record) {
-                    if current != before.as_ref() {
+                let current = inner
+                    .entries
+                    .get(&key)
+                    .map(|entry| entry.record.to_record(&key));
+                if current.as_ref() != Some(record) {
+                    if current.as_ref() != before.as_ref() {
                         return Err(conflict());
                     }
                     let mut record = record.clone();
@@ -161,16 +142,19 @@ impl CallRecords {
     }
 
     fn install_recovered_row(&self, inner: &mut Inner, key: Key, record: CallRecord) {
-        let has_result = late::result_time(&record).is_some();
+        let has_result = late::result_time(record.handoff.as_ref()).is_some();
+        let principal = record.principal.clone();
+        let row = Row::from_record(record, &mut inner.shared);
         if let Some(entry) = inner.entries.get_mut(&key) {
             entry.clear_browser_request();
-            entry.record = record;
+            entry.record = row;
             entry.late_seq = None;
             // A cached reply from before the uncertain write no longer
             // describes the record. Other calls keep their cached replies.
             inner.set_cached(&key, None, false);
         } else {
-            inner.entries.insert(key.clone(), Entry::from_disk(record));
+            let key = Key(inner.shared.word(principal), key.1.clone());
+            inner.entries.insert(key, Entry::new(row, None));
         }
         inner.handoffs.retain(|_, held| held != &key);
         if has_result {

@@ -73,7 +73,7 @@ async fn confirmed_display_record_expires_ten_minutes_after_confirmation_across_
         read(&mut records, &id, &gauges).is_some(),
         "read after a 15 minute outage"
     );
-    records.confirm_read(&id, records.now()).unwrap();
+    records.confirm_read(&id, records.now(), &gauges).unwrap();
     let now = records.now();
     drop(records);
     let mut restarted = Records::open_at(directory, &gauges, now);
@@ -127,7 +127,7 @@ async fn disk_count_and_byte_bounds_preserve_protected_records() {
         );
         assert!(!records.path(&b).unwrap().exists());
         assert!(read(&mut records, &a, &gauges).is_some());
-        records.confirm_read(&a, records.now()).unwrap();
+        records.confirm_read(&a, records.now(), &gauges).unwrap();
         tokio::time::advance(Duration::from_millis(CONFIRMED_MS - 1)).await;
         assert!(
             !insert(&mut records, "b", &gauges).1,
@@ -187,6 +187,44 @@ fn startup_skips_invalid_display_files_and_loads_healthy_neighbor() {
         read(&mut loaded, &healthy, &gauges),
         Some(write("healthy").1)
     );
+}
+
+#[test]
+fn indexed_display_records_are_read_from_disk_and_damage_retires_them() {
+    let scratch = ScratchDir::new("display-damaged-on-read");
+    let gauges = Gauges::default();
+    let mut records = Records::open(scratch.path().join("display-records"), &gauges);
+    let (missing, true) = insert(&mut records, "missing", &gauges) else {
+        panic!("insert")
+    };
+    let (changed, true) = insert(&mut records, "changed", &gauges) else {
+        panic!("insert")
+    };
+    let (healthy, true) = insert(&mut records, "healthy", &gauges) else {
+        panic!("insert")
+    };
+
+    let missing_path = records.path(&missing).unwrap();
+    fs::remove_file(&missing_path).unwrap();
+    let changed_path = records.path(&changed).unwrap();
+    let mut encoded = fs::read(&changed_path).unwrap();
+    let different_time = records.entries[changed.as_str()].written - 1;
+    encoded[..8].copy_from_slice(&different_time.to_le_bytes());
+    fs::write(&changed_path, encoded).unwrap();
+
+    records
+        .confirm_read(&missing, records.now(), &gauges)
+        .unwrap();
+    assert!(read(&mut records, &missing, &gauges).is_none());
+    assert!(read(&mut records, &changed, &gauges).is_none());
+    assert!(!missing_path.exists() && !changed_path.exists());
+    assert_eq!(
+        read(&mut records, &healthy, &gauges),
+        Some(write("healthy").1)
+    );
+    assert_eq!(gauges.display_damaged.load(Relaxed), 2);
+    assert_eq!(gauges.display_held.load(Relaxed), 1);
+    assert_eq!(records.deadlines.len(), 1);
 }
 
 #[test]

@@ -19,6 +19,7 @@ use std::path::PathBuf;
 fn config() -> JournalConfig {
     JournalConfig {
         journal_retention_bytes: 1024 * 1024,
+        journal_finished_history_bytes: 1024 * 1024,
         journal_max_entry_bytes: 64 * 1024,
     }
 }
@@ -102,6 +103,7 @@ fn windows_attachment_pre_intent_refuses_a_pruned_journal_sequence() {
     let journal = DurableLaunchJournal::open(
         JournalConfig {
             journal_retention_bytes: 1,
+            journal_finished_history_bytes: 1,
             journal_max_entry_bytes: 1,
         },
         storage,

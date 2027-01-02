@@ -90,7 +90,7 @@ impl TerminalArbiter {
         let record: Option<(Arc<dyn crate::ability::call::CallNotes>, _)> = pending
             .and_then(|pending| pending.ticket.as_ref())
             .map(|ticket| {
-                let key = ticket.identity().clone();
+                let key = ticket.identity();
                 let notes: Arc<dyn crate::ability::call::CallNotes> = planes.calls.clone();
                 (notes, key)
             });

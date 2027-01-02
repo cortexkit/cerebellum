@@ -29,8 +29,11 @@ pub(crate) struct BrowserHold {
 
 impl Entry {
     pub(super) fn clear_browser_request(&mut self) {
-        self.browser_hold = None;
-        self.browser_resume = None;
+        if self.browser_hold.is_some() || self.browser_resume.is_some() {
+            let local = self.local_mut();
+            local.browser_hold = None;
+            local.browser_resume = None;
+        }
     }
 }
 
@@ -86,7 +89,7 @@ impl CallRecords {
     pub(crate) fn browser_request_bytes(&self, principal: &str, key: &str) -> Option<usize> {
         self.lock()
             .entries
-            .get(&(principal.into(), key.into()))?
+            .get(&(principal, key) as &dyn KeyParts)?
             .browser_resume
             .as_ref()
             .map(|resume| resume.frame.body.len())
@@ -108,9 +111,9 @@ impl CallRecords {
             .fold((0, 0), |(count, bytes), resume| {
                 (count + 1, bytes + resume.frame.body.len())
             });
-        if let Some(entry) = inner.entries.get_mut(&(principal.into(), key.into())) {
+        if let Some(entry) = inner.entries.get_mut(&(principal, key) as &dyn KeyParts) {
             if let Some(hold) = hold {
-                entry.browser_hold = Some(hold);
+                entry.browser_hold = Some(Box::new(hold));
             }
             if let Some(resume) = resume.filter(|resume| {
                 count + running < CACHE_MAX_REPLIES
@@ -120,7 +123,7 @@ impl CallRecords {
                         <= CACHE_MAX_BYTES
                     && resume.frame.body.len() <= CACHE_MAX_REPLY_BYTES
             }) {
-                entry.browser_resume = Some(resume);
+                entry.browser_resume = Some(Box::new(resume));
             }
         }
     }
@@ -135,7 +138,7 @@ impl CallRecords {
                     .as_ref()
                     .is_some_and(|resume| resume.approved)
             })
-            .map(|(key, _)| key.clone())
+            .map(|(key, _)| (key.0.to_string(), key.1.to_string()))
             .collect()
     }
 
@@ -149,7 +152,7 @@ impl CallRecords {
         admitted: impl FnOnce(&BrowserResume) -> bool,
     ) -> Result<Option<BrowserResume>, CallRecordError> {
         let mut inner = self.lock();
-        let key = (principal.into(), call_key.into());
+        let key = Key::from((principal, call_key));
         let Some(entry) = inner.entries.get(&key) else {
             return Ok(None);
         };
@@ -180,7 +183,7 @@ impl CallRecords {
             )?;
             return Ok(None);
         }
-        let mut record = entry.record.clone();
+        let mut record = entry.record.to_record(&key);
         // Page text must never reach durable records. Call-record format 6
         // already understands Unknown; after a restart it conservatively
         // becomes outcome_unknown, without requiring a newer call-record reader.
@@ -194,21 +197,17 @@ impl CallRecords {
         record.refusal_reason = None;
         record.settled_at_ms = Some(now);
         self.write(&mut inner, &record, now)?;
+        let ask_id = record.handoff.as_ref().unwrap().consent.clone().unwrap();
+        let row = Row::from_record(record, &mut inner.shared);
         let entry = inner.entries.get_mut(&key).unwrap();
-        entry.record = record;
-        entry.held_dispatched = true;
-        if let Some(resume) = entry.browser_resume.as_mut() {
-            resume.idle_hold = entry.browser_hold.take().map(|hold| hold.idle);
-            resume.ask_id = entry
-                .record
-                .handoff
-                .as_ref()
-                .unwrap()
-                .consent
-                .clone()
-                .unwrap();
+        entry.record = row;
+        let local = entry.local_mut();
+        local.held_dispatched = true;
+        if let Some(resume) = local.browser_resume.as_mut() {
+            resume.idle_hold = local.browser_hold.take().map(|hold| hold.idle);
+            resume.ask_id = ask_id;
         }
-        Ok(entry.browser_resume.take())
+        Ok(local.browser_resume.take().map(|resume| *resume))
     }
 
     /// Drop the executable request before waiting for the consent session's
@@ -217,7 +216,7 @@ impl CallRecords {
         if let Some(entry) = self
             .lock()
             .entries
-            .get_mut(&(principal.into(), call_key.into()))
+            .get_mut(&(principal, call_key) as &dyn KeyParts)
         {
             if entry
                 .record
@@ -232,7 +231,7 @@ impl CallRecords {
 
     pub(crate) fn stoppable_consent(&self, principal: &str, call_key: &str) -> Option<String> {
         let inner = self.lock();
-        let entry = inner.entries.get(&(principal.into(), call_key.into()))?;
+        let entry = inner.entries.get(&(principal, call_key) as &dyn KeyParts)?;
         match entry.record.handoff.as_ref() {
             Some(held) if matches!(held.phase, Phase::Pending) => held.consent.clone(),
             _ => entry.cancelled_wait.clone(),
@@ -243,7 +242,7 @@ impl CallRecords {
         if let Some(entry) = self
             .lock()
             .entries
-            .get_mut(&(principal.into(), call_key.into()))
+            .get_mut(&(principal, call_key) as &dyn KeyParts)
         {
             entry.cancelled_wait = Some(id.to_owned());
         }
@@ -257,7 +256,7 @@ impl CallRecords {
         now: u64,
     ) -> Result<(), CallRecordError> {
         let mut inner = self.lock();
-        let key = (principal.into(), call_key.into());
+        let key = Key::from((principal, call_key));
         let Some(entry) =
             inner.entries.get_mut(&key).filter(|entry| {
                 entry.browser_resume.is_some()
@@ -296,9 +295,8 @@ impl CallRecords {
             })
             .map(|(key, _)| key.clone())
             .collect();
-        for (principal, key) in keys {
+        for key in keys {
             let mut inner = self.lock();
-            let key = (principal, key);
             let approved = inner
                 .entries
                 .get_mut(&key)
@@ -354,7 +352,7 @@ impl CallRecords {
             })
             .map(|(key, _)| key.clone())
             .collect();
-        for (principal, key) in keys {
+        for Key(principal, key) in keys {
             let _ = self.abandon_held_call(&principal, &key, now);
         }
         self.latch.lock().0.remove(&(channel, epoch, corr));
@@ -370,7 +368,7 @@ impl CallRecords {
         now: u64,
     ) -> Result<(), CallRecordError> {
         let mut inner = self.lock();
-        let key = (principal.into(), call_key.into());
+        let key = Key::from((principal, call_key));
         let Some(entry) = inner.entries.get(&key) else {
             return Ok(());
         };
@@ -435,7 +433,7 @@ impl CallRecords {
                 },
                 release.clone(),
             );
-            let mut record = entry.record.clone();
+            let mut record = entry.record.to_record(&key);
             record.state = settlement.state;
             record.outcome = settlement.outcome;
             record.refusal_reason = settlement.refusal_reason;
@@ -443,7 +441,8 @@ impl CallRecords {
             // Write the observed outcome, not the response body. The handoff
             // still reports outcome_unknown after restart, when the body is gone.
             let _ = self.write(&mut inner, &record, now);
-            inner.entries.get_mut(&key).unwrap().record = record;
+            let row = Row::from_record(record, &mut inner.shared);
+            inner.entries.get_mut(&key).unwrap().record = row;
         }
         // A continuation has no initial recipient for an initial-only reply.
         // Keep the durable settlement, but do not offer the picture as an overlay.
@@ -460,9 +459,12 @@ impl CallRecords {
                 CachedReply(Arc::new(RetainedReply {
                     packing: Packing::pending(reply.body.len(), &body),
                     frame: reply,
-                    action: entry.replay_tool.as_ref().map(|tool| tool.action.clone()),
+                    action: entry
+                        .replay_tool
+                        .as_ref()
+                        .map(|tool| (*tool.action).clone()),
                     release,
-                    outcome: entry.record.outcome.clone(),
+                    outcome: entry.record.outcome(),
                     input_posted: None,
                     #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
                     picture_text_original_len: None,
@@ -483,8 +485,9 @@ impl CallRecords {
         if late.kind == cortexkit_role_tool_provider::late_results::kinds::EXPIRED {
             return None;
         }
-        let key = (late.custodian.clone(), late.call_key.clone());
-        let entry = inner.entries.get(&key)?;
+        let entry = inner
+            .entries
+            .get(&(late.custodian.as_str(), late.call_key.as_str()) as &dyn KeyParts)?;
         (entry.resumed_result
             && entry
                 .cached_at

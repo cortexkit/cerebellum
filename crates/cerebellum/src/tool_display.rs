@@ -70,6 +70,20 @@ const MAX_WAITING: usize = 16_384;
 const MAX_RECENT_CONSENTS: usize = 16_384;
 const MAX_RECENT_CALLS: usize = 65_536;
 type Key = (String, String);
+type RecentKey = [u8; 16];
+
+fn recent_key(domain: u8, first: &str, second: &str) -> RecentKey {
+    use sha2::{Digest, Sha256};
+
+    let mut hash = Sha256::new();
+    // The domain keeps local and runner identities distinct within the set.
+    // Prefix the first length so no delimiter in a caller key is ambiguous.
+    hash.update([domain]);
+    hash.update((first.len() as u64).to_be_bytes());
+    hash.update(first);
+    hash.update(second);
+    hash.finalize()[..16].try_into().unwrap()
+}
 
 #[derive(Default)]
 pub(crate) struct Records {
@@ -110,9 +124,8 @@ struct DeclarerCache {
 struct State {
     requests: HashMap<RequestId, Key>,
     calls: HashMap<Key, Tracked>,
-    identities: std::collections::HashSet<Key>,
-    seen_local_keys: std::collections::HashSet<Key>,
-    recent_calls: VecDeque<(Key, Key)>,
+    recent_keys: std::collections::HashSet<RecentKey>,
+    recent_calls: VecDeque<(RecentKey, RecentKey)>,
     waiting_order: BTreeMap<u64, Key>,
     next_order: u64,
     consent_results: HashMap<String, &'static str>,
@@ -481,11 +494,12 @@ impl Records {
             crate::journal::call_records::principal_label(facts.principal.as_ref()),
             request.call_key.unwrap_or_else(|| key.clone()),
         );
-        let identity = (serde_json::to_string(&runner).ok()?, key.clone());
+        let identity = recent_key(0, &serde_json::to_string(&runner).ok()?, &key);
+        let local_identity = recent_key(1, &local.0, &local.1);
         let mut state = self.state.lock().unwrap();
         if state.calls.contains_key(&local)
-            || state.seen_local_keys.contains(&local)
-            || state.identities.contains(&identity)
+            || state.recent_keys.contains(&local_identity)
+            || state.recent_keys.contains(&identity)
         {
             self.metrics.duplicate.fetch_add(1, Ordering::Relaxed);
             return None;
@@ -496,15 +510,12 @@ impl Records {
         // replay lands on the same id instead of announcing a second record.
         if state.recent_calls.len() >= MAX_RECENT_CALLS {
             if let Some((identity, local)) = state.recent_calls.pop_front() {
-                state.identities.remove(&identity);
-                state.seen_local_keys.remove(&local);
+                state.recent_keys.remove(&identity);
+                state.recent_keys.remove(&local);
             }
         }
-        state
-            .recent_calls
-            .push_back((identity.clone(), local.clone()));
-        state.identities.insert(identity);
-        state.seen_local_keys.insert(local.clone());
+        state.recent_calls.push_back((identity, local_identity));
+        state.recent_keys.extend([identity, local_identity]);
         while state.calls.len() >= MAX_WAITING {
             let Some((_, oldest)) = state.waiting_order.pop_first() else {
                 break;

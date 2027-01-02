@@ -6,8 +6,12 @@ const PRINCIPAL: &str = "reserved:prefrontal";
 const OWNER: &str = "synthetic-owner";
 const KEY: &str = "test-key";
 
-fn key() -> Key {
+fn key() -> (String, String) {
     (PRINCIPAL.into(), KEY.into())
+}
+
+fn table_key() -> Key {
+    Key::from((PRINCIPAL, KEY))
 }
 
 fn begin(calls: &CallRecords) -> Begin {
@@ -94,10 +98,15 @@ async fn mail_command_k6_an_early_settlement_return_is_not_a_terminal_write() {
         store.observe_mail_limit(OWNER, revision).unwrap();
         match ending {
             "no_entry" | "no_entry_unknown" => {
-                calls.lock().entries.remove(&key());
+                calls.lock().entries.remove(&table_key());
             }
             "resumed_result" => {
-                calls.lock().entries.get_mut(&key()).unwrap().resumed_result = true;
+                calls
+                    .lock()
+                    .entries
+                    .get_mut(&table_key())
+                    .unwrap()
+                    .resumed_result = true;
             }
             _ => {}
         }
@@ -177,8 +186,12 @@ async fn mail_release_before_or_after_settlement_gets_the_same_safe_reply() {
         assert!(
             matches!(calls.mail_payload(&key(), &replay.mail, None), MailPayload::Safe(safe) if safe == narrow_refusal())
         );
-        calls.lock().entries.get_mut(&key()).unwrap().cached_at =
-            Some(Instant::now() - CACHE_MAX_AGE - Duration::from_secs(1));
+        calls
+            .lock()
+            .entries
+            .get_mut(&table_key())
+            .unwrap()
+            .cached_at = Some(Instant::now() - CACHE_MAX_AGE - Duration::from_secs(1));
         assert!(matches!(begin(&calls), Begin::NotRetained { .. }));
         // A delayed update must not resurrect the evicted safe frame.
         latch();

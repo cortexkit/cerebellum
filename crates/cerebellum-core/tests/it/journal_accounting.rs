@@ -40,6 +40,7 @@ fn identity() -> JournalIdentity {
 fn config(retention_bytes: u64) -> JournalConfig {
     JournalConfig {
         journal_retention_bytes: retention_bytes,
+        journal_finished_history_bytes: retention_bytes,
         journal_max_entry_bytes: retention_bytes,
     }
 }

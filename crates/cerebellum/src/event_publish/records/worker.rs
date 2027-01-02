@@ -126,7 +126,7 @@ async fn run(
                     false
                 }
                 Some(Command::ConfirmRead(id)) => {
-                    if records.confirm_read(&id, now).is_err() {
+                    if records.confirm_read(&id, now, &metrics).is_err() {
                         metrics.display_disk_failures.fetch_add(1, Relaxed);
                     }
                     false
