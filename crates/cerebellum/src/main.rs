@@ -179,7 +179,11 @@ fn main() -> Result<std::process::ExitCode, cerebellum::ModuleError> {
     runtime.on_thread_start(|| {
         subc_os::protect_current_thread().unwrap_or_else(|_| std::process::abort());
     });
+    // The program mostly waits, and long work runs on blocking threads. One
+    // worker for each core would only cost memory on a large computer.
+    let workers = std::thread::available_parallelism().map_or(2, |cores| cores.get().clamp(2, 4));
     let runtime = runtime
+        .worker_threads(workers)
         .enable_all()
         .build()
         .expect("the module runtime can be constructed");
