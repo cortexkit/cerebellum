@@ -773,7 +773,12 @@ fn browser_identity(path: &Path) -> Result<String, String> {
         let environment =
             cerebellum::browser_launch_service::browser_launch_environment(&probe_profile, &screen);
         let result = (|| {
-            let final_image = configured_terminal_image(path, &arguments, &environment)?;
+            let final_image = configured_terminal_image(
+                path,
+                &arguments,
+                &environment,
+                LINUX_EXEC_CHAIN_PROBE_WINDOW,
+            )?;
             let digest = sha256_file(&final_image).map_err(|error| {
                 format!(
                     "could not hash browser image {}: {error}",
@@ -814,6 +819,7 @@ fn configured_terminal_image(
     configured: &Path,
     arguments: &[OsString],
     environment: &[(OsString, OsString)],
+    window: Duration,
 ) -> Result<PathBuf, String> {
     let (command_child, _command_parent) = UnixStream::pair()
         .map_err(|error| format!("could not create browser probe command pipe: {error}"))?;
@@ -834,7 +840,7 @@ fn configured_terminal_image(
             let Some(next) = child
                 .continue_to_next_exec_stop_with_deadline(
                     LINUX_EXEC_CHAIN_HOP_LIMIT,
-                    std::time::Instant::now() + LINUX_EXEC_CHAIN_PROBE_WINDOW,
+                    std::time::Instant::now() + window,
                 )
                 .map_err(|error| format!("could not walk browser exec chain: {error:?}"))?
             else {
@@ -1108,9 +1114,12 @@ mod tests {
             Path::new("/bin/sh"),
             &[
                 std::ffi::OsString::from("-c"),
-                std::ffi::OsString::from("exec /bin/sleep 1"),
+                std::ffi::OsString::from("exec /bin/sleep 30"),
             ],
             &[],
+            // On a busy test machine the shell can need longer than the
+            // probe's own 100 ms to run the next program.
+            Duration::from_secs(5),
         )
         .expect("walk configured shell to its terminal image");
 
