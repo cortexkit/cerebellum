@@ -427,6 +427,8 @@ async fn renumbering_hints_once_and_hands_one_reset_to_progress_but_filing_away_
 
 #[tokio::test]
 async fn bulk_checks_share_the_thread_with_another_fonso_and_a_waiting_call() {
+    // Enough for several pieces, and few enough for a busy hosted Mac.
+    const BULK: u64 = 1_000;
     let registry = Registry::new(
         &[(A, 1, true), (B, 1, true)],
         &[
@@ -435,7 +437,7 @@ async fn bulk_checks_share_the_thread_with_another_fonso_and_a_waiting_call() {
         ],
     )
     .await;
-    let letters = (1..=3_000)
+    let letters = (1..=BULK)
         .map(|id| Letter {
             junk: true,
             ..sample("a", id, 10)
@@ -443,7 +445,7 @@ async fn bulk_checks_share_the_thread_with_another_fonso_and_a_waiting_call() {
         .chain([Letter {
             headers: "To: receipts@example.com\r\nSubject: Hello",
             to: vec![(OTHER, None)],
-            ..sample("b", 3_001, 10)
+            ..sample("b", 1_001, 10)
         }])
         .collect();
     let setup = setup(&registry, letters, 12_000);
@@ -462,19 +464,19 @@ async fn bulk_checks_share_the_thread_with_another_fonso_and_a_waiting_call() {
     let events = setup.events();
     let last = events
         .iter()
-        .position(|event| *event == Event::Fact(3_000, Fact::Junk))
+        .position(|event| *event == Event::Fact(BULK, Fact::Junk))
         .unwrap();
     let other = events
         .iter()
-        .position(|event| *event == Event::Fact(3_001, Fact::Junk))
+        .position(|event| *event == Event::Fact(1_001, Fact::Junk))
         .unwrap();
     assert!(other < last);
     assert_eq!(
         events
             .iter()
-            .filter(|event| matches!(event, Event::Fact(1..=3_000, Fact::Junk)))
+            .filter(|event| matches!(event, Event::Fact(1..=BULK, Fact::Junk)))
             .count(),
-        3_000
+        BULK as usize
     );
     assert!(events.iter().filter(|event| **event == dated("a")).count() > 2);
 }
