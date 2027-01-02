@@ -2031,6 +2031,23 @@ fn assert_boundary_matches_ordinary(read: &BoundaryRead, ordinary: &BoundaryRead
 }
 
 #[tokio::test]
+async fn managed_picture_text_projects_late_restore_and_records_the_delivered_projection() {
+    let management = Arc::new(ManagementPlane::new(Arc::new(Running)));
+    let read = boundary_read(&management, true, true, 0, BoundaryChange::None).await;
+    let body = read.body();
+    let receipt = read.receipt.get().unwrap();
+    check_delivered_supplement(&body, receipt, FixtureDelivery::Direct);
+    assert_eq!(body["structuredContent"]["fronting"]["restore"], "restored");
+    assert!(body.get("fronting").is_none());
+    assert!(body["content"].as_array().unwrap().iter().any(|part| {
+        part["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("The person's app is in front again."))
+    }));
+    read.assert_retained(Some(receipt.original_len()));
+}
+
+#[tokio::test]
 async fn managed_picture_text_boundary_preserves_the_ordinary_reply_at_the_limit() {
     let management = Arc::new(ManagementPlane::new(Arc::new(Running)));
     let small = boundary_read(&management, true, true, 0, BoundaryChange::None).await;

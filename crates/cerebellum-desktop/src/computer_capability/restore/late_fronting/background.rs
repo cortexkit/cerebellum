@@ -141,6 +141,8 @@ pub(super) struct State {
     worker: OnceLock<std::thread::Thread>,
     abandoned: AtomicBool,
     effect: AtomicU8,
+    #[cfg(test)]
+    answered: Arc<AtomicBool>,
 }
 
 impl State {
@@ -371,6 +373,8 @@ fn register(
         worker: OnceLock::new(),
         abandoned: AtomicBool::new(false),
         effect: AtomicU8::new(Effect::None as u8),
+        #[cfg(test)]
+        answered: Arc::default(),
     });
     let registered = RegisteredWatch::insert(
         &mut watches,

@@ -604,3 +604,26 @@ fn same_app_route_stop_shutdown_and_fronting_end_the_watch() {
         assert!(action.requests().is_empty());
     }
 }
+
+#[test]
+fn closing_the_route_stops_only_watches_whose_request_has_not_answered() {
+    for answered in [false, true] {
+        let action = Action::new();
+        let (state, registered) = action.register(APP).unwrap();
+        state.send_at(100);
+        state.answered.store(answered, Ordering::Release);
+        cancel_late_fronting_route(action.lock.domain(), 1, 0);
+        action.desk.0.lock().unwrap().advance(1_500);
+        action.changed(Change::Front(APP));
+        let expected = if answered {
+            Effect::Restored
+        } else {
+            Effect::None
+        };
+        assert_eq!(
+            action.run(&state, &registered),
+            expected,
+            "answered: {answered}"
+        );
+    }
+}
