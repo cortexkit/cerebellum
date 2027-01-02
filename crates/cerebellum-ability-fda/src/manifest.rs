@@ -464,11 +464,12 @@ pub const MAIL_RECIPIENTS: &str = "SELECT r.type, a.address, a.comment FROM main
 
 pub(crate) const MAIL_ACCOUNT_MAILBOXES: &str = "SELECT ROWID, url FROM main.mailboxes LIMIT ?1";
 
-// For display-name inference only. A reverse mailbox-index walk samples
-// messages in arrival order without assuming an index on dates or senders.
+// For display-name inference only. Mail's index has no index on the mailbox
+// alone: (mailbox, date_received) is the one that hands out a mailbox's newest
+// messages without sorting all of them (seen on macOS 27).
 pub(crate) const MAIL_ACCOUNT_INBOX: &str = "SELECT m.ROWID FROM main.messages m
     WHERE m.mailbox = ?1 AND (m.deleted IS NULL OR m.deleted = 0)
-    ORDER BY m.ROWID DESC LIMIT ?2";
+    ORDER BY m.date_received DESC, m.ROWID DESC LIMIT ?2";
 
 pub(crate) const MAIL_ACCOUNT_RECIPIENTS: &str = "SELECT a.address FROM main.recipients r
     CROSS JOIN main.addresses a ON a.ROWID = r.address
@@ -477,7 +478,7 @@ pub(crate) const MAIL_ACCOUNT_RECIPIENTS: &str = "SELECT a.address FROM main.rec
 pub(crate) const MAIL_ACCOUNT_SENDERS: &str = "SELECT a.address
     FROM (SELECT m.sender FROM main.messages m
           WHERE m.mailbox = ?1 AND (m.deleted IS NULL OR m.deleted = 0)
-          ORDER BY m.ROWID DESC LIMIT ?2) recent
+          ORDER BY m.date_received DESC, m.ROWID DESC LIMIT ?2) recent
     LEFT JOIN main.addresses a ON a.ROWID = recent.sender";
 
 /// chat.db dates are nanoseconds since 2001-01-01. Zero is absent.

@@ -241,7 +241,7 @@ fn evidence(fx: &Fixture, urls: &[&str]) -> Connection {
     // Use only the leading keys needed by inference. The recipient index
     // mirrors the UNIQUE(message, type, position) in the published schema.
     db.execute_batch(
-        "CREATE INDEX fixture_mailbox ON messages(mailbox);
+        "CREATE INDEX fixture_mailbox ON messages(mailbox, date_received);
          CREATE UNIQUE INDEX fixture_recipient ON recipients(message, type, position);",
     )
     .unwrap();
@@ -300,7 +300,7 @@ fn mail_accounts_infer_their_own_address_not_the_list_or_forwarder() {
     )
     .unwrap();
     for id in 2..=201 {
-        // Arrival order is by ROWID, even when a message has an older date.
+        // ROWIDs run against the dates, which decide what is newest.
         message(&db, id, 1, 202 - id, 4, 0);
         recipient(&db, id, 4, 0, 0);
         recipient(&db, id, 7, 2, 0);
@@ -313,7 +313,7 @@ fn mail_accounts_infer_their_own_address_not_the_list_or_forwarder() {
     recipient(&db, 2, 2, 1, 1);
     recipient(&db, 3, 1, 1, 1);
     recipient(&db, 5, 8, 1, 1);
-    message(&db, 1, 1, 700, 4, 0);
+    message(&db, 1, 1, 0, 4, 0);
     recipient(&db, 1, 8, 0, 0);
     // Either extra message would let this sender tie and sort before Ada.
     message(&db, 202, 1, 400, 4, 1);
@@ -438,7 +438,7 @@ fn mail_accounts_skip_unindexed_missing_schema_or_expired_evidence() {
     db.execute_batch("DROP INDEX fixture_mailbox").unwrap();
     assert_eq!(label(ample()), "Another account");
     db.execute_batch(
-        "CREATE INDEX fixture_mailbox ON messages(mailbox); DROP INDEX fixture_recipient;",
+        "CREATE INDEX fixture_mailbox ON messages(mailbox, date_received); DROP INDEX fixture_recipient;",
     )
     .unwrap();
     assert_eq!(label(ample()), "Another account");
@@ -517,10 +517,10 @@ fn mail_accounts_sample_only_the_newest_thousand_undeleted_senders_per_mailbox()
         recipient(&db, id, 1, 0, 0);
     }
     recipient(&db, 1, 2, 1, 0);
-    // Ada is at the oldest included position; the list is one past it, even
-    // though its date is newer. A deleted copy cannot be sender evidence.
+    // Ada is at the oldest included position; the list is one past it. A
+    // deleted copy cannot be sender evidence.
     db.execute_batch("BEGIN").unwrap();
-    message(&db, 1_000, 2, 3_000, 1, 0);
+    message(&db, 1_000, 2, 1_000, 1, 0);
     message(&db, 1_001, 2, 1_001, 2, 0);
     for id in 1_002..=2_000 {
         message(&db, id, 2, id, 0, 0);
