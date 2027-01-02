@@ -1241,16 +1241,6 @@ impl CallRecords {
     }
 
     pub(crate) fn keep_safe_mail_reply(&self, key: &Key, mail: &RecordedMail, template: Frame) {
-        self.keep_safe_mail_reply_after(key, mail, template, None);
-    }
-
-    pub(crate) fn keep_safe_mail_reply_after(
-        &self,
-        key: &Key,
-        mail: &RecordedMail,
-        template: Frame,
-        gate: Option<Arc<AtomicBool>>,
-    ) {
         let Some(safe) = mail.safe_reply() else {
             return;
         };
@@ -1273,7 +1263,6 @@ impl CallRecords {
         let mut safe = CachedReply::for_mail(template, &safe, entry.record.outcome.clone());
         let retained = Arc::make_mut(&mut safe.0);
         retained.action = entry.replay_tool.as_ref().map(|tool| tool.action.clone());
-        retained.packing.delay_until(gate);
         let fits = safe.0.frame.body.len() <= CACHE_MAX_REPLY_BYTES;
         inner.set_cached(key, fits.then_some(safe), false);
         inner.trim_cached();

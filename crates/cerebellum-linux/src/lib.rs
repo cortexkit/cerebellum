@@ -41,6 +41,19 @@ pub mod eds;
 // testable where launching a Linux tracee is impossible.
 #[cfg(any(target_os = "linux", test))]
 mod exec_stop;
+/// Ask glibc to give freed memory back to the system. It keeps what a finished
+/// call freed for its next one, which may never come. Measured with glibc 2.41:
+/// 66 MB of a freed JSON tree returned in 2 ms, and nothing if small pieces in
+/// use are left on every page.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub fn return_freed_memory() {
+    // SAFETY: malloc_trim takes the allocator's own locks and may run beside
+    // allocations on other threads.
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub mod identity;
 #[cfg(target_os = "linux")]

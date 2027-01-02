@@ -120,6 +120,16 @@ impl HealthState {
         self.timing.enter(&self.clock)
     }
 
+    /// Requests that run now, without those waiting for a person's answer.
+    pub fn running_requests(&self) -> u64 {
+        self.timing.in_flight()
+    }
+
+    /// Wait until a request ends. For one waiting task at a time.
+    pub async fn request_ended(&self) {
+        self.timing.request_ended().await;
+    }
+
     /// Count detached workers until they really end, without keeping an
     /// in-flight request alive.
     pub fn enter_detached_worker(&self) -> DetachedWorkerGuard {

@@ -141,6 +141,8 @@ mod fleet_permissions_route;
 #[cfg(test)]
 mod fleet_permissions_wire_tests;
 mod fleet_transport;
+#[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
+mod freed_memory;
 mod image_handles;
 #[cfg(any(test, module_fixtures))]
 mod isolated_grants_tests;

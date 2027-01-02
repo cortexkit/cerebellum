@@ -50,6 +50,8 @@ pub struct DispatchTimingState {
     /// Oldest in-flight action start instant, or [`ABSENT`] when nothing is
     /// in-flight.
     oldest_in_flight_nanos: AtomicU64,
+    /// Told each time a request ends.
+    request_ended: tokio::sync::Notify,
 }
 
 impl DispatchTimingState {
@@ -65,7 +67,13 @@ impl DispatchTimingState {
             heartbeat_nanos: AtomicU64::new(clock.now().as_nanos()),
             oldest_queued_nanos: AtomicU64::new(ABSENT),
             oldest_in_flight_nanos: AtomicU64::new(ABSENT),
+            request_ended: tokio::sync::Notify::new(),
         }
+    }
+
+    /// Wait until a request ends. One that ended since the last wait counts.
+    pub async fn request_ended(&self) {
+        self.request_ended.notified().await;
     }
 
     /// Register before spawning so health checks count a request even before its
@@ -222,5 +230,6 @@ impl Drop for InFlightGuard {
                 self.timing.awaiting_consent.fetch_sub(1, Ordering::SeqCst);
             }
         }
+        self.timing.request_ended.notify_one();
     }
 }

@@ -154,18 +154,14 @@ impl ConnectionDeadlines {
         mail.finish_activity(Some(&safe));
         full = full_frame.unwrap();
         full.header.ty = FrameType::Response;
-        let mut _pack_after_handoff = None;
         if let Some((calls, key)) = mail.take_record() {
-            let packing = crate::journal::call_records::PackAfterHandoff::new(&calls);
-            let gate = packing.gate();
-            _pack_after_handoff = Some(packing);
             let recorded = mail.call().clone();
             let template = Frame {
                 header: full.header,
                 body: Vec::new(),
             };
             crate::call_record_supervisor::settle_in_order(planes, move |_| {
-                calls.keep_safe_mail_reply_after(&key, &recorded, template, Some(gate));
+                calls.keep_safe_mail_reply(&key, &recorded, template);
             });
         }
         let body = if mail.content_v1() {

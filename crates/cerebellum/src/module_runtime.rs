@@ -332,6 +332,11 @@ pub(super) async fn run<B: crate::mail_restrictions::watch::Bus + Send + Sync + 
             });
         }
         let _reply_packer = planes.calls.start_reply_packer();
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        let _returner = crate::freed_memory::start(
+            Arc::clone(&planes.health),
+            cerebellum_linux::return_freed_memory,
+        );
         let serve = Box::pin(serve_registered(
             incoming,
             waiting,

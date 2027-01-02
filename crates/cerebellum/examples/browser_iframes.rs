@@ -262,7 +262,7 @@ print('cross-origin and opaque-frame pixels:', counts)
         let image = driver
             .screenshot("probe", 1, DEADLINE, false, usize::MAX)
             .map_err(|e| format!("screenshot: {e:?}"))?;
-        assert_embedded_pixels(&cerebellum::coordinate::encode_base64(image.image_bytes()))?;
+        assert_embedded_pixels(&image.image_b64)?;
         println!("top-page screenshot captures embedded documents without frame grants: PASS");
         let cross_origin = frames
             .iter()

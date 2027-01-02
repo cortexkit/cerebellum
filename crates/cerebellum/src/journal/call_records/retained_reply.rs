@@ -90,10 +90,6 @@ impl PackAfterHandoff {
             records: Arc::clone(records),
         }
     }
-
-    pub(crate) fn gate(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.ready)
-    }
 }
 
 impl Drop for PackAfterHandoff {
