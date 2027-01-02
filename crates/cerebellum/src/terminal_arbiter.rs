@@ -1423,9 +1423,11 @@ pub(crate) async fn run_arbitrated_route(
             let chosen =
                 crate::tool_result::finish_arbitrated_response(&planes, &terminal.request, chosen);
             let _ = tokio::time::timeout_at(connection_end, async {
-                if let Some(mut pending) = pending {
-                    crate::tool_dispatch::record_reply(&chosen, &mut pending, &planes).await;
-                }
+                let _pack_after_handoff = if let Some(mut pending) = pending {
+                    crate::tool_dispatch::record_reply(&chosen, &mut pending, &planes).await
+                } else {
+                    None
+                };
                 let deliver = Box::pin(async {
                     if let Some(mut check) = disclosure.take() {
                         check.finish_arbitrated(&planes, &terminal.request);

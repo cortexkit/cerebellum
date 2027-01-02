@@ -1067,11 +1067,12 @@ mod tests {
 
     #[test]
     fn pinning_a_screenshot_lends_the_kept_picture() {
+        const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
         let snapshot = ScreenshotSnapshot::new(
             id("picture"),
             3,
             "https://example.test",
-            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==",
+            PNG,
             1,
             1,
             crate::coordinate::InputRect::new(0.0, 0.0, 40.0, 20.0),
@@ -1080,7 +1081,8 @@ mod tests {
         )
         .unwrap();
         let snapshot_id = snapshot.snapshot_id.clone();
-        let (encoded, decoded) = (snapshot.image_b64.as_ptr(), snapshot.image_bytes.as_ptr());
+        let decoded = snapshot.image_bytes().as_ptr();
+        assert_eq!(snapshot.clone().image_bytes().as_ptr(), decoded);
         let mut store = BrowserSnapshotStore::new(1).unwrap();
         store.retain_screenshot(snapshot).unwrap();
 
@@ -1090,13 +1092,13 @@ mod tests {
         );
         assert_eq!(store.pin_count(&snapshot_id), 0);
         let pinned = store.pin_screenshot(&snapshot_id, 3).unwrap();
-        assert_eq!(pinned.image_b64.as_ptr(), encoded, "the picture was copied");
         assert_eq!(
-            pinned.image_bytes.as_ptr(),
+            pinned.image_bytes().as_ptr(),
             decoded,
             "the picture was copied"
         );
         assert_eq!(store.pin_count(&snapshot_id), 1);
+        assert_eq!(crate::coordinate::encode_base64(pinned.image_bytes()), PNG);
     }
 
     #[test]

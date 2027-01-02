@@ -62,7 +62,6 @@ impl Entry {
             ask_id: None,
             cancelled_wait: None,
             reply: None,
-            reply_bytes: 0,
             cached_at: None,
             late_seq: None,
         }
@@ -169,10 +168,7 @@ impl CallRecords {
             entry.late_seq = None;
             // A cached reply from before the uncertain write no longer
             // describes the record. Other calls keep their cached replies.
-            entry.reply = None;
-            entry.cached_at = None;
-            inner.cached_bytes -= std::mem::take(&mut entry.reply_bytes);
-            inner.cached.retain(|cached| cached != &key);
+            inner.set_cached(&key, None, false);
         } else {
             inner.entries.insert(key.clone(), Entry::from_disk(record));
         }

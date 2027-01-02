@@ -1,5 +1,6 @@
 use super::screenshot_frame::{fits_model, CaptureRegion, PixelRegion};
 use super::*;
+use crate::coordinate::{capture_validated_screenshot, CoherentScreenshot};
 use cerebellum_permissions::agent_grants::RefusedAddress;
 
 /// Whether the page embeds one that is known to come from this computer or its
@@ -289,18 +290,16 @@ impl BrowserPlane {
         let native_width = observation.before.transform.width_input_css
             * observation.before.transform.device_scale_factor;
         let scale = f64::from(image.width_px()) / native_width;
-        let payload =
-            ScreenshotPayload::new(observation.image_b64, image.width_px(), image.height_px());
+        drop(observation.image_b64);
+        let coherent = capture_validated_screenshot(
+            observation.before,
+            image,
+            observation.after,
+            observation.invalidation_observed,
+        )
+        .map_err(map_coordinate_error)?;
         let mut result = self
-            .retain_screenshot_inner(
-                identity,
-                payload,
-                observation.before,
-                observation.after,
-                observation.invalidation_observed,
-                Some(source_document),
-                captured_frames,
-            )
+            .retain_screenshot_inner(identity, coherent, Some(source_document), captured_frames)
             .await?;
         if let Some(context) = self
             .state
@@ -346,34 +345,23 @@ impl BrowserPlane {
         source_document: Option<CommittedDocument>,
     ) -> Result<Value, BrowserError> {
         let _lane = self.lane(&identity.conversation_key).await;
-        self.retain_screenshot_inner(
-            identity,
-            payload,
-            before,
-            after,
-            invalidation_observed,
-            source_document,
-            Vec::new(),
-        )
-        .await
+        let coherent = capture_screenshot(before, payload, after, invalidation_observed)
+            .map_err(map_coordinate_error)?;
+        self.retain_screenshot_inner(identity, coherent, source_document, Vec::new())
+            .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn retain_screenshot_inner(
         &self,
         identity: &RouteIdentity,
-        payload: ScreenshotPayload,
-        before: ViewportObservation,
-        after: ViewportObservation,
-        invalidation_observed: bool,
+        coherent: CoherentScreenshot,
         // The document the capture was authorized against; its URL becomes
         // the source. `None` falls back to the tracked page, as for text
         // snapshots.
         source_document: Option<CommittedDocument>,
         frame_documents: Vec<crate::snapshot_store::FrameDocument>,
     ) -> Result<Value, BrowserError> {
-        let coherent = capture_screenshot(before, payload, after, invalidation_observed)
-            .map_err(map_coordinate_error)?;
+        let encoded = coherent.encode_image();
         let mut state = self.state.lock().await;
         let context = state
             .contexts
@@ -393,12 +381,15 @@ impl BrowserPlane {
         let mut snapshot = coherent.into_snapshot(id.clone(), source_origin);
         snapshot.source_document = source_document;
         snapshot.frame_documents = frame_documents;
-        let result = json!({"outcome":"ok","snapshot_id":snapshot.snapshot_id,"document_epoch":snapshot.document_epoch,"source_origin":snapshot.source_origin,"image":{"mime":snapshot.image_format.mime(),"data_b64":snapshot.image_b64,"width_px":snapshot.image_width_px,"height_px":snapshot.image_height_px},"image_width_px":snapshot.image_width_px,"image_height_px":snapshot.image_height_px,"input_rect":{"x_input_css":snapshot.input_rect.x_input_css,"y_input_css":snapshot.input_rect.y_input_css,"width_input_css":snapshot.input_rect.width_input_css,"height_input_css":snapshot.input_rect.height_input_css},"device_scale_factor":snapshot.device_scale_factor,"visual_viewport_scale":snapshot.visual_viewport_scale});
+        let result = json!({"outcome":"ok","snapshot_id":snapshot.snapshot_id,"document_epoch":snapshot.document_epoch,"source_origin":snapshot.source_origin,"image":{"mime":snapshot.image_format().mime(),"data_b64":null,"width_px":snapshot.image_width_px,"height_px":snapshot.image_height_px},"image_width_px":snapshot.image_width_px,"image_height_px":snapshot.image_height_px,"input_rect":{"x_input_css":snapshot.input_rect.x_input_css,"y_input_css":snapshot.input_rect.y_input_css,"width_input_css":snapshot.input_rect.width_input_css,"height_input_css":snapshot.input_rect.height_input_css},"device_scale_factor":snapshot.device_scale_factor,"visual_viewport_scale":snapshot.visual_viewport_scale});
         context
             .snapshots
             .retain_screenshot(snapshot)
             .map_err(map_snapshot_error)?;
         context.refs.prune_shown(&context.snapshots);
+        drop(state);
+        let mut result = result;
+        result["image"]["data_b64"] = Value::String(encoded);
         Ok(result)
     }
 }

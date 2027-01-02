@@ -452,40 +452,24 @@ impl CallRecords {
             crate::egress::replace_body(&mut reply, body);
             reply
         });
-        let freed = inner.entries[&key].reply_bytes;
-        inner.cached_bytes -= freed;
-        inner.cached.retain(|cached| cached != &key);
         let entry = inner.entries.get_mut(&key).unwrap();
-        entry.reply = None;
-        entry.reply_bytes = 0;
-        entry.cached_at = None;
         entry.resumed_result = true;
-        if let Some(reply) = retained.filter(|reply| reply.body.len() <= CACHE_MAX_REPLY_BYTES) {
-            let size = reply.body.len();
-            entry.reply = Some(CachedReply(Arc::new(RetainedReply {
-                frame: reply,
-                action: entry.replay_tool.as_ref().map(|tool| tool.action.clone()),
-                release,
-                outcome: entry.record.outcome.clone(),
-                input_posted: None,
-                #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
-                picture_text_original_len: None,
-            })));
-            entry.reply_bytes = size;
-            entry.cached_at = Some(Instant::now());
-            inner.cached_bytes += size;
-            inner.cached.push_back(key.clone());
-        }
-        while inner.cached.len() > CACHE_MAX_REPLIES || inner.cached_bytes > CACHE_MAX_BYTES {
-            let Some(oldest) = inner.cached.pop_front() else {
-                break;
-            };
-            if let Some(entry) = inner.entries.get_mut(&oldest) {
-                entry.reply = None;
-                entry.cached_at = None;
-                inner.cached_bytes -= std::mem::take(&mut entry.reply_bytes);
-            }
-        }
+        let cached = retained
+            .filter(|reply| reply.body.len() <= CACHE_MAX_REPLY_BYTES)
+            .map(|reply| {
+                CachedReply(Arc::new(RetainedReply {
+                    packing: Packing::pending(reply.body.len(), &body),
+                    frame: reply,
+                    action: entry.replay_tool.as_ref().map(|tool| tool.action.clone()),
+                    release,
+                    outcome: entry.record.outcome.clone(),
+                    input_posted: None,
+                    #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
+                    picture_text_original_len: None,
+                }))
+            });
+        inner.set_cached(&key, cached, true);
+        inner.trim_cached();
         super::late::next_seq(&mut inner, &key);
         self.bound_late(&mut inner, now)?;
         self.publish_late_notice(&inner, &key, &notice_outcome);
@@ -526,14 +510,12 @@ impl CallRecords {
     /// Until then a consumer that lost a late_results response can pull the
     /// same observed result again, within the cache's memory bounds.
     pub(super) fn release_resumed_reply(inner: &mut Inner, key: &Key) {
-        if let Some(entry) = inner
+        if inner
             .entries
-            .get_mut(key)
-            .filter(|entry| entry.resumed_result)
+            .get(key)
+            .is_some_and(|entry| entry.resumed_result)
         {
-            entry.reply = None;
-            entry.cached_at = None;
-            inner.cached_bytes -= std::mem::take(&mut entry.reply_bytes);
+            inner.set_cached(key, None, false);
         }
     }
 

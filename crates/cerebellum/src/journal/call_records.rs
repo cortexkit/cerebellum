@@ -79,6 +79,9 @@ mod mail_reply_tests;
 mod browser_resume;
 mod late;
 mod recovery;
+mod retained_reply;
+pub(crate) use retained_reply::PackAfterHandoff;
+use retained_reply::{CacheBytes, Packing};
 pub(crate) mod startup;
 pub(crate) use browser_resume::{BrowserHold, BrowserResume};
 pub use late::{ConsentEnding, HandoffEnding, HeldHandoff};
@@ -108,7 +111,7 @@ pub const MAX_RECORDS: usize = 20_000;
 pub const CACHE_MAX_REPLIES: usize = 256;
 
 /// The most reply bytes held in memory for resends, all replies together.
-pub const CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+pub const CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
 
 /// A single reply larger than this is not held at all: one screenshot must not
 /// push every other reply out.
@@ -460,6 +463,7 @@ pub struct CachedReply(Arc<RetainedReply>);
 #[derive(Debug, Clone)]
 struct RetainedReply {
     frame: Frame,
+    packing: Packing,
     action: Option<ReplayAction>,
     release: crate::grant_enforcement::reply_release::Release,
     outcome: Option<String>,
@@ -481,6 +485,7 @@ impl CachedReply {
             serde_json::to_vec(safe.body()).expect("typed reply"),
         );
         Self(Arc::new(RetainedReply {
+            packing: Packing::pending(frame.body.len(), safe.body()),
             frame,
             action: None,
             release: crate::grant_enforcement::reply_release::Release::ProviderMetadata,
@@ -525,10 +530,14 @@ impl CachedReply {
     fn replace_result(&mut self, result: &Value, outcome: Option<String>) {
         // Snapshots may still share the old reply. Build the replacement from
         // its header and action so neither copies nor keeps the old body.
+        let body = serde_json::to_vec(result).expect("result serializes");
+        let mut packing = Packing::pending(body.len(), result);
+        packing.delay_until(self.0.packing.gate());
         self.0 = Arc::new(RetainedReply {
+            packing,
             frame: Frame {
                 header: self.0.frame.header,
-                body: serde_json::to_vec(result).expect("result serializes"),
+                body,
             },
             action: self.0.action.clone(),
             release: crate::grant_enforcement::reply_release::Release::ProviderMetadata,
@@ -546,7 +555,10 @@ impl CachedReply {
 
     /// The recorded reply, readdressed to the request now being answered.
     pub fn readdressed(&self, ver: u8, channel: u16, epoch: u32, corr: u64) -> Frame {
-        let mut frame = self.0.frame.clone();
+        let mut frame = Frame {
+            header: self.0.frame.header,
+            body: self.0.packing.unpack(&self.0.frame.body).into_owned(),
+        };
         frame.header.ver = ver;
         frame.header.channel = channel;
         frame.header.epoch = epoch;
@@ -557,7 +569,7 @@ impl CachedReply {
     /// The reply body as JSON, when it is a result rather than an error.
     pub fn result(&self) -> Option<Value> {
         (self.0.frame.header.ty == FrameType::Response)
-            .then(|| serde_json::from_slice(&self.0.frame.body).ok())
+            .then(|| serde_json::from_slice(&self.0.packing.unpack(&self.0.frame.body)).ok())
             .flatten()
     }
 
@@ -665,6 +677,7 @@ impl Settlement {
         let retain = retain && retention.is_some();
         let reply = retain.then(|| {
             CachedReply(Arc::new(RetainedReply {
+                packing: Packing::pending(frame.body.len(), body),
                 frame: frame.clone(),
                 action: None,
                 release,
@@ -759,6 +772,19 @@ impl Settlement {
             Arc::make_mut(&mut reply.0).input_posted = posted;
         }
         self
+    }
+
+    pub(crate) fn pack_after_handoff(
+        &mut self,
+        calls: &Arc<CallRecords>,
+    ) -> Option<PackAfterHandoff> {
+        let reply = self.reply.as_mut()?;
+        let Packing::Waiting(gate) = &mut Arc::make_mut(&mut reply.0).packing else {
+            return None;
+        };
+        let handoff = PackAfterHandoff::new(calls);
+        *gate = Some(Arc::clone(&handoff.ready));
+        Some(handoff)
     }
 
     /// An admission that finished after its caller stopped waiting must never
@@ -1003,7 +1029,6 @@ struct Entry {
     // the matching Stop arrives, the card can stay open like any other detach.
     cancelled_wait: Option<String>,
     reply: Option<CachedReply>,
-    reply_bytes: usize,
     cached_at: Option<Instant>,
     late_seq: Option<u64>,
 }
@@ -1050,7 +1075,7 @@ struct Inner {
     appended_since_compaction: usize,
     entries: HashMap<Key, Entry>,
     cached: VecDeque<Key>,
-    cached_bytes: usize,
+    cached_bytes: CacheBytes,
     incarnation: String,
     late_heads: HashMap<String, u64>,
     handoffs: HashMap<String, Key>,
@@ -1065,6 +1090,7 @@ pub struct CallRecords {
     inner: Mutex<Inner>,
     latch: browser_resume::WithdrawLatch,
     broken: AtomicBool,
+    pack_wake: Arc<tokio::sync::Notify>,
 }
 
 impl std::fmt::Debug for CallRecords {
@@ -1215,6 +1241,16 @@ impl CallRecords {
     }
 
     pub(crate) fn keep_safe_mail_reply(&self, key: &Key, mail: &RecordedMail, template: Frame) {
+        self.keep_safe_mail_reply_after(key, mail, template, None);
+    }
+
+    pub(crate) fn keep_safe_mail_reply_after(
+        &self,
+        key: &Key,
+        mail: &RecordedMail,
+        template: Frame,
+        gate: Option<Arc<AtomicBool>>,
+    ) {
         let Some(safe) = mail.safe_reply() else {
             return;
         };
@@ -1235,19 +1271,12 @@ impl CallRecords {
             return;
         }
         let mut safe = CachedReply::for_mail(template, &safe, entry.record.outcome.clone());
-        Arc::make_mut(&mut safe.0).action =
-            entry.replay_tool.as_ref().map(|tool| tool.action.clone());
-        let size = safe.0.frame.body.len();
-        entry.reply = None;
-        let freed = std::mem::take(&mut entry.reply_bytes);
-        let mut added = 0;
-        if size <= CACHE_MAX_REPLY_BYTES {
-            entry.reply = Some(safe);
-            entry.reply_bytes = size;
-            added = size;
-        }
-        inner.cached_bytes = inner.cached_bytes - freed + added;
-        Self::trim_reply_cache(&mut inner);
+        let retained = Arc::make_mut(&mut safe.0);
+        retained.action = entry.replay_tool.as_ref().map(|tool| tool.action.clone());
+        retained.packing.delay_until(gate);
+        let fits = safe.0.frame.body.len() <= CACHE_MAX_REPLY_BYTES;
+        inner.set_cached(key, fits.then_some(safe), false);
+        inner.trim_cached();
     }
 
     pub(crate) fn bind_ability_grant(&self, principal: String, key: String, grant: KeptGrant) {
@@ -1271,12 +1300,10 @@ impl CallRecords {
         let key = (principal, key);
         if let Some(entry) = inner.entries.get_mut(&key) {
             entry.ability_withheld = true;
-            let held = std::mem::take(&mut entry.reply_bytes);
-            if let Some(reply) = entry.reply.as_mut() {
+            if let Some(mut reply) = entry.reply.clone() {
                 reply.withhold_ability();
-                entry.reply_bytes = reply.0.frame.body.len();
+                inner.set_cached(&key, Some(reply), false);
             }
-            inner.cached_bytes = inner.cached_bytes - held + inner.entries[&key].reply_bytes;
         }
     }
 
@@ -1325,10 +1352,12 @@ impl CallRecords {
     }
 
     fn broken(error: CallRecordError, events: Arc<crate::event_publish::Publisher>) -> Self {
+        let cached_bytes = CacheBytes::default();
         Self {
             display: std::sync::OnceLock::new(),
             events,
             storage: Box::new(InMemoryCallRecordStorage::new()),
+            pack_wake: Arc::clone(&cached_bytes.wake),
             inner: Mutex::new(Inner {
                 broken: Some(error),
                 recovery: None,
@@ -1337,7 +1366,7 @@ impl CallRecords {
                 appended_since_compaction: 0,
                 entries: HashMap::new(),
                 cached: VecDeque::new(),
-                cached_bytes: 0,
+                cached_bytes,
                 incarnation: late::incarnation(),
                 late_heads: HashMap::new(),
                 handoffs: HashMap::new(),
@@ -1392,7 +1421,7 @@ impl CallRecords {
             appended_since_compaction: 0,
             entries: HashMap::new(),
             cached: VecDeque::new(),
-            cached_bytes: 0,
+            cached_bytes: CacheBytes::default(),
             incarnation: late::incarnation(),
             late_heads: HashMap::new(),
             handoffs: HashMap::new(),
@@ -1412,6 +1441,7 @@ impl CallRecords {
             display: std::sync::OnceLock::new(),
             events,
             storage,
+            pack_wake: Arc::clone(&inner.cached_bytes.wake),
             inner: Mutex::new(inner),
             latch: Default::default(),
             broken: AtomicBool::new(false),
@@ -1492,7 +1522,7 @@ impl CallRecords {
         if dropped {
             let entries = &inner.entries;
             inner.cached.retain(|key| entries.contains_key(key));
-            inner.cached_bytes = entries.values().map(|entry| entry.reply_bytes).sum();
+            inner.rebuild_cache_bytes();
         }
         late::retire_ended_scopes(inner);
         dropped
@@ -1589,23 +1619,7 @@ impl CallRecords {
             .cached_at
             .is_some_and(|cached_at| cached_at.elapsed() > CACHE_MAX_AGE)
         {
-            entry.reply = None;
-            entry.cached_at = None;
-            inner.cached_bytes -= std::mem::take(&mut entry.reply_bytes);
-        }
-    }
-
-    fn trim_reply_cache(inner: &mut Inner) {
-        while inner.cached.len() > CACHE_MAX_REPLIES || inner.cached_bytes > CACHE_MAX_BYTES {
-            let Some(oldest) = inner.cached.pop_front() else {
-                break;
-            };
-            if let Some(entry) = inner.entries.get_mut(&oldest) {
-                entry.reply = None;
-                entry.cached_at = None;
-                let freed = std::mem::take(&mut entry.reply_bytes);
-                inner.cached_bytes -= freed;
-            }
+            inner.set_cached(key, None, false);
         }
     }
 
@@ -1803,7 +1817,6 @@ impl CallRecords {
             ask_id: None,
             cancelled_wait: None,
             reply: None,
-            reply_bytes: 0,
             cached_at: None,
             late_seq: None,
         };
@@ -1873,6 +1886,7 @@ impl CallRecords {
             .get()
             .and_then(RecordedMail::safe_reply);
         if let (Some(safe), Some(reply)) = (&safe, settlement.reply.as_mut()) {
+            let gate = reply.0.packing.gate();
             *reply = CachedReply::for_mail(
                 Frame {
                     header: reply.0.frame.header,
@@ -1881,6 +1895,7 @@ impl CallRecords {
                 safe,
                 settlement.outcome.clone(),
             );
+            Arc::make_mut(&mut reply.0).packing.delay_until(gate);
         }
         entry.record.state = settlement.state;
         entry.record.outcome = settlement.outcome;
@@ -1908,18 +1923,13 @@ impl CallRecords {
             .reply
             .filter(|reply| reply.0.frame.body.len() <= CACHE_MAX_REPLY_BYTES)
         {
-            let size = reply.0.frame.body.len();
             if let Some(entry) = inner.entries.get_mut(&ticket.key) {
                 let retained = Arc::make_mut(&mut reply.0);
                 retained.action = entry.replay_tool.as_ref().map(|tool| tool.action.clone());
                 retained.outcome = entry.record.outcome.clone();
-                entry.reply = Some(reply);
-                entry.reply_bytes = size;
-                entry.cached_at = Some(Instant::now());
-                inner.cached_bytes += size;
-                inner.cached.push_back(ticket.key.clone());
+                inner.set_cached(&ticket.key, Some(reply), true);
             }
-            Self::trim_reply_cache(inner);
+            inner.trim_cached();
         }
         Some(written)
     }
@@ -1981,9 +1991,13 @@ impl CallRecords {
     /// The reply body kept for a repeat of the call.
     #[cfg(any(test, module_fixtures))]
     pub(crate) fn kept_body_for_test(&self, principal: &str, call_key: &str) -> Option<Vec<u8>> {
-        let inner = self.lock();
-        let entry = inner.entries.get(&(principal.into(), call_key.into()))?;
-        entry.reply.as_ref().map(|reply| reply.0.frame.body.clone())
+        let reply = self
+            .lock()
+            .entries
+            .get(&(principal.into(), call_key.into()))?
+            .reply
+            .clone()?;
+        Some(reply.0.packing.unpack(&reply.0.frame.body).into_owned())
     }
 
     #[cfg(all(test, target_os = "linux"))]
@@ -1994,22 +2008,20 @@ impl CallRecords {
         mutate: impl FnOnce(&mut Frame, &mut usize),
     ) {
         let mut inner = self.lock();
-        let entry = inner
-            .entries
-            .get_mut(&(principal.into(), call_key.into()))
-            .expect("settled keyed read");
-        let reply = entry.reply.as_mut().expect("retained reply");
+        let key = (principal.into(), call_key.into());
+        let entry = inner.entries.get(&key).expect("settled keyed read");
+        let mut reply = entry.reply.clone().expect("retained reply");
         let retained = Arc::make_mut(&mut reply.0);
         let len = retained
             .picture_text_original_len
             .as_mut()
             .expect("settled picture text length");
         let frame = &mut retained.frame;
+        frame.body = retained.packing.unpack(&frame.body).into_owned();
         mutate(frame, len);
-        let size = frame.body.len();
-        frame.header.len = size.try_into().unwrap();
-        let previous = std::mem::replace(&mut entry.reply_bytes, size);
-        inner.cached_bytes = inner.cached_bytes - previous + size;
+        frame.header.len = frame.body.len().try_into().unwrap();
+        retained.packing = Packing::Raw;
+        inner.set_cached(&key, Some(reply), false);
     }
 
     /// The call `call_key` raised by exactly `carrier`, for a scope owner's
@@ -2039,7 +2051,6 @@ impl CallRecords {
     pub fn end_conversation(&self, conversation_key: &str) {
         let mut guard = self.lock();
         let inner = &mut *guard;
-        let mut freed = 0;
         for entry in inner.entries.values_mut() {
             if entry.conversation_key == conversation_key {
                 entry.clear_browser_request();
@@ -2047,14 +2058,13 @@ impl CallRecords {
             if entry.conversation_key == conversation_key && entry.reply.is_some() {
                 entry.reply = None;
                 entry.cached_at = None;
-                freed += std::mem::take(&mut entry.reply_bytes);
             }
         }
-        inner.cached_bytes -= freed;
         let entries = &inner.entries;
         inner
             .cached
             .retain(|key| entries.get(key).is_some_and(|entry| entry.reply.is_some()));
+        inner.rebuild_cache_bytes();
     }
 }
 

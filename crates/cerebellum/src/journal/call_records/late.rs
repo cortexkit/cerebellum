@@ -843,11 +843,10 @@ impl CallRecords {
         entry.record = record;
         // A resend must not receive login_pending after its entry was acked:
         // that would create another hold with no remaining settlement to pull.
-        if let Some(reply) = entry.reply.as_mut() {
+        if let Some(mut reply) = entry.reply.clone() {
             reply.replace_result(&result, entry.record.outcome.clone());
-            inner.cached_bytes -= entry.reply_bytes;
-            entry.reply_bytes = reply.0.frame.body.len();
-            inner.cached_bytes += entry.reply_bytes;
+            inner.set_cached(key, Some(reply), false);
+            inner.trim_cached();
         }
         inner.handoffs.retain(|_, held_key| held_key != key);
         next_seq(inner, key);
