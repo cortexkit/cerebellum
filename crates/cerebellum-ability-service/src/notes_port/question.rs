@@ -9,7 +9,7 @@ use cerebellum_permissions::computer_grants::CONSENT_PARK_LIMIT;
 use crate::{
     ability::{call::AbilityCall, serving::ReadResult, Refusal},
     ability_helper::STOP_POLL,
-    mail_address::automation::Question,
+    automation_question::Question,
 };
 
 /// Finishes an offer whose first read found no permission. That read ends with

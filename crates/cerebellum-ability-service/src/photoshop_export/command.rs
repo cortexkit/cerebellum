@@ -29,6 +29,8 @@ use cerebellum_core::dispatch_witness::DispatchWitness;
 use serde_json::{json, Value};
 use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
 
+mod consent;
+
 use super::{
     file::{
         remove_leftovers, FileRefusal, PictureKind, PrivateFolder, PublishedPicture, MIN_FREE_BYTES,
@@ -37,7 +39,9 @@ use super::{
     names::{picture_file_names, NameSource},
     texts,
 };
-use crate::{ability_grants::GuardRefusal, ability_use::host_command::Context};
+use crate::{
+    ability_grants::GuardRefusal, ability_use::host_command::Context, automation_question::Question,
+};
 use cerebellum_core::call::MutationDenied;
 
 const MAX_LISTED: usize = 50;
@@ -104,7 +108,8 @@ pub enum Automation {
     Refused,
     /// The next request makes macOS ask the person.
     Undecided,
-    /// It couldn't be read, or not in time. The number is macOS's, if any.
+    TimedOut,
+    /// It couldn't be read. The number is macOS's, if any.
     Failed(Option<i32>),
 }
 
@@ -163,10 +168,6 @@ pub struct RequestError {
 #[derive(Clone, Copy, Debug)]
 pub struct RequestTime {
     pub deadline: Instant,
-    /// This request may make macOS ask the person. Then a read may take longer
-    /// than usual, and the request ends one second before the deadline, so that
-    /// the Automation state can be read once more.
-    pub person_may_be_asked: bool,
 }
 
 /// One running, verified copy of Photoshop. Each call blocks, at most until its
@@ -177,6 +178,9 @@ pub trait Photoshop: Send + 'static {
     /// Read without asking the person. The only error is that the copy is gone
     /// or was replaced.
     fn automation(&self, deadline: Instant) -> Result<Automation, RequestError>;
+    /// Ask about permission without sending a Photoshop event. May block until
+    /// the person answers, even after the caller has stopped waiting.
+    fn ask_automation(&self) -> Result<Automation, RequestError>;
     /// The numbers of all open documents, in Photoshop's order.
     fn document_numbers(
         &self,
@@ -477,14 +481,18 @@ impl Surroundings {
 pub async fn documents<P: Photoshop>(
     context: Context,
     time: Duration,
+    question: Arc<Question>,
     find: impl FnOnce(Instant) -> Result<P, RequestError> + Send + 'static,
 ) -> Answer {
-    let deadline = deadline(&context, time);
-    on_own_thread(
-        AppCommand::PhotoshopDocuments,
-        Arc::clone(&context.mark_right),
-        move || list_documents(&context, deadline, find).map(Answer::Documents),
-    )
+    const COMMAND: AppCommand = AppCommand::PhotoshopDocuments;
+    let context = Arc::new(context);
+    let (app, deadline) = match consent::prepare(&context, time, &question, find).await {
+        Ok(ready) => ready,
+        Err(refusal) => return Answer::Refused(COMMAND, refusal),
+    };
+    on_own_thread(COMMAND, Arc::clone(&context.mark_right), move || {
+        list_documents(&context, deadline, app).map(Answer::Documents)
+    })
     .await
 }
 
@@ -493,10 +501,18 @@ pub async fn export<P: Photoshop>(
     context: Context,
     request: PhotoshopExport,
     surroundings: Surroundings,
+    question: Arc<Question>,
     find: impl FnOnce(Instant) -> Result<P, RequestError> + Send + 'static,
 ) -> Answer {
     const COMMAND: AppCommand = AppCommand::PhotoshopExport;
-    let deadline = deadline(&context, surroundings.time);
+    let context = Arc::new(context);
+    // Both commands need the grant. Keep the export turn free until permission
+    // is known, so a question can never hold the turn open.
+    let (app, deadline) = match consent::prepare(&context, surroundings.time, &question, find).await
+    {
+        Ok(ready) => ready,
+        Err(refusal) => return Answer::Refused(COMMAND, refusal),
+    };
     let turn = match wait_for_turn(&context, &surroundings.turn, deadline).await {
         Ok(turn) => turn,
         Err(refusal) => return Answer::Refused(COMMAND, refusal),
@@ -508,7 +524,7 @@ pub async fn export<P: Photoshop>(
             &request,
             &surroundings,
             deadline,
-            find,
+            app,
             &mut not_put_back,
         );
         let answer = if not_put_back {
@@ -596,9 +612,9 @@ async fn wait_for_turn(
 fn list_documents<P: Photoshop>(
     context: &Context,
     deadline: Instant,
-    find: impl FnOnce(Instant) -> Result<P, RequestError>,
+    app: P,
 ) -> Result<Documents, Refusal> {
-    let mut asking = Asking::start(context, deadline, find)?;
+    let mut asking = Asking::new(context, deadline, app);
     let numbers = asking.ask(|app, time, before| app.document_numbers(time, before))?;
     if numbers.is_empty() {
         return Ok(Documents::default());
@@ -634,7 +650,7 @@ fn save_picture<P: Photoshop>(
     request: &PhotoshopExport,
     surroundings: &Surroundings,
     deadline: Instant,
-    find: impl FnOnce(Instant) -> Result<P, RequestError>,
+    app: P,
     not_put_back: &mut bool,
 ) -> Result<Answer, Refusal> {
     let Surroundings {
@@ -645,7 +661,7 @@ fn save_picture<P: Photoshop>(
     } = surroundings;
     remove_leftovers(temporary, home, SystemTime::now());
 
-    let mut asking = Asking::start(context, deadline, find)?;
+    let mut asking = Asking::new(context, deadline, app);
     let (document, format) = (request.document(), request.format());
     let open = asking.ask(|app, time, before| app.document_numbers(time, before))?;
     if !open.contains(&document) {
@@ -819,65 +835,33 @@ pub(super) struct Asking<'a, P> {
     app: P,
     context: &'a Context,
     deadline: Instant,
-    /// macOS had no decision when it was read, and nothing was sent since.
-    undecided: bool,
     /// Why a request got no answer. Photoshop may still carry it out later, so
     /// this call sends nothing more.
     silent: Option<Why>,
 }
 
 impl<'a, P: Photoshop> Asking<'a, P> {
-    /// Select the copy and make sure that macOS hasn't refused. Nothing is
-    /// sent, and macOS asks nothing.
-    fn start(
-        context: &'a Context,
-        deadline: Instant,
-        find: impl FnOnce(Instant) -> Result<P, RequestError>,
-    ) -> Result<Self, Refusal> {
-        context.check_live().map_err(Refusal::new)?;
-        // The deadline can cut these checks short. They then report an ordinary
-        // failure, but the real reason is the time.
-        let unless_late = |why: Why| {
-            if Instant::now() >= deadline {
-                Refusal::new(EXPIRED)
-            } else {
-                why.into()
-            }
-        };
-        let app = find(deadline).map_err(|error| match error.why {
-            why @ (Why::IdentityRefused | Why::Failed(_)) => unless_late(why),
-            why => why.into(),
-        })?;
-        let undecided = match app.automation(deadline).map_err(|error| error.why)? {
-            Automation::Allowed => false,
-            Automation::Undecided => true,
-            Automation::Refused => return Err(Why::AutomationRefused.into()),
-            Automation::Failed(number) => return Err(unless_late(Why::Failed(number))),
-        };
-        Ok(Self {
+    fn new(context: &'a Context, deadline: Instant, app: P) -> Self {
+        Self {
             app,
             context,
             deadline,
-            undecided,
             silent: None,
-        })
+        }
     }
 
     pub(super) fn ask<T>(
         &mut self,
         request: impl FnOnce(&P, RequestTime, &mut dyn FnMut() -> bool) -> Result<T, RequestError>,
     ) -> Result<T, Unanswered> {
-        // Only the first request can make macOS ask.
-        let person_may_be_asked = std::mem::take(&mut self.undecided);
         let time = RequestTime {
             deadline: self.deadline,
-            person_may_be_asked,
         };
         let mut stopped = None;
-        let mut before = || match self.context.check_live() {
+        let mut before = || match self.check() {
             Ok(()) => true,
-            Err(code) => {
-                stopped = Some(code);
+            Err(refusal) => {
+                stopped = Some(refusal);
                 false
             }
         };
@@ -885,9 +869,7 @@ impl<'a, P: Photoshop> Asking<'a, P> {
         self.notice_silence(&result);
         result.map_err(|RequestError { why, ended }| {
             let refusal = match (why, stopped) {
-                (Why::Stopped, Some(code)) => Refusal::new(code),
-                (Why::Restarted, _) => why.into(),
-                _ if person_may_be_asked && ended == Ended::TimedOut => self.after_silence(),
+                (Why::Stopped, Some(refusal)) => refusal,
                 _ => why.into(),
             };
             Unanswered {
@@ -957,10 +939,7 @@ impl<'a, P: Photoshop> Asking<'a, P> {
                 ended: Ended::NotSent,
             });
         }
-        let time = RequestTime {
-            deadline,
-            person_may_be_asked: false,
-        };
+        let time = RequestTime { deadline };
         let result = request(&self.app, time);
         self.notice_silence(&result);
         result
@@ -976,20 +955,6 @@ impl<'a, P: Photoshop> Asking<'a, P> {
             }
         }
         unanswered.refusal
-    }
-
-    /// A request that made macOS ask, or could have, got no answer at all.
-    /// Either the person didn't answer macOS, or allowed it and Photoshop then
-    /// didn't finish. Only the state tells which. Nothing more is sent.
-    fn after_silence(&self) -> Refusal {
-        match self.app.automation(self.deadline) {
-            Ok(Automation::Allowed) => Why::Expired,
-            Ok(Automation::Refused | Automation::Undecided | Automation::Failed(_)) => {
-                Why::AutomationRefused
-            }
-            Err(error) => error.why,
-        }
-        .into()
     }
 
     /// The permission, the connection, a stop and the time.
@@ -1101,9 +1066,10 @@ mod native {
     /// Photoshop, so a lock in this process is enough.
     static TURN: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(1)));
     static DIALOGS_BEFORE: LazyLock<DialogsBefore> = LazyLock::new(DialogsBefore::default);
+    static QUESTION: LazyLock<Arc<Question>> = LazyLock::new(Arc::default);
 
     pub async fn documents(context: Context) -> Answer {
-        super::documents(context, DOCUMENTS_TIME, find).await
+        super::documents(context, DOCUMENTS_TIME, Arc::clone(&QUESTION), find).await
     }
 
     pub async fn export(context: Context, request: PhotoshopExport) -> Answer {
@@ -1127,7 +1093,7 @@ mod native {
             ))]
             free_space: None,
         };
-        super::export(context, request, surroundings, find).await
+        super::export(context, request, surroundings, Arc::clone(&QUESTION), find).await
     }
 
     fn temporary_folder() -> PathBuf {
@@ -1191,12 +1157,7 @@ mod native {
 
     impl From<RequestTime> for photoshop::RequestTime {
         fn from(time: RequestTime) -> Self {
-            if time.person_may_be_asked {
-                Self::while_macos_asks(time.deadline)
-            } else {
-                Self::until(time.deadline)
-            }
-            .with_write_hold(|| {
+            Self::until(time.deadline).with_write_hold(|| {
                 let hold = cerebellum_core::must_finish::PROCESS.try_hold()?;
                 Some(Box::new(hold))
             })
@@ -1225,12 +1186,11 @@ mod native {
 
     impl Photoshop for PhotoshopProcess {
         fn automation(&self, deadline: Instant) -> Result<Automation, RequestError> {
-            Ok(match self.automation(deadline)? {
-                AutomationState::Allowed => Automation::Allowed,
-                AutomationState::Refused => Automation::Refused,
-                AutomationState::Undecided => Automation::Undecided,
-                AutomationState::Failed(number) => Automation::Failed(number),
-            })
+            Ok(self.automation(deadline)?.into())
+        }
+
+        fn ask_automation(&self) -> Result<Automation, RequestError> {
+            Ok(self.ask_automation()?.into())
         }
 
         fn document_numbers(
@@ -1319,6 +1279,18 @@ mod native {
 
         fn is_in_front(&self) -> bool {
             cerebellum_macos::frontmost_process_id() == Some(self.pid())
+        }
+    }
+
+    impl From<AutomationState> for Automation {
+        fn from(state: AutomationState) -> Self {
+            match state {
+                AutomationState::Allowed => Self::Allowed,
+                AutomationState::Refused => Self::Refused,
+                AutomationState::Undecided => Self::Undecided,
+                AutomationState::TimedOut => Self::TimedOut,
+                AutomationState::Failed(number) => Self::Failed(number),
+            }
         }
     }
 

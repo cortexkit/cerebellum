@@ -72,6 +72,7 @@ pub(crate) enum Act {
 }
 
 type Hook = Arc<dyn Fn(Sent) -> Act + Send + Sync>;
+type Prompt = Box<dyn FnOnce() -> Automation + Send>;
 /// A request that waits until the window is closed.
 type Waiting = Box<dyn FnOnce(&App) + Send>;
 type DocumentCodes = ([u8; 4], [u8; 4]);
@@ -89,9 +90,10 @@ pub(crate) struct App {
     /// What macOS says, one per read. The last one stays.
     pub(crate) automation: Mutex<VecDeque<Automation>>,
     pub(crate) state_reads: AtomicUsize,
-    /// Takes the place of "5 seconds" and "the last second".
+    pub(crate) questions: AtomicUsize,
+    prompt: Mutex<Option<Prompt>>,
+    /// Takes the place of the usual five-second read limit.
     pub(crate) read_limit: Mutex<Duration>,
-    pub(crate) last_look: Duration,
     pub(crate) sent: Mutex<Vec<(Sent, RequestTime)>>,
     pub(crate) folders: Mutex<Vec<PathBuf>>,
     /// Changes the private folder once the picture is in it.
@@ -124,6 +126,10 @@ impl App {
 
     pub(crate) fn state_reads(&self) -> usize {
         self.state_reads.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn on_question(&self, prompt: impl FnOnce() -> Automation + Send + 'static) {
+        *self.prompt.lock().unwrap() = Some(Box::new(prompt));
     }
 
     pub(crate) fn close(&self, document: i32) {
@@ -232,9 +238,7 @@ impl Copy {
         }
         let now = Clock::now();
         let read_limit = *app.read_limit.lock().unwrap();
-        let (end, late) = if time.person_may_be_asked {
-            (time.deadline - app.last_look, Why::Expired)
-        } else if !changes && now + read_limit < time.deadline {
+        let (end, late) = if !changes && now + read_limit < time.deadline {
             (now + read_limit, Why::Busy)
         } else {
             (time.deadline, Why::Expired)
@@ -296,6 +300,23 @@ impl Photoshop for Copy {
             0 | 1 => *states.front().unwrap_or(&Automation::Allowed),
             _ => states.pop_front().unwrap(),
         })
+    }
+
+    fn ask_automation(&self) -> Result<Automation, RequestError> {
+        self.0.questions.fetch_add(1, Ordering::SeqCst);
+        let prompt = self
+            .0
+            .prompt
+            .lock()
+            .unwrap()
+            .take()
+            .expect("unexpected question");
+        let answer = prompt();
+        self.0.says([answer]);
+        if self.0.gone.load(Ordering::SeqCst) {
+            return Err(failed(Why::Restarted, Ended::NotSent));
+        }
+        Ok(answer)
     }
 
     fn document_numbers(
@@ -439,6 +460,7 @@ pub(crate) struct Stage {
     /// Looks at every export, and may hold it or let it crash.
     watch: Arc<Mutex<Option<Watch>>>,
     pub(crate) turn: Arc<Semaphore>,
+    question: Arc<command::Question>,
     /// The next worker, or the one that is running, panics.
     pub(crate) lose_worker: Arc<Notify>,
     pub(crate) free_space: Arc<AtomicU64>,
@@ -463,8 +485,9 @@ impl Stage {
             gone: AtomicBool::new(false),
             automation: Mutex::default(),
             state_reads: AtomicUsize::new(0),
+            questions: AtomicUsize::new(0),
+            prompt: Mutex::default(),
             read_limit: Mutex::new(PLENTY / 2),
-            last_look: Duration::from_millis(100),
             sent: Mutex::default(),
             folders: Mutex::default(),
             spoil: Mutex::default(),
@@ -480,6 +503,7 @@ impl Stage {
             entered: Arc::default(),
             watch: Arc::default(),
             turn: Arc::new(Semaphore::new(1)),
+            question: Arc::default(),
             lose_worker: Arc::default(),
             free_space: Arc::new(AtomicU64::new(1024 * 1024 * 1024)),
         }
@@ -505,7 +529,9 @@ impl Stage {
         );
         let (app, time, entered) = (self.app.clone(), self.time.clone(), self.entered.clone());
         let lose_worker = self.lose_worker.clone();
+        let question = self.question.clone();
         Arc::new(move |context, args| {
+            let question = question.clone();
             let copy = Copy(app.clone());
             let find = move |_| match *copy.0.not_found.lock().unwrap() {
                 Some(why) => Err(failed(why, Ended::NotSent)),
@@ -515,14 +541,14 @@ impl Stage {
             entered.fetch_add(1, Ordering::SeqCst);
             match args {
                 CommandArgs::PhotoshopDocuments => Box::pin(async move {
-                    Outcome::Photoshop(command::documents(context, time, find).await)
+                    Outcome::Photoshop(command::documents(context, time, question, find).await)
                 }),
                 CommandArgs::PhotoshopExport(export) => {
                     let surroundings = command::with_time(&surroundings, time);
                     let lost = lose_worker.clone();
                     Box::pin(async move {
                         tokio::select! {
-                            answer = command::export(context, export, surroundings, find) => {
+                            answer = command::export(context, export, surroundings, question, find) => {
                                 Outcome::Photoshop(answer)
                             }
                             () = lost.notified() => panic!("the worker is lost"),
@@ -536,6 +562,10 @@ impl Stage {
 
     pub(crate) fn give(&self, time: Duration) {
         *self.time.lock().unwrap() = time;
+    }
+
+    pub(crate) fn permission_waiters(&self) -> usize {
+        self.question.waiters()
     }
 
     pub(crate) fn alfonso(&self) -> PathBuf {

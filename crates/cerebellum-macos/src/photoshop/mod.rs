@@ -14,7 +14,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 pub use crate::apple_events::automation::AutomationState;
-use crate::apple_events::native::{Desc, SendError, Ticks};
+use crate::apple_events::native::{self, Desc, PermissionError, SendError, Ticks};
 #[cfg(feature = "desk-probe")]
 pub use crate::apple_events::send_without_question_for_attended_check;
 use crate::apple_events::{automation, may_ask, ProcessError, RunningProcess};
@@ -223,6 +223,26 @@ impl PhotoshopProcess {
     /// The only error is that the copy is gone or was replaced.
     pub fn automation(&self, deadline: Instant) -> Result<AutomationState, PhotoshopError> {
         let state = automation::read(self.0, deadline);
+        if matches!(
+            state,
+            AutomationState::Failed(_) | AutomationState::TimedOut
+        ) {
+            self.0.same_process()?;
+        }
+        Ok(state)
+    }
+
+    /// Ask about permission without sending Photoshop an event. This can block
+    /// until the person answers, so the caller must own the wait separately.
+    pub fn ask_automation(&self) -> Result<AutomationState, PhotoshopError> {
+        let status = native::permission(&self.0, may_ask()).map_err(|error| {
+            PhotoshopError::not_sent(match error {
+                PermissionError::Closed => Reason::EventsClosed,
+                PermissionError::Address => Reason::Failed(None),
+                PermissionError::IdentityChanged => Reason::Restarted,
+            })
+        })?;
+        let state = automation::state(Ok(status));
         if matches!(state, AutomationState::Failed(_)) {
             self.0.same_process()?;
         }
@@ -367,12 +387,15 @@ impl PhotoshopProcess {
         } else {
             None
         };
+        // The desk probe can measure how a read opens the question. A write
+        // must never prompt, even if its caller uses the same timing options.
+        let question = time.question && most.is_some();
         let pid = self.0.pid();
         checked_exchange(
             || self.0.same_process().is_ok(),
             before,
             |now| time.limit(now, most),
-            move |limit| send(pid, &request, limit, decode, write_hold),
+            move |limit| send(pid, &request, limit, decode, write_hold, question),
         )
     }
 }
@@ -430,6 +453,7 @@ fn send<T>(
     limit: Instant,
     decode: fn(&Desc) -> Option<T>,
     write_hold: Option<WriteHold>,
+    question: bool,
 ) -> Result<T, PhotoshopError> {
     let event = requests::event(pid, request)
         .map_err(|_| PhotoshopError::not_sent(Reason::Failed(None)))?;
@@ -439,7 +463,7 @@ fn send<T>(
         Some(hold) => Some(hold().ok_or(PhotoshopError::not_sent(Reason::Stopped))?),
         None => None,
     };
-    let sent = event.send(ticks, may_ask(), || Ok::<(), SendError>(()));
+    let sent = event.send(ticks, question && may_ask(), || Ok::<(), SendError>(()));
     #[cfg(feature = "desk-probe")]
     replies::record_end(request, sent.as_ref().map_err(|error| *error));
     let reply = sent.map_err(replies::send_error)?;
