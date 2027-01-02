@@ -712,6 +712,15 @@ pub(super) fn facts(
     } else if let Some(line) = outcome.and_then(|code| outcome_line(code, object)) {
         lines.push(line);
     }
+    // A reply's own sentence says more than its code: which sender a Fonso may
+    // use instead, which permission is missing, or who else got the email.
+    if let Some(message) = text(object, "message")
+        .map(str::trim)
+        .filter(|message| !message.is_empty())
+        .filter(|message| !lines.iter().any(|line| line.contains(message)))
+    {
+        lines.push(message.into());
+    }
     let remedy = text(object, "remedy")
         .filter(|remedy| !remedy.trim().is_empty())
         .filter(|remedy| *remedy != crate::computer_capability::stop_reply::STOPPED_DISPATCH_REMEDY)
@@ -731,7 +740,10 @@ pub(super) fn facts(
             lines.push(cause.into());
         }
     } else if failed && !worded {
-        lines.extend(refusal_text::text(object));
+        lines.extend(
+            refusal_text::text(object)
+                .filter(|advice| !lines.iter().any(|line| line.contains(advice.as_str()))),
+        );
     }
     if let Some(name) = text(object, "matched_app") {
         lines.push(format!("Using the running app {name}."));
@@ -752,14 +764,6 @@ pub(super) fn facts(
         .and_then(|status| effect_line(status, object))
     {
         lines.push(line);
-    }
-    // Somebody whom the caller didn't name got the email, too, and the message says who.
-    if object
-        .get("result")
-        .and_then(|result| result.get("copy_to_sender"))
-        == Some(&Value::Bool(true))
-    {
-        lines.extend(text(object, "message").map(str::to_owned));
     }
     if text(object, "browser") == Some("user")
         && object.get("input_dispatched").and_then(Value::as_bool) == Some(true)

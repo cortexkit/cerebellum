@@ -197,3 +197,17 @@ fn a_mail_that_has_to_be_restarted_keeps_the_sentence_of_its_reply() {
         assert!(text.contains(message), "{text}");
     }
 }
+
+#[test]
+fn the_own_sentence_of_a_reply_reaches_the_caller_once() {
+    let message = "You may not write from orders@example.com.";
+    for reply in [
+        json!({"outcome": "sender_not_allowed", "from": "orders@example.com", "message": message}),
+        json!({"outcome": "mail_restart_needed", "message": message}),
+        json!({"result": {"status": "created"}, "effect_status": "effect_indeterminate", "message": message}),
+        json!({"result": {"status": "sent", "copy_to_sender": true}, "message": message}),
+    ] {
+        let text = told(reply.clone());
+        assert_eq!(text.matches(message).count(), 1, "{reply}: {text}");
+    }
+}
