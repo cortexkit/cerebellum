@@ -61,7 +61,18 @@ impl BrowserPlane {
 pub fn browser_tool_definitions_with(
     additional: Vec<BrowserToolDefinition>,
 ) -> Vec<BrowserToolDefinition> {
-    super::browser_tool_definitions_with(additional)
+    let mut definitions = super::browser_tool_definitions();
+    // Service-wide management operations stand between the browser's own.
+    let capture = definitions
+        .iter()
+        .position(|row| row.name == super::operations::CAPTURE_LOGIN)
+        .expect("capture has a browser result schema");
+    let additional = additional.into_iter().map(|mut definition| {
+        definition.result_schema = super::with_bounded_call_results(definition.result_schema);
+        definition
+    });
+    definitions.splice(capture..capture, additional);
+    definitions
 }
 
 pub async fn insert_context(plane: &BrowserPlane, key: &str, identity: RouteIdentity) {

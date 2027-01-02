@@ -404,7 +404,7 @@ fn compile_object(
         .into_iter()
         .map(|name| {
             compiled
-                .binary_search_by(|(property, _)| (&**property).cmp(name))
+                .binary_search_by(|(property, _)| (**property).cmp(name))
                 .expect("the required property was checked above")
         })
         .collect();
@@ -477,7 +477,7 @@ impl TypedSchema {
                     let property_path = format!("{path}.{name}");
                     match schema
                         .properties
-                        .binary_search_by(|(property, _)| (&**property).cmp(name))
+                        .binary_search_by(|(property, _)| (**property).cmp(name))
                     {
                         Ok(index) => {
                             schema.properties[index]
