@@ -427,8 +427,10 @@ async fn renumbering_hints_once_and_hands_one_reset_to_progress_but_filing_away_
 
 #[tokio::test]
 async fn bulk_checks_share_the_thread_with_another_fonso_and_a_waiting_call() {
-    // Enough for several pieces, and few enough for a busy hosted Mac.
-    const BULK: u64 = 1_000;
+    const BULK: u64 = 100;
+    // By the scan's own clock, so that a piece takes at most 30 of them on any
+    // computer.
+    const ONE_READ: Duration = Duration::from_millis(100);
     let registry = Registry::new(
         &[(A, 1, true), (B, 1, true)],
         &[
@@ -449,7 +451,31 @@ async fn bulk_checks_share_the_thread_with_another_fonso_and_a_waiting_call() {
         }])
         .collect();
     let setup = setup(&registry, letters, 12_000);
-    let (in_fact, release) = setup.hold(|event| matches!(event, Event::Fact(1, Fact::Junk)));
+    let (entered, in_fact) = oneshot::channel();
+    let (release, proceed) = std::sync::mpsc::channel();
+    let mut entered = Some(entered);
+    setup.change(|mail| {
+        mail.hook = Some(Box::new(move |event, mail| {
+            match event {
+                // Each listing starts again from the real time, which the
+                // deadline of a question is in.
+                Event::Dates(_) => mail.scan_clock = Some(Instant::now()),
+                Event::Fact(_, Fact::Junk) => {
+                    if let Some(clock) = &mut mail.scan_clock {
+                        *clock += ONE_READ;
+                    }
+                }
+                _ => {}
+            }
+            if matches!(event, Event::Fact(1, Fact::Junk)) {
+                if let Some(entered) = entered.take() {
+                    let _ = entered.send(());
+                    let _ = proceed.recv_timeout(crate::test_support::HANG_GUARD);
+                }
+            }
+            None
+        }));
+    });
     timeout(crate::test_support::HANG_GUARD, in_fact)
         .await
         .unwrap()

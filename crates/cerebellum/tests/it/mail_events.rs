@@ -466,7 +466,8 @@ fn photoshop_runs_a_script_or_an_action_only_in_a_desk_build() {
         .zip(adapter.lines().skip(1))
         .filter(|(_, line)| line.trim() != gate)
         .filter(|(_, line)| {
-            line.split(|letter: char| !letter.is_alphanumeric())
+            let code = line.split("//").next().unwrap_or_default();
+            code.split(|letter: char| !letter.is_alphanumeric())
                 .any(|word| word == "desk")
         })
         .collect();
