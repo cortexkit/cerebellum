@@ -737,6 +737,7 @@ impl AgentGrants {
         Ok(ids.remove(0))
     }
 
+    #[cfg(any(test, permission_fixtures))]
     fn upsert_rows(
         &self,
         rows: Vec<AgentGrant>,
