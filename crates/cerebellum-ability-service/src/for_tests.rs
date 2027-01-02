@@ -191,7 +191,11 @@ pub mod mail_commands {
     }
 }
 
-#[cfg(all(notes_reviewed, any(test, ability_fixtures)))]
+#[cfg(all(
+    notes_reviewed,
+    organizer_changes_reviewed,
+    any(test, ability_fixtures)
+))]
 pub mod notes {
     pub use crate::notes_port::turns::for_tests::*;
 }
