@@ -741,7 +741,8 @@ done
 # Force a cfg only on the module's rustc command, not on its dependencies or
 # build script. This checks the same compile-time comparison as the real module.
 agreement() {
-  CARGO_BUILD_BUILD_DIR="$build_output" cargo rustc --color never --target-dir "$build_output" \
+  CARGO_ENCODED_RUSTFLAGS=$'--cfg\x1fno_picture_key_here' CARGO_BUILD_BUILD_DIR="$build_output" \
+    cargo rustc --color never --target-dir "$build_output" \
     -p reader-key-fixture --lib --offline --locked --features ability-agreement "$@"
 }
 agreement
