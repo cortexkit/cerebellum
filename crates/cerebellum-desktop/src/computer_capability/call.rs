@@ -19,6 +19,9 @@ pub type ResumeAttempt<'a> = Box<
         + 'a,
 >;
 
+#[cfg(target_os = "macos")]
+pub type BackgroundFrontDisclosure = Box<dyn FnOnce(&mut serde_json::Value) + Send>;
+
 pub trait DesktopCall: Call {
     fn arm_open_app(&self) -> Arc<LaunchLatch>;
     fn register_restore(
@@ -36,6 +39,13 @@ pub trait DesktopCall: Call {
     fn note_cursor_agent(&self, agent: &str);
     fn route(&self) -> (u16, u32);
     fn watch_reply(&self) -> tokio::sync::oneshot::Receiver<bool>;
+
+    #[cfg(target_os = "macos")]
+    fn background_watch_identity(&self) -> (usize, cerebellum_core::call::RequestId);
+    #[cfg(target_os = "macos")]
+    fn background_watch_stopped(&self) -> bool;
+    #[cfg(target_os = "macos")]
+    fn observe_background_front(&self, disclose: BackgroundFrontDisclosure);
 
     fn prepare_windows_launch(&self) -> LaunchPermit;
     fn prepare_daemon_launch(&self) -> Option<(LaunchPermit, Arc<LaunchLatch>)>;

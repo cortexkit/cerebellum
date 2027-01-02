@@ -314,8 +314,9 @@ pub use ax_actions::{
     element_selected, element_selected_range, element_text_value, element_window_number,
     focused_element, focused_window, menu_item_shortcut, prepare_frontmost, press_element,
     request_frontmost, request_frontmost_while, select_element_range, show_element_menu,
-    window_minimized, window_root_number_until, write_element_text, AxElementActionError,
-    AxElementFacts, AxHitScope, AxMenuShortcut, AxTextAttribute, PreparedFrontmost,
+    watch_addressed_ax_send, window_minimized, window_root_number_until, write_element_text,
+    AxElementActionError, AxElementFacts, AxHitScope, AxMenuShortcut, AxTextAttribute,
+    PreparedFrontmost,
 };
 #[cfg(all(target_os = "macos", feature = "computer-use"))]
 pub use control_permission::{control_permission, ControlPermission};

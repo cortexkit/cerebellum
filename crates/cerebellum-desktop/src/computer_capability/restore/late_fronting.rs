@@ -26,6 +26,17 @@ struct PendingWatches {
     watches: BTreeMap<(usize, u32), PendingWatch>,
 }
 
+impl PendingWatches {
+    fn next_generation(&mut self) -> WatchGeneration {
+        self.generation.0 = self
+            .generation
+            .0
+            .checked_add(1)
+            .expect("watch generation exhausted");
+        self.generation
+    }
+}
+
 static PENDING: LazyLock<Mutex<PendingWatches>> = LazyLock::new(Mutex::default);
 
 /// Capture the cutoff for stopping older watches when the call is admitted.
@@ -60,14 +71,7 @@ pub(super) fn register_pending(
     let stop = Arc::new(AtomicU8::new(0));
     let key = (domain, target);
     let mut pending = PENDING.lock().unwrap();
-    let generation = WatchGeneration(
-        pending
-            .generation
-            .0
-            .checked_add(1)
-            .expect("watch generation exhausted"),
-    );
-    pending.generation = generation;
+    let generation = pending.next_generation();
     pending.watches.insert(
         key,
         PendingWatch {
@@ -114,9 +118,24 @@ struct Watch {
     route_namespace: usize,
     stop: Arc<AtomicU8>,
     done: WatchDone,
+    #[cfg(target_os = "macos")]
+    background: Option<Arc<background::State>>,
+}
+
+impl Watch {
+    fn stop(&self, reason: u8) {
+        request_stop(&self.stop, reason);
+        #[cfg(target_os = "macos")]
+        if let Some(background) = &self.background {
+            background.wake();
+        }
+    }
 }
 
 static WATCHES: LazyLock<Mutex<BTreeMap<(usize, u32), Watch>>> = LazyLock::new(Mutex::default);
+
+#[cfg(target_os = "macos")]
+pub(in crate::computer_capability) mod background;
 
 #[cfg(target_os = "linux")]
 mod x11;
@@ -138,23 +157,39 @@ impl RegisteredWatch {
         route_namespace: usize,
         pending: &PendingRegistration,
     ) -> Option<Self> {
-        let done = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
-        let mut watches = WATCHES.lock().unwrap();
+        Self::insert(
+            &mut WATCHES.lock().unwrap(),
+            key,
+            Watch {
+                generation: pending.generation,
+                previous,
+                request,
+                route_namespace,
+                stop: Arc::clone(&pending.stop),
+                done: Arc::default(),
+                #[cfg(target_os = "macos")]
+                background: None,
+            },
+        )
+    }
+
+    fn insert(
+        watches: &mut BTreeMap<(usize, u32), Watch>,
+        key: (usize, u32),
+        watch: Watch,
+    ) -> Option<Self> {
         let std::collections::btree_map::Entry::Vacant(slot) = watches.entry(key) else {
             // A previous watch may have released the fronting lock but not
             // yet removed its registration. Do not replace its stop token.
             return None;
         };
-        let stop = Arc::clone(&pending.stop);
-        slot.insert(Watch {
-            generation: pending.generation,
-            previous,
-            request,
-            route_namespace,
-            stop: Arc::clone(&stop),
-            done: Arc::clone(&done),
-        });
-        Some(Self { key, stop, done })
+        let registered = Self {
+            key,
+            stop: Arc::clone(&watch.stop),
+            done: Arc::clone(&watch.done),
+        };
+        slot.insert(watch);
+        Some(registered)
     }
 }
 
@@ -181,6 +216,7 @@ pub fn cancel_late_fronting_target(domain: usize, pid: u32) -> bool {
     stop_late_fronting_target(
         domain,
         pid,
+        None,
         capture_watch_generation(),
         std::time::Instant::now() + Duration::from_millis(budgets::LATE_ACTIVATION_WATCH_MS),
         || false,
@@ -190,6 +226,7 @@ pub fn cancel_late_fronting_target(domain: usize, pid: u32) -> bool {
 pub(crate) fn stop_late_fronting_target(
     domain: usize,
     pid: u32,
+    bundle: Option<&str>,
     cutoff: WatchGeneration,
     deadline: std::time::Instant,
     stopped_call: impl Fn() -> bool,
@@ -214,7 +251,7 @@ pub(crate) fn stop_late_fronting_target(
         }
     }
     let mut stopped = Vec::new();
-    if !stop_live_for_app(domain, pid, cutoff, &mut stopped, &expired) {
+    if !stop_live_for_app(domain, pid, bundle, cutoff, &mut stopped, &expired) {
         return false;
     }
     #[cfg(target_os = "linux")]
@@ -244,6 +281,7 @@ pub(crate) fn stop_late_fronting_target(
 fn stop_live_for_app(
     domain: usize,
     pid: u32,
+    _bundle: Option<&str>,
     cutoff: WatchGeneration,
     stopped: &mut Vec<WatchDone>,
     expired: &dyn Fn() -> bool,
@@ -253,12 +291,30 @@ fn stop_live_for_app(
         return false;
     }
     for (&(_, target), watch) in watches.range((domain, 0)..=(domain, u32::MAX)) {
-        if watch.generation <= cutoff && (target == pid || watch.previous == pid) {
-            request_stop(&watch.stop, 1);
+        let matches = target == pid || watch.previous == pid;
+        #[cfg(target_os = "macos")]
+        let matches = watch.background.as_ref().map_or(matches, |background| {
+            target == pid || _bundle.is_some_and(|bundle| background.has_bundle(bundle))
+        });
+        if watch.generation <= cutoff && matches {
+            watch.stop(1);
             stopped.push(Arc::clone(&watch.done));
         }
     }
     true
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn stop_background_for_fronting(domain: usize) {
+    for (_, watch) in WATCHES
+        .lock()
+        .unwrap()
+        .range((domain, 0)..=(domain, u32::MAX))
+    {
+        if watch.background.is_some() {
+            watch.stop(1);
+        }
+    }
 }
 
 pub fn cancel_late_fronting_request(namespace: usize, request: cerebellum_core::call::RequestId) {
@@ -271,7 +327,7 @@ pub fn cancel_late_fronting_request(namespace: usize, request: cerebellum_core::
     }
     for watch in WATCHES.lock().unwrap().values() {
         if watch.route_namespace == namespace && watch.request == request {
-            request_stop(&watch.stop, 1);
+            watch.stop(1);
         }
     }
     #[cfg(target_os = "linux")]
@@ -292,7 +348,7 @@ pub fn cancel_late_fronting_route(namespace: usize, channel: u16, epoch: u32) {
         if watch.route_namespace == namespace
             && (watch.request.0, watch.request.1) == (channel, epoch)
         {
-            request_stop(&watch.stop, 2);
+            watch.stop(2);
         }
     }
     #[cfg(target_os = "linux")]
@@ -309,7 +365,7 @@ pub fn cancel_late_fronting_all(namespace: usize) {
     }
     for watch in WATCHES.lock().unwrap().values() {
         if watch.route_namespace == namespace {
-            request_stop(&watch.stop, 2);
+            watch.stop(2);
         }
     }
     #[cfg(target_os = "linux")]
@@ -580,6 +636,8 @@ pub fn handoff(
             _target: target,
             write_deadline: None,
             late_permit: Some(&watch_permit),
+            #[cfg(target_os = "macos")]
+            front_switch_input: None,
             #[cfg(all(feature = "desk-probe", target_os = "macos"))]
             probe_timing: &probe_timing,
         };
@@ -730,7 +788,9 @@ mod tests {
                     .unwrap()
             },
             |domain, pid, cutoff, stopped, expired| {
-                assert!(stop_live_for_app(domain, pid, cutoff, stopped, expired));
+                assert!(stop_live_for_app(
+                    domain, pid, None, cutoff, stopped, expired
+                ));
             },
         );
     }

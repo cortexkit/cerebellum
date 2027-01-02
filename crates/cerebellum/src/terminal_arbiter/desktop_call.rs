@@ -56,6 +56,34 @@ impl DesktopCall for TerminalArbiter {
         TerminalArbiter::watch_reply(self)
     }
 
+    #[cfg(target_os = "macos")]
+    fn background_watch_identity(&self) -> (usize, cerebellum_core::call::RequestId) {
+        (
+            self.route_namespace.load(Ordering::Acquire),
+            crate::egress::request_id(&self.request),
+        )
+    }
+
+    #[cfg(target_os = "macos")]
+    fn background_watch_stopped(&self) -> bool {
+        use cerebellum_core::call::TerminalCause;
+        matches!(
+            self.state.lock().unwrap().cause,
+            Some(TerminalCause::Cancelled | TerminalCause::RouteClosed | TerminalCause::Draining)
+        )
+    }
+
+    #[cfg(target_os = "macos")]
+    fn observe_background_front(
+        &self,
+        disclose: crate::computer_capability::call::BackgroundFrontDisclosure,
+    ) {
+        let mut state = self.state.lock().unwrap();
+        if !state.reply_finalized {
+            state.background_front = Some(disclose);
+        }
+    }
+
     fn prepare_windows_launch(&self) -> LaunchPermit {
         TerminalArbiter::prepare_windows_launch(self)
     }

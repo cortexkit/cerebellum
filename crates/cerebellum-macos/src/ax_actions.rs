@@ -820,6 +820,34 @@ pub fn cancel_element(element: &AxRetainedElement) -> Result<(), AxElementAction
     perform_element_action(element, "AXCancel")
 }
 
+type ElementSend = Box<dyn Fn()>;
+
+thread_local! {
+    static ELEMENT_SEND: std::cell::RefCell<Option<ElementSend>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Observe the native send, if any, in one addressed accessibility action.
+/// The callback runs on this thread, after preparation and before the OS
+/// call, so it must not wait or read the application.
+pub fn watch_addressed_ax_send<R>(sent: impl Fn() + 'static, action: impl FnOnce() -> R) -> R {
+    struct Scope(Option<ElementSend>);
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            ELEMENT_SEND.replace(self.0.take());
+        }
+    }
+    let _scope = Scope(ELEMENT_SEND.replace(Some(Box::new(sent))));
+    action()
+}
+
+fn note_addressed_ax_send() {
+    ELEMENT_SEND.with_borrow(|callback| {
+        if let Some(callback) = callback {
+            callback();
+        }
+    });
+}
+
 fn perform_element_action(
     element: &AxRetainedElement,
     action: &'static str,
@@ -829,6 +857,7 @@ fn perform_element_action(
     prepare_element(pointer);
     bound_messages(pointer);
     let action = CFString::from_static_str(action);
+    note_addressed_ax_send();
     // SAFETY: element and action name are retained for the call.
     let code =
         unsafe { AXUIElementPerformAction(pointer, CFRetained::as_ptr(&action).as_ptr().cast()) };
@@ -897,6 +926,7 @@ pub fn select_element_range(
     }
     let value = text_range_value((start, length))?;
     let name = CFString::from_static_str("AXSelectedTextRange");
+    note_addressed_ax_send();
     // SAFETY: element, attribute and range value are retained for this call.
     let code = unsafe {
         AXUIElementSetAttributeValue(
@@ -1057,6 +1087,7 @@ pub(crate) fn write_element_text_on_issue(
     });
     let value = CFString::from_str(text);
     issued();
+    note_addressed_ax_send();
     // SAFETY: element, attribute name and value are retained for the call.
     let code = unsafe {
         AXUIElementSetAttributeValue(

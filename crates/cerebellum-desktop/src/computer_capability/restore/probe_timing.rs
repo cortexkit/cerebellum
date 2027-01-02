@@ -799,6 +799,7 @@ mod tests {
                 _target: 42,
                 write_deadline: None,
                 late_permit: None,
+                front_switch_input: None,
                 probe_timing: &probe,
             },
             7,

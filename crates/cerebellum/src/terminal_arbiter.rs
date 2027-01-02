@@ -215,6 +215,9 @@ pub(crate) struct TerminalState {
     /// a chord holding Command owes both; `held_state` is derived from
     /// `release` alone.
     pub(crate) restore: Option<Arc<RestoreCell>>,
+    #[cfg(target_os = "macos")]
+    pub(crate) background_front:
+        Option<crate::computer_capability::call::BackgroundFrontDisclosure>,
     pub(crate) settlement: Option<PendingSettlement>,
     #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
     pub(crate) picture_text_receipt:
@@ -431,6 +434,8 @@ impl TerminalArbiter {
                 step: CallStep::Admission,
                 release: None,
                 stopped_typing: None,
+                #[cfg(target_os = "macos")]
+                background_front: None,
                 restore: None,
                 settlement: None,
                 #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
@@ -1324,6 +1329,16 @@ pub(crate) async fn run_arbitrated_route(
         if let (Some(restore), Some(decided)) = (&restore, decided) {
             if chosen.header.ty == FrameType::Response {
                 chosen = rebuild_body(chosen, |body| restore.cell.disclose(body, decided));
+            }
+        }
+        #[cfg(target_os = "macos")]
+        if chosen.header.ty == FrameType::Response {
+            let disclose = terminal.state.lock().unwrap().background_front.take();
+            if let Some(disclose) = disclose {
+                // Use the last confirmation available without waiting for
+                // the watcher, including when a stop chose the body while
+                // an accessibility call was still blocked.
+                chosen = rebuild_body(chosen, disclose);
             }
         }
         let has_route_closed_outcome = |reply: &Frame| {
