@@ -34,11 +34,11 @@ struct ModuleLivenessGuard {
 /// its own folder and files, and takes its own lock where it needs one.
 ///
 /// The lock must not end with the caller. When the daemon connection is lost,
-/// the module returns first and the runtime is dropped afterwards, which waits
-/// for blocking work already running. An Apple Event being handed to Mail is
-/// such work, and only this process knows about it. If the lock ended first, a
-/// replacement could start with no record of that event and confirm a
-/// withdrawal while it was still going out.
+/// the module returns first and `main` gives the runtime a bounded shutdown.
+/// `main` then closes admission for new mutating Apple Events and waits for
+/// the handoffs already in progress. Only this process knows about them. If
+/// the lock ended first, a replacement could confirm that permission to send
+/// mail was turned off while the old process was still handing a message to Mail.
 pub(crate) fn hold_until_exit(data_home: &Path) -> Result<(), ModuleError> {
     std::mem::forget(acquire(data_home)?);
     Ok(())

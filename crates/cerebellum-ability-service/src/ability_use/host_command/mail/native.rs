@@ -77,6 +77,16 @@ impl Window {
         }
         result.map_err(MailError::from)
     }
+
+    fn write<T>(
+        &mut self,
+        write: impl FnOnce(&mut EventWindow) -> Result<T, NativeError>,
+    ) -> Result<T, MailError> {
+        let _hold = cerebellum_core::must_finish::PROCESS
+            .try_hold()
+            .ok_or(MailError::IssueRefused("withdrawn"))?;
+        self.native(write)
+    }
 }
 
 impl Adapter for Native {
@@ -140,7 +150,7 @@ impl Adapter for Native {
 
     fn make(&mut self, time: &mut Window) -> Result<Self::Message, MailError> {
         let process = self.process(time)?;
-        time.native(|window| process.make(window))
+        time.write(|window| process.make(window))
     }
 
     fn set(
@@ -150,7 +160,7 @@ impl Adapter for Native {
         field: Set<'_>,
     ) -> Result<(), MailError> {
         let process = self.process(time)?;
-        time.native(|window| match field {
+        time.write(|window| match field {
             Set::Sender(sender) => process.set_sender(target, window, sender),
             Set::Subject(subject) => process.set_subject(target, window, subject),
             Set::Recipient(address) => process.add_to(target, window, address),
@@ -169,7 +179,7 @@ impl Adapter for Native {
         text: &str,
     ) -> Result<(), MailError> {
         let process = self.process(time)?;
-        time.native(|window| process.make_signature(window, name, text))
+        time.write(|window| process.make_signature(window, name, text))
     }
 
     fn signature_text(&mut self, time: &mut Window, name: &str) -> Result<String, MailError> {
@@ -179,7 +189,7 @@ impl Adapter for Native {
 
     fn delete_signature(&mut self, time: &mut Window, name: &str) -> Result<(), MailError> {
         let process = self.process(time)?;
-        time.native(|window| process.delete_signature(window, name))
+        time.write(|window| process.delete_signature(window, name))
     }
 
     fn set_message_signature(
@@ -189,7 +199,7 @@ impl Adapter for Native {
         name: &str,
     ) -> Result<(), MailError> {
         let process = self.process(time)?;
-        time.native(|window| process.set_message_signature(target, window, name))
+        time.write(|window| process.set_message_signature(target, window, name))
     }
 
     fn message_signature(
@@ -225,7 +235,7 @@ impl Adapter for Native {
         target: &mut Self::Message,
     ) -> Result<(), MailError> {
         let process = self.process(time)?;
-        time.native(|window| process.save_before_send(target, window))
+        time.write(|window| process.save_before_send(target, window))
     }
 
     fn save(

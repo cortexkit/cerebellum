@@ -70,6 +70,9 @@ impl NotesDesk for NativeDesk<'_> {
 
     fn select(&mut self, ids: &[String], deadline: Instant) -> Result<(), DeskError> {
         self.check_field()?;
+        let _hold = cerebellum_core::must_finish::PROCESS
+            .try_hold()
+            .ok_or(DeskError::NoCommit)?;
         self.process.set_selection(ids, deadline).map_err(error)
     }
 

@@ -835,6 +835,7 @@ impl<A: Adapter, K: Kind> Work<A, K> {
         let mut begun = None;
         let mut reserved = None;
         let mut refused = None;
+        let mut must_finish = None;
         let target = self.message.as_mut().expect("constructed message");
         let result = self.budget.event(|time| {
             let deadline = time.deadline;
@@ -842,6 +843,7 @@ impl<A: Adapter, K: Kind> Work<A, K> {
             let begun = &mut begun;
             let reserved = &mut reserved;
             let refused = &mut refused;
+            let must_finish = &mut must_finish;
             self.adapter.send(time, target, move || {
                 Ok(move || {
                     // Only once the permissions are held: a call that holds them
@@ -856,17 +858,19 @@ impl<A: Adapter, K: Kind> Work<A, K> {
                     };
                     let result = issue.issue(deadline, wait, Some(scope), ready);
                     drop(rules);
-                    let (handoff, action, reservation) = result.map_err(|why| {
+                    let issued = result.map_err(|why| {
                         let code = why.code;
                         *refused = Some(why);
                         MailError::IssueRefused(code)
                     })?;
-                    *begun = Some(action);
-                    *reserved = reservation;
-                    Ok(handoff)
+                    *begun = Some(issued.action);
+                    *reserved = issued.reservation;
+                    *must_finish = Some(issued.must_finish);
+                    Ok(issued.handoff)
                 })
             })
         });
+        drop(must_finish);
         let Some(begun) = begun else {
             self.kind.never_left();
             return self.give_up(

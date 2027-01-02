@@ -532,9 +532,8 @@ fn deadline(context: &Context, time: Duration) -> Instant {
         .map_or(own, |call| own.min(call.into_std()))
 }
 
-/// Run `work` on a thread that nobody joins. The runtime waits for its own
-/// blocking threads when the module ends, so one of those could keep the module
-/// alive for as long as Photoshop hangs.
+/// Run `work` on a thread that the runtime does not join. Only the native Apple
+/// Event writes hold back process exit, not the surrounding reads or file work.
 ///
 /// If the thread is lost, or this future is dropped before it answers, the
 /// thread can no longer commit.
@@ -1197,6 +1196,10 @@ mod native {
             } else {
                 Self::until(time.deadline)
             }
+            .with_write_hold(|| {
+                let hold = cerebellum_core::must_finish::PROCESS.try_hold()?;
+                Some(Box::new(hold))
+            })
         }
     }
 

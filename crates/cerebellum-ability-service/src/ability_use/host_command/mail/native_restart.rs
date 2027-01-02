@@ -146,6 +146,9 @@ impl Mail for NativeMail {
         let Some(mail) = self.checked(mail) else {
             return Quit::NotSent;
         };
+        let Some(_hold) = cerebellum_core::must_finish::PROCESS.try_hold() else {
+            return Quit::NotSent;
+        };
         what_became_of_quit(mail.quit(QUIT_EVENT_LIMIT))
     }
 

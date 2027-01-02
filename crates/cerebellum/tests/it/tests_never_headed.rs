@@ -81,6 +81,60 @@ const MODULE_LOCK_SPAWN: &str = r#"
     #[cfg(not(windows))]
     let mut child = command.spawn().unwrap();
 "#;
+const SHUTDOWN_TEST: &str = "cerebellum/src/main/shutdown_tests.rs";
+const SHUTDOWN_FIXTURE: &str = r#"
+    const CHILD_EXE: &str = if cfg!(windows) {
+        "ckdev-shutdown-child.exe"
+    } else {
+        "ckdev-shutdown-child"
+    };
+    const WITH_HOLD: &str = "CEREBELLUM_TEST_SHUTDOWN_HOLD";
+    struct Fixture(PathBuf);
+    impl Fixture {
+        fn new() -> Self {
+            #[cfg(windows)]
+            let temporary = std::env::temp_dir();
+            #[cfg(not(windows))]
+            let temporary = PathBuf::from("/tmp");
+            let mut nonce = [0; 16];
+            getrandom::getrandom(&mut nonce).unwrap();
+            let path = temporary.join(format!(
+                "cerebellum-shutdown-{:032x}",
+                u128::from_ne_bytes(nonce)
+            ));
+            cerebellum_core::private_fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+"#;
+const SHUTDOWN_IMAGE: &str = r#"
+    let fixture = Fixture::new();
+    let image = fixture.0.join(CHILD_EXE);
+    std::fs::copy(std::env::current_exe().unwrap(), &image).unwrap();
+    let mut command =
+"#;
+const SHUTDOWN_SPAWN: &str = r#"
+    Command::new(image);
+    command
+        .args([
+            "--exact",
+            "shutdown_tests::shutdown_child",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("RUST_TEST_THREADS", "1")
+        .env_remove(WITH_HOLD)
+        .kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped());
+    if held {
+        command.env(WITH_HOLD, "1");
+    }
+    #[cfg(windows)]
+    let mut child = cerebellum_windows::spawn::spawn_tokio_command(&mut command).unwrap();
+    #[cfg(not(windows))]
+    let mut child = command.spawn().unwrap();
+"#;
 const MACOS_PEER_TEST: &str = "cerebellum-macos/src/peer_attestation.rs";
 const MACOS_BARRED_STAND_IN_TEST: &str =
     "cerebellum-browser/src/browser_launch_service/automatic/fixtures/boundaries.rs";
@@ -517,14 +571,20 @@ fn token_positions<'a>(words: &'a [Token], snippet: &str) -> impl Iterator<Item 
         })
 }
 
-fn module_lock_holder_spawn(words: &[Token], command: usize) -> bool {
+fn copied_test_spawn(
+    words: &[Token],
+    command: usize,
+    fixture: &str,
+    image: &str,
+    spawn: &str,
+) -> bool {
     // The test can only copy its own executable into a newly created private
-    // directory and launch the ignored lock holder, never an arbitrary path.
-    token_positions(&words[..command], MODULE_LOCK_FIXTURE).count() == 1
-        && token_positions(&words[..command], MODULE_LOCK_IMAGE)
+    // directory and run the named ignored test, never an arbitrary path.
+    token_positions(&words[..command], fixture).count() == 1
+        && token_positions(&words[..command], image)
             .last()
-            .is_some_and(|start| start + tokens(MODULE_LOCK_IMAGE).len() == command)
-        && token_positions(&words[command..], MODULE_LOCK_SPAWN).next() == Some(0)
+            .is_some_and(|start| start + tokens(image).len() == command)
+        && token_positions(&words[command..], spawn).next() == Some(0)
 }
 
 fn macos_peer_fixture_spawn(words: &[Token], command: usize) -> bool {
@@ -794,8 +854,23 @@ fn violations(path: &str, source: &str) -> Vec<String> {
         let name = if at(4) == Some("&") { at(5) } else { at(4) };
         let relocated_fixture =
             name.is_some_and(|name| fixture_binding(path, &tokens[..index], name));
-        let module_lock_holder =
-            path == MODULE_LOCK_TEST && module_lock_holder_spawn(&tokens, index);
+        let copied_test = match path {
+            MODULE_LOCK_TEST => copied_test_spawn(
+                &tokens,
+                index,
+                MODULE_LOCK_FIXTURE,
+                MODULE_LOCK_IMAGE,
+                MODULE_LOCK_SPAWN,
+            ),
+            SHUTDOWN_TEST => copied_test_spawn(
+                &tokens,
+                index,
+                SHUTDOWN_FIXTURE,
+                SHUTDOWN_IMAGE,
+                SHUTDOWN_SPAWN,
+            ),
+            _ => false,
+        };
         let bridge_fixture =
             path == BRIDGE_PROCESS_TEST && linux_bridge_fixture_spawn(&tokens, index);
         let windows_fixture = path == WINDOWS_LAUNCH_TEST
@@ -839,7 +914,7 @@ fn violations(path: &str, source: &str) -> Vec<String> {
         if !fixed_cli
             && !self_reexec
             && !relocated_fixture
-            && !module_lock_holder
+            && !copied_test
             && !bridge_fixture
             && !windows_fixture
             && !windows_first_start
@@ -886,6 +961,26 @@ fn module_lock_holder_approval_requires_the_private_copy_and_exact_selector() {
         assert!(source.contains(from), "missing test input: {from}");
         assert_eq!(
             violations(MODULE_LOCK_TEST, &source.replace(from, to)).len(),
+            1,
+            "replacement: {from} -> {to}"
+        );
+    }
+}
+
+#[test]
+fn shutdown_approval_requires_the_private_copy_and_exact_selector() {
+    let source = include_str!("../../src/main/shutdown_tests.rs");
+    assert!(violations(SHUTDOWN_TEST, source).is_empty());
+    assert_eq!(violations("other.rs", source).len(), 1);
+    for (from, to) in [
+        ("std::env::current_exe().unwrap()", "caller_path"),
+        ("fixture.0.join(CHILD_EXE)", "caller_path"),
+        ("--ignored", "--include-ignored"),
+        ("shutdown_tests::shutdown_child", "caller_test"),
+    ] {
+        assert!(source.contains(from), "missing test input: {from}");
+        assert_eq!(
+            violations(SHUTDOWN_TEST, &source.replace(from, to)).len(),
             1,
             "replacement: {from} -> {to}"
         );

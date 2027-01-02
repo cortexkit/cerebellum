@@ -979,23 +979,26 @@ impl<A: Adapter, K: Kind> Work<A, K> {
         let mut begun = None;
         let mut reserved = None;
         let mut refused = None;
+        let mut must_finish = None;
         let target = self.message.as_mut().expect("constructed message");
         let result = self.budget.event(|time| {
             let deadline = time.deadline;
             let wait = Self::permissions_wait(time);
             self.adapter.save(time, target, || {
-                let (handoff, action, reservation) = issue
+                let issued = issue
                     .issue(deadline, wait, None, || Ok(()))
                     .map_err(|why| {
-                    let code = why.code;
-                    refused = Some(why);
-                    MailError::IssueRefused(code)
-                })?;
-                begun = Some(action);
-                reserved = reservation;
-                Ok(handoff)
+                        let code = why.code;
+                        refused = Some(why);
+                        MailError::IssueRefused(code)
+                    })?;
+                begun = Some(issued.action);
+                reserved = issued.reservation;
+                must_finish = Some(issued.must_finish);
+                Ok(issued.handoff)
             })
         });
+        drop(must_finish);
         let Some(begun) = begun else {
             return self.give_up(
                 refused.unwrap_or_else(|| result.err().unwrap_or(MailError::Failed).refusal()),

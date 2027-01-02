@@ -113,11 +113,14 @@ impl From<ProcessError> for PhotoshopError {
     }
 }
 
-/// The time a request may use.
+type WriteHold = fn() -> Option<Box<dyn Send>>;
+
+/// The time a request may use and its optional write admission callback.
 #[derive(Debug, Clone, Copy)]
 pub struct RequestTime {
     deadline: Instant,
     question: bool,
+    write_hold: Option<WriteHold>,
 }
 
 impl RequestTime {
@@ -126,6 +129,7 @@ impl RequestTime {
         Self {
             deadline,
             question: false,
+            write_hold: None,
         }
     }
 
@@ -136,7 +140,15 @@ impl RequestTime {
         Self {
             deadline,
             question: true,
+            write_hold: None,
         }
+    }
+
+    /// Ask for a hold on the sending thread, just before sending a write. If
+    /// the callback refuses, do not send. Keep the returned hold until reply.
+    pub fn with_write_hold(mut self, hold: WriteHold) -> Self {
+        self.write_hold = Some(hold);
+        self
     }
 
     /// When a request sent at `now` must end, and why it has no answer by then.
@@ -350,20 +362,24 @@ impl PhotoshopProcess {
             | Request::SetDialogs(_)
             | Request::SetCurrentDocument { .. } => None,
         };
+        let write_hold = if most.is_none() {
+            time.write_hold
+        } else {
+            None
+        };
         let pid = self.0.pid();
         checked_exchange(
             || self.0.same_process().is_ok(),
             before,
             |now| time.limit(now, most),
-            move |limit| send(pid, &request, limit, decode),
+            move |limit| send(pid, &request, limit, decode, write_hold),
         )
     }
 }
 
 /// Check the copy, ask the caller, set the limit, and only then send. The send
-/// has its own thread, which nobody joins: a system call that never returns
-/// delays neither the caller nor the end of the process, and what returns after
-/// the limit is thrown away.
+/// has its own thread, which the caller never joins. A result that returns
+/// after the limit is thrown away. Only writes take a process shutdown hold.
 fn checked_exchange<T: Send + 'static>(
     same_process: impl Fn() -> bool,
     before: impl FnOnce() -> bool,
@@ -413,11 +429,16 @@ fn send<T>(
     request: &Request,
     limit: Instant,
     decode: fn(&Desc) -> Option<T>,
+    write_hold: Option<WriteHold>,
 ) -> Result<T, PhotoshopError> {
     let event = requests::event(pid, request)
         .map_err(|_| PhotoshopError::not_sent(Reason::Failed(None)))?;
     let ticks = Ticks::within(limit.saturating_duration_since(Instant::now()))
         .ok_or(PhotoshopError::not_sent(Reason::Expired))?;
+    let _hold = match write_hold {
+        Some(hold) => Some(hold().ok_or(PhotoshopError::not_sent(Reason::Stopped))?),
+        None => None,
+    };
     let sent = event.send(ticks, may_ask(), || Ok::<(), SendError>(()));
     #[cfg(feature = "desk-probe")]
     replies::record_end(request, sent.as_ref().map_err(|error| *error));
