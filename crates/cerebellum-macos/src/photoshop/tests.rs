@@ -578,7 +578,7 @@ fn a_refused_write_hold_prevents_sending() {
     let deadline = Instant::now() + Duration::from_secs(5);
     let request = Request::SetDialogs(Dialogs::Never);
     assert_eq!(
-        send(own, &request, deadline, |_| Some(()), Some(|| None)),
+        send(own, &request, deadline, |_| Some(()), Some(|| None), false),
         Err(PhotoshopError::not_sent(Reason::Stopped))
     );
 }
@@ -597,7 +597,8 @@ fn a_test_build_neither_looks_for_photoshop_nor_sends_it_a_request() {
             &Request::CurrentDocument,
             deadline,
             replies::number,
-            None
+            None,
+            false,
         ),
         Err(closed)
     );
@@ -606,6 +607,7 @@ fn a_test_build_neither_looks_for_photoshop_nor_sends_it_a_request() {
     let gone = PhotoshopProcess(RunningProcess::fixture("test.photoshop", own, 0));
     let restarted = PhotoshopError::not_sent(Reason::Restarted);
     assert_eq!(gone.automation(deadline), Err(restarted));
+    assert_eq!(gone.ask_automation(), Err(closed));
     let asked = || -> bool { panic!("the caller was asked about a replaced copy") };
     assert_eq!(
         gone.document_numbers(RequestTime::until(deadline), asked),

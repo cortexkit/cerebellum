@@ -12,6 +12,8 @@ pub enum AutomationState {
     Allowed,
     Refused,
     Undecided,
+    /// The passive query did not answer before its deadline.
+    TimedOut,
     Failed(Option<i32>),
 }
 
@@ -29,7 +31,7 @@ pub(crate) fn read(process: RunningProcess, deadline: Instant) -> AutomationStat
     })
 }
 
-fn state(status: Result<i32, Option<i32>>) -> AutomationState {
+pub(crate) fn state(status: Result<i32, Option<i32>>) -> AutomationState {
     match status {
         Ok(0) => AutomationState::Allowed,
         Ok(EVENT_NOT_PERMITTED) => AutomationState::Refused,
@@ -46,7 +48,7 @@ fn read_until(
     let now = Instant::now();
     let deadline = deadline.min(now + MAX_READ_TIME);
     if deadline <= now {
-        return AutomationState::Failed(None);
+        return AutomationState::TimedOut;
     }
     let (sender, receiver) = mpsc::sync_channel(1);
     // Drop the thread handle rather than joining it: a stuck system call must
@@ -62,9 +64,13 @@ fn read_until(
     {
         return AutomationState::Failed(None);
     }
-    match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+    let answer = receiver.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+    match answer {
         Ok(state) if Instant::now() < deadline => state,
-        _ => AutomationState::Failed(None),
+        Err(mpsc::RecvTimeoutError::Disconnected) if Instant::now() < deadline => {
+            AutomationState::Failed(None)
+        }
+        _ => AutomationState::TimedOut,
     }
 }
 
@@ -99,7 +105,7 @@ mod tests {
             read_until(Instant::now(), |_| panic!(
                 "a read started after its deadline"
             )),
-            AutomationState::Failed(None)
+            AutomationState::TimedOut
         );
     }
 
@@ -123,6 +129,6 @@ mod tests {
         drop(release);
         caller.join().unwrap();
         began.expect("the fake system call ran");
-        assert_eq!(while_blocked, Ok(AutomationState::Failed(None)));
+        assert_eq!(while_blocked, Ok(AutomationState::TimedOut));
     }
 }

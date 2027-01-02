@@ -13,6 +13,18 @@ pub mod ability_helper;
 pub mod ability_runtime;
 pub mod ability_source;
 pub mod ability_use;
+#[cfg(any(
+    target_os = "macos",
+    mail_source_reviewed,
+    mail_command_worker,
+    all(any(test, ability_fixtures), mail_reviewed),
+    all(
+        unix,
+        photoshop_export_reviewed,
+        any(test, ability_fixtures, app_commands_test_support)
+    )
+))]
+mod automation_question;
 pub mod mail_address;
 pub mod mail_restrictions;
 pub mod mail_rule_save;

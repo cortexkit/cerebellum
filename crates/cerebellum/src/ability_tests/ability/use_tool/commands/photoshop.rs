@@ -20,10 +20,11 @@ use cerebellum_ability_service::for_tests::photoshop::{
 use cortexkit_test_support::ScratchDir;
 use std::{
     path::Path,
-    sync::{atomic::AtomicBool, mpsc as blocking},
+    sync::mpsc as blocking,
     time::{Duration, Instant as Clock, SystemTime},
 };
 
+mod consent;
 mod front;
 
 const PNG: PhotoshopFormat = PhotoshopFormat::Png;
@@ -260,10 +261,19 @@ impl Desk {
         action: &str,
         end: Instant,
     ) -> (mpsc::Receiver<Frame>, tokio::task::JoinHandle<()>) {
-        let frame = raw(CHANNEL, 7, request(action, &input(action)));
+        self.start_until_at(7, action, end)
+    }
+
+    fn start_until_at(
+        &self,
+        corr: u64,
+        action: &str,
+        end: Instant,
+    ) -> (mpsc::Receiver<Frame>, tokio::task::JoinHandle<()>) {
+        let frame = raw(CHANNEL, corr, request(action, &input(action)));
         let terminal = Arc::new(TerminalArbiter::new(frame.clone()));
         let planes = self.f.planes.clone();
-        let cancellation = planes.cancellations.register((CHANNEL, 1, 7));
+        let cancellation = planes.cancellations.register((CHANNEL, 1, corr));
         let guard = Arc::new(planes.health.enter_request());
         let (proxy, frames) = mpsc::channel(8);
         let (writer, outgoing) = mpsc::channel(8);
@@ -548,7 +558,6 @@ async fn every_request_shares_the_one_time_of_its_call() {
         for (request, time) in &*sent {
             // Putting something back doesn't depend on the time of the call.
             assert!(time.deadline == deadline || *request == PUT_BACK);
-            assert!(!time.person_may_be_asked, "{request:?}");
         }
     }
 }
@@ -715,6 +724,10 @@ async fn without_macos_allowing_it_nothing_is_sent() {
                 refused(action, "automation_permission_required"),
             ),
             (
+                Automation::TimedOut,
+                refused(action, "automation_permission_required"),
+            ),
+            (
                 Automation::Failed(Some(-600)),
                 photoshop_failed(action, Some(-600)),
             ),
@@ -730,49 +743,8 @@ async fn without_macos_allowing_it_nothing_is_sent() {
     }
 }
 
-/// `Copy::exchange` treats a request that is still undecided like the real
-/// adapter does: no limit for a read, and the last moment is left over.
 #[tokio::test]
-async fn an_undecided_permission_gives_the_first_request_the_rest_of_the_time() {
-    for action in OPERATIONS {
-        let desk = desk(&[(1, "cover.psd")]);
-        desk.app.says([Automation::Undecided]);
-        *desk.app.read_limit.lock().unwrap() = Duration::from_millis(500);
-        let first = AtomicBool::new(true);
-        desk.app.on_request(move |_| {
-            // The person takes longer than a read may usually take.
-            if first.swap(false, Ordering::SeqCst) {
-                std::thread::sleep(Duration::from_millis(600));
-            }
-            Act::Answer
-        });
-        let reply = desk.call(action, input(action)).await;
-        assert!(reply.get("result").is_some(), "{reply}");
-        let sent = desk.app.sent.lock().unwrap();
-        let asked: Vec<_> = sent
-            .iter()
-            .map(|(_, time)| time.person_may_be_asked)
-            .collect();
-        assert!(asked[0]);
-        assert!(asked[1..].iter().all(|asked| !asked));
-        assert_eq!(desk.app.state_reads(), 1);
-    }
-
-    // A second or less is left.
-    for action in OPERATIONS {
-        let desk = desk(&[(1, "cover.psd")]);
-        desk.app.says([Automation::Undecided]);
-        desk.give(desk.app.last_look / 2);
-        assert_eq!(
-            desk.call(action, input(action)).await,
-            refused(action, "expired")
-        );
-        assert!(desk.app.sent().is_empty());
-    }
-}
-
-#[tokio::test]
-async fn an_answer_or_an_early_error_after_macos_asked_keeps_its_own_code() {
+async fn the_first_event_after_allow_keeps_its_own_error_code() {
     for action in OPERATIONS {
         for (why, ended, reply) in [
             (
@@ -793,7 +765,8 @@ async fn an_answer_or_an_early_error_after_macos_asked_keeps_its_own_code() {
             (Why::Busy, Ended::Replied, refused(action, "photoshop_busy")),
         ] {
             let desk = desk(&[(1, "cover.psd")]);
-            desk.app.says([Automation::Undecided, Automation::Allowed]);
+            desk.app.says([Automation::Undecided]);
+            desk.app.on_question(|| Automation::Allowed);
             desk.app.on_request(move |_| Act::Fail(why, ended));
             assert_eq!(desk.call(action, input(action)).await, reply);
             assert_eq!(desk.app.state_reads(), 1, "{why:?}");
@@ -803,61 +776,27 @@ async fn an_answer_or_an_early_error_after_macos_asked_keeps_its_own_code() {
 }
 
 #[tokio::test]
-async fn silence_after_macos_asked_is_explained_by_one_more_look() {
-    let with_name = json!({"document": 1, "format": "png", "name": "cover"});
-    for (action, input) in [
-        ("documents", json!({})),
-        ("export", input("export")),
-        ("export", with_name),
-    ] {
-        for (second, outcome) in [
-            (Automation::Allowed, "expired"),
-            (Automation::Refused, "automation_permission_required"),
-            (Automation::Undecided, "automation_permission_required"),
-            (Automation::Failed(None), "automation_permission_required"),
-            (
-                Automation::Failed(Some(-600)),
-                "automation_permission_required",
-            ),
-        ] {
-            let desk = desk(&[(1, "cover.psd")]);
-            desk.app.says([Automation::Undecided, second]);
-            desk.give(Duration::from_millis(500));
-            desk.app.on_request(|_| Act::Hang);
-            assert_eq!(
-                desk.call(action, input.clone()).await,
-                refused(action, outcome),
-                "{second:?}"
-            );
-            assert_eq!(desk.app.state_reads(), 2);
-            assert_eq!(desk.app.sent().len(), 1);
-        }
-    }
-}
-
-#[tokio::test]
 async fn photoshop_quitting_wins_over_every_other_reason() {
     for action in OPERATIONS {
-        // While macOS asks, and the request then ends in silence.
+        // While macOS asks, before the first event can be sent.
         let desk = desk(&[(1, "cover.psd")]);
         desk.app.says([Automation::Undecided]);
-        desk.give(Duration::from_millis(500));
+        let app = Arc::downgrade(&desk.app);
+        desk.app.on_question(move || {
+            app.upgrade().unwrap().gone.store(true, Ordering::SeqCst);
+            Automation::Allowed
+        });
+        let restarted = refused(action, "photoshop_restarted");
+        assert_eq!(desk.call(action, input(action)).await, restarted);
+        assert!(desk.app.sent().is_empty());
+
+        // While the first request hangs after permission was checked.
+        let desk = self::desk(&[(1, "cover.psd")]);
+        desk.give(Duration::from_millis(250));
         let app = Arc::downgrade(&desk.app);
         desk.app.on_request(move |_| {
             app.upgrade().unwrap().gone.store(true, Ordering::SeqCst);
             Act::Hang
-        });
-        let restarted = refused(action, "photoshop_restarted");
-        assert_eq!(desk.call(action, input(action)).await, restarted);
-        assert_eq!(desk.app.sent().len(), 1);
-
-        // Between the request's end and the second look.
-        let desk = self::desk(&[(1, "cover.psd")]);
-        desk.app.says([Automation::Undecided]);
-        let app = Arc::downgrade(&desk.app);
-        desk.app.on_request(move |_| {
-            app.upgrade().unwrap().gone.store(true, Ordering::SeqCst);
-            Act::Fail(Why::Expired, Ended::TimedOut)
         });
         assert_eq!(desk.call(action, input(action)).await, restarted);
 
@@ -881,7 +820,8 @@ async fn a_second_export_waits_and_nothing_else_does() {
     let _at_export = reached(at_export).await;
     let mut second = desk.start(8, "export").await;
 
-    // The waiting time counts, and a call that never got the turn asks nothing.
+    // The waiting time counts. Preflight can read the permission, but a call
+    // that never got the turn sends Photoshop no event and saves nothing.
     desk.give(Duration::from_millis(300));
     let mut third = desk.start(9, "export").await;
     assert_eq!(
@@ -890,7 +830,8 @@ async fn a_second_export_waits_and_nothing_else_does() {
     );
     let (one, put_back) = ONE_EXPORT.split_at(ONE_EXPORT.len() - 1);
     assert_eq!(desk.app.sent(), one);
-    assert_eq!(desk.app.state_reads(), 1);
+    assert!(desk.app.state_reads() >= 2);
+    assert!(desk.pictures().is_empty());
 
     desk.give(PLENTY);
     assert_eq!(desk.documents().await["more"], false);
@@ -940,7 +881,7 @@ async fn an_export_that_ends_while_it_waits_asks_nothing() {
         drop(release);
         assert_eq!(desk.outcomes(2).await, outcomes, "{cause}");
         assert_eq!(desk.app.sent(), ONE_EXPORT, "{cause}");
-        assert_eq!(desk.app.state_reads(), 1, "{cause}");
+        assert_eq!(desk.pictures().len(), usize::from(cause == "stop"));
     }
 }
 
@@ -1009,14 +950,8 @@ fn set_old(path: &Path) {
 
 #[tokio::test]
 async fn an_earlier_deadline_of_the_call_ends_it_with_the_routes_answer() {
-    for (action, outcome) in [
-        ("documents", "expired"),
-        ("export", "automation_permission_required"),
-    ] {
+    for action in OPERATIONS {
         let desk = desk(&[(1, "cover.psd")]);
-        if action == "export" {
-            desk.app.says([Automation::Undecided]);
-        }
         let (release, held) = blocking::channel::<()>();
         let held = Mutex::new(held);
         // Longer than the adapter would wait, so that the route answers first.
@@ -1030,7 +965,7 @@ async fn an_earlier_deadline_of_the_call_ends_it_with_the_routes_answer() {
         assert_eq!(reply["outcome"], "action_deadline_exceeded", "{reply}");
         assert_eq!(desk.app.sent.lock().unwrap()[0].1.deadline, end.into_std());
         drop(release);
-        assert_eq!(desk.outcomes(1).await, [outcome]);
+        assert_eq!(desk.outcomes(1).await, ["expired"]);
         assert_eq!(desk.app.sent().len(), 1);
         assert!(outgoing.try_recv().is_err());
         tokio::time::timeout(HANG_GUARD, route)

@@ -216,6 +216,7 @@ pub mod organizer {
     any(test, ability_fixtures, app_commands_test_support)
 ))]
 pub mod photoshop {
+    pub use crate::automation_question::Question;
     pub use crate::photoshop_export::command::{
         clean_up, documents, export, Automation, Dialogs, Ended, Moment, Photoshop, RequestError,
         RequestTime, Surroundings, Why,
