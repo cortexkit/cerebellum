@@ -1,6 +1,9 @@
 //! Digest-pinned, canonical computer action vocabulary validation.
 
 use super::PermissionService;
+use cerebellum_core::runtime::result_schema::{
+    validate_runtime_result_schema, CompiledResultSchema, ResultSchemaDialect,
+};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
@@ -529,195 +532,11 @@ fn validate_numeric_invariants(
     Ok(())
 }
 
-fn validate_runtime_result_schema(
-    schema: &Value,
-    path: &str,
-) -> Result<(), CapabilityResultValidationError> {
-    let object = schema.as_object().ok_or_else(|| {
-        CapabilityResultValidationError::MalformedArtifact(format!(
-            "{path} result schema is not an object"
-        ))
-    })?;
-    for keyword in object.keys() {
-        if !matches!(
-            keyword.as_str(),
-            "additionalProperties"
-                | "anyOf"
-                | "description"
-                | "enum"
-                | "items"
-                | "maxLength"
-                | "minLength"
-                | "properties"
-                | "required"
-                | "type"
-        ) {
-            return Err(CapabilityResultValidationError::MalformedArtifact(format!(
-                "{path} uses unsupported result-schema keyword {keyword}"
-            )));
-        }
-    }
-
-    if let Some(branches) = object.get("anyOf") {
-        let branches = branches
-            .as_array()
-            .filter(|branches| !branches.is_empty())
-            .ok_or_else(|| {
-                CapabilityResultValidationError::MalformedArtifact(format!(
-                    "{path}.anyOf is not a nonempty array"
-                ))
-            })?;
-        for (index, branch) in branches.iter().enumerate() {
-            validate_runtime_result_schema(branch, &format!("{path}.anyOf[{index}]"))?;
-        }
-    }
-
-    let schema_type = object.get("type").and_then(Value::as_str).ok_or_else(|| {
-        CapabilityResultValidationError::MalformedArtifact(format!(
-            "{path} result schema has no string type"
-        ))
-    })?;
-    if !matches!(
-        schema_type,
-        "array" | "boolean" | "integer" | "null" | "number" | "object" | "string"
-    ) {
-        return Err(CapabilityResultValidationError::MalformedArtifact(format!(
-            "{path} has unsupported result type {schema_type}"
-        )));
-    }
-    for keyword in object.keys() {
-        let applicable = match schema_type {
-            "object" => matches!(
-                keyword.as_str(),
-                "additionalProperties"
-                    | "anyOf"
-                    | "description"
-                    | "enum"
-                    | "properties"
-                    | "required"
-                    | "type"
-            ),
-            "array" => matches!(
-                keyword.as_str(),
-                "anyOf" | "description" | "enum" | "items" | "type"
-            ),
-            _ => matches!(
-                keyword.as_str(),
-                "anyOf" | "description" | "enum" | "maxLength" | "minLength" | "type"
-            ),
-        };
-        if !applicable {
-            return Err(CapabilityResultValidationError::MalformedArtifact(format!(
-                "{path}.{keyword} does not apply to result type {schema_type}"
-            )));
-        }
-    }
-
-    if object
-        .get("description")
-        .is_some_and(|description| !description.is_string())
-    {
-        return Err(CapabilityResultValidationError::MalformedArtifact(format!(
-            "{path}.description is not a string"
-        )));
-    }
-
-    if let Some(choices) = object.get("enum") {
-        let choices = choices.as_array().ok_or_else(|| {
-            CapabilityResultValidationError::MalformedArtifact(format!(
-                "{path}.enum is not an array"
-            ))
-        })?;
-        if choices.is_empty()
-            || choices
-                .iter()
-                .any(|choice| !value_has_type(choice, schema_type))
-        {
-            return Err(CapabilityResultValidationError::MalformedArtifact(format!(
-                "{path}.enum is empty or disagrees with its type"
-            )));
-        }
-    }
-
-    match schema_type {
-        "object" => {
-            let properties = object
-                .get("properties")
-                .and_then(Value::as_object)
-                .ok_or_else(|| {
-                    CapabilityResultValidationError::MalformedArtifact(format!(
-                        "{path}.properties is not an object"
-                    ))
-                })?;
-            if object.get("additionalProperties") != Some(&Value::Bool(false)) {
-                return Err(CapabilityResultValidationError::MalformedArtifact(format!(
-                    "{path} is not closed"
-                )));
-            }
-            let required = object
-                .get("required")
-                .and_then(Value::as_array)
-                .ok_or_else(|| {
-                    CapabilityResultValidationError::MalformedArtifact(format!(
-                        "{path}.required is not an array"
-                    ))
-                })?;
-            for required_name in required {
-                let required_name = required_name.as_str().ok_or_else(|| {
-                    CapabilityResultValidationError::MalformedArtifact(format!(
-                        "{path}.required contains a non-string"
-                    ))
-                })?;
-                if !properties.contains_key(required_name) {
-                    return Err(CapabilityResultValidationError::MalformedArtifact(format!(
-                        "{path}.required names undeclared property {required_name}"
-                    )));
-                }
-            }
-            for (name, property_schema) in properties {
-                validate_runtime_result_schema(property_schema, &format!("{path}.{name}"))?;
-            }
-        }
-        "array" => {
-            // REQUIRED, not optional. An array with no `items` is a hole in the
-            // closed-schema guarantee rather than a schema with nothing to say:
-            // enforcement walks elements only when it has a schema for them, so
-            // an undeclared array passes every element unchecked while the row
-            // reads as closed. `computer.screenshot.windows` was exactly that
-            // until v12 -- the one array a caller reads after asking for
-            // target_windows, with its element shape unvalidated.
-            //
-            // The browser plane has always required it. Two validators for one
-            // rule is how they came to disagree, and the weaker one guarded the
-            // artifact with the hole.
-            let items = object.get("items").ok_or_else(|| {
-                CapabilityResultValidationError::MalformedArtifact(format!(
-                    "{path}.items is missing"
-                ))
-            })?;
-            validate_runtime_result_schema(items, &format!("{path}[]"))?;
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
-fn value_has_type(value: &Value, schema_type: &str) -> bool {
-    match schema_type {
-        "array" => value.is_array(),
-        "boolean" => value.is_boolean(),
-        "integer" => value.as_i64().is_some() || value.as_u64().is_some(),
-        "null" => value.is_null(),
-        "number" => value.is_number(),
-        "object" => value.is_object(),
-        "string" => value.is_string(),
-        _ => false,
-    }
-}
+type ResultSchemaTable = BTreeMap<String, CompiledResultSchema>;
 
 fn parse_result_schema_table(
     bytes: &[u8],
-) -> Result<BTreeMap<String, Value>, CapabilityResultValidationError> {
+) -> Result<ResultSchemaTable, CapabilityResultValidationError> {
     let value: Value = serde_json::from_slice(bytes)
         .map_err(|error| CapabilityResultValidationError::MalformedArtifact(error.to_string()))?;
     validate_value(&value).map_err(|error| {
@@ -738,11 +557,12 @@ fn parse_result_schema_table(
                 "{capability_id} missing result_schema"
             ))
         })?;
-        validate_runtime_result_schema(schema, &format!("{capability_id}.result_schema"))?;
-        if table
-            .insert(capability_id.to_string(), schema.clone())
-            .is_some()
-        {
+        let schema = validate_runtime_result_schema(
+            schema,
+            &format!("{capability_id}.result_schema"),
+            ResultSchemaDialect::Computer,
+        )?;
+        if table.insert(capability_id.to_string(), schema).is_some() {
             return Err(CapabilityResultValidationError::MalformedArtifact(format!(
                 "duplicate result schema for {capability_id}"
             )));
@@ -751,9 +571,8 @@ fn parse_result_schema_table(
     Ok(table)
 }
 
-fn result_schema_table() -> Result<&'static BTreeMap<String, Value>, CapabilityResultValidationError>
-{
-    static TABLE: OnceLock<Result<BTreeMap<String, Value>, CapabilityResultValidationError>> =
+fn result_schema_table() -> Result<&'static ResultSchemaTable, CapabilityResultValidationError> {
+    static TABLE: OnceLock<Result<ResultSchemaTable, CapabilityResultValidationError>> =
         OnceLock::new();
     match TABLE.get_or_init(|| parse_result_schema_table(COMPUTER_ACTION_VOCABULARY_ARTIFACT)) {
         Ok(table) => Ok(table),
@@ -766,15 +585,13 @@ fn result_schema_table() -> Result<&'static BTreeMap<String, Value>, CapabilityR
 /// served path is held to the number the vocabulary publishes rather than to
 /// a copy of it. `None` when the row or field is absent or null.
 pub fn frozen_row_bound_ms(capability_id: &str, field: &str) -> Option<u64> {
-    static ROWS: OnceLock<Option<Value>> = OnceLock::new();
-    ROWS.get_or_init(|| serde_json::from_slice(COMPUTER_ACTION_VOCABULARY_ARTIFACT).ok())
-        .as_ref()?
-        .get("rows")?
-        .as_array()?
+    row_table()
+        .ok()?
+        .rows
+        .get(capability_id)?
+        .bounds
         .iter()
-        .find(|row| row.get("capability_id").and_then(Value::as_str) == Some(capability_id))?
-        .get(field)?
-        .as_u64()
+        .find_map(|(name, value)| (&**name == field).then_some(*value))
 }
 
 /// A frozen row's effect-observation deadline: how long the vocabulary allows
@@ -782,115 +599,11 @@ pub fn frozen_row_bound_ms(capability_id: &str, field: &str) -> Option<u64> {
 /// served path is held to the number the vocabulary publishes rather than to a
 /// copy of it. `None` when absent or null.
 pub fn frozen_row_effect_deadline_ms(capability_id: &str) -> Option<u64> {
-    static ROWS: OnceLock<Option<Value>> = OnceLock::new();
-    ROWS.get_or_init(|| serde_json::from_slice(COMPUTER_ACTION_VOCABULARY_ARTIFACT).ok())
-        .as_ref()?
-        .get("rows")?
-        .as_array()?
-        .iter()
-        .find(|row| row.get("capability_id").and_then(Value::as_str) == Some(capability_id))?
-        .get("effect_observation")?
-        .get("deadline_ms")?
-        .as_u64()
-}
-
-fn collect_result_violations(
-    schema: &Value,
-    result: &Value,
-    path: &str,
-    violations: &mut Vec<CapabilityResultViolation>,
-) {
-    let object = schema
-        .as_object()
-        .expect("cached result schemas were validated while loading");
-    let initial_violation_count = violations.len();
-    let schema_type = object["type"]
-        .as_str()
-        .expect("cached result schema types were validated while loading");
-    if !value_has_type(result, schema_type) {
-        violations.push(CapabilityResultViolation::ExpectedType {
-            path: path.to_string(),
-            expected: schema_type.to_string(),
-        });
-        return;
-    }
-    if object
-        .get("enum")
-        .and_then(Value::as_array)
-        .is_some_and(|choices| !choices.contains(result))
-    {
-        violations.push(CapabilityResultViolation::EnumMismatch {
-            path: path.to_string(),
-        });
-    }
-
-    match schema_type {
-        "object" => {
-            let result = result
-                .as_object()
-                .expect("the result type was checked above");
-            let properties = object["properties"]
-                .as_object()
-                .expect("cached object schemas have properties");
-            for required_name in object["required"]
-                .as_array()
-                .expect("cached object schemas have required lists")
-            {
-                let required_name = required_name
-                    .as_str()
-                    .expect("cached required names are strings");
-                if !result.contains_key(required_name) {
-                    violations.push(CapabilityResultViolation::MissingRequiredProperty {
-                        path: path.to_string(),
-                        property: required_name.to_string(),
-                    });
-                }
-            }
-            for (name, value) in result {
-                let Some(property_schema) = properties.get(name) else {
-                    violations.push(CapabilityResultViolation::UndeclaredProperty {
-                        path: format!("{path}.{name}"),
-                    });
-                    continue;
-                };
-                collect_result_violations(
-                    property_schema,
-                    value,
-                    &format!("{path}.{name}"),
-                    violations,
-                );
-            }
-        }
-        "array" => {
-            let items = object
-                .get("items")
-                .expect("cached array schemas have items");
-            for (index, value) in result
-                .as_array()
-                .expect("the result type was checked above")
-                .iter()
-                .enumerate()
-            {
-                collect_result_violations(items, value, &format!("{path}[{index}]"), violations);
-            }
-        }
-        _ => {}
-    }
-    // Prefer a precise shared-schema error over a redundant branch mismatch.
-    if violations.len() == initial_violation_count {
-        if let Some(branches) = object.get("anyOf").and_then(Value::as_array) {
-            let matches_branch = branches.iter().any(|branch| {
-                let mut branch_violations = Vec::new();
-                collect_result_violations(branch, result, path, &mut branch_violations);
-                branch_violations.is_empty()
-            });
-            if !matches_branch {
-                violations.push(CapabilityResultViolation::AnyOfMismatch {
-                    path: path.to_string(),
-                });
-            }
-        }
-    }
+    row_table()
+        .ok()?
+        .rows
+        .get(capability_id)?
+        .effect_deadline_ms
 }
 
 /// Check a served capability reply against the digest-pinned result schema.
@@ -907,9 +620,7 @@ pub fn validate_capability_result(
     let schema = table.get(capability_id).ok_or_else(|| {
         CapabilityResultValidationError::UnknownCapability(capability_id.to_string())
     })?;
-    let mut violations = Vec::new();
-    collect_result_violations(schema, result, "$", &mut violations);
-    violations.sort();
+    let violations = schema.violations(result);
     if violations.is_empty() {
         Ok(())
     } else {
@@ -968,61 +679,96 @@ fn parse_permission_service(name: &str) -> Result<PermissionService, VocabularyP
     }
 }
 
-/// Build the capability → required-services table from vocabulary bytes.
-///
-/// Every string in `required_permission_services` must map to a known
-/// `PermissionService`. Skipping an unknown name would shrink the list and
-/// hide a real OS requirement — the same class of defect as hard-coding a
-/// shorter set in the driver.
-fn parse_permission_table(
-    bytes: &[u8],
-) -> Result<BTreeMap<String, Vec<PermissionService>>, VocabularyPermissionError> {
+#[derive(Debug)]
+struct RowMetadata {
+    bounds: Box<[(Box<str>, u64)]>,
+    effect_deadline_ms: Option<u64>,
+    services: Box<[PermissionService]>,
+}
+
+#[derive(Debug, Default)]
+struct RowTable {
+    rows: BTreeMap<String, RowMetadata>,
+    permission_error: Option<VocabularyPermissionError>,
+}
+
+fn parse_row_table(bytes: &[u8]) -> Result<RowTable, VocabularyPermissionError> {
     let value: Value = serde_json::from_slice(bytes)
         .map_err(|error| VocabularyPermissionError::MalformedArtifact(error.to_string()))?;
     let rows = value
         .get("rows")
         .and_then(Value::as_array)
         .ok_or_else(|| VocabularyPermissionError::MalformedArtifact("missing rows array".into()))?;
-    let mut table = BTreeMap::new();
+    let mut table = RowTable::default();
     for row in rows {
-        let id = row
-            .get("capability_id")
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
+        let Some((id, row)) = row.as_object().and_then(|row| {
+            let id = row.get("capability_id")?.as_str()?;
+            Some((id, row))
+        }) else {
+            table.permission_error.get_or_insert_with(|| {
                 VocabularyPermissionError::MalformedArtifact("row missing capability_id".into())
-            })?
-            .to_string();
-        let services = row
-            .get("required_permission_services")
-            .and_then(Value::as_array)
-            .ok_or_else(|| {
-                VocabularyPermissionError::MalformedArtifact(format!(
-                    "{id} missing required_permission_services",
-                ))
-            })?;
-        let mut parsed = Vec::with_capacity(services.len());
-        for service in services {
+            });
+            continue;
+        };
+        let services = match parse_row_services(id, row.get("required_permission_services")) {
+            Ok(services) => services,
+            Err(error) => {
+                table.permission_error.get_or_insert(error);
+                Box::default()
+            }
+        };
+        let bounds = row
+            .iter()
+            .filter_map(|(name, value)| value.as_u64().map(|value| (name.as_str().into(), value)))
+            .collect();
+        let effect_deadline_ms = row
+            .get("effect_observation")
+            .and_then(|effect| effect.get("deadline_ms"))
+            .and_then(Value::as_u64);
+        table
+            .rows
+            .entry(id.to_string())
+            .and_modify(|previous| {
+                // The first matching row supplies bounds and deadlines; the last supplies permissions.
+                previous.services = services.clone();
+            })
+            .or_insert(RowMetadata {
+                bounds,
+                effect_deadline_ms,
+                services,
+            });
+    }
+    Ok(table)
+}
+
+fn parse_row_services(
+    id: &str,
+    services: Option<&Value>,
+) -> Result<Box<[PermissionService]>, VocabularyPermissionError> {
+    let services = services.and_then(Value::as_array).ok_or_else(|| {
+        VocabularyPermissionError::MalformedArtifact(format!(
+            "{id} missing required_permission_services"
+        ))
+    })?;
+    services
+        .iter()
+        .map(|service| {
             let name = service.as_str().ok_or_else(|| {
                 VocabularyPermissionError::MalformedArtifact(format!(
                     "{id} has a non-string permission service",
                 ))
             })?;
-            parsed.push(parse_permission_service(name)?);
-        }
-        table.insert(id, parsed);
-    }
-    Ok(table)
+            parse_permission_service(name)
+        })
+        .collect()
 }
 
-fn permission_table(
-) -> Result<&'static BTreeMap<String, Vec<PermissionService>>, VocabularyPermissionError> {
-    static TABLE: OnceLock<
-        Result<BTreeMap<String, Vec<PermissionService>>, VocabularyPermissionError>,
-    > = OnceLock::new();
-    match TABLE.get_or_init(|| parse_permission_table(COMPUTER_ACTION_VOCABULARY_ARTIFACT)) {
-        Ok(table) => Ok(table),
-        Err(error) => Err(error.clone()),
-    }
+fn row_table() -> Result<&'static RowTable, VocabularyPermissionError> {
+    static TABLE: OnceLock<Result<RowTable, VocabularyPermissionError>> = OnceLock::new();
+    TABLE
+        .get_or_init(|| parse_row_table(COMPUTER_ACTION_VOCABULARY_ARTIFACT))
+        .as_ref()
+        .map_err(Clone::clone)
 }
 
 /// Required OS permission services for a frozen capability, taken from the
@@ -1034,16 +780,67 @@ fn permission_table(
 pub fn required_permission_services(
     capability_id: &str,
 ) -> Result<Vec<PermissionService>, VocabularyPermissionError> {
-    let table = permission_table()?;
-    table
-        .get(capability_id)
-        .cloned()
-        .ok_or_else(|| VocabularyPermissionError::UnknownCapability(capability_id.to_string()))
+    row_table()?.required_services(capability_id)
+}
+
+impl RowTable {
+    fn required_services(
+        &self,
+        capability_id: &str,
+    ) -> Result<Vec<PermissionService>, VocabularyPermissionError> {
+        // A bad service name anywhere in the artifact must fail the table rather
+        // than silently shrinking the set of permissions a caller needs.
+        if let Some(error) = &self.permission_error {
+            return Err(error.clone());
+        }
+        self.rows
+            .get(capability_id)
+            .map(|row| row.services.to_vec())
+            .ok_or_else(|| VocabularyPermissionError::UnknownCapability(capability_id.to_string()))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keys_result_schema_preserves_violation_text_and_order() {
+        use serde_json::json;
+
+        let ordinary = json!({
+            "outcome":"ambiguous_app", "containment_rung":"pid_structural",
+            "effect_status":"effect_indeterminate", "target_fronted":false,
+            "candidates":[{"name":"Invented", "bundle_identity":"example.invented", "pid":12}]
+        });
+        let terminal = json!({
+            "outcome":"action_deadline_exceeded", "detail":{"dispatched":false,"step":"admission"}
+        });
+        for reply in [&ordinary, &terminal] {
+            validate_capability_result("computer.keys", reply).unwrap();
+        }
+
+        let mut broken = ordinary;
+        broken["candidates"][0]["pid"] = json!(12.5);
+        broken["candidates"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("name");
+        broken["candidates"][0]["unexpected"] = json!(true);
+        broken["containment_rung"] = json!("invented");
+        assert_eq!(
+            validate_capability_result("computer.keys", &broken)
+                .unwrap_err()
+                .to_string(),
+            r#"ReplyViolations { capability_id: "computer.keys", violations: [ExpectedType { path: "$.candidates[0].pid", expected: "integer" }, MissingRequiredProperty { path: "$.candidates[0]", property: "name" }, UndeclaredProperty { path: "$.candidates[0].unexpected" }, EnumMismatch { path: "$.containment_rung" }] }"#,
+        );
+        assert_eq!(
+            validate_capability_result("computer.keys", &json!({"outcome":"ambiguous"}))
+                .unwrap_err()
+                .to_string(),
+            r#"ReplyViolations { capability_id: "computer.keys", violations: [AnyOfMismatch { path: "$" }] }"#,
+        );
+    }
 
     #[test]
     fn any_of_accepts_each_closed_branch_and_refuses_neither_and_mixed_shapes() {
@@ -1062,13 +859,13 @@ mod tests {
             ]
         });
         validate_closed_schema(&schema, "$").unwrap();
-        validate_runtime_result_schema(&schema, "$").unwrap();
+        let compiled =
+            validate_runtime_result_schema(&schema, "$", ResultSchemaDialect::Computer).unwrap();
         for reply in [
             serde_json::json!({"ordinary":true}),
             serde_json::json!({"terminal":false}),
         ] {
-            let mut violations = Vec::new();
-            collect_result_violations(&schema, &reply, "$", &mut violations);
+            let violations = compiled.violations(&reply);
             assert!(violations.is_empty(), "{reply}: {violations:?}");
         }
         for (reply, branch_mismatch) in [
@@ -1077,8 +874,7 @@ mod tests {
             (serde_json::json!({"terminal":"false"}), false),
             (serde_json::json!({"extra":true}), false),
         ] {
-            let mut violations = Vec::new();
-            collect_result_violations(&schema, &reply, "$", &mut violations);
+            let violations = compiled.violations(&reply);
             assert!(!violations.is_empty(), "{reply}");
             assert_eq!(
                 violations.contains(&CapabilityResultViolation::AnyOfMismatch { path: "$".into() }),
@@ -1089,13 +885,10 @@ mod tests {
 
         let mut constrained = schema.clone();
         constrained["required"] = serde_json::json!(["ordinary"]);
-        let mut violations = Vec::new();
-        collect_result_violations(
-            &constrained,
-            &serde_json::json!({"terminal":false}),
-            "$",
-            &mut violations,
-        );
+        let violations =
+            validate_runtime_result_schema(&constrained, "$", ResultSchemaDialect::Computer)
+                .unwrap()
+                .violations(&serde_json::json!({"terminal":false}));
         assert_eq!(
             violations,
             [CapabilityResultViolation::MissingRequiredProperty {
@@ -1121,7 +914,8 @@ mod tests {
                 "properties":{}, "required":[], "anyOf":branches
             });
             assert!(
-                validate_runtime_result_schema(&schema, "$").is_err(),
+                validate_runtime_result_schema(&schema, "$", ResultSchemaDialect::Computer)
+                    .is_err(),
                 "{schema}"
             );
         }
@@ -1872,7 +1666,9 @@ mod tests {
     fn an_unrecognized_permission_service_is_refused() {
         let bytes = br#"{"rows":[{"capability_id":"computer.wait","required_permission_services":["telepathy"]}]}"#;
         assert_eq!(
-            parse_permission_table(bytes),
+            parse_row_table(bytes)
+                .unwrap()
+                .required_services("computer.wait"),
             Err(VocabularyPermissionError::UnrecognizedService(
                 "telepathy".into(),
             ))

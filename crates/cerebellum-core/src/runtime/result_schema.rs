@@ -2,6 +2,10 @@
 
 use std::fmt;
 
+mod compiled;
+
+pub use compiled::{validate_runtime_result_schema, CompiledResultSchema, ResultSchemaDialect};
+
 /// What the serving boundary does after detecting a result-schema violation.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ResultSchemaEnforcement {
