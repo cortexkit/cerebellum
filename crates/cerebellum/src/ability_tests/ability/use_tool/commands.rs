@@ -1,9 +1,9 @@
 use super::*;
-use crate::{
-    ability::MAIL_DRAFTS, journal::call_records::Lookup, test_support::HANG_GUARD, TerminalArbiter,
-};
+#[cfg(mail_reviewed)]
+use crate::ability::MAIL_DRAFTS;
 #[cfg(app_commands_reviewed)]
 use crate::{ability_use::host_command::Outcome, journal::call_records::CallState};
+use crate::{journal::call_records::Lookup, test_support::HANG_GUARD, TerminalArbiter};
 use cerebellum_ability::package::builtin_mail_drafts_manifest;
 #[cfg(app_commands_reviewed)]
 use std::sync::atomic::AtomicUsize;
@@ -41,9 +41,9 @@ fn seed_builtin(f: &Fixture, manifest: &[u8]) {
 }
 
 #[cfg(mail_reviewed)]
-use crate::for_tests::abilities::mail::commands::seed_owner;
+use crate::for_tests::abilities::mail::commands::{command, seed_owner};
 use crate::for_tests::abilities::mail::commands::{
-    command, exchange, raw, receive, seed_owner_with, wire_call, with_adapter,
+    exchange, raw, receive, seed_owner_with, wire_call, with_adapter,
 };
 
 fn snapshot(f: &Fixture, key: &str) -> crate::journal::call_records::CallSnapshot {
