@@ -331,6 +331,7 @@ pub(super) async fn run<B: crate::mail_restrictions::watch::Bus + Send + Sync + 
                 }
             });
         }
+        let _reply_packer = planes.calls.start_reply_packer();
         let serve = Box::pin(serve_registered(
             incoming,
             waiting,

@@ -1364,7 +1364,7 @@ pub(super) async fn forward_recording_reply(
     writer: &mpsc::Sender<Frame>,
     planes: &Planes,
 ) -> Result<(), ModuleError> {
-    record_reply(&out, pending, planes).await;
+    let _pack_after_handoff = record_reply(&out, pending, planes).await;
     send(writer, out).await
 }
 
@@ -1376,7 +1376,7 @@ async fn forward_from_recording_proxy(
     planes: &Planes,
 ) -> Result<(), ModuleError> {
     if let Some(reply) = delivery.take(&out) {
-        record_reply(&reply.frame, pending, planes).await;
+        let _pack_after_handoff = record_reply(&reply.frame, pending, planes).await;
         planes
             .egress_deadlines
             .send_stored(writer, reply, planes, None)
@@ -1386,7 +1386,11 @@ async fn forward_from_recording_proxy(
     }
 }
 
-pub(super) async fn record_reply(out: &Frame, pending: &mut PendingSettlement, planes: &Planes) {
+pub(super) async fn record_reply(
+    out: &Frame,
+    pending: &mut PendingSettlement,
+    planes: &Planes,
+) -> Option<journal::call_records::PackAfterHandoff> {
     let is_reply = matches!(out.header.ty, FrameType::Response | FrameType::Error)
         && (out.header.channel, out.header.epoch, out.header.corr) == pending.request;
     if is_reply {
@@ -1464,13 +1468,14 @@ pub(super) async fn record_reply(out: &Frame, pending: &mut PendingSettlement, p
             #[cfg(not(any(test, feature = "desk-probe", macos_picture_text_reviewed)))]
             let settlement =
                 journal::call_records::Settlement::from_reply_with_release(out, evidence, release);
-            let settlement = settlement.with_input_posted(
+            let mut settlement = settlement.with_input_posted(
                 pending
                     .observation
                     .input_posted
                     .as_ref()
                     .and_then(|posted| posted.get().copied()),
             );
+            let pack_after_handoff = settlement.pack_after_handoff(&calls);
             // Register before queueing: a caller can withdraw as soon as this
             // frame is sent, even if the settlement exhausts its wait budget.
             let transition = planes.call_record_workers.track_settlement(&ticket);
@@ -1479,8 +1484,10 @@ pub(super) async fn record_reply(out: &Frame, pending: &mut PendingSettlement, p
                 transition.finish();
             })
             .await;
+            return pack_after_handoff;
         }
     }
+    None
 }
 
 /// `tool.withdraw {call_key, scope?, carrier?, reason?}`: what became of a recorded

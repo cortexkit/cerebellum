@@ -9,6 +9,7 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::Arc;
 
 /// The maximum UTF-8 byte length of a canonical base64 screenshot.
 pub const MAX_ENCODED_IMAGE_BYTES: usize = 16 * 1024 * 1024;
@@ -415,22 +416,34 @@ impl ValidatedImage {
     pub const fn height_px(&self) -> u32 {
         self.height_px
     }
+
+    fn require_dimensions(&self, width_px: u32, height_px: u32) -> Result<(), CoordinateError> {
+        if width_px == 0 || height_px == 0 {
+            return Err(CoordinateError::invalid(
+                InvalidCoordinatesReason::NonPositiveDimensions,
+            ));
+        }
+        if self.width_px != width_px || self.height_px != height_px {
+            return Err(CoordinateError::CdpFailure);
+        }
+        Ok(())
+    }
 }
 
 /// A coherent, validated capture that has not yet been retained.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CoherentScreenshot {
-    pub image_b64: String,
-    pub image_width_px: u32,
-    pub image_height_px: u32,
-    pub image_format: ImageFormat,
-    pub image_bytes: Vec<u8>,
+    image: ValidatedImage,
     pub document_epoch: u64,
     pub transform: TransformInputs,
     pub transform_invalidation_generation: u64,
 }
 
 impl CoherentScreenshot {
+    pub(crate) fn encode_image(&self) -> String {
+        encode_base64(self.image.as_bytes())
+    }
+
     pub fn into_snapshot(
         self,
         snapshot_id: impl Into<String>,
@@ -442,14 +455,12 @@ impl CoherentScreenshot {
             source_origin: source_origin.into(),
             source_document: None,
             frame_documents: Vec::new(),
-            image_b64: self.image_b64,
-            image_width_px: self.image_width_px,
-            image_height_px: self.image_height_px,
+            image_width_px: self.image.width_px(),
+            image_height_px: self.image.height_px(),
             input_rect: self.transform.input_rect(),
             device_scale_factor: self.transform.device_scale_factor,
             visual_viewport_scale: self.transform.visual_viewport_scale,
-            image_format: self.image_format,
-            image_bytes: self.image_bytes,
+            image: Arc::new(self.image),
             transform_invalidation_generation: self.transform_invalidation_generation,
         }
     }
@@ -466,15 +477,14 @@ pub struct ScreenshotSnapshot {
     /// no action will trust.
     pub source_document: Option<crate::snapshot_store::CommittedDocument>,
     pub frame_documents: Vec<crate::snapshot_store::FrameDocument>,
-    pub image_b64: String,
     pub image_width_px: u32,
     pub image_height_px: u32,
     pub input_rect: InputRect,
     pub device_scale_factor: f64,
     pub visual_viewport_scale: f64,
-    pub image_format: ImageFormat,
-    /// The picture's exact bytes, retained alongside the returned base64 field.
-    pub image_bytes: Vec<u8>,
+    // Sharing a snapshot must not copy its bitmap. The wire encoding belongs
+    // to the reply, not to the clickable snapshot.
+    image: Arc<ValidatedImage>,
     pub transform_invalidation_generation: u64,
 }
 
@@ -530,16 +540,22 @@ impl ScreenshotSnapshot {
             source_origin: source_origin.into(),
             source_document: None,
             frame_documents: Vec::new(),
-            image_b64,
             image_width_px,
             image_height_px,
             input_rect,
             device_scale_factor,
             visual_viewport_scale,
-            image_format: image.format,
-            image_bytes: image.into_bytes(),
+            image: Arc::new(image),
             transform_invalidation_generation,
         })
+    }
+
+    pub fn image_bytes(&self) -> &[u8] {
+        self.image.as_bytes()
+    }
+
+    pub fn image_format(&self) -> ImageFormat {
+        self.image.format()
     }
 
     pub fn transform(&self) -> TransformInputs {
@@ -624,16 +640,35 @@ pub fn capture_screenshot(
         payload.image_width_px,
         payload.image_height_px,
     )?;
+    coherent_screenshot(before, image)
+}
+
+pub(crate) fn capture_validated_screenshot(
+    before: ViewportObservation,
+    image: ValidatedImage,
+    after: ViewportObservation,
+    invalidation_observed: bool,
+) -> Result<CoherentScreenshot, CoordinateError> {
+    before.transform.validate()?;
+    after.transform.validate()?;
+    if !before.coherent_with(after, invalidation_observed) {
+        return Err(CoordinateError::invalid(
+            InvalidCoordinatesReason::ConversionFailure,
+        ));
+    }
+    coherent_screenshot(before, image)
+}
+
+fn coherent_screenshot(
+    before: ViewportObservation,
+    image: ValidatedImage,
+) -> Result<CoherentScreenshot, CoordinateError> {
     before
         .transform
-        .validate_for_image(payload.image_width_px, payload.image_height_px)?;
+        .validate_for_image(image.width_px(), image.height_px())?;
 
     Ok(CoherentScreenshot {
-        image_b64: payload.image_b64,
-        image_width_px: payload.image_width_px,
-        image_height_px: payload.image_height_px,
-        image_format: image.format,
-        image_bytes: image.into_bytes(),
+        image,
         document_epoch: before.document_epoch,
         transform: before.transform,
         transform_invalidation_generation: before.transform_invalidation_generation,
@@ -747,16 +782,12 @@ impl ScreenshotStore {
                 InvalidCoordinatesReason::ConversionFailure,
             ));
         }
-        let image = validate_image_base64(
-            &snapshot.image_b64,
-            snapshot.image_width_px,
-            snapshot.image_height_px,
-        )?;
+        snapshot
+            .image
+            .require_dimensions(snapshot.image_width_px, snapshot.image_height_px)?;
         snapshot
             .transform()
             .validate_for_image(snapshot.image_width_px, snapshot.image_height_px)?;
-        snapshot.image_format = image.format;
-        snapshot.image_bytes = image.into_bytes();
         snapshot.transform_invalidation_generation = self.transform_invalidation_generation;
         if self.snapshots.contains_key(&snapshot.snapshot_id) {
             self.snapshots
@@ -856,9 +887,7 @@ pub fn validate_image_base64(
         ));
     }
     let image = validate_image_base64_dimensions(encoded)?;
-    if image.width_px != expected_width_px || image.height_px != expected_height_px {
-        return Err(CoordinateError::CdpFailure);
-    }
+    image.require_dimensions(expected_width_px, expected_height_px)?;
     Ok(image)
 }
 
