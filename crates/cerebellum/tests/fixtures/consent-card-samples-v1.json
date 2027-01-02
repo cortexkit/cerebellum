@@ -1554,6 +1554,110 @@
     "title": "Use the Fonso browser profiles at their new location?",
     "urgency": "normal"
   },
+  "chat-app": {
+    "default": "deny",
+    "expires_in_ms": 1800000,
+    "facts": [
+      {
+        "label": "Publisher",
+        "value": "Example Publisher"
+      },
+      {
+        "label": "App",
+        "value": "com.tinyspeck.slackmacgap"
+      }
+    ],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "effect": "grant",
+        "id": "allow_30m",
+        "label": "Allow for 30 minutes"
+      },
+      {
+        "effect": "grant",
+        "id": "allow_always",
+        "label": "Always allow"
+      },
+      {
+        "detail": "Every app, with your mouse and keyboard. In a terminal it can run any command as you.",
+        "effect": "grant",
+        "group": "danger",
+        "id": "computer_30m",
+        "label": "Allow the whole computer for 30 minutes"
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't allow"
+      }
+    ],
+    "prompt": "It can read this app and act in it. It can write to anybody there in your name, also to your other Fonsos.",
+    "scope": {
+      "app": "com.tinyspeck.slackmacgap"
+    },
+    "target": {
+      "kind": "app",
+      "label": "Slack"
+    },
+    "title": "Let this Fonso use Slack?",
+    "urgency": "high"
+  },
+  "chat-app-for-a-named-fonso": {
+    "default": "deny",
+    "expires_in_ms": 1800000,
+    "facts": [
+      {
+        "label": "Publisher",
+        "value": "Example Publisher"
+      },
+      {
+        "label": "App",
+        "value": "com.tinyspeck.slackmacgap"
+      }
+    ],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "effect": "grant",
+        "id": "allow_30m",
+        "label": "Allow for 30 minutes"
+      },
+      {
+        "effect": "grant",
+        "id": "allow_always",
+        "label": "Always allow"
+      },
+      {
+        "detail": "Every app, with your mouse and keyboard. In a terminal it can run any command as you.",
+        "effect": "grant",
+        "group": "danger",
+        "id": "computer_30m",
+        "label": "Allow the whole computer for 30 minutes"
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't allow"
+      }
+    ],
+    "prompt": "It can read this app and act in it. It can write to anybody there in your name, also to your other Fonsos.",
+    "scope": {
+      "app": "com.tinyspeck.slackmacgap"
+    },
+    "target": {
+      "kind": "app",
+      "label": "Slack"
+    },
+    "title": "Let Cedar use Slack?",
+    "urgency": "high"
+  },
   "email": {
     "default": "deny",
     "expires_in_ms": 10000,
@@ -4321,6 +4425,48 @@
     "title": "Let Cedar type on example.com?",
     "urgency": "high"
   },
+  "your-chrome-edit-chat": {
+    "default": "deny",
+    "expires_in_ms": 120000,
+    "facts": [],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "effect": "grant",
+        "id": "allow_30m",
+        "label": "Allow for 30 minutes"
+      },
+      {
+        "detail": "Also on slack.com and its subdomains.",
+        "effect": "grant",
+        "id": "allow_origin_always",
+        "label": "Always allow"
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't allow"
+      }
+    ],
+    "prompt": "In your Chrome, signed in as you. It can read, click and fill in fields. It asks again before it sends a form, as far as the browser can tell. Clicks and typing can already save something on some sites. It can write to anybody there in your name, also to your other Fonsos.",
+    "scope": {
+      "browser": "user",
+      "hazards": [],
+      "origins": [
+        "https://app.slack.com"
+      ],
+      "severity_tier": 3
+    },
+    "target": {
+      "kind": "site",
+      "label": "https://app.slack.com"
+    },
+    "title": "Let Cedar type on app.slack.com?",
+    "urgency": "high"
+  },
   "your-chrome-edit-more": {
     "default": "deny",
     "expires_in_ms": 120000,
@@ -4448,6 +4594,52 @@
       "label": "https://example.com"
     },
     "title": "Let Cedar do everything on example.com?",
+    "urgency": "high"
+  },
+  "your-chrome-full-chat": {
+    "default": "deny",
+    "expires_in_ms": 120000,
+    "facts": [],
+    "kind": "consent",
+    "late_execution": "execute",
+    "material_damage": true,
+    "on_expiry": "deny",
+    "options": [
+      {
+        "effect": "grant",
+        "id": "allow_30m",
+        "label": "Allow for 30 minutes"
+      },
+      {
+        "detail": "Also on slack.com and its subdomains.",
+        "effect": "grant",
+        "id": "allow_origin_always",
+        "label": "Always allow"
+      },
+      {
+        "effect": "decline",
+        "id": "deny",
+        "label": "Don't allow"
+      }
+    ],
+    "prompt": "In your Chrome, signed in as you. Everything you can do there, including signing in, paying, sending and posting. It can write to anybody there in your name, also to your other Fonsos.",
+    "scope": {
+      "browser": "user",
+      "hazards": [
+        "credential_form_submit",
+        "financial_form_submit",
+        "unverified_form_contents"
+      ],
+      "origins": [
+        "https://app.slack.com"
+      ],
+      "severity_tier": 4
+    },
+    "target": {
+      "kind": "site",
+      "label": "https://app.slack.com"
+    },
+    "title": "Let Cedar do everything on app.slack.com?",
     "urgency": "high"
   },
   "your-chrome-full-more": {
