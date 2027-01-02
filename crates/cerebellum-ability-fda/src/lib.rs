@@ -7,6 +7,7 @@
 mod desk;
 mod mail_account_addresses;
 mod mail_accounts;
+mod mail_membership;
 mod mail_scope;
 pub mod manifest;
 mod people;
@@ -55,6 +56,8 @@ pub struct FdaStore {
     home: Option<StoreDirectory>,
     #[cfg(test)]
     test_open: Option<TestOpen>,
+    #[cfg(test)]
+    test_sparse_label_limit: Option<i64>,
 }
 
 pub fn open_store() -> FdaStore {
@@ -443,8 +446,13 @@ impl Store for FdaStore {
             )?;
             return container_page(labels, op, &args, &scope);
         }
+        let sparse_limit = mail_membership::SPARSE_LABEL_LIMIT;
+        #[cfg(test)]
+        let sparse_limit = self.test_sparse_label_limit.unwrap_or(sparse_limit);
         self.read(token, deadline, |root, reader| match (token, op) {
-            (Token::Mail, "messages.list") => message_page(reader, &args, &scope, None),
+            (Token::Mail, "messages.list") => {
+                message_page(reader, &args, &scope, None, sparse_limit)
+            }
             (Token::Mail, "messages.get") => mail_get(root, reader, &args, &scope),
             _ => Err(FAILED),
         })
@@ -755,7 +763,13 @@ fn chat_message_page(
 ) -> Result<Value> {
     let id = args.as_json()["conversation"].as_str().ok_or(FAILED)?;
     let chat = readable_chat(reader, id, rule)?;
-    message_page(reader, args, scope, Some(&chat))
+    message_page(
+        reader,
+        args,
+        scope,
+        Some(&chat),
+        mail_membership::SPARSE_LABEL_LIMIT,
+    )
 }
 
 fn container_page(
@@ -787,6 +801,7 @@ fn message_page(
     args: &ValidatedArgs,
     scope: &BoundScope,
     chat: Option<&ReadableChat>,
+    sparse_label_limit: i64,
 ) -> Result<Value> {
     const OP: &str = "messages.list";
     let covering = chat.map(|chat| chat.covering.as_str());
@@ -830,32 +845,23 @@ fn message_page(
             )
         }
         Token::Mail => {
-            let mut summaries: Vec<MailSummary> = Vec::new();
-            let recipients = i64::try_from(cerebellum_ability::caps::ADDRESS_ENTRIES + 1)
-                .expect("the recipient cap fits SQLite's LIMIT");
-            let read = reader.query(
-                manifest::MAIL_PAGE_IN_MAILBOX,
-                (
+            items.extend(
+                mail_page(
+                    reader,
                     id,
-                    since,
-                    resumes,
-                    after_ms,
-                    after_id.as_deref(),
-                    fetch,
-                    recipients,
-                ),
-                |row| {
-                    let rowid: i64 = row.get(0)?;
-                    let id = rowid.to_string();
-                    if summaries.last().is_none_or(|last| last.id != id) {
-                        summaries.push(mail_summary_fields(row, rowid)?);
-                    }
-                    let summary = summaries.last_mut().expect("pushed above");
-                    add_recipient(summary, row, 8, 9, 10)
-                },
+                    &mail_membership::Page {
+                        since,
+                        resumes: resumes != 0,
+                        after_ms,
+                        after_id: after_id.as_deref(),
+                        fetch,
+                    },
+                    sparse_label_limit,
+                )?
+                .into_iter()
+                .map(Item::MailSummary),
             );
-            items.extend(summaries.into_iter().map(Item::MailSummary));
-            read
+            Ok(())
         }
         _ => return Err(FAILED),
     }
@@ -884,6 +890,49 @@ fn message_page(
         }
         None => serde_json::to_value(page).map_err(|_| FAILED),
     }
+}
+
+fn mail_page(
+    reader: &SqliteReader,
+    id: &str,
+    page: &mail_membership::Page<'_>,
+    sparse_label_limit: i64,
+) -> Result<Vec<MailSummary>> {
+    let mut summaries: Vec<MailSummary> = Vec::new();
+    let recipients = i64::try_from(cerebellum_ability::caps::ADDRESS_ENTRIES + 1)
+        .expect("the recipient cap fits SQLite's LIMIT");
+    let visit = |row: &SqliteRow<'_>| {
+        let rowid: i64 = row.get(0)?;
+        if summaries
+            .last()
+            .is_none_or(|last| last.id != rowid.to_string())
+        {
+            summaries.push(mail_summary_fields(row, rowid)?);
+        }
+        add_recipient(summaries.last_mut().expect("pushed above"), row, 8, 9, 10)
+    };
+    match mail_membership::page_ids(reader, id, page, sparse_label_limit)? {
+        Some(ids) if ids.is_empty() => (),
+        Some(ids) => reader
+            .query(&manifest::mail_page_by_ids(&ids), (id, recipients), visit)
+            .map_err(sql_error)?,
+        None => reader
+            .query(
+                manifest::MAIL_PAGE_IN_MAILBOX,
+                (
+                    id,
+                    page.since,
+                    page.resumes,
+                    page.after_ms,
+                    page.after_id,
+                    page.fetch,
+                    recipients,
+                ),
+                visit,
+            )
+            .map_err(sql_error)?,
+    }
+    Ok(summaries)
 }
 
 fn borrowed_text<'a>(row: &'a SqliteRow<'_>, index: usize) -> SqliteResult<Option<&'a str>> {
@@ -1057,12 +1106,17 @@ fn mail_get(
             Ok(())
         })
         .map_err(sql_error)?;
-    let mailbox = mailbox
-        .filter(|id| readable.contains(id))
-        .ok_or(NOT_FOUND)?;
+    let home = mailbox.ok_or(NOT_FOUND)?;
+    let mailbox = if readable.contains(&home) {
+        home.clone()
+    } else {
+        mail_membership::readable_label(reader, rowid, &home, &readable)
+            .map_err(sql_error)?
+            .ok_or(NOT_FOUND)?
+    };
     let mut rows = Vec::new();
     reader
-        .query(manifest::MAIL_BY_ID_IN_MAILBOX, (&mailbox, rowid), |row| {
+        .query(manifest::MAIL_BY_ID_IN_MAILBOX, (&home, rowid), |row| {
             rows.push(mail_summary(reader, row)?);
             Ok(())
         })
@@ -1072,14 +1126,14 @@ fn mail_get(
         1 => rows.pop().ok_or(FAILED)?,
         _ => return Err(FAILED),
     };
-    if !readable.contains(&summary.mailbox) {
+    if summary.mailbox != home {
         return Err(NOT_FOUND);
     }
-    let (body, body_state, mut truncated) = mail_body(root, &summary.mailbox, rowid);
+    let (body, body_state, mut truncated) = mail_body(root, &home, rowid);
     truncated.extend(summary.truncated);
     let mut item = Item::MailMessage(MailMessage {
         id: summary.id,
-        mailbox: summary.mailbox,
+        mailbox,
         date_ms: summary.date_ms,
         from: summary.from,
         to: summary.to,
@@ -1241,6 +1295,7 @@ fn load_mail_body(
 #[cfg(test)]
 mod tests {
     mod mail_account_tests;
+    mod mail_membership_tests;
     mod mail_scope_tests;
 
     use super::*;
@@ -1369,6 +1424,14 @@ mod tests {
         }
 
         fn start_with_anchor(&self, home: PathBuf) -> Session {
+            self.start_with_anchor_and_limit(home, None)
+        }
+
+        fn start_with_anchor_and_limit(
+            &self,
+            home: PathBuf,
+            test_sparse_label_limit: Option<i64>,
+        ) -> Session {
             let (mut client, server) = UnixStream::pair().unwrap();
             client
                 .set_read_timeout(Some(Duration::from_secs(12)))
@@ -1380,6 +1443,7 @@ mod tests {
                     "fixture-revision".to_owned(),
                     move || FdaStore {
                         home: Some(StoreDirectory::fixture_home(&home).unwrap()),
+                        test_sparse_label_limit,
                         ..FdaStore::default()
                     },
                     || Some(()),
