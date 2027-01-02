@@ -84,6 +84,53 @@ pub fn covering_account(mailbox: &str) -> Option<String> {
     (!stays_out(&url)).then_some(account)
 }
 
+/// Whether Mail or a server uses this name for the person's own sent mail.
+pub fn is_sent_folder(name: &str) -> bool {
+    static NAMES: OnceLock<BTreeSet<String>> = OnceLock::new();
+    NAMES
+        .get_or_init(|| SENT_NAMES.iter().map(|name| fold(name)).collect())
+        .contains(&fold(name))
+}
+
+const SENT_NAMES: &[&str] = &[
+    "Sent",
+    "Sent Mail",
+    "Sent Messages",
+    "Sent Items",
+    // Turkish.
+    "Gönderilmiş",
+    "Gönderilmiş Postalar",
+    "Gönderilmiş Öğeler",
+    "Gönderilen",
+    // German, French, Spanish, Italian, Dutch and Portuguese.
+    "Gesendet",
+    "Gesendete Objekte",
+    "Gesendete Elemente",
+    "Gesendete Nachrichten",
+    "Envoyés",
+    "Messages envoyés",
+    "Éléments envoyés",
+    "Enviados",
+    "Mensajes enviados",
+    "Elementos enviados",
+    "Inviati",
+    "Inviata",
+    "Posta inviata",
+    "Messaggi inviati",
+    "Verzonden",
+    "Verzonden items",
+    "Verzonden berichten",
+    "Enviadas",
+    "Mensagens enviadas",
+    "Itens enviados",
+    // Chinese and Japanese.
+    "已发送",
+    "已发送邮件",
+    "已傳送郵件",
+    "送信済み",
+    "送信済みメール",
+];
+
 fn stays_out(url: &MailboxUrl<'_>) -> bool {
     let Some(path) = percent_decode(url.path) else {
         return true;

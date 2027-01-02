@@ -9,7 +9,7 @@ use std::{
 use cerebellum_ability::{
     caps::ENTRY_BYTES,
     label::clean_mail_label,
-    mailboxes::{covering_account, parse, percent_decode},
+    mailboxes::{covering_account, is_sent_folder, parse, percent_decode},
     Token,
 };
 use cerebellum_macos::ability_store::{
@@ -28,6 +28,7 @@ const SENDER_MESSAGES_PER_MAILBOX: i64 = 1_000;
 #[derive(Default)]
 struct Mailboxes {
     inbox: Vec<i64>,
+    sent: Vec<i64>,
     other: Vec<i64>,
 }
 
@@ -142,8 +143,11 @@ fn account_mailboxes<'a>(
                 return Ok(());
             }
             let leaf = parts.path.rsplit('/').next().and_then(percent_decode);
-            if leaf.is_some_and(|name| name.eq_ignore_ascii_case("INBOX")) {
+            let leaf = leaf.unwrap_or_default();
+            if leaf.eq_ignore_ascii_case("INBOX") {
                 mailboxes.inbox.push(row.get(0)?);
+            } else if is_sent_folder(&leaf) {
+                mailboxes.sent.push(row.get(0)?);
             } else {
                 mailboxes.other.push(row.get(0)?);
             }
@@ -160,6 +164,9 @@ fn account_mailboxes<'a>(
 struct Candidate {
     messages: usize,
     spellings: HashMap<String, usize>,
+    /// Everybody else who wrote to this address, so that one sender can't
+    /// name an account with a few mails.
+    senders: HashSet<String>,
 }
 
 impl Candidate {
@@ -171,15 +178,22 @@ impl Candidate {
     }
 }
 
+/// The address that most of the Inbox was sent to, if something else agrees.
+///
+/// People tell their accounts apart by this name when they choose what a Fonso
+/// may read, so a wrong one is worse than none: a colleague in copy, a mailing
+/// list or a stranger must not become the name of somebody's account. Whenever
+/// two addresses could be the account's own, it stays unnamed.
 fn own_address(reader: &SqliteReader, boxes: &Mailboxes) -> Result<Option<String>> {
-    let mut inbox: Vec<i64> = Vec::new();
+    let mut inbox: Vec<(Option<i64>, i64, Option<String>)> = Vec::new();
     for mailbox in &boxes.inbox {
         reader
             .query(
                 manifest::MAIL_ACCOUNT_INBOX,
                 (*mailbox, INBOX_MESSAGES),
                 |row| {
-                    inbox.push(row.get(0)?);
+                    let sender = borrowed_text(row, 2)?.map(str::to_ascii_lowercase);
+                    inbox.push((row.get(0)?, row.get(1)?, sender));
                     Ok(())
                 },
             )
@@ -188,7 +202,7 @@ fn own_address(reader: &SqliteReader, boxes: &Mailboxes) -> Result<Option<String
         inbox.truncate(INBOX_MESSAGES as usize);
     }
     let mut candidates: HashMap<String, Candidate> = HashMap::new();
-    for id in &inbox {
+    for (_, id, sender) in &inbox {
         let mut rows = 0;
         let mut recipients = HashSet::new();
         reader
@@ -213,39 +227,88 @@ fn own_address(reader: &SqliteReader, boxes: &Mailboxes) -> Result<Option<String
         for spelling in recipients {
             let key = spelling.to_ascii_lowercase();
             let candidate = candidates.entry(key.clone()).or_default();
+            if let Some(sender) = sender.as_ref().filter(|sender| **sender != key) {
+                candidate.senders.insert(sender.clone());
+            }
             candidate.messages += usize::from(counted.insert(key));
             *candidate.spellings.entry(spelling).or_default() += 1;
         }
     }
-    let mut ranked: Vec<_> = candidates.into_iter().collect();
-    ranked.sort_unstable_by(|(left, a), (right, b)| {
-        b.messages.cmp(&a.messages).then_with(|| left.cmp(right))
-    });
-    let Some((_, top)) = ranked.first() else {
-        return Ok(None);
-    };
-    let senders = sample_senders(reader, &boxes.other)?;
-    // A dominant sender looks more like an outgoing mailbox than a single
-    // matching From address, which a mailing list can rewrite to its own.
-    let best_confirmed = ranked
+    // Whoever wrote most of the Sent folder owns the account.
+    let sent = sample_senders(reader, &boxes.sent)?;
+    let owners: Vec<_> = candidates
         .iter()
-        .find(|(address, _)| senders.dominant.contains(address))
-        .or_else(|| {
-            ranked
-                .iter()
-                .find(|(address, _)| senders.observed.contains(address))
-        });
-    if let Some((_, candidate)) = best_confirmed {
-        return Ok(candidate.preferred_spelling());
+        .filter(|(address, _)| sent.most.contains(*address))
+        .collect();
+    if let [(_, owner)] = owners[..] {
+        return Ok(owner.preferred_spelling());
     }
-    Ok((top.messages >= 5 && top.messages * 5 >= inbox.len() * 3)
-        .then(|| top.preferred_spelling())
-        .flatten())
+    if !owners.is_empty() {
+        return Ok(None);
+    }
+    let share =
+        |candidate: &Candidate| candidate.messages >= 3 && candidate.messages * 4 >= inbox.len();
+    let most = candidates
+        .values()
+        .map(|candidate| candidate.messages)
+        .max();
+    let top: Vec<_> = candidates
+        .iter()
+        .filter(|(_, candidate)| Some(candidate.messages) == most && share(candidate))
+        .collect();
+    if top.is_empty() {
+        return Ok(None);
+    }
+    let senders = sample_senders(reader, &boxes.other)?;
+    let dominant = |address: &String| senders.dominant.contains(address);
+    let among = |known: &HashSet<String>| {
+        top.iter()
+            .copied()
+            .filter(|(address, _)| known.contains(*address))
+            .collect::<Vec<_>>()
+    };
+    let confirmed = among(&senders.dominant);
+    let found = if !confirmed.is_empty() {
+        // Somebody else with a folder of their own only matters with a real
+        // share of this Inbox.
+        only(&confirmed).filter(|(own, _)| {
+            !candidates
+                .iter()
+                .any(|(address, other)| address != *own && dominant(address) && share(other))
+        })
+    } else if candidates.keys().any(dominant) {
+        // The person's sent mail under a name unknown here, or a colleague's
+        // folder: nobody can tell.
+        None
+    } else {
+        let observed = among(&senders.observed);
+        if observed.is_empty() {
+            only(&top).filter(|(_, candidate)| {
+                candidate.messages >= 5
+                    && candidate.messages * 5 >= inbox.len() * 3
+                    && candidate.senders.len() >= 3
+            })
+        } else {
+            only(&observed)
+        }
+    };
+    Ok(found.and_then(|(_, candidate)| candidate.preferred_spelling()))
+}
+
+/// The one that was found, or nothing when there are several.
+fn only<T: Copy>(found: &[T]) -> Option<T> {
+    match found {
+        [one] => Some(*one),
+        _ => None,
+    }
 }
 
 #[derive(Default)]
 struct SenderEvidence {
     observed: HashSet<String>,
+    /// Wrote at least half of a folder.
+    most: HashSet<String>,
+    /// The same, with at least three mails.
     dominant: HashSet<String>,
 }
 
@@ -268,8 +331,11 @@ fn sample_senders(reader: &SqliteReader, mailboxes: &[i64]) -> Result<SenderEvid
             )
             .map_err(sql_error)?;
         for (address, count) in counts {
-            if count >= 3 && count * 2 >= sampled {
-                evidence.dominant.insert(address.clone());
+            if count * 2 >= sampled {
+                evidence.most.insert(address.clone());
+                if count >= 3 {
+                    evidence.dominant.insert(address.clone());
+                }
             }
             evidence.observed.insert(address);
         }

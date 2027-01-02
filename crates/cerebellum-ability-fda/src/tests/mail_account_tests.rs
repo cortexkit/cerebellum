@@ -324,7 +324,7 @@ fn mail_accounts_infer_their_own_address_not_the_list_or_forwarder() {
         (303, 5, 5, 0),
         (304, 6, 6, 0),
         (305, 7, 5, 0),
-        (306, 3, 7, 0),
+        (306, 3, 2, 0),
         (307, 3, 8, 0),
         (308, 3, 6, 1),
     ] {
@@ -358,13 +358,14 @@ fn mail_accounts_use_inbox_consensus_only_with_enough_distinct_messages() {
     let db = evidence(&fx, &urls.iter().map(String::as_str).collect::<Vec<_>>());
     db.execute_batch(
         "INSERT INTO addresses (ROWID, address) VALUES
-        (1, 'Orders@example.com'), (2, 'orders@EXAMPLE.COM');",
+        (1, 'Orders@example.com'), (2, 'orders@EXAMPLE.COM'),
+        (3, 'bob@example.org'), (4, 'eve@example.org'), (5, 'kim@example.org');",
     )
     .unwrap();
     for (mailbox, total, votes) in [(1, 10, 6), (2, 8, 5), (3, 5, 4), (4, 9, 5), (5, 8, 8)] {
         for i in 1..=total {
             let id = mailbox * 100 + i;
-            message(&db, id, mailbox, i, 1, 0);
+            message(&db, id, mailbox, i, 3 + i % 3, 0);
             if i <= votes {
                 recipient(&db, id, 1, 1, 0);
                 if i < 4 {
@@ -415,10 +416,13 @@ fn mail_accounts_skip_unindexed_missing_schema_or_expired_evidence() {
     let fx = Fixture::new();
     let inbox = "imap://a0000000-0000-0000-0000-000000000001/Inbox";
     let db = evidence(&fx, &[inbox]);
-    db.execute_batch("INSERT INTO addresses (ROWID, address) VALUES (1, 'ada@example.com');")
-        .unwrap();
+    db.execute_batch(
+        "INSERT INTO addresses (ROWID, address) VALUES (1, 'ada@example.com'),
+        (2, 'bob@example.org'), (3, 'eve@example.org'), (4, 'kim@example.org');",
+    )
+    .unwrap();
     for id in 1..=5 {
-        message(&db, id, 1, id, 1, 0);
+        message(&db, id, 1, id, 2 + id % 3, 0);
         recipient(&db, id, 1, 0, 0);
     }
 
@@ -515,8 +519,8 @@ fn mail_accounts_sample_only_the_newest_thousand_undeleted_senders_per_mailbox()
     for id in 1..=10 {
         message(&db, id, 1, id, 0, 0);
         recipient(&db, id, 1, 0, 0);
+        recipient(&db, id, 2, 1, 0);
     }
-    recipient(&db, 1, 2, 1, 0);
     // Ada is at the oldest included position; the list is one past it. A
     // deleted copy cannot be sender evidence.
     db.execute_batch("BEGIN").unwrap();
@@ -549,13 +553,14 @@ fn mail_accounts_keep_completed_labels_when_the_deadline_passes_between_accounts
     );
     db.execute_batch(
         "INSERT INTO addresses (ROWID, address) VALUES
-        (1, 'first@example.com'), (2, 'second@example.org');",
+        (1, 'first@example.com'), (2, 'second@example.org'),
+        (3, 'bob@example.org'), (4, 'eve@example.org'), (5, 'kim@example.org');",
     )
     .unwrap();
     for id in 1..=5 {
-        message(&db, id, 1, id, 0, 0);
+        message(&db, id, 1, id, 3 + id % 3, 0);
         recipient(&db, id, 2, 0, 0);
-        message(&db, id + 5, 2, id, 0, 0);
+        message(&db, id + 5, 2, id, 3 + id % 3, 0);
         recipient(&db, id + 5, 1, 0, 0);
     }
     drop(db);
@@ -589,4 +594,79 @@ fn mail_accounts_keep_completed_labels_when_the_deadline_passes_between_accounts
         partial,
         BTreeMap::from([(first, "first@example.com".to_owned())])
     );
+}
+
+#[test]
+fn mail_accounts_never_take_the_name_of_somebody_who_only_wrote_or_stood_in_copy() {
+    let fx = Fixture::new();
+    let url =
+        |n: u8, folder: &str| format!("imap://a0000000-0000-0000-0000-00000000000{n}/{folder}");
+    // Each account has an Inbox, then a folder whose mails say nothing certain.
+    let urls = [
+        url(1, "Inbox"),
+        url(1, "Accountant"),
+        url(2, "Inbox"),
+        url(2, "Junk"),
+        url(3, "Inbox"),
+        url(4, "Inbox"),
+        url(4, "Accountant"),
+        url(4, "Sent"),
+    ];
+    let db = evidence(&fx, &urls.iter().map(String::as_str).collect::<Vec<_>>());
+    db.execute_batch(
+        "INSERT INTO addresses (ROWID, address) VALUES
+        (1, 'ada@example.com'), (2, 'accountant@example.org'), (3, 'bob@example.org'),
+        (4, 'eve@example.org'), (5, 'kim@example.org');",
+    )
+    .unwrap();
+    let mut id = 0;
+    let mut mail = |mailbox: i64, sender: i64, to: &[i64]| {
+        id += 1;
+        message(&db, id, mailbox, id, sender, 0);
+        for (position, address) in to.iter().enumerate() {
+            recipient(&db, id, *address, 0, position as i64);
+        }
+    };
+    for inbox in [1, 3, 6] {
+        for sender in [3, 4, 5, 3, 4, 5, 3, 4] {
+            mail(inbox, sender, &[1]);
+        }
+        // Once, the accountant stood in copy.
+        mail(inbox, 3, &[1, 2]);
+    }
+    for folder in [2, 4, 7] {
+        for _ in 0..4 {
+            mail(folder, 2, &[1]);
+        }
+    }
+    // Five mails from one sender.
+    for _ in 0..5 {
+        mail(5, 4, &[2]);
+    }
+    // One sent mail says whose account it is.
+    mail(8, 1, &[2]);
+    drop(mail);
+    drop(db);
+
+    let mut helper = fx.start();
+    let picks = choices(&mut helper);
+    let names: Vec<_> = [0, 2, 4, 5]
+        .into_iter()
+        .map(|index| {
+            display_for(&picks, &urls[index])["account"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "Another account 1",
+            "ada@example.com",
+            "Another account 2",
+            "ada@example.com"
+        ]
+    );
+    helper.close();
 }

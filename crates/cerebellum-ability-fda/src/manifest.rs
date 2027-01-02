@@ -467,7 +467,8 @@ pub(crate) const MAIL_ACCOUNT_MAILBOXES: &str = "SELECT ROWID, url FROM main.mai
 // For display-name inference only. Mail's index has no index on the mailbox
 // alone: (mailbox, date_received) is the one that hands out a mailbox's newest
 // messages without sorting all of them (seen on macOS 27).
-pub(crate) const MAIL_ACCOUNT_INBOX: &str = "SELECT m.ROWID FROM main.messages m
+pub(crate) const MAIL_ACCOUNT_INBOX: &str = "SELECT m.date_received, m.ROWID, a.address
+    FROM main.messages m LEFT JOIN main.addresses a ON a.ROWID = m.sender
     WHERE m.mailbox = ?1 AND (m.deleted IS NULL OR m.deleted = 0)
     ORDER BY m.date_received DESC, m.ROWID DESC LIMIT ?2";
 
