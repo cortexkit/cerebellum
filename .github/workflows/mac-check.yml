@@ -1,0 +1,55 @@
+name: Mac check
+on:
+  push:
+    branches: ["train/mac-check-list-1abc85109-macos-15-intel"]
+permissions:
+  contents: read
+concurrency:
+  group: mac-check-list-1abc85109-macos-15-intel
+  cancel-in-progress: true
+jobs:
+  check:
+    name: list-1abc85109-macos-15-intel
+    runs-on: macos-15-intel
+    timeout-minutes: 120
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_TERM_COLOR: never
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: '1.101.0'
+          components: clippy, rustfmt
+      - name: Check
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Test the commit itself: tests read its workflows, which this branch replaced.
+          git reset -q --hard "1abc8510917fde322453c3dbed2a944b81888e51"
+          export CEREBELLUM_MAIL_SOURCE_REVIEW_REVISION=mail-source-ci
+          export CEREBELLUM_NOTES_REVIEW_REVISION=desk-check-only/ci
+          export CEREBELLUM_ORGANIZER_CHANGES_REVIEW_REVISION=organizer-changes-ci
+          export CEREBELLUM_TAKEOVER_TIMED_APPROVAL_REVIEW_REVISION=takeover-timed-approval-ci CEREBELLUM_PERMISSION_NOTICE_REVIEW_REVISION=permission-notice-ci CEREBELLUM_ABILITY_PACKAGE_HOST_REVIEW_REVISION=ability-package-host-ci CEREBELLUM_APP_COMMANDS_REVIEW_REVISION=app-commands-ci CEREBELLUM_MAIL_ADDRESS_REVIEW_REVISION=mail-address-ci
+          r=0
+          cargo metadata --locked --format-version 1 >/dev/null
+          bash scripts/release/check-helper-image.test.sh || r=1
+          bash scripts/release/compare-app-program.test.sh || r=1
+          cargo clippy --locked --workspace --all-targets -- -D warnings || r=1
+          CEREBELLUM_DESK_TEST_SKIP_OK=1 cargo test --locked --workspace --no-fail-fast || r=1
+          cargo test --locked -p cerebellum-ability-fda -p cerebellum-ability-pim --features cerebellum-ability-fda/desk-probe,cerebellum-ability-pim/desk-probe || r=1
+          cargo check --locked -p cerebellum --all-targets --features desk-probe || r=1
+          cargo test --locked -p cerebellum --example mail_inbox_probe --features desk-probe || r=1
+          [ "$(uname -m)" != arm64 ] || cargo test --locked -p cerebellum --lib --features desk-probe desk_probe::tests || r=1
+          exit $r
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: out
+          path: out/
+          if-no-files-found: ignore
+          retention-days: 1
