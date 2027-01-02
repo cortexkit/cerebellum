@@ -350,6 +350,63 @@ fn mail_accounts_infer_their_own_address_not_the_list_or_forwarder() {
 }
 
 #[test]
+fn gmail_account_names_use_labels_for_inbox_and_folder_samples_only_on_safe_plans() {
+    let fx = Fixture::new();
+    let account = "account:gmail";
+    let db = evidence(
+        &fx,
+        &[
+            "imap://gmail/Inbox",
+            "imap://gmail/%5BGmail%5D/All%20Mail",
+            "imap://gmail/%5BGmail%5D/Sent%20Mail",
+            "imap://gmail/Projects",
+            "imap://gmail/%5BGmail%5D/Spam",
+        ],
+    );
+    db.execute_batch(
+        "CREATE TABLE labels (message_id INTEGER, mailbox_id INTEGER, PRIMARY KEY (message_id, mailbox_id));
+         INSERT INTO addresses (ROWID, address) VALUES
+             (1,'owner@example.test'), (2,'also-on-the-inbox@example.test'), (3,'sender@example.test');
+         INSERT INTO labels VALUES (1,1), (2,1), (3,1), (4,3), (4,4), (5,4), (6,4), (7,1), (7,3);"
+    ).unwrap();
+    for id in 1..=3 {
+        message(&db, id, 2, id, 3, 0);
+        recipient(&db, id, 1, 0, 0);
+        recipient(&db, id, 2, 0, 1);
+    }
+    for id in 4..=6 {
+        message(&db, id, 2, id, 1, 0);
+    }
+    message(&db, 7, 5, 7, 2, 0);
+    recipient(&db, 7, 2, 0, 0);
+    // Keep either address from being a majority in the home mailbox.
+    message(&db, 8, 2, 8, 3, 0);
+
+    let mut helper = fx.start();
+    let label = |helper: &mut Session| display_for(&choices(helper), account)["label"].clone();
+    assert_eq!(label(&mut helper), "owner@example.test");
+    db.execute_batch("DELETE FROM labels WHERE mailbox_id = 3;")
+        .unwrap();
+    assert_eq!(
+        label(&mut helper),
+        "owner@example.test",
+        "Projects confirms the Inbox evidence"
+    );
+    db.execute_batch(
+        "ALTER TABLE labels RENAME TO old_labels;
+        CREATE TABLE labels (message_id INTEGER, mailbox_id INTEGER);
+        INSERT INTO labels SELECT * FROM old_labels;",
+    )
+    .unwrap();
+    assert_eq!(
+        label(&mut helper),
+        "Another account",
+        "an unindexed label probe must not inform the name"
+    );
+    helper.close();
+}
+
+#[test]
 fn mail_accounts_use_inbox_consensus_only_with_enough_distinct_messages() {
     let fx = Fixture::new();
     let urls: Vec<_> = (1..=5)

@@ -52,6 +52,14 @@ const MAIL: &[Table] = &[
 // The mail page query also selects these rows by ROWID, without declaring it.
 const RECIPIENTS: Table = table!(recipients: message, address, type, position);
 
+// Gmail files a message under its home mailbox and records other mailbox
+// memberships separately. Older indexes need not have this table at all.
+const LABELS: Table = table!(labels: message_id, mailbox_id);
+
+pub(crate) fn has_mail_labels(reader: &SqliteReader) -> SqliteResult<bool> {
+    has_table_columns(reader, &LABELS)
+}
+
 pub(crate) fn tables(token: Token) -> Option<&'static [Table]> {
     match token {
         Token::Messages => Some(MESSAGES),
@@ -106,28 +114,7 @@ pub(crate) fn recognizes_tables(reader: &SqliteReader, tables: &[Table]) -> Sqli
         return Ok(false);
     }
     for table in tables {
-        let mut exists = false;
-        reader.query(
-            "SELECT name FROM main.sqlite_schema WHERE type = 'table' AND name = ?1 COLLATE NOCASE",
-            [table.name],
-            |_| {
-                exists = true;
-                Ok(())
-            },
-        )?;
-        if !exists {
-            return Ok(false);
-        }
-        let mut columns = Vec::new();
-        reader.query(table.info, [], |row| {
-            columns.push(row.get::<_, String>(1)?);
-            Ok(())
-        })?;
-        if !table.columns.iter().all(|required| {
-            columns
-                .iter()
-                .any(|present| present.eq_ignore_ascii_case(required))
-        }) {
+        if !has_table_columns(reader, table)? {
             return Ok(false);
         }
         // The queries join every table with a declared ROWID, and recipients,
@@ -138,6 +125,31 @@ pub(crate) fn recognizes_tables(reader: &SqliteReader, tables: &[Table]) -> Sqli
         }
     }
     Ok(true)
+}
+
+fn has_table_columns(reader: &SqliteReader, table: &Table) -> SqliteResult<bool> {
+    let mut exists = false;
+    reader.query(
+        "SELECT name FROM main.sqlite_schema WHERE type = 'table' AND name = ?1 COLLATE NOCASE",
+        [table.name],
+        |_| {
+            exists = true;
+            Ok(())
+        },
+    )?;
+    if !exists {
+        return Ok(false);
+    }
+    let mut columns = Vec::new();
+    reader.query(table.info, [], |row| {
+        columns.push(row.get::<_, String>(1)?);
+        Ok(())
+    })?;
+    Ok(table.columns.iter().all(|required| {
+        columns
+            .iter()
+            .any(|present| present.eq_ignore_ascii_case(required))
+    }))
 }
 
 /// A join on `ROWID` matches at most one row only if the table's `ROWID` is
@@ -416,17 +428,32 @@ macro_rules! mail_summaries {
 
 pub(crate) const MAIL_BY_ID_IN_MAILBOX: &str = mail_summaries!(" AND m.ROWID = ?2");
 
-/// One page of a mailbox's summaries with their To and Cc recipients, in one
-/// statement (one snapshot, no query per message). The parameters and the
-/// ordering follow `MESSAGES_PAGE_IN_CHAT`; `sort_ms` is `mail_date_ms` (zero,
-/// NULL and seconds whose milliseconds overflow are absent) and ties order by
-/// the decimal id's bytes. The first eight columns match `MAIL_BY_ID_IN_MAILBOX`;
-/// each message repeats once per retained recipient, in recipient order. ?7
-/// limits To and Cc independently, with one extra row to mark truncation.
-pub(crate) const MAIL_PAGE_IN_MAILBOX: &str =
-    "SELECT p.message_rowid, p.url, p.date_received, p.address, p.comment, p.subject, p.read,
-        p.flagged, r.type, ra.address, ra.comment
-    FROM (SELECT * FROM (
+// The first eight columns match MAIL_BY_ID_IN_MAILBOX. Each message repeats
+// once per retained recipient, in recipient order. Limit To and Cc separately,
+// with one extra row to mark truncation.
+macro_rules! mail_page {
+    ($page:literal, $recipient_limit:literal) => {
+        concat!(
+            "SELECT p.message_rowid, p.url, p.date_received, p.address, p.comment, p.subject, p.read,
+        p.flagged, r.type, ra.address, ra.comment FROM (", $page, ") p
+     CROSS JOIN (SELECT 0 AS kind UNION ALL SELECT 1) k
+     LEFT JOIN main.recipients r ON r.ROWID IN (
+         SELECT candidate.ROWID FROM main.recipients candidate
+         JOIN main.addresses a ON a.ROWID = candidate.address AND a.address IS NOT NULL
+         WHERE candidate.message = p.message_rowid AND candidate.type = k.kind
+         ORDER BY candidate.position, candidate.ROWID LIMIT ", $recipient_limit, ")
+     LEFT JOIN main.addresses ra ON ra.ROWID = r.address
+     ORDER BY p.sort_ms IS NULL, p.sort_ms DESC, p.sort_id COLLATE BINARY,
+         k.kind, r.position, r.ROWID"
+        )
+    };
+}
+
+/// A page of directly filed messages. The parameters and order follow
+/// `MESSAGES_PAGE_IN_CHAT`; `sort_ms` is `mail_date_ms` and ties order by the
+/// decimal ID's bytes. ?7 is the recipient limit per type.
+pub(crate) const MAIL_PAGE_IN_MAILBOX: &str = mail_page!(
+    "SELECT * FROM (
         SELECT m.ROWID AS message_rowid, b.url AS url, m.date_received AS date_received,
             a.address AS address, a.comment AS comment, s.subject AS subject,
             m.read AS read, m.flagged AS flagged,
@@ -446,16 +473,36 @@ pub(crate) const MAIL_PAGE_IN_MAILBOX: &str =
             OR (sort_ms = ?4 AND sort_id > ?5 COLLATE BINARY)))
           OR (?4 IS NULL AND sort_ms IS NULL AND sort_id > ?5 COLLATE BINARY))
       ORDER BY sort_ms IS NULL, sort_ms DESC, sort_id COLLATE BINARY
-      LIMIT ?6) p
-    CROSS JOIN (SELECT 0 AS kind UNION ALL SELECT 1) k
-    LEFT JOIN main.recipients r ON r.ROWID IN (
-        SELECT candidate.ROWID FROM main.recipients candidate
-        JOIN main.addresses a ON a.ROWID = candidate.address AND a.address IS NOT NULL
-        WHERE candidate.message = p.message_rowid AND candidate.type = k.kind
-        ORDER BY candidate.position, candidate.ROWID LIMIT ?7)
-    LEFT JOIN main.addresses ra ON ra.ROWID = r.address
-    ORDER BY p.sort_ms IS NULL, p.sort_ms DESC, p.sort_id COLLATE BINARY,
-        k.kind, r.position, r.ROWID";
+       LIMIT ?6",
+    "?7"
+);
+
+/// Project the already selected page, using its requested mailbox URL and the
+/// same recipient limits and order as a page of directly filed messages.
+pub(crate) fn mail_page_by_ids(ids: &[i64]) -> String {
+    mail_page!(
+        "SELECT m.ROWID AS message_rowid, ?1 AS url, m.date_received AS date_received,
+            a.address AS address, a.comment AS comment, s.subject AS subject,
+            m.read AS read, m.flagged AS flagged,
+            CASE WHEN m.date_received BETWEEN -9223372036854775 AND 9223372036854775
+                AND m.date_received <> 0 THEN m.date_received * 1000 END AS sort_ms,
+            CAST(m.ROWID AS TEXT) AS sort_id
+         FROM main.messages m
+         LEFT JOIN main.addresses a ON a.ROWID = m.sender
+         LEFT JOIN main.subjects s ON s.ROWID = m.subject
+         WHERE m.ROWID IN (PAGE_IDS) AND (m.deleted IS NULL OR m.deleted = 0)",
+        "?2"
+    )
+    .replace("PAGE_IDS", &integer_list(ids))
+}
+
+pub(crate) fn integer_list(values: &[i64]) -> String {
+    values
+        .iter()
+        .map(i64::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
 
 // Recipient type 0 is To, 1 is Cc. No Bcc data is returned by the reader.
 pub const MAIL_RECIPIENTS: &str = "SELECT r.type, a.address, a.comment FROM main.recipients r
@@ -467,20 +514,37 @@ pub(crate) const MAIL_ACCOUNT_MAILBOXES: &str = "SELECT ROWID, url FROM main.mai
 // For display-name inference only. Mail's index has no index on the mailbox
 // alone: (mailbox, date_received) is the one that hands out a mailbox's newest
 // messages without sorting all of them (seen on macOS 27).
-pub(crate) const MAIL_ACCOUNT_INBOX: &str = "SELECT m.date_received, m.ROWID, a.address
+macro_rules! mail_label_match {
+    ($target:literal) => {
+        concat!(
+            "AND EXISTS (SELECT 1 FROM main.labels l
+            WHERE l.message_id = m.ROWID AND l.mailbox_id = ",
+            $target,
+            ")"
+        )
+    };
+}
+
+pub(crate) const MAIL_LABEL_MATCH: &str = mail_label_match!("?2");
+
+macro_rules! mail_account_sample {
+    ($membership:expr) => {
+        concat!(
+            "SELECT m.date_received, m.ROWID, a.address
     FROM main.messages m LEFT JOIN main.addresses a ON a.ROWID = m.sender
-    WHERE m.mailbox = ?1 AND (m.deleted IS NULL OR m.deleted = 0)
-    ORDER BY m.date_received DESC, m.ROWID DESC LIMIT ?2";
+    WHERE m.mailbox = ?1 AND (m.deleted IS NULL OR m.deleted = 0) ",
+            $membership,
+            " ORDER BY m.date_received DESC, m.ROWID DESC LIMIT ?2"
+        )
+    };
+}
+
+pub(crate) const MAIL_ACCOUNT_INBOX: &str = mail_account_sample!("");
+pub(crate) const MAIL_ACCOUNT_LABEL: &str = mail_account_sample!(mail_label_match!("?3"));
 
 pub(crate) const MAIL_ACCOUNT_RECIPIENTS: &str = "SELECT a.address FROM main.recipients r
     CROSS JOIN main.addresses a ON a.ROWID = r.address
     WHERE r.message = ?1 AND r.type IN (0, 1) LIMIT ?2";
-
-pub(crate) const MAIL_ACCOUNT_SENDERS: &str = "SELECT a.address
-    FROM (SELECT m.sender FROM main.messages m
-          WHERE m.mailbox = ?1 AND (m.deleted IS NULL OR m.deleted = 0)
-          ORDER BY m.date_received DESC, m.ROWID DESC LIMIT ?2) recent
-    LEFT JOIN main.addresses a ON a.ROWID = recent.sender";
 
 /// chat.db dates are nanoseconds since 2001-01-01. Zero is absent.
 pub fn chat_date_ms(raw: i64) -> Option<i64> {
