@@ -13,6 +13,8 @@ mod fixture_build;
 #[allow(dead_code)]
 #[path = "../cerebellum-ability/src/package/builtin/host.rs"]
 mod host_builtins;
+#[path = "../cerebellum-macos/program_linking.rs"]
+mod macos_program_linking;
 #[path = "../cerebellum-ability/notes-review.rs"]
 mod notes_review;
 #[path = "../cerebellum-ability/organizer-changes-review.rs"]
@@ -35,6 +37,7 @@ mod review_keys;
 mod windows_agent_browser_review;
 
 fn main() {
+    macos_program_linking::sign_on_intel();
     review_keys::refuse_release_desk_probe();
     release_cargo_config::refuse_repository_cargo_config();
     fixture_build::bind_fixtures(
