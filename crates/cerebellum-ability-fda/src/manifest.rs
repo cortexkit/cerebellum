@@ -462,6 +462,24 @@ pub const MAIL_RECIPIENTS: &str = "SELECT r.type, a.address, a.comment FROM main
     JOIN main.addresses a ON a.ROWID = r.address
     WHERE r.message = ?1 AND r.type IN (0, 1) ORDER BY r.type, r.position";
 
+pub(crate) const MAIL_ACCOUNT_MAILBOXES: &str = "SELECT ROWID, url FROM main.mailboxes LIMIT ?1";
+
+// For display-name inference only. A reverse mailbox-index walk samples
+// messages in arrival order without assuming an index on dates or senders.
+pub(crate) const MAIL_ACCOUNT_INBOX: &str = "SELECT m.ROWID FROM main.messages m
+    WHERE m.mailbox = ?1 AND (m.deleted IS NULL OR m.deleted = 0)
+    ORDER BY m.ROWID DESC LIMIT ?2";
+
+pub(crate) const MAIL_ACCOUNT_RECIPIENTS: &str = "SELECT a.address FROM main.recipients r
+    CROSS JOIN main.addresses a ON a.ROWID = r.address
+    WHERE r.message = ?1 AND r.type IN (0, 1) LIMIT ?2";
+
+pub(crate) const MAIL_ACCOUNT_SENDERS: &str = "SELECT a.address
+    FROM (SELECT m.sender FROM main.messages m
+          WHERE m.mailbox = ?1 AND (m.deleted IS NULL OR m.deleted = 0)
+          ORDER BY m.ROWID DESC LIMIT ?2) recent
+    LEFT JOIN main.addresses a ON a.ROWID = recent.sender";
+
 /// chat.db dates are nanoseconds since 2001-01-01. Zero is absent.
 pub fn chat_date_ms(raw: i64) -> Option<i64> {
     apple_nanoseconds_to_unix_ms(raw)

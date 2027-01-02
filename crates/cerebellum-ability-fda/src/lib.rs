@@ -5,6 +5,7 @@
 
 #[cfg(feature = "desk-probe")]
 mod desk;
+mod mail_account_addresses;
 mod mail_accounts;
 mod mail_scope;
 pub mod manifest;
@@ -42,6 +43,7 @@ use people::{ContactNames, Participant, Rule, Unresolved};
 use serde_json::Value;
 
 const FAILED: ErrorCode = ErrorCode::AbilitySourceFailed;
+const ENVELOPE_INDEX: &str = "MailData/Envelope Index";
 const NOT_FOUND: ErrorCode = ErrorCode::AbilityItemNotFound;
 type Result<T> = std::result::Result<T, ErrorCode>;
 
@@ -96,10 +98,7 @@ impl FdaStore {
                 let Some(version) = highest_version(&names) else {
                     return Ok(Missing);
                 };
-                (
-                    mail.open_directory(Path::new(version)),
-                    "MailData/Envelope Index",
-                )
+                (mail.open_directory(Path::new(version)), ENVELOPE_INDEX)
             }
             _ => return Err(FAILED),
         };
@@ -149,6 +148,16 @@ impl FdaStore {
         deadline: Instant,
         project: impl FnOnce(&StoreDirectory, &SqliteReader) -> Result<T>,
     ) -> Result<T> {
+        self.read_with_root(token, deadline, project)
+            .map(|(value, _)| value)
+    }
+
+    fn read_with_root<T>(
+        &mut self,
+        token: Token,
+        deadline: Instant,
+        project: impl FnOnce(&StoreDirectory, &SqliteReader) -> Result<T>,
+    ) -> Result<(T, StoreDirectory)> {
         let FoundStore::Present(root, preflight) = self.discover(token)? else {
             // The host's preflight already reports missing sources/permissions.
             // Read frames have no per-token status for a store that disappeared.
@@ -162,12 +171,13 @@ impl FdaStore {
         #[cfg(not(test))]
         let reader = preflight.open_read_only(deadline);
         let reader = reader.map_err(sql_error)?;
-        in_snapshot(&reader, || {
+        let value = in_snapshot(&reader, || {
             if !manifest::recognizes(&reader, token).map_err(sql_error)? {
                 return Err(FAILED);
             }
             project(&root, &reader)
-        })
+        })?;
+        Ok((value, root))
     }
 
     /// Optional labels from the AddressBook root and its account stores. A
@@ -395,8 +405,8 @@ impl Store for FdaStore {
         if token != Token::Mail {
             return Err(FAILED);
         }
-        let ids = self.read(token, deadline, |_, reader| mailboxes(reader))?;
-        mail_accounts::choices(self.mail_home(), ids, deadline)
+        let (ids, root) = self.read_with_root(token, deadline, |_, reader| mailboxes(reader))?;
+        mail_accounts::choices(self.mail_home(), &root, ids, deadline)
     }
 
     fn call(
@@ -422,17 +432,16 @@ impl Store for FdaStore {
             });
         }
         if (token, op) == (Token::Mail, "mailboxes.list") {
-            let ids = self.read(token, deadline, |_, reader| {
+            let (ids, root) = self.read_with_root(token, deadline, |_, reader| {
                 mail_scope::readable_mailboxes(reader, &scope)
             })?;
-            return container_page(
+            let labels = mail_accounts::labels(
                 self.mail_home(),
+                &root,
                 ids.into_iter().collect(),
                 deadline,
-                op,
-                &args,
-                &scope,
-            );
+            )?;
+            return container_page(labels, op, &args, &scope);
         }
         self.read(token, deadline, |root, reader| match (token, op) {
             (Token::Mail, "messages.list") => message_page(reader, &args, &scope, None),
@@ -750,27 +759,23 @@ fn chat_message_page(
 }
 
 fn container_page(
-    home: &StoreDirectory,
-    ids: Vec<String>,
-    deadline: Instant,
+    labels: Vec<mail_accounts::MailboxLabels>,
     op: &str,
     args: &ValidatedArgs,
     scope: &BoundScope,
 ) -> Result<Value> {
-    let items = mail_accounts::labels(home, ids, deadline)?
-        .into_iter()
-        .map(|row| {
-            TaggedItem::from_item(Item::Mailbox(Mailbox {
-                id: row.id,
-                title: Some(row.title),
-                account: Some(mail_account_label(
-                    &row.account.name,
-                    row.account.disambiguating_address(),
-                    MAX_LABEL_BYTES,
-                )),
-                truncated: Vec::new(),
-            }))
-        });
+    let items = labels.into_iter().map(|row| {
+        TaggedItem::from_item(Item::Mailbox(Mailbox {
+            id: row.id,
+            title: Some(row.title),
+            account: Some(mail_account_label(
+                &row.account.name,
+                row.account.disambiguating_address(),
+                MAX_LABEL_BYTES,
+            )),
+            truncated: Vec::new(),
+        }))
+    });
     let page = build_page(Token::Mail, op, args, scope, items).map_err(|_| FAILED)?;
     serde_json::to_value(page).map_err(|_| FAILED)
 }

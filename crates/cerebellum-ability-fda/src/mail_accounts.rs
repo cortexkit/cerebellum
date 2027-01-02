@@ -15,7 +15,9 @@ use cerebellum_macos::ability_store::{
     SqlitePreflight, SqliteReader, SqliteResult, SqliteRow, StoreDirectory,
 };
 
-use super::{borrowed_text, in_snapshot, manifest, sql_error, Result, FAILED};
+use super::{
+    borrowed_text, in_snapshot, mail_account_addresses, manifest, sql_error, Result, FAILED,
+};
 
 const ACCOUNTS_DB: &str = "Library/Accounts/Accounts4.sqlite";
 const ACCOUNT_BY_IDENTIFIER: &str = "SELECT a.ZACCOUNTDESCRIPTION, a.ZUSERNAME, a.ZPARENTACCOUNT
@@ -52,10 +54,11 @@ pub(super) struct MailboxLabels {
 
 pub(super) fn choices(
     home: &StoreDirectory,
+    mail_root: &StoreDirectory,
     ids: Vec<String>,
     deadline: Instant,
 ) -> Result<Vec<ScopeChoice>> {
-    let rows = labels(home, ids, deadline)?;
+    let rows = labels(home, mail_root, ids, deadline)?;
     let mut accounts = BTreeMap::new();
     let mut choices = Vec::with_capacity(rows.len());
     for row in rows {
@@ -83,6 +86,7 @@ pub(super) fn choices(
 
 pub(super) fn labels(
     home: &StoreDirectory,
+    mail_root: &StoreDirectory,
     ids: Vec<String>,
     deadline: Instant,
 ) -> Result<Vec<MailboxLabels>> {
@@ -95,8 +99,21 @@ pub(super) fn labels(
         .iter()
         .filter_map(|(_, key)| key.clone().map(|key| (key, DisplayAccount::default())))
         .collect();
+    // Both label lookups are optional. Reserve half the remaining time to
+    // build and send the list even when a database is locked or slow.
+    let now = Instant::now();
+    let lookup_deadline = now + deadline.saturating_duration_since(now) / 2;
     let mut details =
-        metadata(home, accounts.keys().map(String::as_str), deadline).unwrap_or_default();
+        metadata(home, accounts.keys().map(String::as_str), lookup_deadline).unwrap_or_default();
+    let unnamed_keys = accounts.keys().filter(|key| {
+        !key.is_empty()
+            && details
+                .get(*key)
+                .is_none_or(|known| known.name.is_none() && known.address.is_none())
+    });
+    for (key, address) in mail_account_addresses::lookup(mail_root, unnamed_keys, lookup_deadline) {
+        details.entry(key).or_default().address = Some(address);
+    }
     let mut names = HashMap::new();
     let mut unnamed = 0;
     for (key, account) in &mut accounts {
@@ -145,13 +162,12 @@ fn metadata<'a>(
 ) -> Option<HashMap<String, Metadata>> {
     let mut keys = keys.filter(|key| !key.is_empty()).peekable();
     keys.peek()?;
-    // Account metadata is optional. Leave time to send the mailbox list even
-    // if the accounts database is locked.
-    let now = Instant::now();
-    let lookup_deadline = now + deadline.saturating_duration_since(now) / 2;
+    if Instant::now() >= deadline {
+        return None;
+    }
     let reader = SqlitePreflight::read(home, Path::new(ACCOUNTS_DB))
         .ok()?
-        .open_read_only(lookup_deadline)
+        .open_read_only(deadline)
         .ok()?;
     in_snapshot(&reader, || {
         let mut table = false;
