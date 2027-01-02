@@ -8,7 +8,12 @@ const OTHER: Process = Process(30, 300);
 #[derive(Clone, Copy)]
 enum Change {
     Front(Process),
-    Input,
+    UnreadableFront,
+    Click,
+    CommandTab,
+    Return,
+    PlainKey,
+    Scroll,
     Gap,
 }
 
@@ -17,6 +22,7 @@ struct Screen {
     front: Option<Process>,
     locked: bool,
     input: Option<HardwareInputSnapshot>,
+    latest_front_switch: Option<u64>,
     changes: std::collections::VecDeque<(u64, Change)>,
     first_works: bool,
     before_first: Option<Change>,
@@ -29,7 +35,14 @@ impl Screen {
     fn apply(&mut self, change: Change) {
         match change {
             Change::Front(front) => self.front = Some(front),
-            Change::Input => self.input.as_mut().unwrap().last_input_ms = Some(self.now),
+            Change::UnreadableFront => self.front = None,
+            Change::Click | Change::CommandTab | Change::Return => {
+                self.input.as_mut().unwrap().last_input_ms = Some(self.now);
+                self.latest_front_switch = Some(self.now);
+            }
+            Change::PlainKey | Change::Scroll => {
+                self.input.as_mut().unwrap().last_input_ms = Some(self.now);
+            }
             Change::Gap => self.input = None,
         }
     }
@@ -57,6 +70,7 @@ impl Default for FakeDesk {
                 coverage_start_ms: 0,
                 last_input_ms: None,
             }),
+            latest_front_switch: None,
             changes: Default::default(),
             first_works: true,
             before_first: None,
@@ -80,8 +94,12 @@ impl Desk for FakeDesk {
     fn locked(&self) -> bool {
         self.0.lock().unwrap().locked
     }
-    fn input(&self) -> Option<HardwareInputSnapshot> {
-        self.0.lock().unwrap().input
+    fn front_switch_input(&self) -> Option<HardwareInputSnapshot> {
+        let screen = self.0.lock().unwrap();
+        Some(HardwareInputSnapshot {
+            coverage_start_ms: screen.input?.coverage_start_ms,
+            last_input_ms: screen.latest_front_switch,
+        })
     }
     fn belongs_to(&self, front: Process, target: &Target) -> bool {
         front == target.process || (front == HELPER && target.process == APP)
@@ -114,6 +132,7 @@ impl FakeRestore {
                 screen.before_first.take()
             };
             if let Some(change) = change {
+                screen.advance(1);
                 screen.apply(change);
             }
         }
@@ -147,7 +166,7 @@ impl RestoreHost for FakeRestore {
         self.desk.front().map(|process| process.0)
     }
     fn hardware_input_snapshot(&mut self) -> Option<HardwareInputSnapshot> {
-        self.desk.input()
+        self.desk.0.lock().unwrap().input
     }
     fn request_front(&mut self, _: u32) -> bool {
         panic!("a restore must guard its native write")
@@ -322,7 +341,7 @@ fn a_front_at_the_end_of_the_last_send_window_stays() {
 
 #[test]
 fn observed_input_and_unknown_coverage_leave_the_target_in_front() {
-    for change in [Change::Input, Change::Gap] {
+    for change in [Change::Click, Change::Gap] {
         let action = Action::new();
         let (state, registered) = action.register(APP).unwrap();
         state.send_at(100);
@@ -338,7 +357,7 @@ fn a_click_after_capture_but_before_the_send_wins() {
     let action = Action::new();
     let (state, registered) = action.register(APP).unwrap();
     action.desk.0.lock().unwrap().advance(10);
-    action.changed(Change::Input);
+    action.changed(Change::Click);
     action.changed(Change::Front(APP));
     action.desk.0.lock().unwrap().advance(10);
     state.send_at(120);
@@ -348,8 +367,96 @@ fn a_click_after_capture_but_before_the_send_wins() {
 }
 
 #[test]
+fn plain_typing_and_scrolling_before_during_and_after_landing_do_not_prevent_restore() {
+    let action = Action::new();
+    let (state, registered) = action.register(APP).unwrap();
+    state.send_at(100);
+    action.changed(Change::PlainKey);
+    let mut screen = action.desk.0.lock().unwrap();
+    screen.changes.extend([
+        (110, Change::Scroll),
+        (200, Change::Front(APP)),
+        (200, Change::PlainKey),
+    ]);
+    screen.first_works = false;
+    screen.before_first = Some(Change::PlainKey);
+    screen.before_fallback = Some(Change::Scroll);
+    drop(screen);
+    assert_eq!(action.run(&state, &registered), Effect::Restored);
+    assert_eq!(action.requests(), [(false, PERSON.0), (true, PERSON.0)]);
+}
+
+#[test]
+fn command_tab_return_and_a_click_just_before_landing_leave_the_target() {
+    for change in [Change::CommandTab, Change::Return, Change::Click] {
+        let action = Action::new();
+        let (state, registered) = action.register(APP).unwrap();
+        state.send_at(100);
+        action
+            .desk
+            .0
+            .lock()
+            .unwrap()
+            .changes
+            .extend([(190, change), (200, Change::Front(APP))]);
+        assert_eq!(action.run(&state, &registered), Effect::Landed);
+        assert_eq!(action.desk.front(), Some(APP));
+        assert!(action.requests().is_empty());
+    }
+}
+
+#[test]
+fn the_landing_lookback_excludes_a_click_two_and_a_half_seconds_old() {
+    for (age, expected) in [(2_000, Effect::Landed), (2_500, Effect::Restored)] {
+        let action = Action::new();
+        let (state, registered) = action.register(APP).unwrap();
+        state.send_at(100);
+        action.changed(Change::Click);
+        action
+            .desk
+            .0
+            .lock()
+            .unwrap()
+            .changes
+            .push_back((100 + age, Change::Front(APP)));
+        assert_eq!(action.run(&state, &registered), expected);
+        assert_eq!(action.requests().is_empty(), expected == Effect::Landed);
+    }
+}
+
+#[test]
+fn coverage_must_reach_the_later_of_the_capture_and_two_seconds_before_landing() {
+    for (coverage_start_ms, expected) in [(600, Effect::Restored), (601, Effect::Landed)] {
+        let action = Action::new();
+        let (state, registered) = action.register(APP).unwrap();
+        state.send_at(100);
+        let mut screen = action.desk.0.lock().unwrap();
+        screen.input.as_mut().unwrap().coverage_start_ms = coverage_start_ms;
+        screen.changes.push_back((2_600, Change::Front(APP)));
+        drop(screen);
+        assert_eq!(action.run(&state, &registered), expected);
+    }
+}
+
+#[test]
+fn a_temporarily_unreadable_front_does_not_end_the_watch() {
+    let action = Action::new();
+    let (state, registered) = action.register(APP).unwrap();
+    state.send_at(100);
+    action
+        .desk
+        .0
+        .lock()
+        .unwrap()
+        .changes
+        .extend([(110, Change::UnreadableFront), (160, Change::Front(APP))]);
+    assert_eq!(action.run(&state, &registered), Effect::Restored);
+    assert_eq!(action.requests(), [(false, PERSON.0)]);
+}
+
+#[test]
 fn final_writes_recheck_person_input_and_front_changes() {
-    for change in [Change::Input, Change::Gap, Change::Front(OTHER)] {
+    for change in [Change::Click, Change::Gap, Change::Front(OTHER)] {
         let action = Action::new();
         let (state, registered) = action.register(APP).unwrap();
         state.send_at(100);
@@ -365,7 +472,7 @@ fn final_writes_recheck_person_input_and_front_changes() {
     action.changed(Change::Front(APP));
     let mut screen = action.desk.0.lock().unwrap();
     screen.first_works = false;
-    screen.before_fallback = Some(Change::Input);
+    screen.before_fallback = Some(Change::Click);
     drop(screen);
     assert_eq!(action.run(&state, &registered), Effect::Landed);
     assert_eq!(action.requests(), [(false, PERSON.0)]);
@@ -397,7 +504,7 @@ fn unrelated_front_and_recycled_target_leave_focus_alone() {
 }
 
 #[test]
-fn overlapping_actions_inherit_original_process_and_first_input_floor() {
+fn overlapping_actions_inherit_original_process_and_capture_time() {
     for person_input in [false, true] {
         let action = Action::new();
         let (first, first_reg) = action.register(APP).unwrap();
@@ -408,11 +515,11 @@ fn overlapping_actions_inherit_original_process_and_first_input_floor() {
         assert_eq!(second.previous, PERSON);
         if person_input {
             // After the second action was registered, but before its first send.
-            action.changed(Change::Input);
+            action.changed(Change::Click);
         }
         action.desk.0.lock().unwrap().advance(50);
         second.send_at(200);
-        assert_eq!(second.floor(), Some(100));
+        assert_eq!(second.captured_at, 100);
         action.changed(Change::Front(OTHER));
         assert_eq!(action.run(&first, &first_reg), Effect::None);
         let expected = if person_input {
@@ -440,6 +547,24 @@ fn overlapping_actions_do_not_inherit_without_quiet_coverage() {
     action.changed(Change::Front(APP));
     action.changed(Change::Gap);
     assert!(action.register(OTHER).is_none());
+}
+
+#[test]
+fn overlapping_actions_inherit_only_from_an_earlier_landing_without_a_recent_click() {
+    for (age, can_inherit) in [(100, false), (2_500, true)] {
+        let action = Action::new();
+        let (first, _first_reg) = action.register(APP).unwrap();
+        first.send_at(100);
+        action.changed(Change::Click);
+        action.desk.0.lock().unwrap().advance(age);
+        action.changed(Change::Front(APP));
+        let second = action.register(OTHER);
+        assert_eq!(second.is_some(), can_inherit);
+        if let Some((state, _registered)) = second {
+            assert_eq!(state.previous, PERSON);
+            assert_eq!(state.captured_at, 100);
+        }
+    }
 }
 
 #[test]

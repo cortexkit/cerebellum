@@ -636,6 +636,8 @@ pub fn handoff(
             _target: target,
             write_deadline: None,
             late_permit: Some(&watch_permit),
+            #[cfg(target_os = "macos")]
+            front_switch_input: None,
             #[cfg(all(feature = "desk-probe", target_os = "macos"))]
             probe_timing: &probe_timing,
         };
@@ -786,7 +788,9 @@ mod tests {
                     .unwrap()
             },
             |domain, pid, cutoff, stopped, expired| {
-                assert!(stop_live_for_app(domain, pid, cutoff, stopped, expired));
+                assert!(stop_live_for_app(
+                    domain, pid, None, cutoff, stopped, expired
+                ));
             },
         );
     }

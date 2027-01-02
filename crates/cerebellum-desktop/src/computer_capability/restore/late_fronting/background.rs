@@ -16,6 +16,7 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 const WATCH_AFTER_SEND_MS: u64 = 3_000;
+const FRONT_SWITCH_LOOKBACK_MS: u64 = 2_000;
 
 static ORIGIN: OnceLock<Instant> = OnceLock::new();
 
@@ -43,7 +44,7 @@ trait Desk {
     fn pause(&self);
     fn front(&self) -> Option<Process>;
     fn locked(&self) -> bool;
-    fn input(&self) -> Option<HardwareInputSnapshot>;
+    fn front_switch_input(&self) -> Option<HardwareInputSnapshot>;
     fn belongs_to(&self, front: Process, target: &Target) -> bool;
     fn bind_restore(&self, previous: Process) -> Option<Box<dyn RestoreHost>>;
 }
@@ -91,8 +92,8 @@ impl Desk for MacDesk {
         self.0.locked()
     }
 
-    fn input(&self) -> Option<HardwareInputSnapshot> {
-        let (covered, last) = cerebellum_macos::SessionEventTap::hardware_input_snapshot()?;
+    fn front_switch_input(&self) -> Option<HardwareInputSnapshot> {
+        let (covered, last) = cerebellum_macos::SessionEventTap::front_switch_input_snapshot()?;
         Some(HardwareInputSnapshot::from_instants(
             origin(),
             covered,
@@ -133,8 +134,9 @@ pub(in crate::computer_capability) enum Effect {
 pub(super) struct State {
     target: Target,
     previous: Process,
-    input_floor: u64,
+    captured_at: u64,
     first_send: OnceLock<u64>,
+    first_landing: OnceLock<u64>,
     last_send: AtomicU64,
     worker: OnceLock<std::thread::Thread>,
     abandoned: AtomicBool,
@@ -164,8 +166,11 @@ impl State {
         }
     }
 
-    fn floor(&self) -> Option<u64> {
-        self.first_send.get().map(|&at| self.input_floor.min(at))
+    fn front_switch_floor(&self, seen_at: u64) -> u64 {
+        self.first_landing
+            .get_or_init(|| seen_at)
+            .saturating_sub(FRONT_SWITCH_LOOKBACK_MS)
+            .max(self.captured_at)
     }
 
     fn window_left(&self, now: u64) -> u64 {
@@ -204,9 +209,9 @@ impl Armed {
             return None;
         }
         let desk = MacDesk(screen);
-        // Start (or read) the session observer before sending. If it only
-        // starts after the event, it cannot establish coverage of that event.
-        desk.input()?;
+        // Start the observer before sending so it can cover a quick landing.
+        // Decide whether it covers the required interval only at that landing.
+        let _ = desk.front_switch_input();
         let target = Target {
             process: Process(grant.pid, grant.process_generation_evidence.parse().ok()?),
             bundle: grant.bundle_identity.clone(),
@@ -312,28 +317,29 @@ fn register(
             Some((watch.background.as_ref()?.clone(), Arc::clone(&watch.stop)))
         })
         .collect();
-    // Include input while capturing focus and before the send. A click into
-    // the target in that gap cannot be attributed to the background action.
-    let mut input_floor = desk.now();
+    let mut captured_at = desk.now();
     let front = desk.front()?;
+    let seen_at = desk.now();
     if front.0 == target.process.0 || desk.belongs_to(front, &target) {
         return None;
     }
     let mut previous = front;
     for (other, stop) in others {
         // A watch that has not sent anything yet cannot account for this front.
-        let Some(floor) = other.floor() else { continue };
-        if !desk.belongs_to(front, &other.target) {
+        if other.first_send.get().is_none() || !desk.belongs_to(front, &other.target) {
             continue;
         }
+        // This capture can see the earlier target before its watcher does.
+        // Inherit only if that landing still looks like an activation by the app.
+        let floor = other.front_switch_floor(seen_at);
         if stop.load(Ordering::Acquire) != 0
             || other.window_left(desk.now()) == 0
-            || hardware_input_since(desk.input(), floor)
+            || hardware_input_since(desk.front_switch_input(), floor)
         {
             return None;
         }
         previous = other.previous;
-        input_floor = input_floor.min(floor);
+        captured_at = captured_at.min(other.captured_at);
         break;
     }
     if previous.0 == target.process.0 || desk.front()? != front {
@@ -358,8 +364,9 @@ fn register(
     let state = Arc::new(State {
         target,
         previous,
-        input_floor,
+        captured_at,
         first_send: OnceLock::new(),
+        first_landing: OnceLock::new(),
         last_send: AtomicU64::new(0),
         worker: OnceLock::new(),
         abandoned: AtomicBool::new(false),
@@ -382,21 +389,28 @@ fn register(
 }
 
 fn watch(desk: &dyn Desk, lock: &FrontingLock, state: &State, stopped: &dyn Fn() -> bool) {
-    let Some(floor) = state.floor() else { return };
+    if state.first_send.get().is_none() {
+        return;
+    }
     while !stopped() && state.window_left(desk.now()) > 0 && !desk.locked() {
-        let Some(front) = desk.front() else { return };
-        let target_front = desk.belongs_to(front, &state.target);
-        if target_front {
+        let Some(front) = desk.front() else {
+            // The front can be unreadable briefly while the OS switches apps.
+            desk.pause();
+            continue;
+        };
+        let seen_at = desk.now();
+        if desk.belongs_to(front, &state.target) {
+            let floor = state.front_switch_floor(seen_at);
             state.effect.store(Effect::Landed as u8, Ordering::Release);
-        }
-        if hardware_input_since(desk.input(), floor) || (!target_front && front != state.previous) {
-            return;
-        }
-        if target_front {
+            if hardware_input_since(desk.front_switch_input(), floor) {
+                return;
+            }
             if let Some(_restore) = lock.try_take() {
                 attempt(desk, state, front, floor, stopped);
                 return;
             }
+        } else if front != state.previous {
+            return;
         }
         desk.pause();
     }
@@ -412,6 +426,7 @@ fn attempt(
     let bound = state.window_left(desk.now()).min(RESTORE_WAIT_MS);
     let end = desk.now().saturating_add(bound);
     let requested = Cell::new(false);
+    let front_switch_input = || desk.front_switch_input();
     let permit = || {
         // Platform hosts use this after rechecking the recipient of the
         // restore, right at each native write, not just at the earlier
@@ -419,7 +434,7 @@ fn attempt(
         // activation: the input observer and the OS write are not atomic.
         let allowed = !desk.locked()
             && desk.front() == Some(target)
-            && !hardware_input_since(desk.input(), floor)
+            && !hardware_input_since(front_switch_input(), floor)
             && !stopped()
             && desk.now() < end;
         requested.set(requested.get() || allowed);
@@ -438,6 +453,7 @@ fn attempt(
         _target: target.0,
         write_deadline: None,
         late_permit: Some(&permit),
+        front_switch_input: Some(&front_switch_input),
         #[cfg(feature = "desk-probe")]
         probe_timing: &probe_timing,
     };

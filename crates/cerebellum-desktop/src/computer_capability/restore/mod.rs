@@ -686,6 +686,8 @@ impl RestoreCell {
             _target: self.target_pid,
             write_deadline,
             late_permit: None,
+            #[cfg(target_os = "macos")]
+            front_switch_input: None,
             #[cfg(all(feature = "desk-probe", target_os = "macos"))]
             probe_timing: &self.probe_timing,
         };
@@ -931,6 +933,8 @@ impl RestoreCell {
                 _target: self.target_pid,
                 write_deadline: None,
                 late_permit: None,
+                #[cfg(target_os = "macos")]
+                front_switch_input: None,
                 #[cfg(all(feature = "desk-probe", target_os = "macos"))]
                 probe_timing: &self.probe_timing,
             };
@@ -1190,6 +1194,11 @@ struct RestoreDecisionHost<'a> {
     /// late watch has none.
     write_deadline: Option<restore_preparation::WriteDeadline>,
     late_permit: Option<&'a dyn Fn() -> bool>,
+    /// Only self-fronting watches ask whether the person could have switched
+    /// apps. Other restores continue to read all deliberate hardware input.
+    #[cfg(target_os = "macos")]
+    front_switch_input:
+        Option<&'a dyn Fn() -> Option<cerebellum_computer::dispatch::HardwareInputSnapshot>>,
     #[cfg(all(feature = "desk-probe", target_os = "macos"))]
     probe_timing: &'a probe_timing::ProbeTiming,
 }
@@ -1320,6 +1329,10 @@ impl cerebellum_computer::dispatch::FrontingBracketHost for RestoreDecisionHost<
     fn hardware_input_snapshot(
         &mut self,
     ) -> Option<cerebellum_computer::dispatch::HardwareInputSnapshot> {
+        #[cfg(target_os = "macos")]
+        if let Some(read_front_switch) = self.front_switch_input {
+            return read_front_switch();
+        }
         self.host.hardware_input_snapshot()
     }
 }
