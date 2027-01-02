@@ -875,7 +875,7 @@ async fn a_permission_that_pauses_says_so_in_the_list_and_in_health() {
     use crate::email_rules::{Effect, RecipientScope};
     use subc_protocol::session::ModuleControlResponse;
 
-    const SUMMARY: &str = "This computer is checking for changes to shared permissions. Until then, Fonsos ask again. If this lasts more than a few minutes, check your connection.";
+    const SUMMARY: &str = "This computer may have missed a change from your other computers. Until it knows, shared permissions don't count here, and Fonsos ask again. If this lasts, the page Computers in Alfonso says why.";
     let mut desk = Desk::ready().await;
     desk.deliver(&permission(1)).await.unwrap();
     let email = signed_mail::sending(CEDAR, "ada@work.example", "anyone");
@@ -943,7 +943,7 @@ async fn a_permission_that_pauses_says_so_in_the_list_and_in_health() {
     let health = desk.health();
     assert_eq!(health.len(), 1, "{health:?}");
     let expected_detail = if cfg!(target_os = "macos") {
-        format!("{SUMMARY} Until the check finishes, your Fonsos ask before every email.")
+        SUMMARY.replace("ask again.", "ask again, also before every email.")
     } else {
         SUMMARY.to_owned()
     };

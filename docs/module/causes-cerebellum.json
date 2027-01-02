@@ -461,7 +461,7 @@
     {
       "code": "shared_permissions_paused",
       "group": "permission",
-      "about": "This computer is checking for changes to shared permissions. Until then, Fonsos ask again. If this lasts more than a few minutes, check your connection."
+      "about": "This computer may have missed a change from your other computers. Until it knows, shared permissions don't count here, and Fonsos ask again. If this lasts, the page Computers in Alfonso says why."
     },
     {
       "code": "shared_permissions_unreadable",

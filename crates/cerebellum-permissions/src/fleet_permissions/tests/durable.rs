@@ -504,12 +504,18 @@ async fn a_lost_file_counts_as_a_restore() {
     assert!(!desk.allows(SITE, COMPOSE));
     desk.outbox(false).await;
     assert_eq!(desk.devices.calls_of(carrier::RESYNC).len(), 1);
+    let paused = "may have missed a change";
+    let said = |desk: &Desk| desk.health().iter().any(|text| text.contains(paused));
+    // The person is asked again, so health says why, also while nothing is kept yet.
+    assert!(said(&desk), "{:?}", desk.health());
     desk.deliver(&permission(1)).await.unwrap();
+    assert!(said(&desk), "{:?}", desk.health());
     assert!(
         !desk.allows(SITE, COMPOSE),
         "a removal may still be missing"
     );
     desk.caught_up().await;
+    assert!(!said(&desk), "{:?}", desk.health());
     assert!(desk.allows(SITE, COMPOSE));
 }
 
