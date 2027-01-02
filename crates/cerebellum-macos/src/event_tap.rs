@@ -49,6 +49,34 @@ fn is_front_switch_key(code: i64, command_control_or_option: bool) -> bool {
         )
 }
 
+/// Whether the person may have switched to another app with this event.
+///
+/// It decides whether an app that came forward is put back, so a doubt counts
+/// as the person. Unlike `is_hardware_deliberate`, that includes events that
+/// another process posted: Screen Sharing and other remote desktops, and mouse
+/// and keyboard tools, all act for the person. A private source with no process
+/// can be one of our own events, and so can't count.
+fn is_front_switch(
+    pid: i64,
+    source_state: i64,
+    event_type: u32,
+    switch_key: impl FnOnce() -> bool,
+) -> bool {
+    if pid == i64::from(std::process::id()) || (pid == 0 && source_state == -1) {
+        return false;
+    }
+    match event_type {
+        1 | 3 | 25 | DOCK_CONTROL => true,
+        10 => switch_key(),
+        _ => false,
+    }
+}
+
+/// A swipe between spaces or into Mission Control. The number isn't public. The
+/// general gesture event (29) also arrives for plain two-finger scrolling, so
+/// it says nothing about a switch.
+const DOCK_CONTROL: u32 = 30;
+
 /// The entire recorded payload of the process-lifetime hardware observer.
 /// Scroll phase and deltas are read only to classify a scroll; they are not
 /// retained. This payload has no key code, character, flags, coordinates or PID.
@@ -68,7 +96,7 @@ impl HardwareObservation {
 struct HardwareHistory {
     since: Option<std::time::Instant>,
     latest: [Option<std::time::Instant>; 5],
-    latest_front_switch_key: Option<std::time::Instant>,
+    latest_front_switch: Option<std::time::Instant>,
 }
 
 impl HardwareHistory {
@@ -78,7 +106,6 @@ impl HardwareHistory {
         source_state: i64,
         observation: HardwareObservation,
         scroll: Option<(i64, [i64; 3], [i64; 3])>,
-        front_switch_key: bool,
     ) {
         if self.since.is_none()
             || !is_hardware_deliberate(pid, source_state, observation.event_type, scroll)
@@ -94,26 +121,22 @@ impl HardwareHistory {
             _ => return,
         };
         self.latest[slot] = self.latest[slot].max(Some(observation.at));
-        if observation.event_type == 10 && front_switch_key {
-            self.latest_front_switch_key = self.latest_front_switch_key.max(Some(observation.at));
+    }
+
+    fn record_front_switch(&mut self, at: std::time::Instant) {
+        if self.since.is_some() {
+            self.latest_front_switch = self.latest_front_switch.max(Some(at));
         }
     }
 
     fn front_switch_input(&self) -> Option<(std::time::Instant, Option<std::time::Instant>)> {
-        // The three button-down slots are separate from all keys and scrolls.
-        let latest = self.latest[..3]
-            .iter()
-            .copied()
-            .chain([self.latest_front_switch_key])
-            .flatten()
-            .max();
-        Some((self.since?, latest))
+        Some((self.since?, self.latest_front_switch))
     }
 
     fn invalidate(&mut self) {
         self.since = None;
         self.latest = [None; 5];
-        self.latest_front_switch_key = None;
+        self.latest_front_switch = None;
     }
 }
 
@@ -413,7 +436,7 @@ mod framework {
     static HARDWARE: Mutex<HardwareHistory> = Mutex::new(HardwareHistory {
         since: None,
         latest: [None; 5],
-        latest_front_switch_key: None,
+        latest_front_switch: None,
     });
     static HARDWARE_STARTED: OnceLock<()> = OnceLock::new();
     static HARDWARE_HEALTH: ObserverHealth = ObserverHealth::new();
@@ -789,6 +812,35 @@ mod framework {
             } else {
                 None
             };
+            let switch_key = || {
+                // Inspect flags and key code only in this callback. The
+                // history keeps just the time, never the flags or code.
+                let cg_event = Some(unsafe { event.as_ref() });
+                let flags = CGEvent::flags(cg_event);
+                let code =
+                    CGEvent::integer_value_field(cg_event, CGEventField::KeyboardEventKeycode);
+                super::is_front_switch_key(
+                    code,
+                    flags.intersects(
+                        CGEventFlags::MaskCommand
+                            | CGEventFlags::MaskControl
+                            | CGEventFlags::MaskAlternate,
+                    ),
+                )
+            };
+            if super::is_front_switch(
+                source_unix_process_id,
+                source_state,
+                event_type.0,
+                switch_key,
+            ) {
+                // A posted event can carry any timestamp, so its arrival here
+                // is the time that counts.
+                HARDWARE
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .record_front_switch(Instant::now());
+            }
             if super::is_hardware_deliberate(
                 source_unix_process_id,
                 source_state,
@@ -802,36 +854,10 @@ mod framework {
                 ));
                 if let Some(at) = at {
                     let observation = HardwareObservation::new(event_type.0, at);
-                    // Inspect flags and key code only in this callback. The
-                    // history keeps just the time, never the flags or code.
-                    let front_switch_key = if event_type == CGEventType::KeyDown {
-                        let cg_event = Some(unsafe { event.as_ref() });
-                        let flags = CGEvent::flags(cg_event);
-                        let code = CGEvent::integer_value_field(
-                            cg_event,
-                            CGEventField::KeyboardEventKeycode,
-                        );
-                        super::is_front_switch_key(
-                            code,
-                            flags.intersects(
-                                CGEventFlags::MaskCommand
-                                    | CGEventFlags::MaskControl
-                                    | CGEventFlags::MaskAlternate,
-                            ),
-                        )
-                    } else {
-                        false
-                    };
                     HARDWARE
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .record(
-                            source_unix_process_id,
-                            source_state,
-                            observation,
-                            scroll,
-                            front_switch_key,
-                        );
+                        .record(source_unix_process_id, source_state, observation, scroll);
                 } else {
                     lose_hardware_coverage(ObserverProblem::EventTimeUnavailable);
                 }
@@ -948,20 +974,20 @@ mod hardware_tests {
             ..HardwareHistory::default()
         };
         for (pid, state, kind) in [(42, 1, 10), (0, -1, 10), (0, 1, 5)] {
-            history.record(pid, state, HardwareObservation::new(kind, at), None, true);
+            history.record(pid, state, HardwareObservation::new(kind, at), None);
         }
         assert_eq!(history.latest, [None; 5]);
-        assert_eq!(history.front_switch_input(), Some((at, None)));
         for (slot, kind) in [1, 3, 25, 10, 22].into_iter().enumerate() {
             history.latest = [None; 5];
             let scroll = (kind == 22).then_some((0, [1, 0, 0], [0; 3]));
-            history.record(0, 1, HardwareObservation::new(kind, at), scroll, false);
+            history.record(0, 1, HardwareObservation::new(kind, at), scroll);
             let mut expected = [None; 5];
             expected[slot] = Some(at);
             assert_eq!(history.latest, expected);
         }
         history.invalidate();
-        history.record(0, 1, HardwareObservation::new(10, at), None, true);
+        history.record(0, 1, HardwareObservation::new(10, at), None);
+        history.record_front_switch(at);
         assert_eq!(history.latest, [None; 5]);
         assert_eq!(history.front_switch_input(), None);
     }
@@ -978,32 +1004,40 @@ mod hardware_tests {
     }
 
     #[test]
-    fn front_switch_history_ignores_plain_keys_and_scrolls_without_changing_general_history() {
+    fn a_switch_counts_from_everybody_but_this_module() {
+        let own = i64::from(std::process::id());
+        // The hardware, and a remote desktop or a mouse tool.
+        for (pid, state) in [(0, 1), (own + 1, 1), (own + 1, -1)] {
+            for kind in [1, 3, 25, 30] {
+                assert!(is_front_switch(pid, state, kind, || panic!("not a key")));
+            }
+            assert!(is_front_switch(pid, state, 10, || true));
+            assert!(!is_front_switch(pid, state, 10, || false));
+            // Scrolling, moving and a plain touch of the trackpad.
+            for kind in [5, 22, 29] {
+                assert!(!is_front_switch(pid, state, kind, || true));
+            }
+        }
+        for (pid, state) in [(own, 1), (own, -1), (0, -1)] {
+            for kind in [1, 10, 30] {
+                assert!(!is_front_switch(pid, state, kind, || true));
+            }
+        }
+    }
+
+    #[test]
+    fn front_switch_history_starts_with_its_coverage_and_keeps_the_latest_time() {
         let at = Instant::now();
         let newer = at + Duration::from_millis(10);
-        let mut history = HardwareHistory {
-            since: Some(at),
-            ..HardwareHistory::default()
-        };
-        history.record(0, 1, HardwareObservation::new(10, at), None, true);
-        history.record(0, 1, HardwareObservation::new(10, newer), None, false);
-        history.record(
-            0,
-            1,
-            HardwareObservation::new(22, newer),
-            Some((0, [1, 0, 0], [0; 3])),
-            false,
-        );
-        assert_eq!(history.front_switch_input(), Some((at, Some(at))));
-        assert_eq!(history.latest, [None, None, None, Some(newer), Some(newer)]);
-        for kind in [1, 3, 25] {
-            let mut buttons = HardwareHistory {
-                since: Some(at),
-                ..HardwareHistory::default()
-            };
-            buttons.record(0, 1, HardwareObservation::new(kind, newer), None, false);
-            assert_eq!(buttons.front_switch_input(), Some((at, Some(newer))));
-        }
+        let mut history = HardwareHistory::default();
+        history.record_front_switch(at);
+        assert_eq!(history.front_switch_input(), None);
+        history.since = Some(at);
+        assert_eq!(history.front_switch_input(), Some((at, None)));
+        history.record_front_switch(newer);
+        history.record_front_switch(at);
+        assert_eq!(history.front_switch_input(), Some((at, Some(newer))));
+        assert_eq!(history.latest, [None; 5]);
         history.invalidate();
         history.since = Some(newer);
         assert_eq!(history.front_switch_input(), Some((newer, None)));
@@ -1114,7 +1148,7 @@ mod hardware_tests {
             let history = Mutex::new(HardwareHistory {
                 since: Some(before),
                 latest: [Some(before); 5],
-                latest_front_switch_key: None,
+                latest_front_switch: None,
             });
             let health = ObserverHealth::new();
             health.set_state(OBSERVER_RUNNING);
@@ -1146,7 +1180,7 @@ mod hardware_tests {
             history
                 .lock()
                 .unwrap()
-                .record(0, 1, HardwareObservation::new(10, after), None, false);
+                .record(0, 1, HardwareObservation::new(10, after), None);
             assert_eq!(history.lock().unwrap().latest[3], Some(after));
         }
     }
