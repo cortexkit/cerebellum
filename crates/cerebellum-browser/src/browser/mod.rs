@@ -79,10 +79,12 @@ use crate::snapshot_store::{
     self, AxRecord, BrowserSnapshotStore, CommittedDocument, DocumentEpoch, DocumentTransition,
     SameDocumentChange, SnapshotError, SnapshotKind, TextSnapshot, AX_SCHEMA, DOM_SCHEMA, MAX_REFS,
 };
-use cerebellum_computer::platform::vocabulary::{
-    CapabilityResultValidationError, CapabilityResultViolation,
-};
 use cerebellum_core::identity::{ProfileDisposition, RouteIdentity, SessionKind};
+use cerebellum_core::runtime::result_schema::CapabilityResultValidationError;
+#[cfg(test)]
+use cerebellum_core::runtime::result_schema::{
+    validate_runtime_result_schema, CapabilityResultViolation, ResultSchemaDialect,
+};
 
 pub const NAVIGATE: &str = "browser.navigate";
 pub const SNAPSHOT: &str = "browser.snapshot";
@@ -2462,13 +2464,7 @@ mod page_context;
 mod typing;
 
 fn browser_tool_definitions() -> Vec<BrowserToolDefinition> {
-    browser_tool_definitions_with(Vec::new())
-}
-
-fn browser_tool_definitions_with(
-    additional: Vec<BrowserToolDefinition>,
-) -> Vec<BrowserToolDefinition> {
-    let mut definitions = vec![
+    let definitions = vec![
         BrowserToolDefinition {
             name: NAVIGATE,
             description: "Navigate managed Chromium through the enforcing connector. Set read_page to return a bounded snapshot of the landing page.",
@@ -2591,13 +2587,6 @@ fn browser_tool_definitions_with(
             result_schema: browser_close_result_schema(),
         },
     ];
-    // Keep service-wide management schemas in the same validation order, between
-    // the browser's grant and capture operations.
-    let capture = definitions
-        .iter()
-        .position(|row| row.name == operations::CAPTURE_LOGIN)
-        .expect("capture has a browser result schema");
-    definitions.splice(capture..capture, additional);
     definitions
         .into_iter()
         .map(|mut definition| {
@@ -3201,353 +3190,6 @@ fn browser_close_result_schema() -> Value {
     )
 }
 
-fn schema_types(
-    schema: &Map<String, Value>,
-    path: &str,
-) -> Result<Vec<String>, CapabilityResultValidationError> {
-    let values = match schema.get("type") {
-        Some(Value::String(value)) => vec![value.clone()],
-        Some(Value::Array(values)) => values
-            .iter()
-            .map(Value::as_str)
-            .map(|value| value.map(str::to_string))
-            .collect::<Option<Vec<_>>>()
-            .ok_or_else(|| {
-                CapabilityResultValidationError::MalformedArtifact(format!(
-                    "{path}.type contains a non-string"
-                ))
-            })?,
-        _ => {
-            return Err(CapabilityResultValidationError::MalformedArtifact(format!(
-                "{path} result schema has no string or string-array type"
-            )))
-        }
-    };
-    if values.is_empty()
-        || values.iter().any(|value| {
-            !matches!(
-                value.as_str(),
-                "array" | "boolean" | "integer" | "null" | "number" | "object" | "string"
-            )
-        })
-        || values
-            .iter()
-            .any(|value| value == "array" || value == "object")
-            && values.len() != 1
-            && !(values.len() == 2
-                && values.iter().any(|value| value == "object")
-                && values.iter().any(|value| value == "null"))
-    {
-        return Err(CapabilityResultValidationError::MalformedArtifact(format!(
-            "{path} has unsupported or incompatible result types"
-        )));
-    }
-    Ok(values)
-}
-
-fn value_has_type(value: &Value, schema_type: &str) -> bool {
-    match schema_type {
-        "array" => value.is_array(),
-        "boolean" => value.is_boolean(),
-        "integer" => value.as_i64().is_some() || value.as_u64().is_some(),
-        "null" => value.is_null(),
-        "number" => value.is_number(),
-        "object" => value.is_object(),
-        "string" => value.is_string(),
-        _ => false,
-    }
-}
-
-fn validate_runtime_result_schema(
-    schema: &Value,
-    path: &str,
-) -> Result<(), CapabilityResultValidationError> {
-    let object = schema.as_object().ok_or_else(|| {
-        CapabilityResultValidationError::MalformedArtifact(format!(
-            "{path} result schema is not an object"
-        ))
-    })?;
-    if let Some(alternatives) = object.get("anyOf") {
-        if object.len() != 1 {
-            return Err(CapabilityResultValidationError::MalformedArtifact(format!(
-                "{path}.anyOf cannot be combined with other keywords"
-            )));
-        }
-        let alternatives = alternatives
-            .as_array()
-            .filter(|items| !items.is_empty())
-            .ok_or_else(|| {
-                CapabilityResultValidationError::MalformedArtifact(format!(
-                    "{path}.anyOf must be a nonempty array"
-                ))
-            })?;
-        for (index, alternative) in alternatives.iter().enumerate() {
-            validate_runtime_result_schema(alternative, &format!("{path}.anyOf[{index}]"))?;
-        }
-        return Ok(());
-    }
-    for keyword in object.keys() {
-        if !matches!(
-            keyword.as_str(),
-            "additionalProperties"
-                | "description"
-                | "enum"
-                | "items"
-                | "properties"
-                | "required"
-                | "type"
-        ) {
-            return Err(CapabilityResultValidationError::MalformedArtifact(format!(
-                "{path} uses unsupported result-schema keyword {keyword}"
-            )));
-        }
-    }
-
-    let schema_types = schema_types(object, path)?;
-    let schema_type = schema_types
-        .iter()
-        .find(|value| value.as_str() != "null")
-        .or_else(|| schema_types.first())
-        .expect("a result schema with types is nonempty");
-
-    // A KEYWORD THAT DOES NOT APPLY TO THE DECLARED TYPE IS A SILENT NO-OP, and
-    // silence is the whole problem: enforcement reads only the keywords it knows
-    // for the type in hand, so a misspelled `requried` or a `pattern` on a string
-    // constrains nothing while reading, to its author, as a constraint. These
-    // schemas are built by `json!` in this file rather than loaded from a pinned
-    // artifact, so nothing else would catch the typo.
-    //
-    // Nullable objects still require a closed object schema. Inspect the
-    // non-null type so the ordering of the type list cannot bypass that check.
-    //
-    // The computer plane has had this check since it was written; this side
-    // did not, which is the mirror of the array-items hole that side had until
-    // v12. Two validators for one rule diverge in BOTH directions.
-    for keyword in object.keys() {
-        let applicable = match schema_type.as_str() {
-            "object" => matches!(
-                keyword.as_str(),
-                "additionalProperties"
-                    | "description"
-                    | "enum"
-                    | "properties"
-                    | "required"
-                    | "type"
-            ),
-            "array" => matches!(keyword.as_str(), "description" | "enum" | "items" | "type"),
-            _ => matches!(keyword.as_str(), "description" | "enum" | "type"),
-        };
-        if !applicable {
-            return Err(CapabilityResultValidationError::MalformedArtifact(format!(
-                "{path}.{keyword} does not apply to result type {schema_type}"
-            )));
-        }
-    }
-    if object
-        .get("description")
-        .is_some_and(|description| !description.is_string())
-    {
-        return Err(CapabilityResultValidationError::MalformedArtifact(format!(
-            "{path}.description is not a string"
-        )));
-    }
-    if let Some(choices) = object.get("enum") {
-        let choices = choices.as_array().ok_or_else(|| {
-            CapabilityResultValidationError::MalformedArtifact(format!(
-                "{path}.enum is not an array"
-            ))
-        })?;
-        if choices.is_empty()
-            || choices.iter().any(|choice| {
-                !schema_types
-                    .iter()
-                    .any(|schema_type| value_has_type(choice, schema_type))
-            })
-        {
-            return Err(CapabilityResultValidationError::MalformedArtifact(format!(
-                "{path}.enum is empty or disagrees with its type"
-            )));
-        }
-    }
-
-    match schema_type.as_str() {
-        "object" => {
-            let properties = object
-                .get("properties")
-                .and_then(Value::as_object)
-                .ok_or_else(|| {
-                    CapabilityResultValidationError::MalformedArtifact(format!(
-                        "{path}.properties is not an object"
-                    ))
-                })?;
-            if object.get("additionalProperties") != Some(&Value::Bool(false)) {
-                return Err(CapabilityResultValidationError::MalformedArtifact(format!(
-                    "{path} is not closed"
-                )));
-            }
-            let required = object
-                .get("required")
-                .and_then(Value::as_array)
-                .ok_or_else(|| {
-                    CapabilityResultValidationError::MalformedArtifact(format!(
-                        "{path}.required is not an array"
-                    ))
-                })?;
-            for required_name in required {
-                let required_name = required_name.as_str().ok_or_else(|| {
-                    CapabilityResultValidationError::MalformedArtifact(format!(
-                        "{path}.required contains a non-string"
-                    ))
-                })?;
-                if !properties.contains_key(required_name) {
-                    return Err(CapabilityResultValidationError::MalformedArtifact(format!(
-                        "{path}.required names undeclared property {required_name}"
-                    )));
-                }
-            }
-            for (name, property_schema) in properties {
-                validate_runtime_result_schema(property_schema, &format!("{path}.{name}"))?;
-            }
-        }
-        "array" => {
-            let items = object.get("items").ok_or_else(|| {
-                CapabilityResultValidationError::MalformedArtifact(format!(
-                    "{path}.items is missing"
-                ))
-            })?;
-            validate_runtime_result_schema(items, &format!("{path}[]"))?;
-        }
-        _ => {
-            if object.keys().any(|keyword| {
-                matches!(
-                    keyword.as_str(),
-                    "additionalProperties" | "items" | "properties" | "required"
-                )
-            }) {
-                return Err(CapabilityResultValidationError::MalformedArtifact(format!(
-                    "{path} uses an object or array keyword for a scalar result type"
-                )));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn collect_result_violations(
-    schema: &Value,
-    result: &Value,
-    path: &str,
-    violations: &mut Vec<CapabilityResultViolation>,
-) {
-    let object = schema
-        .as_object()
-        .expect("cached result schemas were validated while loading");
-    if let Some(alternatives) = object.get("anyOf").and_then(Value::as_array) {
-        let mut closest: Option<Vec<CapabilityResultViolation>> = None;
-        for alternative in alternatives {
-            let mut errors = Vec::new();
-            collect_result_violations(alternative, result, path, &mut errors);
-            if errors.is_empty() {
-                return;
-            }
-            if closest
-                .as_ref()
-                .is_none_or(|prior| errors.len() < prior.len())
-            {
-                closest = Some(errors);
-            }
-        }
-        violations.extend(closest.expect("validated alternatives are nonempty"));
-        return;
-    }
-    let schema_types = schema_types(object, path)
-        .expect("cached result schema types were validated while loading");
-    if !schema_types
-        .iter()
-        .any(|schema_type| value_has_type(result, schema_type))
-    {
-        violations.push(CapabilityResultViolation::ExpectedType {
-            path: path.to_string(),
-            expected: schema_types.join("|"),
-        });
-        return;
-    }
-    if object
-        .get("enum")
-        .and_then(Value::as_array)
-        .is_some_and(|choices| !choices.contains(result))
-    {
-        violations.push(CapabilityResultViolation::EnumMismatch {
-            path: path.to_string(),
-        });
-    }
-
-    if result.is_null() {
-        return;
-    }
-    match schema_types
-        .iter()
-        .find(|value| value.as_str() != "null")
-        .map(String::as_str)
-    {
-        Some("object") => {
-            let result = result
-                .as_object()
-                .expect("the result type was checked above");
-            let properties = object["properties"]
-                .as_object()
-                .expect("cached object schemas have properties");
-            for required_name in object["required"]
-                .as_array()
-                .expect("cached object schemas have required lists")
-            {
-                let required_name = required_name
-                    .as_str()
-                    .expect("cached required names are strings");
-                if !result.contains_key(required_name) {
-                    violations.push(CapabilityResultViolation::MissingRequiredProperty {
-                        path: path.to_string(),
-                        property: required_name.to_string(),
-                    });
-                }
-            }
-            for (name, value) in result {
-                let Some(property_schema) = properties.get(name) else {
-                    violations.push(CapabilityResultViolation::UndeclaredProperty {
-                        path: format!("{path}.{name}"),
-                    });
-                    continue;
-                };
-                collect_result_violations(
-                    property_schema,
-                    value,
-                    &format!("{path}.{name}"),
-                    violations,
-                );
-            }
-        }
-        Some("array") => {
-            let items = object["items"]
-                .as_object()
-                .expect("cached arrays have item schemas");
-            for (index, value) in result
-                .as_array()
-                .expect("the result type was checked above")
-                .iter()
-                .enumerate()
-            {
-                collect_result_violations(
-                    &Value::Object(items.clone()),
-                    value,
-                    &format!("{path}[{index}]"),
-                    violations,
-                );
-            }
-        }
-        _ => {}
-    }
-}
-
 /// Check a served browser reply against the result schema declared beside its request schema.
 pub fn validate_browser_result(
     capability_id: &str,
@@ -3558,7 +3200,13 @@ pub fn validate_browser_result(
 
 #[doc(hidden)]
 pub fn user_browser_result_schema(action: &str) -> Value {
-    let mut schema = if matches!(action, "revoke_access" | operations::REVOKE_ACCESS) {
+    user_browser_schema(user_result::ReplyShape::for_action(action))
+}
+
+fn user_browser_schema(shape: user_result::ReplyShape) -> Value {
+    use user_result::ReplyShape;
+
+    let mut schema = if matches!(shape, ReplyShape::RevokeAccess) {
         let mut schema = revoke_access_result_schema();
         schema["properties"]["browser"] = enum_schema(&["user"]);
         schema
@@ -3626,14 +3274,17 @@ pub fn user_browser_result_schema(action: &str) -> Value {
             &["browser", "outcome"],
         )
     };
-    user_result::add_page_and_handoff(&mut schema, action);
-    if matches!(action, "click" | "click_point" | "type" | "press_key") {
+    user_result::add_page_and_handoff(&mut schema, shape);
+    if matches!(
+        shape,
+        ReplyShape::WithStateReport | ReplyShape::ClickPoint | ReplyShape::PressKey
+    ) {
         schema["properties"]["state_report"] = enum_schema(&["diff", "replacement", "snapshot"]);
     }
-    if action == "press_key" {
+    if matches!(shape, ReplyShape::PressKey) {
         schema["properties"]["page_changed"] = boolean_schema();
     }
-    if action == "click_point" {
+    if matches!(shape, ReplyShape::ClickPoint) {
         // A screenshot can become stale during approval. Report the saved
         // approval without dispatching, so the caller can read fresh pixels.
         return json!({"anyOf":[schema, closed_object(json!({
@@ -5647,16 +5298,24 @@ mod tests {
     /// and a nullable string must still pass.
     #[test]
     fn a_composite_keyword_on_the_wrong_composite_type_is_refused() {
-        validate_runtime_result_schema(&navigate_result_schema(), "$")
-            .expect("the shipped navigate schema uses only applicable keywords");
+        validate_runtime_result_schema(
+            &navigate_result_schema(),
+            "$",
+            ResultSchemaDialect::Browser,
+        )
+        .expect("the shipped navigate schema uses only applicable keywords");
 
         let required_on_an_array = json!({
             "type": "array",
             "items": { "type": "string" },
             "required": ["outcome"],
         });
-        let error = validate_runtime_result_schema(&required_on_an_array, "$")
-            .expect_err("required on an array is refused rather than ignored");
+        let error = validate_runtime_result_schema(
+            &required_on_an_array,
+            "$",
+            ResultSchemaDialect::Browser,
+        )
+        .expect_err("required on an array is refused rather than ignored");
         assert!(
             matches!(
                 error,
@@ -5673,14 +5332,14 @@ mod tests {
             "additionalProperties": false,
             "items": { "type": "string" },
         });
-        validate_runtime_result_schema(&items_on_an_object, "$")
+        validate_runtime_result_schema(&items_on_an_object, "$", ResultSchemaDialect::Browser)
             .expect_err("items on an object is refused");
 
         let nullable_string = json!({
             "type": ["string", "null"],
             "description": "a value the page may not have",
         });
-        validate_runtime_result_schema(&nullable_string, "$")
+        validate_runtime_result_schema(&nullable_string, "$", ResultSchemaDialect::Browser)
             .expect("a nullable string carrying only scalar keywords is accepted");
     }
 
@@ -5776,7 +5435,9 @@ mod resource_busy_schema_tests {
     #[test]
     fn resource_busy_detail_alternatives_are_closed_and_enforced() {
         let schema = json!({"anyOf":[invalid_request_detail_result_schema(), resource_busy_detail_schema()]});
-        validate_runtime_result_schema(&schema, "detail").unwrap();
+        let compiled =
+            validate_runtime_result_schema(&schema, "detail", ResultSchemaDialect::Browser)
+                .unwrap();
         for detail in [
             json!({"field":"url","reason_code":"missing_field"}),
             serde_json::to_value(cortexkit_resource_busy::ResourceBusy::new(
@@ -5787,8 +5448,7 @@ mod resource_busy_schema_tests {
             ))
             .unwrap(),
         ] {
-            let mut errors = Vec::new();
-            collect_result_violations(&schema, &detail, "$", &mut errors);
+            let errors = compiled.violations(&detail);
             assert!(errors.is_empty(), "{errors:?}");
         }
         for detail in [
@@ -5796,8 +5456,7 @@ mod resource_busy_schema_tests {
             json!({"field":"url","reason_code":"missing_field","extra":true}),
             json!({"resource":"browser_profile","holder":{"kind":"head"},"since_ms":1}),
         ] {
-            let mut errors = Vec::new();
-            collect_result_violations(&schema, &detail, "$", &mut errors);
+            let errors = compiled.violations(&detail);
             assert!(!errors.is_empty(), "undeclared detail accepted: {detail}");
         }
     }
@@ -5810,7 +5469,8 @@ mod resource_busy_schema_tests {
             json!({"anyOf":[{"type":"string"}],"type":"string"}),
         ] {
             assert!(
-                validate_runtime_result_schema(&schema, "detail").is_err(),
+                validate_runtime_result_schema(&schema, "detail", ResultSchemaDialect::Browser)
+                    .is_err(),
                 "{schema}"
             );
         }

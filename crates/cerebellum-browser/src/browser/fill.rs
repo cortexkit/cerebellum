@@ -35,16 +35,17 @@ use zeroize::{Zeroize, Zeroizing};
 
 use super::login_press::{self, LoginForm};
 use super::{
-    bounded_call_reply_schema, browser_result_outcome_schema, closed_object,
-    collect_result_violations, context_result_schema, enum_schema, integer_schema,
-    map_navigation_drive_error, map_snapshot_error, refusal_detail_schema, required_string,
-    string_array_schema, string_schema, BrowserCapability, BrowserError, BrowserPlane, FailureCode,
+    bounded_call_reply_schema, browser_result_outcome_schema, closed_object, context_result_schema,
+    enum_schema, integer_schema, map_navigation_drive_error, map_snapshot_error,
+    refusal_detail_schema, required_string, string_array_schema, string_schema, BrowserCapability,
+    BrowserError, BrowserPlane, FailureCode,
 };
 use crate::snapshot_store::{self, BackendNodeIdentity, CommittedDocument, FrameDocument};
-use cerebellum_computer::platform::vocabulary::{
-    CapabilityResultValidationError, CapabilityResultViolation,
-};
 use cerebellum_core::identity::RouteIdentity;
+use cerebellum_core::runtime::result_schema::{
+    validate_runtime_result_schema, CapabilityResultValidationError, CompiledResultSchema,
+    ResultSchemaDialect,
+};
 use cerebellum_permissions::classification::{NonTypeClassificationRecord, TargetKind};
 
 pub const FILL_LOGIN: &str = "browser.fill_login";
@@ -1768,11 +1769,20 @@ fn fill_login_result_schema() -> Value {
 }
 
 pub fn validate_fill_login_result(result: &Value) -> Result<(), CapabilityResultValidationError> {
-    static SCHEMA: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
-    let schema = SCHEMA.get_or_init(fill_login_result_schema);
-    let mut violations: Vec<CapabilityResultViolation> = Vec::new();
-    collect_result_violations(schema, result, "$", &mut violations);
-    violations.sort();
+    static SCHEMA: std::sync::OnceLock<
+        Result<CompiledResultSchema, CapabilityResultValidationError>,
+    > = std::sync::OnceLock::new();
+    let schema = SCHEMA
+        .get_or_init(|| {
+            validate_runtime_result_schema(
+                &fill_login_result_schema(),
+                "browser.fill_login.result_schema",
+                ResultSchemaDialect::Browser,
+            )
+        })
+        .as_ref()
+        .map_err(Clone::clone)?;
+    let violations = schema.violations(result);
     if violations.is_empty() {
         Ok(())
     } else {
