@@ -350,7 +350,7 @@ fn mail_accounts_infer_their_own_address_not_the_list_or_forwarder() {
 }
 
 #[test]
-fn gmail_account_names_use_labels_for_inbox_and_folder_samples_only_on_safe_plans() {
+fn gmail_account_names_use_inbox_and_sent_labels_but_not_project_labels() {
     let fx = Fixture::new();
     let account = "account:gmail";
     let db = evidence(
@@ -379,8 +379,10 @@ fn gmail_account_names_use_labels_for_inbox_and_folder_samples_only_on_safe_plan
     }
     message(&db, 7, 5, 7, 2, 0);
     recipient(&db, 7, 2, 0, 0);
-    // Keep either address from being a majority in the home mailbox.
-    message(&db, 8, 2, 8, 3, 0);
+    // Both recipients are also observed as senders in All Mail, but neither
+    // dominates it. Only the Sent label distinguishes the owner.
+    message(&db, 8, 2, 8, 2, 0);
+    message(&db, 9, 2, 9, 3, 0);
 
     let mut helper = fx.start();
     let label = |helper: &mut Session| display_for(&choices(helper), account)["label"].clone();
@@ -389,19 +391,69 @@ fn gmail_account_names_use_labels_for_inbox_and_folder_samples_only_on_safe_plan
         .unwrap();
     assert_eq!(
         label(&mut helper),
-        "owner@example.test",
-        "Projects confirms the Inbox evidence"
+        "Another account",
+        "Projects labels must not break the Inbox tie"
+    );
+    helper.close();
+}
+
+#[test]
+fn ordinary_account_keeps_direct_inbox_and_name_beside_gmail() {
+    let fx = Fixture::new();
+    let ordinary = "imap://ordinary/Inbox";
+    let gmail = "imap://gmail/Inbox";
+    let db = evidence(
+        &fx,
+        &[
+            ordinary,
+            "imap://ordinary/Sent",
+            gmail,
+            "imap://gmail/All%20Mail",
+            "imap://gmail/Sent",
+        ],
     );
     db.execute_batch(
-        "ALTER TABLE labels RENAME TO old_labels;
-        CREATE TABLE labels (message_id INTEGER, mailbox_id INTEGER);
-        INSERT INTO labels SELECT * FROM old_labels;",
+        "CREATE TABLE labels (message_id INTEGER, mailbox_id INTEGER);
+         INSERT INTO addresses (ROWID, address) VALUES
+             (1,'ordinary@example.test'), (2,'gmail@example.test'), (3,'sender@example.test');
+         INSERT INTO labels VALUES (3,3), (4,5);",
+    )
+    .unwrap();
+    for (id, mailbox, sender) in [(1, 1, 3), (2, 2, 1), (3, 4, 3), (4, 4, 2)] {
+        message(&db, id, mailbox, id, sender, 0);
+    }
+    recipient(&db, 1, 1, 0, 0);
+    recipient(&db, 3, 2, 0, 0);
+    let mut helper = fx.start();
+    let picks = choices(&mut helper);
+    assert_eq!(
+        display_for(&picks, "account:ordinary")["label"],
+        "ordinary@example.test"
+    );
+    assert_eq!(
+        display_for(&picks, "account:gmail")["label"],
+        "gmail@example.test"
+    );
+    assert_eq!(
+        list_pages(
+            &mut helper,
+            Token::Mail,
+            json!({"mailbox":ordinary,"limit":1}),
+            &json!({"mailbox":[ordinary]})
+        ),
+        [vec!["1"]]
+    );
+
+    // A dense label with no composite index would scan the links for every
+    // candidate message. Ignore that route, not the account's direct rows.
+    db.execute_batch(
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<5001)
+        INSERT INTO labels SELECT 2, 1 FROM n;",
     )
     .unwrap();
     assert_eq!(
-        label(&mut helper),
-        "Another account",
-        "an unindexed label probe must not inform the name"
+        display_for(&choices(&mut helper), "account:ordinary")["label"],
+        "ordinary@example.test"
     );
     helper.close();
 }

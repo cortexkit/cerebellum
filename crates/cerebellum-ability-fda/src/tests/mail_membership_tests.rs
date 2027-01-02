@@ -5,12 +5,11 @@ const HOME: &str = "imap://gmail/%5BGmail%5D/All%20Mail";
 const OTHER: &str = "imap://gmail/AAA";
 const SPAM: &str = "imap://gmail/%5BGmail%5D/Spam";
 
-fn assert_gmail_membership(reverse: bool) {
+fn assert_gmail_membership(sparse_limit: i64, indexes: bool) {
     let fx = Fixture::new();
     let db = fx.database(MAIL_DB, Token::Mail);
     db.execute_batch(
-        "CREATE INDEX message_home_date ON messages(mailbox, date_received);
-         CREATE INDEX recipients_in_order ON recipients(message, type, position);
+        "CREATE INDEX recipients_in_order ON recipients(message, type, position);
          CREATE TABLE labels (message_id INTEGER, mailbox_id INTEGER, extra TEXT,
              PRIMARY KEY (message_id, mailbox_id, extra)) WITHOUT ROWID;
          INSERT INTO mailboxes VALUES
@@ -33,9 +32,12 @@ fn assert_gmail_membership(reverse: bool) {
          INSERT INTO addresses VALUES (1, 'to@example.test', NULL), (2, 'cc@example.test', 'CC');
          INSERT INTO recipients VALUES (10, 2, 1, 1), (10, 1, 0, 0), (10, 2, 2, 0);",
     ).unwrap();
-    if reverse {
-        db.execute_batch("CREATE INDEX label_mailbox ON labels(mailbox_id);")
-            .unwrap();
+    if indexes {
+        db.execute_batch(
+            "CREATE INDEX message_home_date ON messages(mailbox, date_received);
+            CREATE INDEX label_mailbox ON labels(mailbox_id);",
+        )
+        .unwrap();
     }
     drop(db);
 
@@ -46,7 +48,7 @@ fn assert_gmail_membership(reverse: bool) {
         write_emlx(&fx.home.join(format!("Library/Mail/V10/gmail/{folder}/55555555-A000-4000-B000-000000000001/Data/Messages/10.emlx")),
             &format!("Subject: body\r\n\r\n{text}"));
     }
-    let mut helper = fx.start();
+    let mut helper = fx.start_with_anchor_and_limit(fx.home.clone(), Some(sparse_limit));
     let scope = json!({"mailbox":[INBOX]});
     assert_eq!(
         list_pages(
@@ -122,13 +124,18 @@ fn assert_gmail_membership(reverse: bool) {
 }
 
 #[test]
-fn gmail_membership_with_mailbox_index() {
-    assert_gmail_membership(true);
+fn gmail_paging_reads_labels_first_at_the_sparse_limit() {
+    assert_gmail_membership(15, false);
 }
 
 #[test]
-fn gmail_membership_with_only_message_leading_key() {
-    assert_gmail_membership(false);
+fn gmail_paging_reads_homes_first_above_the_sparse_limit_even_with_a_label_index() {
+    assert_gmail_membership(14, true);
+}
+
+#[test]
+fn gmail_dense_label_paging_still_works_without_mailbox_indexes() {
+    assert_gmail_membership(14, false);
 }
 
 #[test]

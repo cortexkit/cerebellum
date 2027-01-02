@@ -8,7 +8,36 @@ use cerebellum_macos::ability_store::{SqliteReader, SqliteResult};
 
 use super::{borrowed_text, manifest, row_limit, sql_error, Result, FAILED, MAX_LISTED_ROWS};
 
-const LABELS_BY_MAILBOX: &str = "SELECT l.message_id FROM main.labels l WHERE l.mailbox_id = ?1";
+pub(super) const SPARSE_LABEL_LIMIT: i64 = 5_000;
+pub(super) const LABEL_COUNT: &str = "SELECT COUNT(*) FROM
+    (SELECT 1 FROM main.labels l WHERE l.mailbox_id = ?1 LIMIT ?2)";
+
+#[derive(PartialEq, Eq, Debug)]
+pub(super) enum LabelRows {
+    None,
+    Sparse,
+    Dense,
+}
+
+pub(super) fn label_rows(reader: &SqliteReader, mailbox: i64, limit: i64) -> Result<LabelRows> {
+    // Few labels are cheap to read and sort, even without a reverse index.
+    // For dense labels it's cheaper to walk messages in date order and stop
+    // at a full page. Only count enough to distinguish the two cases.
+    let mut count: i64 = 0;
+    reader
+        .query(LABEL_COUNT, (mailbox, limit + 1), |row| {
+            count = row.get(0)?;
+            Ok(())
+        })
+        .map_err(sql_error)?;
+    Ok(if count == 0 {
+        LabelRows::None
+    } else if count <= limit {
+        LabelRows::Sparse
+    } else {
+        LabelRows::Dense
+    })
+}
 
 // Test the planner rather than depending on Apple's names for its indexes.
 pub(super) fn seeks(detail: &str, alias: &str, prefix: &str) -> bool {
@@ -70,19 +99,16 @@ pub(super) fn readable_label(
     Ok(label)
 }
 
-fn home_mailboxes(reader: &SqliteReader, mailbox: &str) -> Result<(i64, Vec<i64>)> {
-    let account = account_id(mailbox);
-    let mut target = None;
+fn home_mailboxes(reader: &SqliteReader, account: &str, target: i64) -> Result<Vec<i64>> {
     let mut homes = Vec::new();
     let mut listed = 0;
     reader
         .query(manifest::MAIL_ACCOUNT_MAILBOXES, [row_limit()], |row| {
             listed += 1;
             if let Some(url) = borrowed_text(row, 1)? {
-                if url == mailbox {
-                    target = Some(row.get(0)?);
-                } else if account.as_ref().is_some_and(|key| eligible_home(url, key)) {
-                    homes.push(row.get(0)?);
+                let id = row.get(0)?;
+                if id != target && eligible_home(url, account) {
+                    homes.push(id);
                 }
             }
             Ok(())
@@ -91,7 +117,8 @@ fn home_mailboxes(reader: &SqliteReader, mailbox: &str) -> Result<(i64, Vec<i64>
     if listed > MAX_LISTED_ROWS {
         return Err(FAILED);
     }
-    Ok((target.ok_or(FAILED)?, homes))
+    homes.sort_unstable();
+    Ok(homes)
 }
 
 const MIN_SECONDS: i64 = i64::MIN / 1000;
@@ -114,48 +141,48 @@ pub(super) fn page_ids(
     reader: &SqliteReader,
     mailbox: &str,
     page: &Page<'_>,
+    sparse_limit: i64,
 ) -> Result<Option<Vec<i64>>> {
     if !manifest::has_mail_labels(reader).map_err(sql_error)? {
         return Ok(None);
     }
-    let (target, homes) = home_mailboxes(reader, mailbox)?;
-    if homes.is_empty() {
+    let Some(account) = account_id(mailbox) else {
         return Ok(None);
-    }
-
-    let mut reverse = false;
+    };
+    let mut target = None;
     reader
         .query(
-            &format!("EXPLAIN QUERY PLAN {LABELS_BY_MAILBOX}"),
-            [target],
+            "SELECT ROWID FROM main.mailboxes WHERE url = ?1 COLLATE BINARY",
+            [mailbox],
             |row| {
-                reverse |= seeks(
-                    borrowed_text(row, 3)?.unwrap_or_default(),
-                    "l",
-                    "mailbox_id=?",
-                );
+                target = Some(row.get(0)?);
                 Ok(())
             },
         )
         .map_err(sql_error)?;
-
-    let mut hits = home_page(reader, target, target, page, false, true)?;
-    // Keep SQL below the reader's statement-size limit even with thousands
-    // of mailboxes. The message-leading plan needs no literal list of homes.
-    if reverse && homes.len() <= 2_000 {
+    let target = target.ok_or(FAILED)?;
+    let label_rows = label_rows(reader, target, sparse_limit)?;
+    if label_rows == LabelRows::None {
+        return Ok(None);
+    }
+    let homes = home_mailboxes(reader, &account, target)?;
+    if homes.is_empty() {
+        return Ok(None);
+    }
+    let mut hits = home_page(reader, target, target, page, false)?;
+    if label_rows == LabelRows::Sparse {
         reverse_page(reader, target, &homes, page, &mut hits)?;
         keep_page(&mut hits, page.fetch);
     } else {
-        // The primary key starts with message_id. Seek each eligible home
-        // instead of scanning the labels table for the requested mailbox.
-        for (index, home) in homes.into_iter().enumerate() {
+        // A dense label can fill the page by probing only the newest home rows.
+        for home in homes {
             let mut probe = *page;
             if hits.len() == page.fetch as usize {
                 // A stream cannot displace the current last row with an
                 // earlier timestamp, but it can still win a tie.
                 probe.since = probe.since.max(hits.last().and_then(|hit| hit.1));
             }
-            hits.extend(home_page(reader, home, target, &probe, true, index == 0)?);
+            hits.extend(home_page(reader, home, target, &probe, true)?);
             keep_page(&mut hits, page.fetch);
         }
     }
@@ -164,6 +191,7 @@ pub(super) fn page_ids(
 
 fn keep_page(hits: &mut Vec<Hit>, fetch: i64) {
     hits.sort_by_cached_key(|&(id, ms)| (std::cmp::Reverse(ms), id.to_string()));
+    hits.dedup();
     hits.truncate(fetch as usize);
 }
 
@@ -174,37 +202,33 @@ fn reverse_page(
     page: &Page<'_>,
     hits: &mut Vec<Hit>,
 ) -> Result<()> {
-    let sql = format!(
-        "SELECT message_id, sort_ms FROM (
-            SELECT DISTINCT m.ROWID AS message_id, CAST(m.ROWID AS TEXT) AS sort_id,
-                CASE WHEN m.date_received BETWEEN {MIN_SECONDS} AND {MAX_SECONDS}
-                     AND m.date_received <> 0 THEN m.date_received * 1000 END AS sort_ms
-            FROM main.labels l CROSS JOIN main.messages m ON m.ROWID = l.message_id
-            WHERE l.mailbox_id = ?1 AND m.mailbox IN ({})
-              AND (m.deleted IS NULL OR m.deleted = 0))
-        WHERE (?2 IS NULL OR sort_ms >= ?2)
-          AND (?3 = 0 OR (?4 IS NOT NULL AND (sort_ms < ?4 OR sort_ms IS NULL
-                 OR (sort_ms = ?4 AND sort_id > ?5 COLLATE BINARY)))
-               OR (?4 IS NULL AND sort_ms IS NULL AND sort_id > ?5 COLLATE BINARY))
-        ORDER BY sort_ms DESC, sort_id COLLATE BINARY LIMIT ?6",
-        manifest::integer_list(homes)
-    );
+    // Count and read share a snapshot, so this never sorts more than the
+    // sparse label limit. Filtering here avoids a SQL list of every home ID.
     reader
-        .query(
-            &sql,
-            (
-                target,
-                page.since,
-                page.resumes,
-                page.after_ms,
-                page.after_id,
-                page.fetch,
-            ),
-            |row| {
-                hits.push((row.get(0)?, row.get(1)?));
-                Ok(())
-            },
-        )
+        .query(manifest::MAIL_LABEL_PAGE, [target], |row| {
+            if row
+                .get::<_, Option<i64>>(2)?
+                .is_some_and(|home| homes.binary_search(&home).is_ok())
+            {
+                let id: i64 = row.get(0)?;
+                let ms = row
+                    .get::<_, Option<i64>>(1)?
+                    .and_then(manifest::mail_date_ms);
+                let since = page
+                    .since
+                    .is_none_or(|since| ms.is_some_and(|ms| ms >= since));
+                let after = !page.resumes
+                    || ms < page.after_ms
+                    || (ms == page.after_ms
+                        && page
+                            .after_id
+                            .is_some_and(|after| id.to_string().as_str() > after));
+                if since && after {
+                    hits.push((id, ms));
+                }
+            }
+            Ok(())
+        })
         .map_err(sql_error)
 }
 
@@ -214,7 +238,6 @@ fn home_page(
     target: i64,
     page: &Page<'_>,
     labelled: bool,
-    check_plan: bool,
 ) -> Result<Vec<Hit>> {
     let source = HOME.replace(
         "MEMBERSHIP",
@@ -238,9 +261,6 @@ fn home_page(
         "{bounds} AND m.date_received BETWEEN ?3 AND ?4
             ORDER BY m.date_received DESC LIMIT ?7"
     );
-    if check_plan {
-        check_home_seek(reader, &newest, labelled)?;
-    }
     if !page.resumes || page.after_ms.is_some() {
         reader
             .query(
@@ -328,27 +348,4 @@ fn home_page(
 fn dated_hit(row: &super::SqliteRow<'_>) -> SqliteResult<Hit> {
     let seconds: i64 = row.get(1)?;
     Ok((row.get(0)?, manifest::mail_date_ms(seconds)))
-}
-
-fn check_home_seek(reader: &SqliteReader, sql: &str, labelled: bool) -> Result<()> {
-    let mut home_seek = false;
-    let mut label_seek = false;
-    let mut sorts = false;
-    reader
-        .query(
-            &format!("EXPLAIN QUERY PLAN {sql}"),
-            (0_i64, 1_i64, 0_i64, 1_i64, None::<i64>, None::<&str>, 1_i64),
-            |row| {
-                let detail = borrowed_text(row, 3)?.unwrap_or_default();
-                home_seek |= seeks(detail, "m", "mailbox=? AND date_received>");
-                label_seek |= pair_seeks(detail);
-                sorts |= detail.contains("TEMP B-TREE");
-                Ok(())
-            },
-        )
-        .map_err(sql_error)?;
-    if !home_seek || (labelled && !label_seek) || sorts {
-        return Err(FAILED);
-    }
-    Ok(())
 }

@@ -56,6 +56,8 @@ pub struct FdaStore {
     home: Option<StoreDirectory>,
     #[cfg(test)]
     test_open: Option<TestOpen>,
+    #[cfg(test)]
+    test_sparse_label_limit: Option<i64>,
 }
 
 pub fn open_store() -> FdaStore {
@@ -444,8 +446,13 @@ impl Store for FdaStore {
             )?;
             return container_page(labels, op, &args, &scope);
         }
+        let sparse_limit = mail_membership::SPARSE_LABEL_LIMIT;
+        #[cfg(test)]
+        let sparse_limit = self.test_sparse_label_limit.unwrap_or(sparse_limit);
         self.read(token, deadline, |root, reader| match (token, op) {
-            (Token::Mail, "messages.list") => message_page(reader, &args, &scope, None),
+            (Token::Mail, "messages.list") => {
+                message_page(reader, &args, &scope, None, sparse_limit)
+            }
             (Token::Mail, "messages.get") => mail_get(root, reader, &args, &scope),
             _ => Err(FAILED),
         })
@@ -756,7 +763,13 @@ fn chat_message_page(
 ) -> Result<Value> {
     let id = args.as_json()["conversation"].as_str().ok_or(FAILED)?;
     let chat = readable_chat(reader, id, rule)?;
-    message_page(reader, args, scope, Some(&chat))
+    message_page(
+        reader,
+        args,
+        scope,
+        Some(&chat),
+        mail_membership::SPARSE_LABEL_LIMIT,
+    )
 }
 
 fn container_page(
@@ -788,6 +801,7 @@ fn message_page(
     args: &ValidatedArgs,
     scope: &BoundScope,
     chat: Option<&ReadableChat>,
+    sparse_label_limit: i64,
 ) -> Result<Value> {
     const OP: &str = "messages.list";
     let covering = chat.map(|chat| chat.covering.as_str());
@@ -842,6 +856,7 @@ fn message_page(
                         after_id: after_id.as_deref(),
                         fetch,
                     },
+                    sparse_label_limit,
                 )?
                 .into_iter()
                 .map(Item::MailSummary),
@@ -881,6 +896,7 @@ fn mail_page(
     reader: &SqliteReader,
     id: &str,
     page: &mail_membership::Page<'_>,
+    sparse_label_limit: i64,
 ) -> Result<Vec<MailSummary>> {
     let mut summaries: Vec<MailSummary> = Vec::new();
     let recipients = i64::try_from(cerebellum_ability::caps::ADDRESS_ENTRIES + 1)
@@ -895,7 +911,7 @@ fn mail_page(
         }
         add_recipient(summaries.last_mut().expect("pushed above"), row, 8, 9, 10)
     };
-    match mail_membership::page_ids(reader, id, page)? {
+    match mail_membership::page_ids(reader, id, page, sparse_label_limit)? {
         Some(ids) if ids.is_empty() => (),
         Some(ids) => reader
             .query(&manifest::mail_page_by_ids(&ids), (id, recipients), visit)
@@ -1408,6 +1424,14 @@ mod tests {
         }
 
         fn start_with_anchor(&self, home: PathBuf) -> Session {
+            self.start_with_anchor_and_limit(home, None)
+        }
+
+        fn start_with_anchor_and_limit(
+            &self,
+            home: PathBuf,
+            test_sparse_label_limit: Option<i64>,
+        ) -> Session {
             let (mut client, server) = UnixStream::pair().unwrap();
             client
                 .set_read_timeout(Some(Duration::from_secs(12)))
@@ -1419,6 +1443,7 @@ mod tests {
                     "fixture-revision".to_owned(),
                     move || FdaStore {
                         home: Some(StoreDirectory::fixture_home(&home).unwrap()),
+                        test_sparse_label_limit,
                         ..FdaStore::default()
                     },
                     || Some(()),

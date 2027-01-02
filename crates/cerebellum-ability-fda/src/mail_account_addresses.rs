@@ -20,6 +20,7 @@ use super::{
     borrowed_text, in_snapshot, mail_membership, manifest, row_limit, sql_error, Result,
     ENVELOPE_INDEX, FAILED, MAX_LISTED_ROWS,
 };
+use mail_membership::{LabelRows, SPARSE_LABEL_LIMIT};
 
 const INBOX_MESSAGES: i64 = 200;
 const RECIPIENT_ROWS_PER_MESSAGE: i64 = 128;
@@ -64,38 +65,22 @@ pub(super) fn lookup_with_clock<'a>(
     let mut addresses = BTreeMap::new();
     let _ = in_snapshot(&reader, || {
         if !manifest::recognizes(&reader, Token::Mail).map_err(sql_error)?
-            || !indexed(
-                &reader,
-                manifest::MAIL_ACCOUNT_INBOX,
-                "m",
-                "mailbox=?",
-                false,
-            )?
-            || !indexed(
-                &reader,
-                manifest::MAIL_ACCOUNT_RECIPIENTS,
-                "r",
-                "message=?",
-                false,
-            )?
+            || !indexed(&reader, manifest::MAIL_ACCOUNT_INBOX, Plan::Direct)?
+            || !indexed(&reader, manifest::MAIL_ACCOUNT_RECIPIENTS, Plan::Recipients)?
         {
             return Ok(());
         }
         let labelled = manifest::has_mail_labels(&reader).map_err(sql_error)?;
-        let can_sample_labels = !labelled
-            || indexed(
-                &reader,
-                manifest::MAIL_ACCOUNT_LABEL,
-                "m",
-                "mailbox=?",
-                true,
-            )?;
+        let sparse =
+            labelled && indexed(&reader, manifest::MAIL_LABEL_PAGE, Plan::Sparse).unwrap_or(false);
+        let dense = labelled
+            && indexed(&reader, manifest::MAIL_ACCOUNT_LABEL, Plan::Dense).unwrap_or(false);
         let boxes = account_mailboxes(&reader, keys)?;
         for (key, boxes) in boxes {
             if now() >= deadline {
                 break;
             }
-            let homes: Vec<_> = if labelled {
+            let mut homes: Vec<_> = if sparse || dense {
                 boxes
                     .inbox
                     .iter()
@@ -106,12 +91,12 @@ pub(super) fn lookup_with_clock<'a>(
             } else {
                 Vec::new()
             };
-            if homes.len() > 1 && !can_sample_labels {
-                continue;
-            }
+            homes.sort_unstable();
             let sample = Sample {
                 reader: &reader,
                 homes: &homes,
+                sparse,
+                dense,
             };
             if let Some(address) = own_address(&sample, &boxes)? {
                 if let Some(address) =
@@ -126,35 +111,46 @@ pub(super) fn lookup_with_clock<'a>(
     addresses
 }
 
-fn indexed(
-    reader: &SqliteReader,
-    sql: &str,
-    alias: &str,
-    prefix: &str,
-    labelled: bool,
-) -> Result<bool> {
-    // The Envelope Index has mailbox-leading and message-leading indexes, but
-    // their names and trailing columns can vary. A different schema or query
-    // plan must not make optional labels scan a whole table or sort a mailbox
-    // before applying a sample limit.
+#[derive(Clone, Copy)]
+enum Plan {
+    Direct,
+    Recipients,
+    Dense,
+    Sparse,
+    ByIds,
+}
+
+fn indexed(reader: &SqliteReader, sql: &str, plan: Plan) -> Result<bool> {
+    // Inferring account names must not scan or sort messages or recipients
+    // before applying a sample limit. Scanning the narrow label links is fine
+    // when the count says there are few matching messages to look up.
+    let (alias, prefix) = match plan {
+        Plan::Direct | Plan::Dense => ("m", "mailbox=?"),
+        Plan::Recipients => ("r", "message=?"),
+        Plan::Sparse | Plan::ByIds => ("m", "rowid=?"),
+    };
     let mut found = false;
     let mut pair = false;
     let mut scan_or_sort = false;
-    let plan = format!("EXPLAIN QUERY PLAN {sql}");
+    let explain = format!("EXPLAIN QUERY PLAN {sql}");
     let visit = |row: &SqliteRow<'_>| {
         let detail = borrowed_text(row, 3)?.unwrap_or_default();
-        scan_or_sort |= detail.starts_with("SCAN ") || detail.contains("TEMP B-TREE");
+        let scan_labels = matches!(plan, Plan::Sparse)
+            && (detail == "SCAN l" || detail.starts_with("SCAN l USING "));
+        scan_or_sort |=
+            (detail.starts_with("SCAN ") && !scan_labels) || detail.contains("TEMP B-TREE");
         found |= mail_membership::seeks(detail, alias, prefix);
         pair |= mail_membership::pair_seeks(detail);
         Ok(())
     };
-    if labelled {
-        reader.query(&plan, (0_i64, 1_i64, 2_i64), visit)
-    } else {
-        reader.query(&plan, (0_i64, 1_i64), visit)
+    match plan {
+        Plan::Direct | Plan::Recipients => reader.query(&explain, [0_i64, 1], visit),
+        Plan::Dense => reader.query(&explain, [0_i64, 1, 2], visit),
+        Plan::Sparse => reader.query(&explain, [0_i64], visit),
+        Plan::ByIds => reader.query(&explain, [], visit),
     }
     .map_err(sql_error)?;
-    Ok(found && (!labelled || pair) && !scan_or_sort)
+    Ok(found && (!matches!(plan, Plan::Dense) || pair) && !scan_or_sort)
 }
 
 fn account_mailboxes<'a>(
@@ -220,47 +216,109 @@ impl Candidate {
 
 type SampleRow = (Option<i64>, i64, Option<String>);
 
+#[derive(Clone, Copy)]
+enum Folder {
+    Inbox,
+    Sent,
+    Other,
+}
+
 struct Sample<'a> {
     reader: &'a SqliteReader,
     homes: &'a [i64],
+    sparse: bool,
+    dense: bool,
 }
 
 impl Sample<'_> {
-    fn recent(&self, mailbox: i64, limit: i64, inbox: bool) -> Result<Vec<SampleRow>> {
+    fn recent(&self, mailbox: i64, limit: i64, folder: Folder) -> Result<Vec<SampleRow>> {
         let mut rows = Vec::new();
-        let visit = |rows: &mut Vec<SampleRow>, row: &SqliteRow<'_>| {
-            let sender = if inbox {
-                borrowed_text(row, 2)?
-            } else {
-                nonempty_address(row, 2)?
-            };
-            rows.push((
-                row.get(0)?,
-                row.get(1)?,
-                sender.map(str::to_ascii_lowercase),
-            ));
-            Ok(())
-        };
         self.reader
             .query(manifest::MAIL_ACCOUNT_INBOX, (mailbox, limit), |row| {
-                visit(&mut rows, row)
+                push_sample(&mut rows, row, folder)
             })
             .map_err(sql_error)?;
-        // Each stream has indexed date order. Merge bounded samples rather
-        // than sorting the label's whole contents in the Envelope Index.
-        for &home in self.homes.iter().filter(|&&id| id != mailbox) {
-            self.reader
-                .query(
-                    manifest::MAIL_ACCOUNT_LABEL,
-                    (home, limit, mailbox),
-                    |row| visit(&mut rows, row),
-                )
-                .map_err(sql_error)?;
-            rows.sort_unstable_by(|a, b| b.cmp(a));
-            rows.truncate(limit as usize);
+        // Messages filed in other folders can corroborate an account name,
+        // but probing every folder's labels would spend the lookup budget on archives.
+        if matches!(folder, Folder::Other) || self.homes.len() <= 1 {
+            return Ok(rows);
+        }
+        match mail_membership::label_rows(self.reader, mailbox, SPARSE_LABEL_LIMIT)? {
+            LabelRows::Sparse if self.sparse => {
+                self.sparse_rows(mailbox, limit, folder, &mut rows)?;
+                keep_recent(&mut rows, limit);
+            }
+            LabelRows::Dense if self.dense => {
+                // Each home supplies an indexed, date-ordered stream. Merge
+                // bounded samples rather than sorting the entire label.
+                for &home in self.homes.iter().filter(|&&id| id != mailbox) {
+                    self.reader
+                        .query(
+                            manifest::MAIL_ACCOUNT_LABEL,
+                            (home, limit, mailbox),
+                            |row| push_sample(&mut rows, row, folder),
+                        )
+                        .map_err(sql_error)?;
+                    keep_recent(&mut rows, limit);
+                }
+            }
+            _ => (),
         }
         Ok(rows)
     }
+
+    fn sparse_rows(
+        &self,
+        mailbox: i64,
+        limit: i64,
+        folder: Folder,
+        rows: &mut Vec<SampleRow>,
+    ) -> Result<()> {
+        // Sort only the bounded set of label hits, and copy address text only
+        // for the messages that can make the sample.
+        let mut keys: Vec<(Option<i64>, i64)> = Vec::new();
+        self.reader
+            .query(manifest::MAIL_LABEL_PAGE, [mailbox], |row| {
+                let home: Option<i64> = row.get(2)?;
+                if home.is_some_and(|id| id != mailbox && self.homes.binary_search(&id).is_ok()) {
+                    keys.push((row.get(1)?, row.get(0)?));
+                }
+                Ok(())
+            })
+            .map_err(sql_error)?;
+        keys.sort_unstable_by(|a, b| b.cmp(a));
+        keys.dedup();
+        keys.truncate(limit as usize);
+        if !keys.is_empty() {
+            let ids: Vec<_> = keys.into_iter().map(|(_, id)| id).collect();
+            let sql = manifest::mail_account_by_ids(&ids);
+            if indexed(self.reader, &sql, Plan::ByIds).unwrap_or(false) {
+                self.reader
+                    .query(&sql, [], |row| push_sample(rows, row, folder))
+                    .map_err(sql_error)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn push_sample(rows: &mut Vec<SampleRow>, row: &SqliteRow<'_>, folder: Folder) -> SqliteResult<()> {
+    let sender = if matches!(folder, Folder::Inbox) {
+        borrowed_text(row, 2)?
+    } else {
+        nonempty_address(row, 2)?
+    };
+    rows.push((
+        row.get(0)?,
+        row.get(1)?,
+        sender.map(str::to_ascii_lowercase),
+    ));
+    Ok(())
+}
+
+fn keep_recent(rows: &mut Vec<SampleRow>, limit: i64) {
+    rows.sort_unstable_by(|a, b| b.cmp(a));
+    rows.truncate(limit as usize);
 }
 
 /// The address that most of the Inbox was sent to, if something else agrees.
@@ -272,7 +330,7 @@ impl Sample<'_> {
 fn own_address(sample: &Sample<'_>, boxes: &Mailboxes) -> Result<Option<String>> {
     let mut inbox = Vec::new();
     for mailbox in &boxes.inbox {
-        inbox.extend(sample.recent(*mailbox, INBOX_MESSAGES, true)?);
+        inbox.extend(sample.recent(*mailbox, INBOX_MESSAGES, Folder::Inbox)?);
         inbox.sort_unstable_by(|a, b| b.cmp(a));
         inbox.dedup_by_key(|row| row.1);
         inbox.truncate(INBOX_MESSAGES as usize);
@@ -312,7 +370,7 @@ fn own_address(sample: &Sample<'_>, boxes: &Mailboxes) -> Result<Option<String>>
         }
     }
     // Whoever wrote most of the Sent folder owns the account.
-    let sent = sample_senders(sample, &boxes.sent)?;
+    let sent = sample_senders(sample, &boxes.sent, Folder::Sent)?;
     let owners: Vec<_> = candidates
         .iter()
         .filter(|(address, _)| sent.most.contains(*address))
@@ -336,7 +394,7 @@ fn own_address(sample: &Sample<'_>, boxes: &Mailboxes) -> Result<Option<String>>
     if top.is_empty() {
         return Ok(None);
     }
-    let senders = sample_senders(sample, &boxes.other)?;
+    let senders = sample_senders(sample, &boxes.other, Folder::Other)?;
     let dominant = |address: &String| senders.dominant.contains(address);
     let among = |known: &HashSet<String>| {
         top.iter()
@@ -389,10 +447,14 @@ struct SenderEvidence {
     dominant: HashSet<String>,
 }
 
-fn sample_senders(sample: &Sample<'_>, mailboxes: &[i64]) -> Result<SenderEvidence> {
+fn sample_senders(
+    sample: &Sample<'_>,
+    mailboxes: &[i64],
+    folder: Folder,
+) -> Result<SenderEvidence> {
     let mut evidence = SenderEvidence::default();
     for mailbox in mailboxes {
-        let rows = sample.recent(*mailbox, SENDER_MESSAGES_PER_MAILBOX, false)?;
+        let rows = sample.recent(*mailbox, SENDER_MESSAGES_PER_MAILBOX, folder)?;
         let sampled = rows.len();
         let mut counts = HashMap::new();
         for (_, _, address) in rows {

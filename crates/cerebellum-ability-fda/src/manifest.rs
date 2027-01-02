@@ -511,6 +511,10 @@ pub const MAIL_RECIPIENTS: &str = "SELECT r.type, a.address, a.comment FROM main
 
 pub(crate) const MAIL_ACCOUNT_MAILBOXES: &str = "SELECT ROWID, url FROM main.mailboxes LIMIT ?1";
 
+pub(crate) const MAIL_LABEL_PAGE: &str = "SELECT m.ROWID, m.date_received, m.mailbox
+    FROM main.labels l CROSS JOIN main.messages m ON m.ROWID = l.message_id
+    WHERE l.mailbox_id = ?1 AND (m.deleted IS NULL OR m.deleted = 0)";
+
 // For display-name inference only. Mail's index has no index on the mailbox
 // alone: (mailbox, date_received) is the one that hands out a mailbox's newest
 // messages without sorting all of them (seen on macOS 27).
@@ -541,6 +545,15 @@ macro_rules! mail_account_sample {
 
 pub(crate) const MAIL_ACCOUNT_INBOX: &str = mail_account_sample!("");
 pub(crate) const MAIL_ACCOUNT_LABEL: &str = mail_account_sample!(mail_label_match!("?3"));
+
+pub(crate) fn mail_account_by_ids(ids: &[i64]) -> String {
+    format!(
+        "SELECT m.date_received, m.ROWID, a.address FROM main.messages m
+         LEFT JOIN main.addresses a ON a.ROWID = m.sender
+         WHERE m.ROWID IN ({})",
+        integer_list(ids)
+    )
+}
 
 pub(crate) const MAIL_ACCOUNT_RECIPIENTS: &str = "SELECT a.address FROM main.recipients r
     CROSS JOIN main.addresses a ON a.ROWID = r.address
