@@ -336,7 +336,7 @@ impl ConnectionDeadlines {
                     debug_assert!(super::terminal_frame(&frame, delivery.id.request));
                     self.attachments.enqueue(writer, permit, frame, delivery)
                 } else {
-                    permit.send(frame);
+                    super::enqueue_terminal(permit, frame);
                     Ok(())
                 }
             };

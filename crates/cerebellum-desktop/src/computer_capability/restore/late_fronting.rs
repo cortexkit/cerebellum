@@ -130,6 +130,20 @@ impl Watch {
             background.wake();
         }
     }
+
+    fn stop_for_caller(&self, reason: u8) {
+        // Addressed background input owns its remaining watch window once it
+        // has answered. Requested activations still obey route cancellation.
+        #[cfg(target_os = "macos")]
+        if self
+            .background
+            .as_ref()
+            .is_some_and(|watch| watch.answered())
+        {
+            return;
+        }
+        self.stop(reason);
+    }
 }
 
 static WATCHES: LazyLock<Mutex<BTreeMap<(usize, u32), Watch>>> = LazyLock::new(Mutex::default);
@@ -327,7 +341,7 @@ pub fn cancel_late_fronting_request(namespace: usize, request: cerebellum_core::
     }
     for watch in WATCHES.lock().unwrap().values() {
         if watch.route_namespace == namespace && watch.request == request {
-            watch.stop(1);
+            watch.stop_for_caller(1);
         }
     }
     #[cfg(target_os = "linux")]
@@ -348,7 +362,7 @@ pub fn cancel_late_fronting_route(namespace: usize, channel: u16, epoch: u32) {
         if watch.route_namespace == namespace
             && (watch.request.0, watch.request.1) == (channel, epoch)
         {
-            watch.stop(2);
+            watch.stop_for_caller(2);
         }
     }
     #[cfg(target_os = "linux")]

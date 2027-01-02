@@ -217,6 +217,9 @@ fn body(terminal: &TerminalArbiter) -> Value {
     serde_json::from_slice(&terminal.state.lock().unwrap().chosen.as_ref().unwrap().body).unwrap()
 }
 
+#[path = "late_reply_tests.rs"]
+mod late_reply_tests;
+
 /// Plays a worker's in-flight front request returning, with the target
 /// now in front, once cleanup has closed the gate to new work. The gate
 /// has no deadline in these tests, so it closes only when cleanup runs.

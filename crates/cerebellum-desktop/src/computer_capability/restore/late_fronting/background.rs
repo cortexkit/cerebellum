@@ -141,9 +141,14 @@ pub(super) struct State {
     worker: OnceLock<std::thread::Thread>,
     abandoned: AtomicBool,
     effect: AtomicU8,
+    answered: Arc<AtomicBool>,
 }
 
 impl State {
+    pub(super) fn answered(&self) -> bool {
+        self.answered.load(Ordering::Acquire)
+    }
+
     pub(super) fn wake(&self) {
         if let Some(worker) = self.worker.get() {
             worker.unpark();
@@ -218,7 +223,14 @@ impl Armed {
             executable_root: executable(grant.pid).as_deref().and_then(executable_root),
         };
         let (namespace, request) = terminal.background_watch_identity();
-        let (state, registered) = register(&desk, lock, target, namespace, request)?;
+        let (state, registered) = register(
+            &desk,
+            lock,
+            target,
+            namespace,
+            request,
+            terminal.background_watch_answered(),
+        )?;
         // A worker can time out before its provider sends anything and still
         // hold its arm. At the reply, free a parked, unsent watch; a watch
         // that already saw a send has its own deadline and can keep going.
@@ -303,6 +315,7 @@ fn register(
     target: Target,
     namespace: usize,
     request: cerebellum_core::call::RequestId,
+    answered: Arc<AtomicBool>,
 ) -> Option<(Arc<State>, RegisteredWatch)> {
     let _capture = lock.try_take()?;
     let domain = lock.domain();
@@ -371,6 +384,7 @@ fn register(
         worker: OnceLock::new(),
         abandoned: AtomicBool::new(false),
         effect: AtomicU8::new(Effect::None as u8),
+        answered,
     });
     let registered = RegisteredWatch::insert(
         &mut watches,

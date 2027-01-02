@@ -43,8 +43,9 @@ pub(crate) fn tool_response_frame(
             })
         })
         .unwrap_or(false);
-    let body = if tool_result_v1 {
-        tool_result::encode_with_held(body, held)?
+    let notes = tool_result_v1.then(tool_result::ProjectionNotes::current);
+    let body = if let Some(notes) = &notes {
+        tool_result::encode_with_notes(body, held, notes)?
     } else {
         if codemode::active() {
             // The image handle names the same bytes, so programmes this reply
@@ -65,6 +66,13 @@ pub(crate) fn tool_response_frame(
         body,
     )
     .map_err(|e| ModuleError::Message(e.to_string()))?;
+    if let Some(notes) = notes {
+        if let Some(terminal) = crate::TerminalArbiter::current().filter(|terminal| {
+            crate::egress::terminal_frame(&response, crate::egress::request_id(&terminal.request))
+        }) {
+            terminal.state.lock().unwrap().reply_projection_notes = Some(notes);
+        }
+    }
     Ok(response)
 }
 

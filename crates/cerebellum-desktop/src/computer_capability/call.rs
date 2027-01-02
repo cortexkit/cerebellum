@@ -45,6 +45,8 @@ pub trait DesktopCall: Call {
     #[cfg(target_os = "macos")]
     fn background_watch_stopped(&self) -> bool;
     #[cfg(target_os = "macos")]
+    fn background_watch_answered(&self) -> Arc<std::sync::atomic::AtomicBool>;
+    #[cfg(target_os = "macos")]
     fn observe_background_front(&self, disclose: BackgroundFrontDisclosure);
 
     fn prepare_windows_launch(&self) -> LaunchPermit;
