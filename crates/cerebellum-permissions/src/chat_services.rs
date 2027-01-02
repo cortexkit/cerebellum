@@ -66,6 +66,14 @@ pub(crate) fn of_app(identity: &str, code: &dyn AppCode) -> bool {
 }
 
 pub(crate) fn of_origin(origin: &str) -> bool {
+    // A wide website permission also covers plain HTTP and a host with a final
+    // dot, which reach the same site.
+    let host = origin
+        .strip_prefix("https://")
+        .or_else(|| origin.strip_prefix("http://"))
+        .unwrap_or_default()
+        .trim_end_matches('.');
+    let origin = &format!("https://{host}");
     [
         "slack.com",
         "slack-gov.com",
@@ -181,8 +189,11 @@ mod tests {
         ] {
             assert!(of_origin(&format!("https://{domain}")));
             assert!(of_origin(&format!("https://chat.{domain}")));
+            assert!(of_origin(&format!("https://{domain}.")));
+            assert!(of_origin(&format!("http://chat.{domain}")));
             assert!(!of_origin(&format!("https://not{domain}")));
             assert!(!of_origin(&format!("https://{domain}.example.org")));
+            assert!(!of_origin(&format!("http://{domain}.example.org.")));
             assert!(!of_origin(&format!("https://{domain}:8443")));
         }
     }
