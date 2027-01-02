@@ -1114,6 +1114,7 @@ mod hardware_tests {
             let history = Mutex::new(HardwareHistory {
                 since: Some(before),
                 latest: [Some(before); 5],
+                latest_front_switch_key: None,
             });
             let health = ObserverHealth::new();
             health.set_state(OBSERVER_RUNNING);
