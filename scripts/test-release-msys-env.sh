@@ -14,19 +14,20 @@ trap 'fail_closed_exit rm -rf "$scratch"' EXIT
 
 # Git Bash's MSYS runtime is x64 code, so on Windows on Arm it runs under
 # emulation, and there it sometimes ends a Bash script early with status 0, no
-# output and no EXIT trap (actions/runner-images#14052). On the hosted
+# output and no EXIT trap (actions/runner-images#14052), or crashes with status
+# 139, again without output (2 January 2027). On the hosted
 # windows-11-arm runner that happened to about 1 in 150 runs of release-build.sh,
 # and never on x64. The product refuses such a run: release_build reports the
 # missing success marker. This smoke test repeats an invocation at most twice
-# more, and only when the result is exactly that death: status 0 with no output
-# at all, or status 1 with release_build's missing-marker refusal and nothing
+# more, and only when the result is exactly that death: status 0 or 139 with no
+# output at all, or status 1 with release_build's missing-marker refusal and nothing
 # else. A working release script never produces either: an accepted run prints
 # the reader status or the success marker, and a refusal prints its reason.
 # There the child Bash can also end with status 4 before its first line. Only a
 # preflight run can show that, because its script notes its first line in the
 # progress file. Every other result counts at once.
 silent_runtime_death() {
-  [[ $1 == 0 && -z $2 ]] ||
+  [[ ( $1 == 0 || $1 == 139 ) && -z $2 ]] ||
     [[ $1 == 1 && -n ${RELEASE_UNFINISHED_ERROR:-} && $2 == "$RELEASE_UNFINISHED_ERROR" ]]
 }
 
@@ -104,6 +105,8 @@ self_test() (
   accepts_msystem() { first_call || :; echo no; }
   launcher_dies_once() { first_call && { echo "$RELEASE_UNFINISHED_ERROR" >&2; return 1; }; echo no; }
   launcher_dies_after_output() { first_call || :; echo no; echo "$RELEASE_UNFINISHED_ERROR" >&2; return 1; }
+  crashes_once() { first_call && return 139; echo "$refusal" >&2; return 1; }
+  crashes_after_output() { first_call || :; echo no; return 139; }
   exits_four() { first_call || :; return 4; }
   failures=0
   # expect NAME CALLS STATUS OUTPUT COMMAND...
@@ -125,6 +128,8 @@ self_test() (
   }
   expect 'a silent death is repeated, and the refusal then counts' 2 1 "$refusal" dies_once
   direct_entry_refused || { echo 'self-test FAILED: the refusal after a repeat was not accepted' >&2; failures=$((failures + 1)); }
+  expect 'a crash without output is repeated' 2 1 "$refusal" crashes_once
+  expect 'a crash after output is not repeated' 1 139 no crashes_after_output
   expect 'an accepted MSYSTEM is not repeated' 1 0 no accepts_msystem
   ! direct_entry_refused || { echo 'self-test FAILED: an accepted MSYSTEM passed the check' >&2; failures=$((failures + 1)); }
   expect 'repeats stop after three runs' 3 0 '' always_dies
