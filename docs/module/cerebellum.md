@@ -207,7 +207,7 @@ This works on macOS.
 2. Open Photoshop and the document. Alfonso opens neither.
 3. The first time, macOS asks whether Browser and Computer Use may control Photoshop. Choose **Allow**. If you declined, turn it on in System Settings > Privacy & Security > Automation.
 
-The picture goes to the folder **Alfonso** in your Pictures. It never replaces a file there: a second `cover.png` becomes `cover 2.png`. Your document stays as it is.
+The picture goes to the folder **Alfonso** in your Pictures. It never replaces a file there: a second `cover.png` becomes `cover 2.png`. The picture in your document and its file stay as they are. Photoshop can still count the document as changed, and ask whether to save it when you close it.
 
 Only RGB documents with 8 or 16 bits per channel can be exported for now. For any other one, such as a CMYK document, the Fonso tells you why it can't.
 
