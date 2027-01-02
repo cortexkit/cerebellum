@@ -318,6 +318,106 @@ fn recover_hardware_observer(
     }
 }
 
+/// How often the observer checks its tap while an action or reading uses it.
+const OBSERVER_CHECK: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// How long after the last question the observer goes on checking.
+const OBSERVER_REST_AFTER: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long a question waits for a sleeping observer. It needs a few
+/// microseconds, but a busy computer can keep the worker waiting.
+const OBSERVER_WAKES_WITHIN: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Lets the observer's worker sleep while nobody asks what the person did.
+///
+/// macOS can switch a tap off without a word, so the worker checks it often.
+/// Doing that for the rest of the program's life would wake a resting computer
+/// a hundred times a second. A question that finds the worker asleep waits for
+/// one new check, and so never reads the coverage of a tap that is off.
+struct ObserverRest {
+    state: std::sync::Mutex<RestState>,
+    changed: std::sync::Condvar,
+}
+
+struct RestState {
+    asked_at: Option<std::time::Instant>,
+    resting: bool,
+    /// How often the tap was checked.
+    checks: u64,
+    ended: bool,
+}
+
+impl ObserverRest {
+    const fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new(RestState {
+                asked_at: None,
+                resting: false,
+                checks: 0,
+                ended: false,
+            }),
+            changed: std::sync::Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, RestState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Say that somebody asks now. False if the tap's state isn't known: the
+    /// worker was asleep and hasn't finished a check in time.
+    fn ask(&self) -> bool {
+        let mut state = self.lock();
+        state.asked_at = Some(std::time::Instant::now());
+        if !state.resting {
+            return true;
+        }
+        self.changed.notify_all();
+        let checks = state.checks;
+        let (state, _) = self
+            .changed
+            .wait_timeout_while(state, OBSERVER_WAKES_WITHIN, |state| {
+                state.checks == checks && !state.ended
+            })
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.checks != checks || state.ended
+    }
+
+    /// The worker has just checked the tap.
+    fn checked(&self) {
+        let mut state = self.lock();
+        state.resting = false;
+        state.checks += 1;
+        drop(state);
+        self.changed.notify_all();
+    }
+
+    /// Sleep until the next question, if the last one is long enough ago. True
+    /// if it slept: the asker then waits for a check.
+    fn rest(&self, now: std::time::Instant) -> bool {
+        let mut state = self.lock();
+        let asked_at = state.asked_at;
+        if asked_at.is_some_and(|at| now.saturating_duration_since(at) < OBSERVER_REST_AFTER) {
+            return false;
+        }
+        state.resting = true;
+        drop(
+            self.changed
+                .wait_while(state, |state| state.asked_at == asked_at)
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        true
+    }
+
+    /// The worker is gone; nobody waits for it any more.
+    fn end(&self) {
+        self.lock().ended = true;
+        self.changed.notify_all();
+    }
+}
+
 /// One event as the tap delivered it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionEvent {
@@ -440,6 +540,7 @@ mod framework {
     });
     static HARDWARE_STARTED: OnceLock<()> = OnceLock::new();
     static HARDWARE_HEALTH: ObserverHealth = ObserverHealth::new();
+    static HARDWARE_REST: super::ObserverRest = super::ObserverRest::new();
     use crate::input::input_monitoring_access;
 
     struct TapCallbackState {
@@ -509,8 +610,9 @@ mod framework {
         /// unavailable, never evidence that a person acted. Coverage begins
         /// after the run loop is ready; callers compare it to their read mark.
         /// Its callback records only one timestamp per deliberate event kind.
-        /// A worker checks enabled status every 10 ms and re-enables disabled
-        /// taps with a new coverage boundary. No event content or PID is kept.
+        /// While it's in use, a worker checks enabled status every 10 ms and
+        /// re-enables disabled taps with a new coverage boundary. No event
+        /// content or PID is kept.
         fn start_hardware_observer() {
             HARDWARE_STARTED.get_or_init(|| {
                 if input_monitoring_access() != crate::input::InputMonitoringAccess::Granted {
@@ -568,7 +670,11 @@ mod framework {
                                 &HARDWARE_HEALTH,
                                 Instant::now,
                             );
-                            match tap.events().recv_timeout(Duration::from_millis(10)) {
+                            HARDWARE_REST.checked();
+                            if HARDWARE_REST.rest(Instant::now()) {
+                                continue;
+                            }
+                            match tap.events().recv_timeout(super::OBSERVER_CHECK) {
                                 Ok(_) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                                     lose_hardware_coverage(ObserverProblem::Disconnected);
@@ -576,6 +682,7 @@ mod framework {
                                 }
                             }
                         }
+                        HARDWARE_REST.end();
                     });
                 if spawned.is_ok() {
                     let _ = ready_rx.recv();
@@ -588,6 +695,9 @@ mod framework {
         /// Coverage and the latest deliberate input of any recorded kind.
         pub fn hardware_input_snapshot() -> Option<(Instant, Option<Instant>)> {
             Self::start_hardware_observer();
+            if !HARDWARE_REST.ask() {
+                return None;
+            }
             let state = HARDWARE
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -598,6 +708,9 @@ mod framework {
         /// apps. Plain typing and scrolling still count in the general snapshot.
         pub fn front_switch_input_snapshot() -> Option<(Instant, Option<Instant>)> {
             Self::start_hardware_observer();
+            if !HARDWARE_REST.ask() {
+                return None;
+            }
             HARDWARE
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1135,6 +1248,43 @@ mod hardware_tests {
             self.enable_calls.set(self.enable_calls.get() + 1);
             self.enabled.set(self.can_enable);
         }
+    }
+
+    #[test]
+    fn a_resting_observer_checks_its_tap_before_it_answers() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let rest = ObserverRest::new();
+        let over = AtomicBool::new(false);
+        let wait_for_rest = || {
+            while !rest.lock().resting {
+                std::thread::yield_now();
+            }
+        };
+        // Nothing may panic in here: the worker would sleep for ever, and the
+        // scope waits for it.
+        let (answered, before, after, answered_at_the_end) = std::thread::scope(|scope| {
+            // The last question is long ago at each turn.
+            scope.spawn(|| {
+                while !over.load(Ordering::Acquire) {
+                    rest.checked();
+                    rest.rest(Instant::now() + OBSERVER_REST_AFTER);
+                }
+                rest.end();
+            });
+            wait_for_rest();
+            let before = rest.lock().checks;
+            let answered = rest.ask();
+            let after = rest.lock().checks;
+            wait_for_rest();
+            over.store(true, Ordering::Release);
+            // The worker ends without another check; the question doesn't hang.
+            (answered, before, after, rest.ask())
+        });
+        assert!(answered && answered_at_the_end);
+        assert!(after > before);
+        // Used a moment ago: no sleep, or this test would never end.
+        assert!(!rest.rest(Instant::now()));
     }
 
     #[test]
