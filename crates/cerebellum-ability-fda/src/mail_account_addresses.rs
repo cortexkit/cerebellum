@@ -12,7 +12,9 @@ use cerebellum_ability::{
     mailboxes::{covering_account, parse, percent_decode},
     Token,
 };
-use cerebellum_macos::ability_store::{SqlitePreflight, SqliteReader, StoreDirectory};
+use cerebellum_macos::ability_store::{
+    SqlitePreflight, SqliteReader, SqliteResult, SqliteRow, StoreDirectory,
+};
 
 use super::{
     borrowed_text, in_snapshot, manifest, row_limit, sql_error, Result, ENVELOPE_INDEX, FAILED,
@@ -21,6 +23,7 @@ use super::{
 
 const INBOX_MESSAGES: i64 = 200;
 const RECIPIENT_ROWS_PER_MESSAGE: i64 = 128;
+const SENDER_MESSAGES_PER_MAILBOX: i64 = 1_000;
 
 #[derive(Default)]
 struct Mailboxes {
@@ -33,8 +36,17 @@ pub(super) fn lookup<'a>(
     keys: impl Iterator<Item = &'a String>,
     deadline: Instant,
 ) -> BTreeMap<String, String> {
+    lookup_with_clock(mail_root, keys, deadline, Instant::now)
+}
+
+pub(super) fn lookup_with_clock<'a>(
+    mail_root: &StoreDirectory,
+    keys: impl Iterator<Item = &'a String>,
+    deadline: Instant,
+    mut now: impl FnMut() -> Instant,
+) -> BTreeMap<String, String> {
     let mut keys = keys.peekable();
-    if keys.peek().is_none() || Instant::now() >= deadline {
+    if now() >= deadline || keys.peek().is_none() {
         return BTreeMap::new();
     }
     // Accounts4 and the index cannot be open together in the private SQLite
@@ -46,13 +58,18 @@ pub(super) fn lookup<'a>(
     let Ok(reader) = preflight.open_read_only(deadline) else {
         return BTreeMap::new();
     };
-    in_snapshot(&reader, || {
+    // Keep completed account labels even if a later read or closing the
+    // snapshot reaches the deadline. Never publish a partial account sample.
+    let mut addresses = BTreeMap::new();
+    let _ = in_snapshot(&reader, || {
         if !manifest::recognizes(&reader, Token::Mail).map_err(sql_error)? || !indexed(&reader)? {
-            return Ok(BTreeMap::new());
+            return Ok(());
         }
         let boxes = account_mailboxes(&reader, keys)?;
-        let mut addresses = BTreeMap::new();
         for (key, boxes) in boxes {
+            if now() >= deadline {
+                break;
+            }
             if let Some(address) = own_address(&reader, &boxes)? {
                 if let Some(address) =
                     clean_mail_label(&address).filter(|address| !address.eq_ignore_ascii_case(key))
@@ -61,55 +78,42 @@ pub(super) fn lookup<'a>(
                 }
             }
         }
-        Ok(addresses)
-    })
-    .unwrap_or_default()
+        Ok(())
+    });
+    addresses
 }
 
 fn indexed(reader: &SqliteReader) -> Result<bool> {
     // The Envelope Index has mailbox-leading and message-leading indexes, but
     // their names and trailing columns can vary. A different schema or query
-    // plan must not turn optional labels into a whole-table scan.
-    fn seeks(
-        reader: &SqliteReader,
-        sql: &str,
-        params: (&str, &str),
-        alias: &str,
-        prefix: &str,
-    ) -> Result<bool> {
+    // plan must not make optional labels scan a whole table or sort a mailbox
+    // before applying a sample limit.
+    fn seeks(reader: &SqliteReader, sql: &str, alias: &str, prefix: &str) -> Result<bool> {
         let mut found = false;
+        let mut sorts = false;
         let seek = format!("SEARCH {alias} USING ");
         reader
-            .query(&format!("EXPLAIN QUERY PLAN {sql}"), params, |row| {
-                let detail = borrowed_text(row, 3)?.unwrap_or_default();
-                found |= detail.starts_with(&seek)
-                    && detail
-                        .rsplit_once(" (")
-                        .is_some_and(|(_, constraints)| constraints.starts_with(prefix));
-                Ok(())
-            })
+            .query(
+                &format!("EXPLAIN QUERY PLAN {sql}"),
+                (0_i64, 1_i64),
+                |row| {
+                    let detail = borrowed_text(row, 3)?.unwrap_or_default();
+                    sorts |= detail.contains("TEMP B-TREE");
+                    found |= detail.starts_with(&seek)
+                        && detail
+                            .rsplit_once(" (")
+                            .is_some_and(|(_, constraints)| constraints.starts_with(prefix));
+                    Ok(())
+                },
+            )
             .map_err(sql_error)?;
-        Ok(found)
+        Ok(found && !sorts)
     }
-    Ok(seeks(
-        reader,
-        manifest::MAIL_ACCOUNT_INBOX,
-        ("0", "1"),
-        "m",
-        "mailbox=?",
-    )? && seeks(
-        reader,
-        manifest::MAIL_ACCOUNT_RECIPIENTS,
-        ("0", "1"),
-        "r",
-        "message=?",
-    )? && seeks(
-        reader,
-        manifest::MAIL_ACCOUNT_SENDER,
-        ("0", "a"),
-        "m",
-        "mailbox=?",
-    )?)
+    Ok(
+        seeks(reader, manifest::MAIL_ACCOUNT_INBOX, "m", "mailbox=?")?
+            && seeks(reader, manifest::MAIL_ACCOUNT_RECIPIENTS, "r", "message=?")?
+            && seeks(reader, manifest::MAIL_ACCOUNT_SENDERS, "m", "mailbox=?")?,
+    )
 }
 
 fn account_mailboxes<'a>(
@@ -168,14 +172,14 @@ impl Candidate {
 }
 
 fn own_address(reader: &SqliteReader, boxes: &Mailboxes) -> Result<Option<String>> {
-    let mut inbox: Vec<(Option<i64>, i64)> = Vec::new();
+    let mut inbox: Vec<i64> = Vec::new();
     for mailbox in &boxes.inbox {
         reader
             .query(
                 manifest::MAIL_ACCOUNT_INBOX,
                 (*mailbox, INBOX_MESSAGES),
                 |row| {
-                    inbox.push((row.get(1)?, row.get(0)?));
+                    inbox.push(row.get(0)?);
                     Ok(())
                 },
             )
@@ -184,7 +188,7 @@ fn own_address(reader: &SqliteReader, boxes: &Mailboxes) -> Result<Option<String
         inbox.truncate(INBOX_MESSAGES as usize);
     }
     let mut candidates: HashMap<String, Candidate> = HashMap::new();
-    for (_, id) in &inbox {
+    for id in &inbox {
         let mut rows = 0;
         let mut recipients = HashSet::new();
         reader
@@ -193,9 +197,7 @@ fn own_address(reader: &SqliteReader, boxes: &Mailboxes) -> Result<Option<String
                 (*id, RECIPIENT_ROWS_PER_MESSAGE + 1),
                 |row| {
                     rows += 1;
-                    if let Some(address) = borrowed_text(row, 0)?.filter(|text| {
-                        !text.is_empty() && text.len() <= ENTRY_BYTES && !text.contains('\0')
-                    }) {
+                    if let Some(address) = address_text(row)? {
                         recipients.insert(address.to_owned());
                     }
                     Ok(())
@@ -219,27 +221,63 @@ fn own_address(reader: &SqliteReader, boxes: &Mailboxes) -> Result<Option<String
     ranked.sort_unstable_by(|(left, a), (right, b)| {
         b.messages.cmp(&a.messages).then_with(|| left.cmp(right))
     });
-    for (address, candidate) in &ranked {
-        for mailbox in &boxes.other {
-            let mut sent = false;
-            reader
-                .query(
-                    manifest::MAIL_ACCOUNT_SENDER,
-                    (*mailbox, address.as_str()),
-                    |_| {
-                        sent = true;
-                        Ok(())
-                    },
-                )
-                .map_err(sql_error)?;
-            if sent {
-                return Ok(candidate.preferred_spelling());
+    let Some((_, top)) = ranked.first() else {
+        return Ok(None);
+    };
+    let senders = sample_senders(reader, &boxes.other)?;
+    // A dominant sender looks more like an outgoing mailbox than a single
+    // matching From address, which a mailing list can rewrite to its own.
+    let best_confirmed = ranked
+        .iter()
+        .find(|(address, _)| senders.dominant.contains(address))
+        .or_else(|| {
+            ranked
+                .iter()
+                .find(|(address, _)| senders.observed.contains(address))
+        });
+    if let Some((_, candidate)) = best_confirmed {
+        return Ok(candidate.preferred_spelling());
+    }
+    Ok((top.messages >= 5 && top.messages * 5 >= inbox.len() * 3)
+        .then(|| top.preferred_spelling())
+        .flatten())
+}
+
+#[derive(Default)]
+struct SenderEvidence {
+    observed: HashSet<String>,
+    dominant: HashSet<String>,
+}
+
+fn sample_senders(reader: &SqliteReader, mailboxes: &[i64]) -> Result<SenderEvidence> {
+    let mut evidence = SenderEvidence::default();
+    for mailbox in mailboxes {
+        let mut sampled = 0;
+        let mut counts = HashMap::new();
+        reader
+            .query(
+                manifest::MAIL_ACCOUNT_SENDERS,
+                (*mailbox, SENDER_MESSAGES_PER_MAILBOX),
+                |row| {
+                    sampled += 1;
+                    if let Some(address) = address_text(row)? {
+                        *counts.entry(address.to_ascii_lowercase()).or_insert(0) += 1;
+                    }
+                    Ok(())
+                },
+            )
+            .map_err(sql_error)?;
+        for (address, count) in counts {
+            if count >= 3 && count * 2 >= sampled {
+                evidence.dominant.insert(address.clone());
             }
+            evidence.observed.insert(address);
         }
     }
-    Ok(ranked.first().and_then(|(_, candidate)| {
-        (candidate.messages >= 5 && candidate.messages * 5 >= inbox.len() * 3)
-            .then(|| candidate.preferred_spelling())
-            .flatten()
-    }))
+    Ok(evidence)
+}
+
+fn address_text<'a>(row: &'a SqliteRow<'_>) -> SqliteResult<Option<&'a str>> {
+    Ok(borrowed_text(row, 0)?
+        .filter(|text| !text.is_empty() && text.len() <= ENTRY_BYTES && !text.contains('\0')))
 }

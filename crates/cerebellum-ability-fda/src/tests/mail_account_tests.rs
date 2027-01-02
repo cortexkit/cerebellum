@@ -299,23 +299,22 @@ fn mail_accounts_infer_their_own_address_not_the_list_or_forwarder() {
         (7, 'bcc@example.org'), (8, 'aaa@example.org');",
     )
     .unwrap();
-    for id in 1..=200 {
-        // IDs run opposite to dates. The oldest message and the deleted one
-        // would both vote for other senders if admitted to the sample.
+    for id in 2..=201 {
+        // Arrival order is by ROWID, even when a message has an older date.
         message(&db, id, 1, 202 - id, 4, 0);
         recipient(&db, id, 4, 0, 0);
         recipient(&db, id, 7, 2, 0);
-        if id <= 140 {
+        if id <= 141 {
             recipient(&db, id, 5, 0, 1);
             recipient(&db, id, 6, 1, 0);
         }
     }
-    recipient(&db, 1, 1, 0, 2);
-    recipient(&db, 1, 2, 1, 1);
-    recipient(&db, 2, 1, 1, 1);
+    recipient(&db, 2, 1, 0, 2);
+    recipient(&db, 2, 2, 1, 1);
+    recipient(&db, 3, 1, 1, 1);
     recipient(&db, 5, 8, 1, 1);
-    message(&db, 201, 1, 1, 4, 0);
-    recipient(&db, 201, 8, 0, 0);
+    message(&db, 1, 1, 700, 4, 0);
+    recipient(&db, 1, 8, 0, 0);
     // Either extra message would let this sender tie and sort before Ada.
     message(&db, 202, 1, 400, 4, 1);
     recipient(&db, 202, 8, 0, 0);
@@ -445,4 +444,149 @@ fn mail_accounts_skip_unindexed_missing_schema_or_expired_evidence() {
     assert_eq!(label(ample()), "Another account");
     db.execute_batch("DROP TABLE recipients").unwrap();
     assert_eq!(label(ample()), "Another account");
+}
+
+#[test]
+fn mail_accounts_prefer_a_mailbox_majority_to_a_from_rewriting_list() {
+    let fx = Fixture::new();
+    let account = "account:a0000000-0000-0000-0000-000000000001";
+    let db = evidence(
+        &fx,
+        &[
+            "imap://a0000000-0000-0000-0000-000000000001/Inbox",
+            "imap://a0000000-0000-0000-0000-000000000001/List Archive",
+            "imap://a0000000-0000-0000-0000-000000000001/Shared",
+            "imap://a0000000-0000-0000-0000-000000000001/Envoy%C3%A9s",
+        ],
+    );
+    db.execute_batch(
+        "INSERT INTO addresses (ROWID, address) VALUES
+        (1, 'list@example.org'), (2, 'alias@example.org'),
+        (3, 'Ada@example.com'), (4, 'ADA@EXAMPLE.COM');",
+    )
+    .unwrap();
+    for id in 1..=8 {
+        message(&db, id, 1, id, 1, 0);
+        recipient(&db, id, 1, 0, 0);
+        if id <= 6 {
+            recipient(&db, id, 2, 0, 1);
+        }
+        if id <= 4 {
+            recipient(&db, id, 3, 0, 2);
+        }
+    }
+    // The list rewrites From, but two messages are not enough evidence.
+    for id in 10..12 {
+        message(&db, id, 2, id, 1, 0);
+    }
+    // Missing sender addresses still count toward the mailbox's sample size.
+    for i in 0..7 {
+        message(&db, 20 + i, 3, i, if i < 3 { 2 } else { 0 }, 0);
+    }
+    for i in 0..6 {
+        message(&db, 30 + i, 4, i, if i < 3 { 4 } else { 0 }, 0);
+    }
+    drop(db);
+
+    let mut helper = fx.start();
+    assert_eq!(
+        display_for(&choices(&mut helper), account)["label"],
+        "Ada@example.com"
+    );
+    helper.close();
+}
+
+#[test]
+fn mail_accounts_sample_only_the_newest_thousand_undeleted_senders_per_mailbox() {
+    let fx = Fixture::new();
+    let account = "account:a0000000-0000-0000-0000-000000000001";
+    let db = evidence(
+        &fx,
+        &[
+            "imap://a0000000-0000-0000-0000-000000000001/Inbox",
+            "imap://a0000000-0000-0000-0000-000000000001/Archive",
+        ],
+    );
+    db.execute_batch(
+        "INSERT INTO addresses (ROWID, address) VALUES
+        (1, 'old-list@example.org'), (2, 'Ada@example.com');",
+    )
+    .unwrap();
+    for id in 1..=10 {
+        message(&db, id, 1, id, 0, 0);
+        recipient(&db, id, 1, 0, 0);
+    }
+    recipient(&db, 1, 2, 1, 0);
+    // Ada is at the oldest included position; the list is one past it, even
+    // though its date is newer. A deleted copy cannot be sender evidence.
+    db.execute_batch("BEGIN").unwrap();
+    message(&db, 1_000, 2, 3_000, 1, 0);
+    message(&db, 1_001, 2, 1_001, 2, 0);
+    for id in 1_002..=2_000 {
+        message(&db, id, 2, id, 0, 0);
+    }
+    message(&db, 2_001, 2, 2_001, 1, 1);
+    db.execute_batch("COMMIT").unwrap();
+    drop(db);
+
+    let mut helper = fx.start();
+    assert_eq!(
+        display_for(&choices(&mut helper), account)["label"],
+        "Ada@example.com"
+    );
+    helper.close();
+}
+
+#[test]
+fn mail_accounts_keep_completed_labels_when_the_deadline_passes_between_accounts() {
+    let fx = Fixture::new();
+    let db = evidence(
+        &fx,
+        &[
+            "imap://a0000000-0000-0000-0000-000000000002/Inbox",
+            "imap://a0000000-0000-0000-0000-000000000001/Inbox",
+        ],
+    );
+    db.execute_batch(
+        "INSERT INTO addresses (ROWID, address) VALUES
+        (1, 'first@example.com'), (2, 'second@example.org');",
+    )
+    .unwrap();
+    for id in 1..=5 {
+        message(&db, id, 1, id, 0, 0);
+        recipient(&db, id, 2, 0, 0);
+        message(&db, id + 5, 2, id, 0, 0);
+        recipient(&db, id + 5, 1, 0, 0);
+    }
+    drop(db);
+
+    let home = StoreDirectory::fixture_home(&fx.home).unwrap();
+    let root = home.open_directory(Path::new("Library/Mail/V10")).unwrap();
+    let first = "a0000000-0000-0000-0000-000000000001".to_owned();
+    let second = "a0000000-0000-0000-0000-000000000002".to_owned();
+    let keys = [&second, &first];
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(30);
+    assert_eq!(
+        mail_account_addresses::lookup_with_clock(&root, keys.into_iter(), deadline, || start),
+        BTreeMap::from([
+            (first.clone(), "first@example.com".to_owned()),
+            (second.clone(), "second@example.org".to_owned())
+        ])
+    );
+
+    let mut checks = 0;
+    let partial =
+        mail_account_addresses::lookup_with_clock(&root, keys.into_iter(), deadline, || {
+            checks += 1;
+            if checks < 3 {
+                start
+            } else {
+                deadline
+            }
+        });
+    assert_eq!(
+        partial,
+        BTreeMap::from([(first, "first@example.com".to_owned())])
+    );
 }
