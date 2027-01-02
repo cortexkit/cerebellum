@@ -1254,7 +1254,7 @@ phrases! {
         "Every other app, with your mouse and keyboard.",
     CardComputerAlwaysExceptionsDetail = "card_computer_always_exceptions_detail", SENTENCE,
         "Second line of the lasting whole-computer answer, listing the apps this answer does not cover.":
-        "Every app, with your mouse and keyboard. Terminals, Slack, Discord and Telegram still ask.",
+        "Every app, with your mouse and keyboard. It still asks you for terminals, Slack, Discord and Telegram.",
     CardComputerAlwaysWithExceptions = "card_computer_always_with_exceptions", BUTTON,
         "Answer on an app or mouse approval card granting lasting access to the computer, except the apps listed below the button.":
         "Always allow the whole computer, with exceptions",
@@ -1332,7 +1332,7 @@ phrases! {
         "In its own browser.",
     CardSitePublicChatException = "card_site_public_chat_exception", SENTENCE,
         "Below either all-public-websites answer. It means the Fonso. The person must separately approve access to type on these chat sites.":
-        "Slack, Discord and Telegram still ask before it types.",
+        "In Slack, Discord and Telegram, it still asks you before it types.",
     CardSitePublicTypeNotSend = "card_site_public_type_not_send", SENTENCE,
         "Second line of an all-public-websites answer when the title asks for Full but the answer covers Edit only.":
         "There it can type, but not send.",

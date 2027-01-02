@@ -1329,7 +1329,7 @@ async fn all_public_and_always_answers_grant_only_the_disclosed_scope() {
         );
         assert_eq!(
             option(card, ALL_PUBLIC)["detail"],
-            "There it can type, but not send. Slack, Discord and Telegram still ask before it types."
+            "There it can type, but not send. In Slack, Discord and Telegram, it still asks you before it types."
         );
         assert_eq!(option(card, ALL_PUBLIC)["group"], "danger");
         assert_eq!(option(card, SITE)["label"], "Allow for 30 minutes");

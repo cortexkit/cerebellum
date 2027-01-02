@@ -696,11 +696,12 @@ mod tests {
 
     #[test]
     fn public_answers_disclose_chat_exceptions_after_any_narrower_access() {
-        const EXCEPTION: &str = "Slack, Discord and Telegram still ask before it types.";
+        const EXCEPTION: &str =
+            "In Slack, Discord and Telegram, it still asks you before it types.";
         for (site, public, detail) in [
             (Browse, Browse, EXCEPTION),
             (Edit, Edit, EXCEPTION),
-            (Full, Edit, "There it can type, but not send. Slack, Discord and Telegram still ask before it types."),
+            (Full, Edit, "There it can type, but not send. In Slack, Discord and Telegram, it still asks you before it types."),
         ] {
             for (choice, label) in [
                 (

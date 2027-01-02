@@ -3514,7 +3514,7 @@ mod consent_card_tests {
                 r#"{"default":"deny","expires_in_ms":300000,"facts":[],"kind":"consent","late_execution":"execute","material_damage":true,"on_expiry":"deny","options":["#,
                 r#"{"effect":"grant","id":"allow_once","label":"Allow once"},"#,
                 r#"{"detail":"Every app, with your mouse and keyboard. In a terminal it can run any command as you.","effect":"grant","group":"danger","id":"computer_30m","label":"Allow the whole computer for 30 minutes"},"#,
-                r#"{"detail":"Every app, with your mouse and keyboard. Terminals, Slack, Discord and Telegram still ask.","effect":"grant","group":"danger","id":"computer_always","label":"Always allow the whole computer, with exceptions"},"#,
+                r#"{"detail":"Every app, with your mouse and keyboard. It still asks you for terminals, Slack, Discord and Telegram.","effect":"grant","group":"danger","id":"computer_always","label":"Always allow the whole computer, with exceptions"},"#,
                 r#"{"effect":"decline","id":"deny","label":"Don't allow"}],"prompt":"It can bring any app to the front, type, and move your pointer. Move the mouse or press a key to stop it.","scope":{"takeover":"machine"},"#,
                 r#""target":{"kind":"machine","label":"your mouse and keyboard"},"title":"Let this Fonso use your mouse and keyboard?","urgency":"high"}"#,
             ),

@@ -20,7 +20,7 @@
       "label": "Allow the whole computer for 30 minutes"
     },
     {
-      "detail": "Every app, with your mouse and keyboard. Terminals, Slack, Discord and Telegram still ask.",
+      "detail": "Every app, with your mouse and keyboard. It still asks you for terminals, Slack, Discord and Telegram.",
       "effect": "grant",
       "group": "danger",
       "id": "computer_always",

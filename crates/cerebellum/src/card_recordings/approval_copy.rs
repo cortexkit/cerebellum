@@ -27,9 +27,9 @@ fn the_approved_examples_show_the_whole_question_and_short_answers() {
     );
     let with_exceptions = (
         "Always allow the whole computer, with exceptions",
-        Some("Every app, with your mouse and keyboard. Terminals, Slack, Discord and Telegram still ask."),
+        Some("Every app, with your mouse and keyboard. It still asks you for terminals, Slack, Discord and Telegram."),
     );
-    let chat_exception = Some("Slack, Discord and Telegram still ask before it types.");
+    let chat_exception = Some("In Slack, Discord and Telegram, it still asks you before it types.");
     let deny = ("Don't allow", None);
     let timed = ("Allow for 30 minutes", None);
     let site_always = ("Always allow", Some("Also on its subdomains."));

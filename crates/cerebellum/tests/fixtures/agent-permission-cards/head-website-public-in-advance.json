@@ -19,14 +19,14 @@
       "label": "Always allow"
     },
     {
-      "detail": "Slack, Discord and Telegram still ask before it types.",
+      "detail": "In Slack, Discord and Telegram, it still asks you before it types.",
       "effect": "grant",
       "group": "danger",
       "id": "allow_all_sites_30m",
       "label": "Allow on all public websites for 30 minutes"
     },
     {
-      "detail": "Slack, Discord and Telegram still ask before it types.",
+      "detail": "In Slack, Discord and Telegram, it still asks you before it types.",
       "effect": "grant",
       "group": "danger",
       "id": "allow_all_sites_always",

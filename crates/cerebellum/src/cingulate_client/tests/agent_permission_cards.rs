@@ -183,10 +183,10 @@ fn exported_permission_cards_match_goldens_and_fail_closed() {
                 if option["group"] == "danger" {
                     // Website answers disclose the chat exception and any lower access level.
                     let expected = match id {
-                        "computer_always" => Some("Every app, with your mouse and keyboard. Terminals, Slack, Discord and Telegram still ask."),
+                        "computer_always" => Some("Every app, with your mouse and keyboard. It still asks you for terminals, Slack, Discord and Telegram."),
                         "computer_30m" => Some("Every app, with your mouse and keyboard. In a terminal it can run any command as you."),
-                        _ if card.params["title"].as_str().unwrap().contains(" do everything on ") => Some("There it can type, but not send. Slack, Discord and Telegram still ask before it types."),
-                        _ => Some("Slack, Discord and Telegram still ask before it types."),
+                        _ if card.params["title"].as_str().unwrap().contains(" do everything on ") => Some("There it can type, but not send. In Slack, Discord and Telegram, it still asks you before it types."),
+                        _ => Some("In Slack, Discord and Telegram, it still asks you before it types."),
                     };
                     assert_eq!(option["detail"].as_str(), expected, "{name}: {id}");
                 }

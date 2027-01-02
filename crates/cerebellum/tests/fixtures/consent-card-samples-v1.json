@@ -986,7 +986,7 @@
         "label": "Allow the whole computer for 30 minutes"
       },
       {
-        "detail": "Every app, with your mouse and keyboard. Terminals, Slack, Discord and Telegram still ask.",
+        "detail": "Every app, with your mouse and keyboard. It still asks you for terminals, Slack, Discord and Telegram.",
         "effect": "grant",
         "group": "danger",
         "id": "computer_always",
@@ -1125,7 +1125,7 @@
         "label": "Allow the whole computer for 30 minutes"
       },
       {
-        "detail": "Every app, with your mouse and keyboard. Terminals, Slack, Discord and Telegram still ask.",
+        "detail": "Every app, with your mouse and keyboard. It still asks you for terminals, Slack, Discord and Telegram.",
         "effect": "grant",
         "group": "danger",
         "id": "computer_always",
@@ -1184,7 +1184,7 @@
         "label": "Allow the whole computer for 30 minutes"
       },
       {
-        "detail": "Every app, with your mouse and keyboard. Terminals, Slack, Discord and Telegram still ask.",
+        "detail": "Every app, with your mouse and keyboard. It still asks you for terminals, Slack, Discord and Telegram.",
         "effect": "grant",
         "group": "danger",
         "id": "computer_always",
@@ -1283,7 +1283,7 @@
         "label": "Allow the whole computer for 30 minutes"
       },
       {
-        "detail": "Every app, with your mouse and keyboard. Terminals, Slack, Discord and Telegram still ask.",
+        "detail": "Every app, with your mouse and keyboard. It still asks you for terminals, Slack, Discord and Telegram.",
         "effect": "grant",
         "group": "danger",
         "id": "computer_always",
@@ -1342,7 +1342,7 @@
         "label": "Allow the whole computer for 30 minutes"
       },
       {
-        "detail": "Every app, with your mouse and keyboard. Terminals, Slack, Discord and Telegram still ask.",
+        "detail": "Every app, with your mouse and keyboard. It still asks you for terminals, Slack, Discord and Telegram.",
         "effect": "grant",
         "group": "danger",
         "id": "computer_always",
@@ -1445,7 +1445,7 @@
         "label": "Allow the whole computer for 30 minutes"
       },
       {
-        "detail": "Every app, with your mouse and keyboard. Terminals, Slack, Discord and Telegram still ask.",
+        "detail": "Every app, with your mouse and keyboard. It still asks you for terminals, Slack, Discord and Telegram.",
         "effect": "grant",
         "group": "danger",
         "id": "computer_always",
@@ -2144,7 +2144,7 @@
         "label": "Allow the whole computer for 30 minutes"
       },
       {
-        "detail": "Every app, with your mouse and keyboard. Terminals, Slack, Discord and Telegram still ask.",
+        "detail": "Every app, with your mouse and keyboard. It still asks you for terminals, Slack, Discord and Telegram.",
         "effect": "grant",
         "group": "danger",
         "id": "computer_always",
@@ -2189,7 +2189,7 @@
         "label": "Allow the whole computer for 30 minutes"
       },
       {
-        "detail": "Every app, with your mouse and keyboard. Terminals, Slack, Discord and Telegram still ask.",
+        "detail": "Every app, with your mouse and keyboard. It still asks you for terminals, Slack, Discord and Telegram.",
         "effect": "grant",
         "group": "danger",
         "id": "computer_always",
@@ -2971,14 +2971,14 @@
         "label": "Always allow"
       },
       {
-        "detail": "Slack, Discord and Telegram still ask before it types.",
+        "detail": "In Slack, Discord and Telegram, it still asks you before it types.",
         "effect": "grant",
         "group": "danger",
         "id": "allow_all_sites_30m",
         "label": "Allow on all public websites for 30 minutes"
       },
       {
-        "detail": "Slack, Discord and Telegram still ask before it types.",
+        "detail": "In Slack, Discord and Telegram, it still asks you before it types.",
         "effect": "grant",
         "group": "danger",
         "id": "allow_all_sites_always",
@@ -3065,14 +3065,14 @@
         "label": "Always allow"
       },
       {
-        "detail": "Slack, Discord and Telegram still ask before it types.",
+        "detail": "In Slack, Discord and Telegram, it still asks you before it types.",
         "effect": "grant",
         "group": "danger",
         "id": "allow_all_sites_30m",
         "label": "Allow on all public websites for 30 minutes"
       },
       {
-        "detail": "Slack, Discord and Telegram still ask before it types.",
+        "detail": "In Slack, Discord and Telegram, it still asks you before it types.",
         "effect": "grant",
         "group": "danger",
         "id": "allow_all_sites_always",
@@ -3119,14 +3119,14 @@
         "label": "Always allow"
       },
       {
-        "detail": "Slack, Discord and Telegram still ask before it types.",
+        "detail": "In Slack, Discord and Telegram, it still asks you before it types.",
         "effect": "grant",
         "group": "danger",
         "id": "allow_all_sites_30m",
         "label": "Allow on all public websites for 30 minutes"
       },
       {
-        "detail": "Slack, Discord and Telegram still ask before it types.",
+        "detail": "In Slack, Discord and Telegram, it still asks you before it types.",
         "effect": "grant",
         "group": "danger",
         "id": "allow_all_sites_always",
@@ -3292,14 +3292,14 @@
         "label": "Always allow"
       },
       {
-        "detail": "There it can type, but not send. Slack, Discord and Telegram still ask before it types.",
+        "detail": "There it can type, but not send. In Slack, Discord and Telegram, it still asks you before it types.",
         "effect": "grant",
         "group": "danger",
         "id": "allow_all_sites_30m",
         "label": "Allow on all public websites for 30 minutes"
       },
       {
-        "detail": "There it can type, but not send. Slack, Discord and Telegram still ask before it types.",
+        "detail": "There it can type, but not send. In Slack, Discord and Telegram, it still asks you before it types.",
         "effect": "grant",
         "group": "danger",
         "id": "allow_all_sites_always",
@@ -3351,14 +3351,14 @@
         "label": "Always allow"
       },
       {
-        "detail": "There it can type, but not send. Slack, Discord and Telegram still ask before it types.",
+        "detail": "There it can type, but not send. In Slack, Discord and Telegram, it still asks you before it types.",
         "effect": "grant",
         "group": "danger",
         "id": "allow_all_sites_30m",
         "label": "Allow on all public websites for 30 minutes"
       },
       {
-        "detail": "There it can type, but not send. Slack, Discord and Telegram still ask before it types.",
+        "detail": "There it can type, but not send. In Slack, Discord and Telegram, it still asks you before it types.",
         "effect": "grant",
         "group": "danger",
         "id": "allow_all_sites_always",
@@ -3507,14 +3507,14 @@
         "local_label": "Always allow, on this computer only"
       },
       {
-        "detail": "Slack, Discord and Telegram still ask before it types.",
+        "detail": "In Slack, Discord and Telegram, it still asks you before it types.",
         "effect": "grant",
         "group": "danger",
         "id": "allow_all_sites_30m",
         "label": "Allow on all public websites for 30 minutes"
       },
       {
-        "detail": "Slack, Discord and Telegram still ask before it types.",
+        "detail": "In Slack, Discord and Telegram, it still asks you before it types.",
         "effect": "grant",
         "grant": {
           "computers": [
@@ -3568,14 +3568,14 @@
         "label": "Always allow, on this computer only"
       },
       {
-        "detail": "Slack, Discord and Telegram still ask before it types.",
+        "detail": "In Slack, Discord and Telegram, it still asks you before it types.",
         "effect": "grant",
         "group": "danger",
         "id": "allow_all_sites_30m",
         "label": "Allow on all public websites for 30 minutes"
       },
       {
-        "detail": "Slack, Discord and Telegram still ask before it types.",
+        "detail": "In Slack, Discord and Telegram, it still asks you before it types.",
         "effect": "grant",
         "group": "danger",
         "id": "allow_all_sites_always",
@@ -4230,14 +4230,14 @@
         "label": "Always allow"
       },
       {
-        "detail": "Slack, Discord and Telegram still ask before it types.",
+        "detail": "In Slack, Discord and Telegram, it still asks you before it types.",
         "effect": "grant",
         "group": "danger",
         "id": "allow_all_sites_30m",
         "label": "Allow on all public websites for 30 minutes"
       },
       {
-        "detail": "Slack, Discord and Telegram still ask before it types.",
+        "detail": "In Slack, Discord and Telegram, it still asks you before it types.",
         "effect": "grant",
         "group": "danger",
         "id": "allow_all_sites_always",
@@ -4286,14 +4286,14 @@
         "label": "Always allow"
       },
       {
-        "detail": "Slack, Discord and Telegram still ask before it types.",
+        "detail": "In Slack, Discord and Telegram, it still asks you before it types.",
         "effect": "grant",
         "group": "danger",
         "id": "allow_all_sites_30m",
         "label": "Allow on all public websites for 30 minutes"
       },
       {
-        "detail": "Slack, Discord and Telegram still ask before it types.",
+        "detail": "In Slack, Discord and Telegram, it still asks you before it types.",
         "effect": "grant",
         "group": "danger",
         "id": "allow_all_sites_always",
@@ -4471,14 +4471,14 @@
         "label": "Always allow"
       },
       {
-        "detail": "There it can type, but not send. Slack, Discord and Telegram still ask before it types.",
+        "detail": "There it can type, but not send. In Slack, Discord and Telegram, it still asks you before it types.",
         "effect": "grant",
         "group": "danger",
         "id": "allow_all_sites_30m",
         "label": "Allow on all public websites for 30 minutes"
       },
       {
-        "detail": "There it can type, but not send. Slack, Discord and Telegram still ask before it types.",
+        "detail": "There it can type, but not send. In Slack, Discord and Telegram, it still asks you before it types.",
         "effect": "grant",
         "group": "danger",
         "id": "allow_all_sites_always",

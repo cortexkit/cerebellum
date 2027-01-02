@@ -115,7 +115,7 @@ async fn full_site_uses_the_peer_choices_in_the_text_subject_and_answer() {
             "Also on example.com and its subdomains."
         );
         if groups {
-            let public = "There it can type, but not send. Slack, Discord and Telegram still ask before it types.";
+            let public = "There it can type, but not send. In Slack, Discord and Telegram, it still asks you before it types.";
             assert_eq!(request["options"][0]["group"], "danger");
             assert_eq!(
                 request["options"][0]["label"],
