@@ -1,6 +1,6 @@
 use super::*;
 use crate::for_tests::held_browser::{bind_head, exchange, request, run_bind, run_stamp};
-use cerebellum_core::reply_notes::RESULT_BIND;
+use cerebellum_core::{refusal_text, reply_notes::RESULT_BIND};
 use cortexkit_role_tool_provider::{result, TOOL_RESULT_V1_CAPABILITY};
 
 #[cfg(target_os = "macos")]
@@ -193,8 +193,22 @@ async fn late_held_input_release_updates_the_worker_unknown_reply() {
 #[tokio::test]
 async fn late_restore_failure_replaces_the_worker_outcome_and_error_class() {
     for program in [false, true] {
-        for outcome in ["completed", "blocked_menu_item"] {
+        for (outcome, said) in [
+            ("completed", None),
+            ("blocked_menu_item", Some("")),
+            (
+                "dispatch_outcome_unknown",
+                Some(refusal_text::UNKNOWN_EFFECT),
+            ),
+        ] {
             let (body, _) = reply(program, true, outcome, Late::RestoreFailed).await;
+            // What the action itself did stays readable beside the restore.
+            assert_eq!(
+                body["structuredContent"]["detail"]["reason"].as_str(),
+                said.map(|_| outcome)
+            );
+            assert!(said.is_none_or(|said| text(&body).contains(said)), "{body}");
+            assert_eq!(said.is_some(), outcome != "completed");
             assert_eq!(body["structuredContent"]["fronting"]["restore"], "failed");
             assert_eq!(body["structuredContent"]["outcome"], "restore_failed");
             assert_eq!(body["errorCode"], "restore_failed");

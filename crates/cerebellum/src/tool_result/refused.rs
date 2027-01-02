@@ -31,6 +31,11 @@ pub(super) fn refused_by(code: &str, reply: &Map<String, Value>) -> Option<Refus
         return None;
     }
 
+    // A failed restore keeps the action's own outcome in `detail.reason`.
+    let code = match detail["reason"].as_str() {
+        Some(own) if code == "restore_failed" => own,
+        _ => code,
+    };
     match (code, reason) {
         ("declined", _)
         | ("refused", Some("consent_declined"))

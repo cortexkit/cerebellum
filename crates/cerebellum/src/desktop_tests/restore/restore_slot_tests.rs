@@ -1564,10 +1564,16 @@ fn a_failed_restore_becomes_restore_failed_keeping_detail_and_effect_status() {
         assert_eq!(body["detail"]["reason"], "cancelled");
         assert_eq!(body["fronting"]["restore"], "failed");
         assert_eq!(body["fronting"]["fronted"], true);
+        // A completed action has nothing to add to the failed restore.
+        let own = if outcome == "completed" {
+            ""
+        } else {
+            "read the state before retrying. "
+        };
         assert!(body["remedy"]
             .as_str()
             .unwrap()
-            .starts_with("Mail was left"));
+            .starts_with(&format!("{own}Mail was left")));
         crate::computer::platform::vocabulary::validate_capability_result(
             "computer.press_element",
             &body,

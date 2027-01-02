@@ -1070,6 +1070,26 @@ impl RestoreCell {
             fronting.insert("person_input_during_fronting".into(), json!(true));
         }
         if let RestoreStatus::Failed { left_in_front } = decided.restore {
+            // The new outcome hides what the action itself did, which may be
+            // that it never ran, or that nobody knows. Keep both the code and
+            // the sentence, so that a Fonso can't go on as if it had worked.
+            let own = object
+                .get("outcome")
+                .and_then(Value::as_str)
+                .filter(|own| !matches!(*own, "completed" | "restore_failed"))
+                .map(str::to_owned);
+            let said = own.as_ref().and_then(|_| {
+                let remedy = object.get("remedy").and_then(Value::as_str);
+                remedy
+                    .map(str::to_owned)
+                    .or_else(|| cerebellum_core::refusal_text::text(object))
+            });
+            if let Some(own) = own {
+                let detail = object.entry("detail").or_insert_with(|| json!({}));
+                if let Some(detail) = detail.as_object_mut() {
+                    detail.entry("reason").or_insert(json!(own));
+                }
+            }
             object.insert("outcome".into(), json!("restore_failed"));
             let inner = self.inner();
             let late_cleanup = inner.handoff_owed
@@ -1110,8 +1130,16 @@ impl RestoreCell {
                 .and_then(Value::as_str)
                 .and_then(crate::computer_capability::keystrokes::keys_sent_in)
                 .map(str::to_owned);
-            let remedy = match sent {
-                Some(sent) => format!("{sent} {remedy}"),
+            let remedy = match sent.or(said) {
+                Some(first) => {
+                    let first = first.trim_end();
+                    let end = if first.ends_with(['.', '!', '?']) {
+                        ""
+                    } else {
+                        "."
+                    };
+                    format!("{first}{end} {remedy}")
+                }
                 None => remedy,
             };
             object.insert("remedy".into(), json!(remedy));
