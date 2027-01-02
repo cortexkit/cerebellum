@@ -233,6 +233,20 @@ pub(super) fn cards() -> Vec<Sample> {
         yours("your-chrome-browse", one[0], Browse, EVERY, false),
         yours("your-chrome-edit", one[0], Edit, EVERY, false),
         yours("your-chrome-full", one[0], Full, SITE, false),
+        yours(
+            "your-chrome-edit-chat",
+            "https://app.slack.com",
+            Edit,
+            SITE,
+            false,
+        ),
+        yours(
+            "your-chrome-full-chat",
+            "https://app.slack.com",
+            Full,
+            SITE,
+            false,
+        ),
         yours("your-chrome-edit-more", one[0], Edit, SITE, true),
         yours("your-chrome-full-more", one[0], Full, EVERY, true),
         yours(

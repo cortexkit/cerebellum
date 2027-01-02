@@ -27,6 +27,13 @@ const RECORDED: &str = include_str!("../../tests/fixtures/consent-card-samples-v
 /// The id under which a macOS terminal is known. The samples show it on every
 /// system, so that one recording serves all.
 const TERMINAL: &str = "com.mitchellh.ghostty";
+const CHAT_APP: &str = "com.tinyspeck.slackmacgap";
+
+/// The same record on every system: each one identifies these two apps in its own way.
+fn with_mac_identities(card: &str) -> String {
+    card.replace(computer_grants::terminal_apps::FIXTURE, TERMINAL)
+        .replace(computer_grants::CHAT_APP_FIXTURE, CHAT_APP)
+}
 
 pub(super) struct Sample {
     pub name: &'static str,
@@ -158,6 +165,20 @@ fn computer_cards() -> Vec<Sample> {
             &all,
             false,
             None,
+        ),
+        card(
+            "chat-app",
+            app("Slack", computer_grants::CHAT_APP_FIXTURE),
+            &["allow_30m", "allow_always", "computer_30m", "deny"],
+            false,
+            None,
+        ),
+        card(
+            "chat-app-for-a-named-fonso",
+            app("Slack", computer_grants::CHAT_APP_FIXTURE),
+            &["allow_30m", "allow_always", "computer_30m", "deny"],
+            false,
+            cedar,
         ),
         card(
             "terminal",
@@ -457,9 +478,7 @@ fn served_cards_can_be_written_for_the_apps() {
             card["words"] = words.clone();
         }
         card["module"] = json!("cerebellum");
-        let terminal = computer_grants::terminal_apps::FIXTURE;
-        let text = serde_json::to_string_pretty(&card).unwrap();
-        text.replace(terminal, TERMINAL) + "\n"
+        with_mac_identities(&serde_json::to_string_pretty(&card).unwrap()) + "\n"
     };
     let samples = all();
     let cards: Map<String, Value> = samples
@@ -487,9 +506,7 @@ fn shown(sample: &Sample) -> Value {
     if sample.name.starts_with("organizer-") {
         params["words"] = sample.body["words"].clone();
     }
-    let params = params.to_string();
-    let terminal = computer_grants::terminal_apps::FIXTURE;
-    let params = params.replace(terminal, TERMINAL);
+    let params = with_mac_identities(&params.to_string());
     if sample.name == TOO_MANY_MAILBOXES {
         // Its 500 rows would only make the recording hard to read.
         return json!({ "sha256": sha256_hex(params.as_bytes()) });

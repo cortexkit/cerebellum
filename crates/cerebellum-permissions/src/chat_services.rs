@@ -82,8 +82,9 @@ pub(crate) fn all_sites_allow_tier(origin: &str, tier: u8) -> bool {
     tier <= OBSERVE || !of_origin(origin)
 }
 
-#[cfg(test)]
-pub(crate) const FIXTURE: &str = match System::CURRENT {
+/// A chat app as this computer's system identifies it, for tests of the rules.
+#[cfg(any(test, permission_fixtures))]
+pub const FIXTURE: &str = match System::CURRENT {
     System::MacOs => "com.tinyspeck.slackmacgap",
     System::Windows => "win-package:91750D7E.Slack_8she8kybcnzg4!App",
     System::Linux => "dpkg:slack-desktop",

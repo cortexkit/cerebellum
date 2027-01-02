@@ -3736,6 +3736,8 @@ pub use process_approval::ProcessApprovalReason;
 pub mod linux_accessibility;
 pub(crate) mod shared_runtimes;
 pub mod terminal_apps;
+#[cfg(any(test, permission_fixtures))]
+pub use crate::chat_services::FIXTURE as CHAT_APP_FIXTURE;
 #[cfg(takeover_timed_approval_reviewed)]
 mod timed_takeover;
 
