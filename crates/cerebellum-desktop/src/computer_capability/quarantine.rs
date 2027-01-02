@@ -172,6 +172,7 @@ impl WorkerLease {
             crate::computer_capability::restore::stop_late_fronting_target(
                 terminal.fronting_domain(),
                 grant.pid,
+                Some(&grant.bundle_identity),
                 self.watch_cutoff,
                 deadline,
                 || terminal.stopped() || cancel.is_cancelled(),
@@ -230,6 +231,9 @@ pub struct CallWork {
     process_check: Option<Arc<super::ability_reach::ProcessCheck>>,
     /// The screen lock as this call's gates and reads see it.
     screen: ScreenWatch,
+    #[cfg(target_os = "macos")]
+    background_arm:
+        Arc<std::sync::OnceLock<Option<Arc<super::restore::late_fronting::background::Armed>>>>,
     started: Instant,
     envelope_deadline: Option<Instant>,
     budget: Duration,
@@ -257,6 +261,8 @@ impl CallWork {
             gate: Arc::new(ArbiterGate(terminal.clone())),
             process_check: None,
             screen: ScreenWatch::default(),
+            #[cfg(target_os = "macos")]
+            background_arm: Arc::default(),
             terminal,
             cancel: CancelHandle::pending(),
             started: Instant::now(),
@@ -377,6 +383,21 @@ impl CallWork {
     /// every application's interface, so it reads as though nothing is there.
     pub(super) fn screen_locked(&self) -> bool {
         self.screen.locked()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn screen_watch(&self) -> ScreenWatch {
+        self.screen.clone()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn background_arm(
+        &self,
+        init: impl FnOnce() -> Option<super::restore::late_fronting::background::Armed>,
+    ) -> Option<Arc<super::restore::late_fronting::background::Armed>> {
+        self.background_arm
+            .get_or_init(|| init().map(Arc::new))
+            .clone()
     }
 
     /// Say in `reply` that the screen locked during this call, if it did; see

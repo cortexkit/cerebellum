@@ -31,6 +31,37 @@ impl ActionEffects {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn arm_background(
+        &self,
+        lock: Option<&super::fronting::FrontingLock>,
+        work: &super::quarantine::CallWork,
+        grant: &ProcessGrant,
+    ) -> Option<std::sync::Arc<super::restore::late_fronting::background::Armed>> {
+        use super::restore::late_fronting::background::{Armed, Effect};
+        let terminal = work.terminal.as_ref()?;
+        let lock = lock?;
+        work.background_arm(|| {
+            let arm = Armed::prepare(lock, terminal, work.screen_watch(), grant)?;
+            let observation = arm.observation();
+            let name = self
+                .target_name
+                .as_deref()
+                .unwrap_or(&grant.bundle_identity);
+            let came_to_front = format!("{name} came to the front while this action ran.");
+            terminal.observe_background_front(Box::new(move |reply| {
+                let effect = observation.effect();
+                if effect != Effect::None {
+                    append_if_missing(reply, came_to_front);
+                    if effect == Effect::Restored {
+                        append_if_missing(reply, "The person's app is in front again.".to_owned());
+                    }
+                }
+            }));
+            Some(arm)
+        })
+    }
+
     /// Records the desktop facts available now. The caller controls when to
     /// sample; this function never waits for a later change.
     pub(super) fn sample(&mut self, source: &dyn AppStateSource, grant: &ProcessGrant) {
@@ -98,6 +129,16 @@ impl ActionEffects {
         if !self.lines.contains(&line) {
             self.lines.push(line);
         }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn append_if_missing(reply: &mut Value, line: String) {
+    if !reply["state_text"]
+        .as_str()
+        .is_some_and(|text| text.lines().any(|known| known == line))
+    {
+        append_lines(reply, &[line]);
     }
 }
 

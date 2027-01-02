@@ -909,6 +909,45 @@ impl MacRestoreHost {
     }
 }
 
+/// Prepare the same native restore used by a temporary front, but bind only
+/// the process the background action actually saw in front before sending.
+pub fn background_restore_host(
+    origin: Instant,
+    previous: (u32, u64),
+) -> Option<Box<dyn FrontingRestoreHost>> {
+    let mut host = MacRestoreHost::new(origin);
+    (host.remember_previous(previous.0) && host.previous.identity() == Some(previous))
+        .then(|| Box::new(host) as Box<dyn FrontingRestoreHost>)
+}
+
+type AddressedSend = Box<dyn Fn(u32)>;
+
+thread_local! {
+    static ADDRESSED_SEND: std::cell::RefCell<Option<AddressedSend>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Observe addressed posts on this dispatch thread. Native transports signal
+/// only at the post boundary, so planning, refusals and pacing send nothing
+/// to the observer. The callback must not perform platform reads or wait.
+pub fn watch_addressed_sends<R>(on_send: impl Fn(u32) + 'static, post: impl FnOnce() -> R) -> R {
+    struct RestoreScope(Option<AddressedSend>);
+    impl Drop for RestoreScope {
+        fn drop(&mut self) {
+            ADDRESSED_SEND.replace(self.0.take());
+        }
+    }
+    let _scope = RestoreScope(ADDRESSED_SEND.replace(Some(Box::new(on_send))));
+    post()
+}
+
+pub(super) fn note_addressed_send(pid: u32) {
+    ADDRESSED_SEND.with_borrow(|callback| {
+        if let Some(callback) = callback {
+            callback(pid);
+        }
+    });
+}
+
 impl FrontingRestoreHost for MacRestoreHost {
     fn now_ms(&mut self) -> u64 {
         elapsed_millis(self.started)

@@ -1728,11 +1728,17 @@ where
                 hooks.check_focus_in_front(self.app_state_source.clone(), grant.clone());
             }
         }
+        #[cfg(target_os = "macos")]
+        let background_lock = self.self_fronting_lock(
+            mode == DispatchMode::Background && bracket_bound.is_none() && foreground.is_none(),
+        );
         if let Some(replacement) = replacement.as_ref() {
             let source = self.app_state_source.clone();
             let selection = replacement.clone();
             let selection_grant = grant.clone();
             let selection_work = work.clone();
+            #[cfg(target_os = "macos")]
+            let selection_background_lock = background_lock.clone();
             let effects = element_actions::ElementEffects::new(
                 work.clone(),
                 badge_gate.clone(),
@@ -1740,6 +1746,19 @@ where
             );
             let selected = tokio::task::spawn_blocking(move || {
                 let _ax = selection_work.bound_ax();
+                #[cfg(target_os = "macos")]
+                if let Some(arm) =
+                    action_effects::ActionEffects::before(source.as_ref(), &selection_grant)
+                        .arm_background(
+                            selection_background_lock.as_ref(),
+                            &selection_work,
+                            &selection_grant,
+                        )
+                {
+                    return arm.sending_ax(|| {
+                        selection.select(source.as_ref(), &selection_grant, &effects)
+                    });
+                }
                 selection.select(source.as_ref(), &selection_grant, &effects)
             })
             .await;
@@ -1830,6 +1849,9 @@ where
             dispatch_work.publish_posting(&own_input, &posting);
             let mut effects =
                 action_effects::ActionEffects::before(input_source.as_ref(), &effect_grant);
+            #[cfg(target_os = "macos")]
+            let arm =
+                effects.arm_background(background_lock.as_ref(), &dispatch_work, &effect_grant);
             let _front_unwind = fronting::ForgoFrontOnUnwind(driver_hooks.as_ref());
             #[cfg(target_os = "linux")]
             let dispatched = {
@@ -1842,8 +1864,16 @@ where
                 }
                 dispatched
             };
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             let dispatched = dispatcher.dispatch(&dispatch_effects, request);
+            #[cfg(target_os = "macos")]
+            let dispatched = {
+                let dispatch = || dispatcher.dispatch(&dispatch_effects, request);
+                match &arm {
+                    Some(arm) => arm.posting_keys(dispatch),
+                    None => dispatch(),
+                }
+            };
             own_input.end_posting(posting);
             // The time of a call can end while the focus is looked for, which then
             // reads as a focus that can't be read.

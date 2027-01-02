@@ -949,9 +949,11 @@ impl PerProcessEventTransport for MacOsPerProcessEventTransport {
         pid: u32,
         event: Self::Event,
     ) -> Result<PostCallMade, PostCallFailure> {
+        let raw_pid = pid;
         let pid = i32::try_from(pid)
             .map_err(|_| PostCallFailure::new("process id does not fit macOS pid_t"))?;
         let public = || {
+            super::macos::note_addressed_send(raw_pid);
             let _call_made_not_delivery = cerebellum_macos::post_event_to_pid(pid, &event);
             Ok(())
         };
@@ -960,8 +962,17 @@ impl PerProcessEventTransport for MacOsPerProcessEventTransport {
                 self.recovery,
                 &mut self.evidence,
                 |attach_auth| {
-                    let post =
-                        || cerebellum_macos::post_single_key_to_pid(pid, &event, attach_auth);
+                    let post = || {
+                        cerebellum_macos::post_single_key_to_pid_after(
+                            pid,
+                            &event,
+                            attach_auth,
+                            &mut || {
+                                super::macos::note_addressed_send(raw_pid);
+                                true
+                            },
+                        )
+                    };
                     #[cfg(feature = "desk-probe")]
                     let result = keyboard_probe_timing::measure(Phase::PrivateWrapper, post);
                     #[cfg(not(feature = "desk-probe"))]
@@ -1005,7 +1016,10 @@ impl PerProcessEventTransport for MacOsPerProcessEventTransport {
         let refused = std::cell::RefCell::new(None);
         let gate = std::cell::RefCell::new(last_check);
         let check = || match (**gate.borrow_mut())(&mut || mac_process_generation(raw_pid)) {
-            Ok(()) => true,
+            Ok(()) => {
+                super::macos::note_addressed_send(raw_pid);
+                true
+            }
             Err(refusal) => {
                 *refused.borrow_mut() = Some(refusal);
                 false

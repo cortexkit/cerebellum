@@ -35,6 +35,7 @@ where
         let sessions = app_services.app_state_sessions().clone();
         let name = app_services.application_name(&grant);
         let work = work.clone();
+        let background_lock = self.self_fronting_lock(true);
         let effects = element_actions::ElementEffects::new(
             work.clone(),
             work.gate_for(&grant),
@@ -66,8 +67,14 @@ where
             if let Err(reply) = element_actions::adopt(source.as_ref(), &sessions, &identity.conversation_key, &grant, &focus.handle) {
                 return Some(keystrokes::refused_before_posting(reply));
             }
+            let arm = action_effects::ActionEffects::before(source.as_ref(), &grant)
+                .arm_background(background_lock.as_ref(), &work, &grant);
             let selection = match effects.run(Detail::Element(element_actions::activity_role(&facts)), |leave| {
-                element_actions::select_range(leave, source.as_ref(), &focus.handle, (0, length))
+                let select = || element_actions::select_range(leave, source.as_ref(), &focus.handle, (0, length));
+                match &arm {
+                    Some(arm) => arm.sending_ax(select),
+                    None => select(),
+                }
             }) {
                 Ok(selection) => selection,
                 Err(reply) => return Some(keystrokes::refused_before_posting(reply)),

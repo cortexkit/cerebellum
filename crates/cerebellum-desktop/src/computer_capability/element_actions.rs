@@ -1063,6 +1063,8 @@ impl ElementEffects {
 pub struct ElementReadback {
     pub(super) effects: ActionEffects,
     toggle: Option<ToggleReadback>,
+    #[cfg(target_os = "macos")]
+    background_lock: Option<super::fronting::FrontingLock>,
     #[cfg(windows)]
     windows_background_restore_admitted: bool,
 }
@@ -1245,8 +1247,17 @@ pub(super) fn press_blocking(
         return imaged_window_changed_reply();
     }
     readback.effects = ActionEffects::before(source, grant);
+    #[cfg(target_os = "macos")]
+    let arm =
+        readback
+            .effects
+            .arm_background(readback.background_lock.as_ref(), &effects.work, grant);
     let dispatch = || {
         effects.run(Detail::Element(activity_role(&facts)), |leave| {
+            #[cfg(target_os = "macos")]
+            if let Some(arm) = &arm {
+                return arm.sending_ax(|| send_press(leave, source, handle, action));
+            }
             send_press(leave, source, handle, action)
         })
     };
@@ -1528,8 +1539,17 @@ pub(super) fn write_blocking(
     // One attempt. Whether the application accepted the message or not, the
     // value read back is what decides, and nothing is retried as keystrokes.
     readback.effects = ActionEffects::before(source, grant);
+    #[cfg(target_os = "macos")]
+    let arm =
+        readback
+            .effects
+            .arm_background(readback.background_lock.as_ref(), &effects.work, grant);
     let write = || {
         effects.run(Detail::Element(activity_role(&facts)), |leave| {
+            #[cfg(target_os = "macos")]
+            if let Some(arm) = &arm {
+                return arm.sending_ax(|| send_text(leave, source, handle, attribute, text));
+            }
             send_text(leave, source, handle, attribute, text)
         })
     };
@@ -2955,9 +2975,13 @@ where
             .and_then(|session| session.write_timing_for_test.clone());
         #[cfg(windows)]
         let restore_admitted = self.windows_background_restore_admitted;
+        #[cfg(target_os = "macos")]
+        let background_lock = self.self_fronting_lock(foreground.is_none());
         let mut reply = tokio::task::spawn_blocking(move || {
             let _ax = work.bound_ax();
             let mut readback = ElementReadback {
+                #[cfg(target_os = "macos")]
+                background_lock,
                 #[cfg(windows)]
                 windows_background_restore_admitted: restore_admitted,
                 ..ElementReadback::default()
@@ -3452,9 +3476,13 @@ where
         }
         #[cfg(windows)]
         let restore_admitted = self.windows_background_restore_admitted;
+        #[cfg(target_os = "macos")]
+        let background_lock = self.self_fronting_lock(foreground.is_none());
         let (mut reply, effects, line) = tokio::task::spawn_blocking(move || {
             let _ax = work.bound_ax();
             let mut readback = ElementReadback {
+                #[cfg(target_os = "macos")]
+                background_lock,
                 #[cfg(windows)]
                 windows_background_restore_admitted: restore_admitted,
                 ..ElementReadback::default()

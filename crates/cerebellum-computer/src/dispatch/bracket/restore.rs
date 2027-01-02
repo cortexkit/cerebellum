@@ -20,6 +20,8 @@ pub const LATE_RESTORE_REMEDY: &str = "The previous app wasn't confirmed back in
 /// How long a restore waits for the previous application to come back to the
 /// front, in milliseconds, counted from the restore request.
 pub const RESTORE_WAIT_MS: u64 = 300;
+/// How often a late watcher reads the front while waiting for a landing.
+pub const LATE_FRONT_POLL_MS: u64 = 10;
 
 /// How long a restore waits for its first request to take effect before it
 /// also asks the second way ([`FrontingBracketHost::request_front_fallback`]),
@@ -165,6 +167,26 @@ pub fn restore_after_front<H: FrontingBracketHost + ?Sized>(
     wait_ms: u64,
 ) -> RestoreOutcome {
     restore_after_front_attempt(host, previous, target, front_instant_ms, wait_ms, true)
+}
+
+/// A watcher saw the target in front. Restore only with continuous input
+/// coverage and no person input since `since_ms`, even when the target is
+/// still in front. Watchers must also guard their platform's final writes.
+pub fn restore_observed_activation<H: FrontingBracketHost + ?Sized>(
+    host: &mut H,
+    previous: u32,
+    target: u32,
+    since_ms: u64,
+    wait_ms: u64,
+) -> RestoreOutcome {
+    restore_attempt(
+        host,
+        previous,
+        target,
+        since_ms,
+        wait_ms.min(RESTORE_WAIT_MS),
+        Activation::ObservedByWatcher,
+    )
 }
 
 /// Settle a requested activation before declaring restoration confirmed.
@@ -526,13 +548,12 @@ pub fn watch_late_activation_ending<H: FrontingBracketHost + ?Sized>(
             return ending(settled(), false, false);
         }
         if target_front {
-            let result = restore_attempt(
+            let result = restore_observed_activation(
                 host,
                 previous,
                 target,
                 requested_at,
-                RESTORE_WAIT_MS.min(end.saturating_sub(now)),
-                Activation::ObservedByWatcher,
+                end.saturating_sub(now),
             );
             if first_attempt_only {
                 let coverage_lost = result.input_coverage_unavailable
@@ -566,7 +587,7 @@ pub fn watch_late_activation_ending<H: FrontingBracketHost + ?Sized>(
             };
             return ending(restore, false, false);
         }
-        host.pause_ms(10);
+        host.pause_ms(LATE_FRONT_POLL_MS);
     }
 }
 

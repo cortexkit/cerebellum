@@ -103,7 +103,12 @@ impl FrontingLock {
         tokio::select! {
             biased;
             () = cancel.cancelled() => Err(FrontingStop::Cancelled),
-            taken = wait => taken.map_err(|_| FrontingStop::FrontingLockTimedOut),
+            taken = wait => {
+                let guard = taken.map_err(|_| FrontingStop::FrontingLockTimedOut)?;
+                #[cfg(target_os = "macos")]
+                super::restore::late_fronting::stop_background_for_fronting(self.domain());
+                Ok(guard)
+            },
         }
     }
 
@@ -123,6 +128,14 @@ impl FrontingLock {
     #[cfg(any(test, desktop_fixtures))]
     pub(crate) fn held(&self) -> bool {
         self.0.try_lock().is_err()
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl<B, D> super::ComputerPlane<B, D> {
+    pub(super) fn self_fronting_lock(&self, addressed: bool) -> Option<FrontingLock> {
+        (addressed && super::app_use::call_mode() == Some(AppUse::Background))
+            .then(|| self.fronting_lock.clone())
     }
 }
 
