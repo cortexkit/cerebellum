@@ -51,6 +51,7 @@ pub mod health;
 pub mod identity;
 pub mod journal;
 pub mod launch_nonce;
+pub mod must_finish;
 pub mod peer_route;
 pub mod permission_feature;
 pub mod person_wait;

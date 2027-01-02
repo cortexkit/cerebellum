@@ -573,6 +573,17 @@ fn a_copy_that_is_gone_after_a_request_without_a_reply_counts_as_restarted() {
 }
 
 #[test]
+fn a_refused_write_hold_prevents_sending() {
+    let own = std::process::id() as i32;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let request = Request::SetDialogs(Dialogs::Never);
+    assert_eq!(
+        send(own, &request, deadline, |_| Some(()), Some(|| None)),
+        Err(PhotoshopError::not_sent(Reason::Stopped))
+    );
+}
+
+#[test]
 fn a_test_build_neither_looks_for_photoshop_nor_sends_it_a_request() {
     crate::apple_events::open_events_for_module();
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -581,7 +592,13 @@ fn a_test_build_neither_looks_for_photoshop_nor_sends_it_a_request() {
     // Addressed to this process, so a missing refusal can't reach an app.
     let own = std::process::id() as i32;
     assert_eq!(
-        send(own, &Request::CurrentDocument, deadline, replies::number),
+        send(
+            own,
+            &Request::CurrentDocument,
+            deadline,
+            replies::number,
+            None
+        ),
         Err(closed)
     );
 

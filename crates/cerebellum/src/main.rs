@@ -3,6 +3,13 @@
 //! The library (`lib.rs`) owns all module logic; this file is the thin OS entry
 //! point that delegates to [`cerebellum::run_entry`] on the tokio runtime.
 
+use cerebellum_core::must_finish::{self, MustFinishCounter};
+use std::time::Duration;
+
+// After the daemon connection ends, give blocking work time to clean up without
+// letting a stalled task keep the module's process-lifetime lock indefinitely.
+const RUNTIME_SHUTDOWN_LIMIT: Duration = Duration::from_secs(15);
+
 // A released macOS module that can't send Apple Events refuses every draft,
 // email and Photoshop export, so refuse to build one. Tests, desk checks and CI
 // builds that carry the test features use the dev profile, which keeps debug
@@ -177,8 +184,18 @@ fn main() -> Result<std::process::ExitCode, cerebellum::ModuleError> {
         .build()
         .expect("the module runtime can be constructed");
     let result = runtime.block_on(cerebellum::run_entry());
+    finish_shutdown(runtime, RUNTIME_SHUTDOWN_LIMIT, &must_finish::PROCESS);
     result.map(|()| std::process::ExitCode::SUCCESS)
 }
+
+fn finish_shutdown(runtime: tokio::runtime::Runtime, limit: Duration, work: &MustFinishCounter) {
+    runtime.shutdown_timeout(limit);
+    work.close_and_wait();
+}
+
+#[cfg(test)]
+#[path = "main/shutdown_tests.rs"]
+mod shutdown_tests;
 
 #[cfg(not(target_os = "macos"))]
 fn agent_cursor() {}

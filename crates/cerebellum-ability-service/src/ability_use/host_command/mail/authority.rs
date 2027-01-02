@@ -15,6 +15,7 @@ use crate::{
     TerminalCause,
 };
 use cerebellum_core::call::MutationDenied;
+use cerebellum_core::must_finish::{self, MustFinish};
 
 use super::{super::Context, Refusal};
 use crate::ability_grants::{invocation::GrantIssue, mail_limit::CommandReservation};
@@ -201,6 +202,13 @@ pub(super) struct MarkedCommit(Arc<dyn AbilityCall>);
 pub(super) struct AuthorizedCommit(Arc<Context>);
 pub(super) struct IssueCommit(Arc<Context>);
 
+pub(super) struct Issued {
+    pub handoff: Token,
+    pub action: Begun,
+    pub reservation: Option<CommandReservation>,
+    pub must_finish: MustFinish<'static>,
+}
+
 impl Commit {
     pub(super) async fn mark(
         &self,
@@ -316,7 +324,7 @@ impl IssueCommit {
         wait: Duration,
         send: Option<SendHandoff>,
         hold: impl FnOnce() -> Result<T, Refusal>,
-    ) -> Result<(Token, Begun, Option<CommandReservation>), Refusal> {
+    ) -> Result<Issued, Refusal> {
         self.0
             .guard
             .with_checked_issue(
@@ -324,6 +332,11 @@ impl IssueCommit {
                 |agent, grant| {
                     check_cutoff(cutoff)?;
                     let _held = hold()?;
+                    // Refuse before marking the event issued if process shutdown
+                    // won the race. The caller keeps the hold through native return.
+                    let must_finish = must_finish::PROCESS
+                        .try_hold()
+                        .ok_or_else(|| Refusal::new("withdrawn"))?;
                     let reserved = self
                         .0
                         .reserve_event(grant, cutoff, MailReservation::Final)?;
@@ -331,11 +344,16 @@ impl IssueCommit {
                     let handoffs = &self.0.handoffs;
                     let handoff =
                         handoffs.register_for(self.0.guard.ability(), agent, signal, send);
-                    Ok((handoff, reserved))
+                    Ok((handoff, reserved, must_finish))
                 },
             )
             .map_err(grant_refusal)?
-            .map(|(handoff, reserved)| (handoff, self.0.activity.log.begin(), reserved))
+            .map(|(handoff, reservation, must_finish)| Issued {
+                handoff,
+                action: self.0.activity.log.begin(),
+                reservation,
+                must_finish,
+            })
     }
 }
 

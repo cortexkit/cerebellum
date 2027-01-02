@@ -225,6 +225,9 @@ impl ChangeDesk for NativeChange {
         } else {
             format!("{title}\n{body}")
         };
+        let _hold = cerebellum_core::must_finish::PROCESS
+            .try_hold()
+            .ok_or(ChangeStop::Cancelled)?;
         self.0
             .process
             .make_note_on_issue(folder, &text, end, issued)
@@ -232,6 +235,9 @@ impl ChangeDesk for NativeChange {
     }
 
     fn delete(&mut self, id: &str, end: Instant, issued: impl FnOnce()) -> Result<(), ChangeStop> {
+        let _hold = cerebellum_core::must_finish::PROCESS
+            .try_hold()
+            .ok_or(ChangeStop::Cancelled)?;
         self.0
             .process
             .delete_note_on_issue(id, end, issued)
