@@ -40,6 +40,7 @@ pub mod ability_catalog {
 mod ability_changes;
 pub mod ability_grants;
 pub mod agent_grants;
+mod app_names;
 pub mod authorization;
 pub mod browser_signed_in;
 pub mod browser_standing_grants;
@@ -48,6 +49,7 @@ pub mod cancel_handle;
 pub mod shared_bus;
 use cancel_handle::CancelHandle;
 pub mod causes;
+mod chat_services;
 pub mod cingulate_client {
     pub mod answer_time;
     pub mod card;

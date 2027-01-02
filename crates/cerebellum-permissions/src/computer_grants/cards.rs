@@ -71,7 +71,7 @@ impl ComputerGrants {
     ) -> Vec<&'static str> {
         let can_mint = caller.holder.is_some() && self.agent_grants.can_record();
         let head = matches!(caller.holder, Some(GrantHolder::Head { .. }));
-        let terminal = need.is_terminal();
+        let excluded_from_lasting = need.is_terminal() || need.is_chat_app();
         let mut choices = match need {
             GrantNeed::App { .. } if can_mint => vec![ALLOW_30M],
             _ => vec![ALLOW_ONCE],
@@ -80,17 +80,17 @@ impl ComputerGrants {
             choices.push(ALLOW_ALWAYS);
         }
         // Both whole-computer choices are kept in one row for each Fonso. Its
-        // lasting yes doesn't cover a terminal, so the terminal's card can be
-        // raised while that yes stands. An answer of 30 minutes would then
+        // lasting yes doesn't cover terminals or chat apps, so their cards can
+        // be raised while that yes stands. An answer of 30 minutes would then
         // replace it, and the person would lose what they allowed for good.
-        let keeps_lasting = terminal
+        let keeps_lasting = excluded_from_lasting
             && caller
                 .holder
                 .as_ref()
                 .is_some_and(|holder| self.agent_grants.lasting_whole_computer(holder));
         if can_mint && !keeps_lasting {
             choices.push(COMPUTER_30M);
-            if head && !terminal {
+            if head && !excluded_from_lasting {
                 choices.push(COMPUTER_ALWAYS);
             }
         }
@@ -164,9 +164,11 @@ pub(super) fn render_options(
                 )
                 .with_detail(whole_computer_detail(need))
                 .danger(),
-                COMPUTER_ALWAYS => ConsentOption::grant(*id, Phrase::CardComputerAlways)
-                    .with_detail(Phrase::CardComputerAlwaysDetail)
-                    .danger(),
+                COMPUTER_ALWAYS => {
+                    ConsentOption::grant(*id, Phrase::CardComputerAlwaysWithExceptions)
+                        .with_detail(Phrase::CardComputerAlwaysExceptionsDetail)
+                        .danger()
+                }
                 _ => return None,
             })
         })

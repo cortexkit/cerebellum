@@ -149,6 +149,28 @@ async fn a_read_under_eligible_public_sites_leaves_embedded_private_pages_out() 
     .await;
 }
 
+#[tokio::test]
+async fn a_signed_all_sites_grant_from_another_computer_only_reads_chat_sites() {
+    use crate::authorization::{COMPOSE, MUTATE_REVERSIBLE, OBSERVE};
+    let desk = Desk::elsewhere().await;
+    let origin = "https://workspace.slack.com";
+    let public = site(CEDAR, "public", "edit");
+    desk.deliver(&Permission::new(1, vec![public.clone()]).sign())
+        .await
+        .unwrap();
+    assert!(desk.allows(origin, OBSERVE));
+    assert!(!desk.allows(origin, COMPOSE));
+    assert!(!desk.allows(origin, MUTATE_REVERSIBLE));
+    assert!(desk.allows(PAGE, MUTATE_REVERSIBLE));
+
+    let named = site(CEDAR, "domain:slack.com", "edit");
+    desk.deliver(&Permission::new(2, vec![public, named]).sign())
+        .await
+        .unwrap();
+    assert!(desk.allows(origin, COMPOSE));
+    assert!(desk.allows(origin, MUTATE_REVERSIBLE));
+}
+
 /// Only a permission that covers local pages settles that the site embeds one.
 #[tokio::test]
 async fn using_a_site_forgets_an_embedded_local_page_only_with_a_yes_that_covers_it() {

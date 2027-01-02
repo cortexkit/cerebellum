@@ -91,6 +91,7 @@ impl GrantDemand {
                             && !severity.financial
                             && row.max_level <= MAX_ALL_SITES_LEVEL
                             && origin_is_public(origin)
+                            && crate::chat_services::all_sites_allow_tier(origin, severity.tier)
                     }
                     _ => false,
                 }
@@ -114,8 +115,11 @@ impl GrantDemand {
                         // A yes for the whole computer is about every app that
                         // runs in a runtime, so it covers one.
                         is_terminal(bundle, code.as_ref())
-                            || (row.subject != GrantSubject::WholeComputer
-                                && names_shared_runtime(bundle))
+                            || if row.subject == GrantSubject::WholeComputer {
+                                crate::chat_services::of_app(bundle, code.as_ref())
+                            } else {
+                                names_shared_runtime(bundle)
+                            }
                     })
             }
             Self::Takeover => {

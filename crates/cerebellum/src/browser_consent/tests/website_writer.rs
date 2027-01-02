@@ -158,11 +158,11 @@ async fn full_site_card_only_freezes_and_accepts_the_choices_the_peer_can_show()
                 ),
                 PUBLIC => (
                     "Allow on all public websites for 30 minutes",
-                    Some("There it can type, but not send."),
+                    Some("There it can type, but not send. Slack, Discord and Telegram still ask before it types."),
                 ),
                 PUBLIC_ALWAYS => (
                     "Always allow on all public websites",
-                    Some("There it can type, but not send."),
+                    Some("There it can type, but not send. Slack, Discord and Telegram still ask before it types."),
                 ),
                 _ => continue,
             };

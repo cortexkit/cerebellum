@@ -20,11 +20,11 @@
       "label": "Allow the whole computer for 30 minutes"
     },
     {
-      "detail": "Every other app, with your mouse and keyboard.",
+      "detail": "Every app, with your mouse and keyboard. Terminals, Slack, Discord and Telegram still ask.",
       "effect": "grant",
       "group": "danger",
       "id": "computer_always",
-      "label": "Always allow the whole computer, except terminals"
+      "label": "Always allow the whole computer, with exceptions"
     },
     {
       "effect": "decline",

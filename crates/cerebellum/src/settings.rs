@@ -151,7 +151,7 @@ fn schema_declaration() -> Value {
         "app_use": app_use,
         "app_approval": bounded_approval(
             "App approval",
-            "Choose whether each app asks or signed apps are allowed without asking. Terminal apps always ask.",
+            "Choose whether each app asks or signed apps are allowed without asking. Terminals, Slack, Discord and Telegram always ask.",
             [
                 json!({"const": "signed_apps", "title": "Let Fonsos use signed apps without asking"}),
                 json!({"const": "each_app", "title": "Ask for each app"}),

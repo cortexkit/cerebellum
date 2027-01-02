@@ -279,7 +279,9 @@ pub(crate) type Removed = (GrantHolder, Option<BrowserTarget>, GrantSubject);
 pub(crate) fn overlap(one: &GrantSubject, other: &GrantSubject) -> bool {
     use GrantSubject::{AllSites, App, Domain, Origin, WholeComputer};
     match (one, other) {
-        // An app's card also offers the whole computer, which includes the app.
+        // These are subjects, not the terms of a specific grant. A timed
+        // whole-computer grant includes every app, and all public sites still
+        // includes reading chat sites, so removals must account for both.
         (WholeComputer, App(_)) | (App(_), WholeComputer) => true,
         (AllSites, Origin(_) | Domain(_)) | (Origin(_) | Domain(_), AllSites) => true,
         // Two domains never lie in one another: a permission is only ever for the

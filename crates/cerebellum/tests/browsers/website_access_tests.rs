@@ -1223,6 +1223,79 @@ async fn unreachable_consent_bus_and_a_denial_never_dispatch() {
 }
 
 #[tokio::test]
+async fn chat_sites_need_named_edit_access_in_both_browsers() {
+    use crate::authorization::{COMPOSE, MUTATE_REVERSIBLE, OBSERVE};
+    const CHAT: &str = "https://workspace.slack.com";
+    const DISCLOSURE: &str =
+        "It can write to anybody there in your name, also to your other Fonsos.";
+    for target in TARGETS {
+        let time = Time::new();
+        let mut rig = Rig::fresh(target, CHAT, &time).await;
+        rig.settings(ApprovalSettings {
+            website_access: FullSite,
+            browser_all_sites: true,
+            user_browser_all_sites: true,
+            ..Default::default()
+        });
+        let all_sites = rig.row(target, GrantSubject::AllSites, MUTATE_REVERSIBLE);
+        rig.seed(all_sites.clone());
+        let demand = |tier| GrantDemand::Browser {
+            target,
+            origin: CHAT.into(),
+            severity: Severity::new(tier, false, false),
+            hazards: Default::default(),
+        };
+        assert!(demand(OBSERVE).covers(&all_sites));
+        assert!(!demand(COMPOSE).covers(&all_sites));
+        assert!(!demand(MUTATE_REVERSIBLE).covers(&all_sites));
+        assert_ok(&rig.call(json!({"action":"snapshot"}), None).await);
+        assert!(rig.cards().is_empty());
+        if target == BrowserTarget::AgentProfile {
+            let facts = rig.planes().test_routes().get(8, 3).unwrap();
+            let profile = crate::browser_signed_in::SignedInDomains::profile_name(&facts.identity);
+            let signed_in = rig.planes().test_signed_in();
+            let holder = rig.holder();
+            signed_in
+                .initialize_profile(
+                    holder.agent_id(),
+                    &profile,
+                    "synthetic signed-in profile",
+                    true,
+                )
+                .unwrap();
+            signed_in.record(holder.agent_id(), &profile, CHAT).unwrap();
+            // Clicking stays free in the Fonso's own browser, independently of the row.
+            let mut tab = edit_input(&mut rig).await;
+            tab["key"] = json!("tab");
+            assert_ok(&rig.call(tab, None).await);
+            assert!(rig.cards().is_empty());
+        }
+        let edit = edit_input(&mut rig).await;
+        assert_ok(&rig.call(edit, Some(ALWAYS)).await);
+        let cards = rig.cards();
+        let [card] = cards.as_slice() else {
+            panic!("expected one chat site card, got {cards:?}")
+        };
+        let ids: Vec<_> = card["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|option| option["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, [SITE, ALWAYS, DENY]);
+        let prompt = card["prompt"].as_str().unwrap();
+        if target == BrowserTarget::UserBrowser {
+            assert!(prompt.ends_with(DISCLOSURE), "{prompt}");
+        } else {
+            assert!(!prompt.contains(DISCLOSURE), "{prompt}");
+        }
+        let edit = edit_input(&mut rig).await;
+        assert_ok(&rig.call(edit, None).await);
+        assert_eq!(rig.cards().len(), 1);
+    }
+}
+
+#[tokio::test]
 async fn all_public_and_always_answers_grant_only_the_disclosed_scope() {
     for target in TARGETS {
         let time = Time::new();
@@ -1256,7 +1329,7 @@ async fn all_public_and_always_answers_grant_only_the_disclosed_scope() {
         );
         assert_eq!(
             option(card, ALL_PUBLIC)["detail"],
-            "There it can type, but not send."
+            "There it can type, but not send. Slack, Discord and Telegram still ask before it types."
         );
         assert_eq!(option(card, ALL_PUBLIC)["group"], "danger");
         assert_eq!(option(card, SITE)["label"], "Allow for 30 minutes");

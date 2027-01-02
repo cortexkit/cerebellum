@@ -1553,6 +1553,11 @@
       "about": "Label of the row with the time when the last Fonso browser was started."
     },
     {
+      "code": "card_chat_write_as_you",
+      "as": "sentence",
+      "about": "On a chat app approval card or a website approval card for writing in the person's Chrome. It means the Fonso, and there means Slack, Discord or Telegram."
+    },
+    {
       "code": "card_computer_always",
       "as": "button",
       "about": "Answer on an app or mouse approval card granting lasting access to the computer except terminals."
@@ -1561,6 +1566,16 @@
       "code": "card_computer_always_detail",
       "as": "sentence",
       "about": "Second line of the lasting whole-computer answer, which excludes terminals."
+    },
+    {
+      "code": "card_computer_always_exceptions_detail",
+      "as": "sentence",
+      "about": "Second line of the lasting whole-computer answer, listing the apps this answer does not cover."
+    },
+    {
+      "code": "card_computer_always_with_exceptions",
+      "as": "button",
+      "about": "Answer on an app or mouse approval card granting lasting access to the computer, except the apps listed below the button."
     },
     {
       "code": "card_computer_for_minutes",
@@ -1754,6 +1769,11 @@
       "code": "card_site_own_browser",
       "as": "sentence",
       "about": "First text below a website approval card's title when the Fonso uses its own browser."
+    },
+    {
+      "code": "card_site_public_chat_exception",
+      "as": "sentence",
+      "about": "Below either all-public-websites answer. It means the Fonso. The person must separately approve access to type on these chat sites."
     },
     {
       "code": "card_site_public_type_not_send",

@@ -180,6 +180,42 @@ async fn all_sites_picture(fixture: &Fixture, tab: &str) -> Value {
     image
 }
 
+#[tokio::test]
+async fn chat_site_in_a_public_frame_can_be_read_but_typing_needs_its_own_grant() {
+    const CHAT: &str = "https://web.telegram.org";
+    let (fixture, store) = all_sites_fixture(true).await;
+    let tab = fixture.claim(1).await;
+    {
+        let mut state = fixture.state.lock().unwrap();
+        state.child_url_override = Some(format!("{CHAT}/"));
+        state.main_peer = Some("8.8.8.8");
+        state.child_peer = Some("8.8.4.4");
+    }
+    let (snapshot, cards) = fixture.snapshot(1, &tab, "deny").await;
+    assert_eq!(snapshot["outcome"], "ok", "{snapshot}");
+    assert!(cards.is_empty());
+    let edit = json!({"browser":"user","action":"type","tab":tab,
+        "ref":reference(&snapshot,"Child message"),"text":"hello"});
+    let (refused, cards) = fixture.call(1, edit.clone(), "deny").await;
+    assert_eq!(refused["reason"], "consent_declined", "{refused}");
+    let [card] = cards.as_slice() else {
+        panic!("expected one chat site card: {cards:?}")
+    };
+    assert_eq!(card["target"]["label"], CHAT);
+    assert!(fixture.state.lock().unwrap().inputs.is_empty());
+
+    approve(
+        &store,
+        BrowserTarget::UserBrowser,
+        GrantSubject::Origin(CHAT.into()),
+    )
+    .await;
+    let (typed, cards) = fixture.call(1, edit, "deny").await;
+    assert_eq!(typed["outcome"], "ok", "{typed}");
+    assert!(cards.is_empty());
+    assert!(!fixture.state.lock().unwrap().inputs.is_empty());
+}
+
 /// The picture is made under the permission for all public sites, which leaves
 /// out what the text leaves out, even if the part's own site is approved.
 #[tokio::test]

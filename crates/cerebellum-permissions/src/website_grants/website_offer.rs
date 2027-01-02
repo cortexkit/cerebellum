@@ -455,6 +455,14 @@ pub fn website_access_copy(
     if site == WebsiteAccessOffer::Edit {
         prompt.push(Phrase::CardSiteEditCanSave);
     }
+    if matches!(browser, WhichBrowser::Yours)
+        && site != WebsiteAccessOffer::Browse
+        && origins
+            .iter()
+            .any(|origin| crate::chat_services::of_origin(origin))
+    {
+        prompt.push(Phrase::CardChatWriteAsYou);
+    }
     (
         title,
         Said::sentences(prompt.into_iter().map(Said::from)),
@@ -495,12 +503,20 @@ pub fn website_option(
             ConsentOption::grant(id, label(Where::Unsaid)).signed(grant, label(Where::ThisComputer))
         }
     };
-    let detail = if choice.all_sites() {
+    if choice.all_sites() {
         // No yes for all public websites includes sending forms.
         let typing_only =
             site == WebsiteAccessOffer::Full && public == Some(WebsiteAccessOffer::Edit);
-        typing_only.then_some(Phrase::CardSitePublicTypeNotSend)
-    } else if choice == BrowserGrantChoice::OriginAlways {
+        let detail = Said::sentences(
+            typing_only
+                .then_some(Phrase::CardSitePublicTypeNotSend)
+                .into_iter()
+                .chain([Phrase::CardSitePublicChatException])
+                .map(Said::from),
+        );
+        return option.with_detail(detail).danger();
+    }
+    let detail = if choice == BrowserGrantChoice::OriginAlways {
         let scopes = Scopes::always(origins);
         let exact = Scopes::exact(origins).sites;
         match Subdomains::of_scopes(&scopes) {
@@ -522,14 +538,9 @@ pub fn website_option(
     } else {
         None
     };
-    let option = match detail {
+    match detail {
         Some(detail) => option.with_detail(detail),
         None => option,
-    };
-    if choice.all_sites() {
-        option.danger()
-    } else {
-        option
     }
 }
 
@@ -684,11 +695,12 @@ mod tests {
     use WebsiteAccessOffer::{Browse, Edit, Full};
 
     #[test]
-    fn public_answers_only_explain_access_when_it_is_narrower_than_the_title() {
+    fn public_answers_disclose_chat_exceptions_after_any_narrower_access() {
+        const EXCEPTION: &str = "Slack, Discord and Telegram still ask before it types.";
         for (site, public, detail) in [
-            (Browse, Browse, None),
-            (Edit, Edit, None),
-            (Full, Edit, Some("There it can type, but not send.")),
+            (Browse, Browse, EXCEPTION),
+            (Edit, Edit, EXCEPTION),
+            (Full, Edit, "There it can type, but not send. Slack, Discord and Telegram still ask before it types."),
         ] {
             for (choice, label) in [
                 (
@@ -705,8 +717,27 @@ mod tests {
                     Counts::Unsaid
                 ));
                 assert_eq!(option["label"], label);
-                assert_eq!(option["detail"].as_str(), detail);
+                assert_eq!(option["detail"], detail);
                 assert_eq!(option["group"], "danger");
+            }
+        }
+    }
+
+    #[test]
+    fn chat_site_cards_only_disclose_writing_as_you_in_your_chrome() {
+        const DISCLOSURE: &str =
+            "It can write to anybody there in your name, also to your other Fonsos.";
+        let origins = ["https://web.telegram.org".into()];
+        for site in [Browse, Edit, Full] {
+            for browser in [WhichBrowser::Own, WhichBrowser::Yours] {
+                let (_, prompt, _) =
+                    website_access_copy(browser, site, false, &origins, None, false);
+                let prompt = prompt.english();
+                if matches!(browser, WhichBrowser::Yours) && site != Browse {
+                    assert!(prompt.ends_with(DISCLOSURE), "{prompt}");
+                } else {
+                    assert!(!prompt.contains(DISCLOSURE), "{prompt}");
+                }
             }
         }
     }

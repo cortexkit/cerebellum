@@ -79,6 +79,7 @@ impl ComputerGrants {
         let holder = caller.holder.as_ref()?;
         let identity = code.identity().ok()?;
         if !self.offers_always(caller, need, Some(&identity))
+            || crate::chat_services::of_app(bundle_identity, code.as_ref())
             || !(identity
                 .team_id
                 .as_ref()

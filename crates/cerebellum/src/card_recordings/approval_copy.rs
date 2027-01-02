@@ -25,10 +25,11 @@ fn the_approved_examples_show_the_whole_question_and_short_answers() {
             "Every app, with your mouse and keyboard. In a terminal it can run any command as you.",
         ),
     );
-    let apart_from_terminals = (
-        "Always allow the whole computer, except terminals",
-        Some("Every other app, with your mouse and keyboard."),
+    let with_exceptions = (
+        "Always allow the whole computer, with exceptions",
+        Some("Every app, with your mouse and keyboard. Terminals, Slack, Discord and Telegram still ask."),
     );
+    let chat_exception = Some("Slack, Discord and Telegram still ask before it types.");
     let deny = ("Don't allow", None);
     let timed = ("Allow for 30 minutes", None);
     let site_always = ("Always allow", Some("Also on its subdomains."));
@@ -41,13 +42,13 @@ fn the_approved_examples_show_the_whole_question_and_short_answers() {
             timed,
             ("Always allow", None),
             whole_computer,
-            apart_from_terminals,
+            with_exceptions,
             deny,
         ],
     );
     check("mouse-and-keyboard-for-a-named-fonso", "Let Cedar use your mouse and keyboard?",
         "It can bring any app to the front, type, and move your pointer. Move the mouse or press a key to stop it.", json!([]),
-        &[("Allow once", None), whole_computer, apart_from_terminals, deny]);
+        &[("Allow once", None), whole_computer, with_exceptions, deny]);
     #[cfg(takeover_timed_approval_reviewed)]
     check(
         "mouse-in-one-app",
@@ -58,7 +59,7 @@ fn the_approved_examples_show_the_whole_question_and_short_answers() {
     );
     check("your-chrome-browse", "Let Cedar browse example.com?",
         "In your Chrome, signed in as you. It can read pages and use ordinary links and buttons. A click can already save something on some sites.", json!([]),
-        &[timed, site_always, ("Allow on all public websites for 30 minutes", None), ("Always allow on all public websites", None), deny]);
+        &[timed, site_always, ("Allow on all public websites for 30 minutes", chat_exception), ("Always allow on all public websites", chat_exception), deny]);
     check("your-chrome-full", "Let Cedar do everything on example.com?",
         "In your Chrome, signed in as you. Everything you can do there, including signing in, paying, sending and posting.", json!([]),
         &[timed, site_always, deny]);
@@ -148,10 +149,13 @@ fn the_approved_examples_show_the_whole_question_and_short_answers() {
         &[
             timed,
             ("Always allow, on this computer only", site_always.1),
-            ("Allow on all public websites for 30 minutes", None),
+            (
+                "Allow on all public websites for 30 minutes",
+                chat_exception,
+            ),
             (
                 "Always allow on all public websites, on this computer only",
-                None,
+                chat_exception,
             ),
             deny,
         ],

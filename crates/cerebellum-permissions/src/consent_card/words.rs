@@ -1243,12 +1243,21 @@ phrases! {
     CardBrowserStarted = "card_browser_started", LABEL,
         "Label of the row with the time when the last Fonso browser was started.":
         "Started",
+    CardChatWriteAsYou = "card_chat_write_as_you", SENTENCE,
+        "On a chat app approval card or a website approval card for writing in the person's Chrome. It means the Fonso, and there means Slack, Discord or Telegram.":
+        "It can write to anybody there in your name, also to your other Fonsos.",
     CardComputerAlways = "card_computer_always", BUTTON,
         "Answer on an app or mouse approval card granting lasting access to the computer except terminals.":
         "Always allow the whole computer, except terminals",
     CardComputerAlwaysDetail = "card_computer_always_detail", SENTENCE,
         "Second line of the lasting whole-computer answer, which excludes terminals.":
         "Every other app, with your mouse and keyboard.",
+    CardComputerAlwaysExceptionsDetail = "card_computer_always_exceptions_detail", SENTENCE,
+        "Second line of the lasting whole-computer answer, listing the apps this answer does not cover.":
+        "Every app, with your mouse and keyboard. Terminals, Slack, Discord and Telegram still ask.",
+    CardComputerAlwaysWithExceptions = "card_computer_always_with_exceptions", BUTTON,
+        "Answer on an app or mouse approval card granting lasting access to the computer, except the apps listed below the button.":
+        "Always allow the whole computer, with exceptions",
     CardComputerForMinutes { time: Duration } = "card_computer_for_minutes", BUTTON,
         "Answer on an app or mouse approval card granting access to the whole computer for the given time.":
         format!("Allow the whole computer for {}", minutes(time)),
@@ -1321,6 +1330,9 @@ phrases! {
     CardSiteOwnBrowser = "card_site_own_browser", SENTENCE,
         "First text below a website approval card's title when the Fonso uses its own browser.":
         "In its own browser.",
+    CardSitePublicChatException = "card_site_public_chat_exception", SENTENCE,
+        "Below either all-public-websites answer. It means the Fonso. The person must separately approve access to type on these chat sites.":
+        "Slack, Discord and Telegram still ask before it types.",
     CardSitePublicTypeNotSend = "card_site_public_type_not_send", SENTENCE,
         "Second line of an all-public-websites answer when the title asks for Full but the answer covers Edit only.":
         "There it can type, but not send.",

@@ -181,12 +181,12 @@ fn exported_permission_cards_match_goldens_and_fail_closed() {
                     assert_eq!(option["group"], "danger", "{name}: {id}");
                 }
                 if option["group"] == "danger" {
-                    // Website answers carry a second line only if the answer gives less access.
+                    // Website answers disclose the chat exception and any lower access level.
                     let expected = match id {
-                        "computer_always" => Some("Every other app, with your mouse and keyboard."),
+                        "computer_always" => Some("Every app, with your mouse and keyboard. Terminals, Slack, Discord and Telegram still ask."),
                         "computer_30m" => Some("Every app, with your mouse and keyboard. In a terminal it can run any command as you."),
-                        _ if card.params["title"].as_str().unwrap().contains(" do everything on ") => Some("There it can type, but not send."),
-                        _ => None,
+                        _ if card.params["title"].as_str().unwrap().contains(" do everything on ") => Some("There it can type, but not send. Slack, Discord and Telegram still ask before it types."),
+                        _ => Some("Slack, Discord and Telegram still ask before it types."),
                     };
                     assert_eq!(option["detail"].as_str(), expected, "{name}: {id}");
                 }

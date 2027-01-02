@@ -1,4 +1,5 @@
 use super::*;
+use cerebellum_computer::platform::windows_principal::Principal;
 
 /// A signed Windows program with this original file name, as its approval
 /// names it.

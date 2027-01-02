@@ -249,6 +249,8 @@ const SUPERSEDED_CARD_PHRASES: &[&str] = &[
     "Browser",
     "BrowserLaunched",
     "BrowserProfilesMoved",
+    "CardComputerAlways",
+    "CardComputerAlwaysDetail",
     "ChecksRunAgain",
     "Commands",
     "CopyALogin",

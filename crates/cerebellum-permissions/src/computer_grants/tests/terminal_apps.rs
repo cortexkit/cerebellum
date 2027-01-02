@@ -87,6 +87,82 @@ fn offered(grants: &ComputerGrants, caller: &GrantCaller, need: &GrantNeed) -> V
     grants.offered_choices(caller, need, SignedByFixtureTeam.identity().ok().as_ref())
 }
 
+#[tokio::test]
+async fn chat_app_on_open_and_a_lasting_whole_computer_grant_still_asks() {
+    use crate::agent_grants::AppApproval;
+    let chat = crate::chat_services::FIXTURE;
+    let app = need(chat);
+    let (grants, _) = saved(vec![row("whole", GrantSubject::WholeComputer, false)]);
+    grants
+        .agent_grants()
+        .apply_app_approval(AppApproval::SignedApps);
+    let service = CardService::new();
+    let consent = context(TestCarrier::new(&service));
+    let signer = SignedByFixtureTeam
+        .identity()
+        .unwrap()
+        .designated_requirement;
+    assert!(!grants.holds(&consent.caller, &app));
+    assert!(grants.holds(&consent.caller, &need(EDITOR)));
+    assert!(grants.grant_signed_app(&consent.caller, &app).is_none());
+    assert!(!grants.has_standing_app_grant(FONSO, chat));
+    assert!(!grants.has_exact_standing_app_grant(FONSO, chat, &signer));
+    let other = GrantCaller::new("conversation".into(), "another".into(), true);
+    assert_eq!(
+        offered(&grants, &other, &app),
+        [ALLOW_30M, ALLOW_ALWAYS, COMPUTER_30M, DENY]
+    );
+    let params = tokio::time::timeout(
+        Duration::from_secs(5),
+        approve_settings_fixture_card(&service, &grants, &app, &consent, ALLOW_ALWAYS),
+    )
+    .await
+    .expect("the signed chat app must ask");
+    let ids: Vec<_> = params["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|option| option["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, [ALLOW_30M, ALLOW_ALWAYS, DENY]);
+    assert_eq!(params["prompt"], "It can read this app and act in it. It can write to anybody there in your name, also to your other Fonsos.");
+    assert!(grants.holds(&consent.caller, &app));
+    assert!(grants.has_standing_app_grant(FONSO, chat));
+    assert!(grants.has_exact_standing_app_grant(FONSO, chat, &signer));
+
+    let (timed, _) = saved(vec![row("timed", GrantSubject::WholeComputer, true)]);
+    assert!(timed.holds(&consent.caller, &app));
+}
+
+#[test]
+fn chat_app_setting_rows_stop_counting_and_only_the_card_row_survives_a_write() {
+    use crate::agent_grants::{AppApproval, SETTING_APP_APPROVAL};
+    let subject = GrantSubject::App(crate::chat_services::FIXTURE.into());
+    let mut automatic = row("automatic", subject.clone(), false);
+    automatic.card_ref = Some(SETTING_APP_APPROVAL.into());
+    let mut named = row("named", subject, false);
+    let other = GrantCaller::new("conversation".into(), "another".into(), true);
+    named.holder = other.holder.clone().unwrap();
+    let (grants, file) = saved(vec![automatic, named.clone()]);
+    let store = grants.agent_grants();
+    store.apply_app_approval(AppApproval::SignedApps);
+    let caller = GrantCaller::new("conversation".into(), FONSO.into(), true);
+    let app = need(crate::chat_services::FIXTURE);
+    assert!(!grants.holds(&caller, &app));
+    assert!(grants.holds(&other, &app));
+    assert_eq!(file.load().unwrap().unwrap().grants.len(), 2);
+    store
+        .upsert(
+            row("editor", GrantSubject::App(EDITOR.into()), false),
+            store.now_ms(),
+        )
+        .unwrap();
+    let written = file.load().unwrap().unwrap().grants;
+    assert!(!written.iter().any(AgentGrant::setting_issued));
+    assert!(written.contains(&named));
+    assert!(grants.holds(&other, &app));
+}
+
 #[test]
 fn a_terminals_card_offers_no_lasting_choice() {
     let grants = grants();

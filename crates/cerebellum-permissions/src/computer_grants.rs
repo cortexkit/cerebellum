@@ -784,6 +784,11 @@ impl GrantNeed {
         }
     }
 
+    fn is_chat_app(&self) -> bool {
+        matches!(self, Self::App { bundle_identity, code, .. }
+            if crate::chat_services::of_app(bundle_identity, code.as_ref()))
+    }
+
     /// Whether this is about a program that different apps run in.
     fn is_shared_runtime(&self) -> bool {
         match self {
@@ -1643,43 +1648,43 @@ impl ComputerGrants {
     /// Used by flow installation to predict whether an app action would ask.
     /// Dispatch separately verifies the running application's code signature.
     pub fn has_standing_app_grant(&self, agent_project_id: &str, bundle: &str) -> bool {
+        self.has_standing_app_grant_matching(agent_project_id, bundle, |signer| !signer.is_empty())
+    }
+
+    pub fn has_exact_standing_app_grant(&self, agent: &str, bundle: &str, signer: &str) -> bool {
+        self.has_standing_app_grant_matching(agent, bundle, |requirement| requirement == signer)
+    }
+
+    fn has_standing_app_grant_matching(
+        &self,
+        agent: &str,
+        bundle: &str,
+        accepts_signer: impl Fn(&str) -> bool,
+    ) -> bool {
+        use crate::agent_grants::{GrantHolder, GrantSubject};
         // A flow never uses a terminal, whatever its Fonso may do: see `standing`.
         if terminal_apps::names_terminal(bundle) {
             return false;
         }
-        self.agent_grants
-            .live_rows(Some(agent_project_id), self.agent_grants.now_ms())
-            .is_ok_and(|rows| {
-                rows.iter().any(|row| {
-                    !row.setting_issued()
-                        && self.agent_grants.reusable(row)
-                        && matches!(row.holder, crate::agent_grants::GrantHolder::Head { .. })
-                        && (row.subject == crate::agent_grants::GrantSubject::WholeComputer
-                            || (row.subject
-                                == crate::agent_grants::GrantSubject::App(bundle.into())
-                                && row
-                                    .designated_requirement
-                                    .as_ref()
-                                    .is_some_and(|requirement| !requirement.is_empty())))
-                })
-            })
-    }
-
-    pub fn has_exact_standing_app_grant(&self, agent: &str, bundle: &str, signer: &str) -> bool {
-        if terminal_apps::names_terminal(bundle) {
-            return false;
-        }
+        let chat = crate::chat_services::named_app(bundle);
         self.agent_grants
             .live_rows(Some(agent), self.agent_grants.now_ms())
             .is_ok_and(|rows| {
                 rows.iter().any(|row| {
                     !row.setting_issued()
                         && self.agent_grants.reusable(row)
-                        && matches!(row.holder, crate::agent_grants::GrantHolder::Head { .. })
-                        && (row.subject == crate::agent_grants::GrantSubject::WholeComputer
-                            || (row.subject
-                                == crate::agent_grants::GrantSubject::App(bundle.into())
-                                && row.designated_requirement.as_deref() == Some(signer)))
+                        && matches!(row.holder, GrantHolder::Head { .. })
+                        && match &row.subject {
+                            GrantSubject::WholeComputer => row.may_cover(|| chat),
+                            GrantSubject::App(granted) => {
+                                granted == bundle
+                                    && row
+                                        .designated_requirement
+                                        .as_deref()
+                                        .is_some_and(&accepts_signer)
+                            }
+                            _ => false,
+                        }
                 })
             })
     }
@@ -3330,6 +3335,9 @@ fn question_body_for_scope(
             } else {
                 Phrase::CardAppAccess
             });
+            if need.is_chat_app() {
+                prompt.push(Phrase::CardChatWriteAsYou);
+            }
             if need.is_terminal() {
                 prompt.push(Phrase::CardTerminalAccess);
             }
@@ -3506,7 +3514,7 @@ mod consent_card_tests {
                 r#"{"default":"deny","expires_in_ms":300000,"facts":[],"kind":"consent","late_execution":"execute","material_damage":true,"on_expiry":"deny","options":["#,
                 r#"{"effect":"grant","id":"allow_once","label":"Allow once"},"#,
                 r#"{"detail":"Every app, with your mouse and keyboard. In a terminal it can run any command as you.","effect":"grant","group":"danger","id":"computer_30m","label":"Allow the whole computer for 30 minutes"},"#,
-                r#"{"detail":"Every other app, with your mouse and keyboard.","effect":"grant","group":"danger","id":"computer_always","label":"Always allow the whole computer, except terminals"},"#,
+                r#"{"detail":"Every app, with your mouse and keyboard. Terminals, Slack, Discord and Telegram still ask.","effect":"grant","group":"danger","id":"computer_always","label":"Always allow the whole computer, with exceptions"},"#,
                 r#"{"effect":"decline","id":"deny","label":"Don't allow"}],"prompt":"It can bring any app to the front, type, and move your pointer. Move the mouse or press a key to stop it.","scope":{"takeover":"machine"},"#,
                 r#""target":{"kind":"machine","label":"your mouse and keyboard"},"title":"Let this Fonso use your mouse and keyboard?","urgency":"high"}"#,
             ),

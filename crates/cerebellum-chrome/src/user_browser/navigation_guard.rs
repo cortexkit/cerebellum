@@ -116,6 +116,9 @@ impl Context<'_> {
 
     /// Every destination that a live approval covers for `demand`.
     fn policy_level(&self, demand: &Demand, invocation_grants: &[&InvocationGrant]) -> Level {
+        // The public navigation matcher includes chat sites on purpose: it
+        // governs where a request can land, not input on that page. Clicks,
+        // keys and typing must pass the origin check on the live page or frame.
         let Demand { severity, hazards } = demand;
         let severity = *severity;
         let mut level = Level {

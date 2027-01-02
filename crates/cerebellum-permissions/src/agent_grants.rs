@@ -193,11 +193,10 @@ impl AgentGrant {
                     .is_some_and(|requirement| !requirement.trim().is_empty()))
     }
 
-    /// Whether the row can count for an app that must never have a lasting yes,
-    /// or for another one. A terminal runs any command as the person, and the
-    /// signature of a runtime is the same for every app in it, so only a yes
-    /// that ends by itself covers them.
-    fn may_cover(&self, never_lasting: impl FnOnce() -> bool) -> bool {
+    /// Some scopes only count with a timed yes: any scope for a terminal, an
+    /// app-specific yes for a program that different apps run in, or a
+    /// whole-computer yes for a chat app.
+    pub(crate) fn may_cover(&self, never_lasting: impl FnOnce() -> bool) -> bool {
         self.expires_at_ms.is_some() || !never_lasting()
     }
 
@@ -689,7 +688,7 @@ impl AgentGrants {
         };
         // The call read the settings when it began, and they can have changed since.
         if !row.setting_issued()
-            || !self.signed_apps_need_no_card()
+            || !self.setting_allows(&row)
             || self.machine_uuid.as_deref() != Some(row.machine_uuid.as_str())
         {
             return Ok(false);

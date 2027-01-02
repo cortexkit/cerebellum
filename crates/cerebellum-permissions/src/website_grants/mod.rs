@@ -139,8 +139,8 @@ pub const BROWSER_GRANT_DECLINE: &str = "deny";
 /// The per-site options require a daemon-attested head or worker and a store
 /// that can record its answer. Both
 /// all-sites options are further withheld from a request that needs lasting
-/// changes, that discloses any hazard, or that names an origin which is not a
-/// public website.
+/// changes, that discloses any hazard, or that names a chat site or a site
+/// which is not public.
 pub fn offered_browser_grant_choices(
     origins: &[String],
     hazards: &BTreeSet<HazardClass>,
@@ -156,7 +156,9 @@ pub fn offered_browser_grant_choices(
         && !severity.credential
         && !severity.financial
         && hazards.is_empty()
-        && origins.iter().all(|origin| origin_is_public(origin))
+        && origins
+            .iter()
+            .all(|origin| origin_is_public(origin) && !crate::chat_services::of_origin(origin))
     {
         choices.extend([
             BrowserGrantChoice::AllSitesThirtyMinutes,

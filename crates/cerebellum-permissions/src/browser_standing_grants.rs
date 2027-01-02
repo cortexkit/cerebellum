@@ -657,8 +657,9 @@ impl StandingBrowserGrants {
     ///
     /// An origin row covers its own canonical origin when its ceiling and
     /// disclosed hazards cover the action. An all-sites row covers only a
-    /// public origin, and only an action needing no hazard. Rows of another
-    /// agent or another machine, revoked rows and expired rows cover nothing.
+    /// public origin, and only an action needing no hazard. It only covers
+    /// reading on chat sites. Rows of another agent or machine, revoked rows
+    /// and expired rows cover nothing.
     pub fn covering_row(
         &self,
         agent_id: &str,
@@ -703,6 +704,7 @@ impl StandingBrowserGrants {
                         && required_hazards.is_empty()
                         && row.max_level <= MAX_ALL_SITES_LEVEL
                         && origin_is_public(&origin)
+                        && crate::chat_services::all_sites_allow_tier(&origin, required.tier)
                 }
             })
             .cloned()
@@ -1046,6 +1048,53 @@ pub fn origin_is_public(origin: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_standing_all_sites_grant_only_reads_chat_sites() {
+        use crate::authorization::{COMPOSE, MUTATE_REVERSIBLE, OBSERVE};
+        let origin = "https://chat.discord.com";
+        for lifetime_ms in [None, Some(ALL_SITES_SHORT_GRANT_MS)] {
+            let grants = StandingBrowserGrants::open(
+                Arc::new(InMemoryStandingGrantStorage::new()),
+                Some("machine".into()),
+            );
+            grants
+                .record(
+                    "agent",
+                    StandingSubject::AllSites,
+                    MUTATE_REVERSIBLE,
+                    vec![],
+                    lifetime_ms,
+                    "all",
+                )
+                .unwrap();
+            let covers = |origin, tier| {
+                standing_browser_grant_covers(
+                    &grants,
+                    "agent",
+                    origin,
+                    tier,
+                    &BTreeSet::new(),
+                    grants.now_ms(),
+                )
+            };
+            assert!(covers(origin, OBSERVE));
+            assert!(!covers(origin, COMPOSE));
+            assert!(!covers(origin, MUTATE_REVERSIBLE));
+            assert!(covers("https://discord.com.example.org", MUTATE_REVERSIBLE));
+            grants
+                .record(
+                    "agent",
+                    StandingSubject::Origin(origin.into()),
+                    MUTATE_REVERSIBLE,
+                    vec![],
+                    None,
+                    "site",
+                )
+                .unwrap();
+            assert!(covers(origin, MUTATE_REVERSIBLE));
+        }
+    }
 
     #[test]
     fn psl_not_last_two_labels() {

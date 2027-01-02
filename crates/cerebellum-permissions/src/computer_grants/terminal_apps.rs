@@ -10,25 +10,7 @@
 //! files, its published manifest or its package index.
 
 use super::AppCode;
-use cerebellum_computer::platform::windows_principal::Principal;
-
-/// The operating systems whose apps are identified in different ways.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum System {
-    MacOs,
-    Windows,
-    Linux,
-}
-
-impl System {
-    const CURRENT: Self = if cfg!(target_os = "macos") {
-        Self::MacOs
-    } else if cfg!(windows) {
-        Self::Windows
-    } else {
-        Self::Linux
-    };
-}
+use crate::app_names::{self, listed, NameKind, System};
 
 /// Bundle identifiers.
 const MACOS: &[&[&str]] = &[
@@ -412,20 +394,10 @@ const LINUX: &[LinuxTerminal] = &[
     },
 ];
 
-/// Upper and lower case never matter: macOS and Windows don't tell such names
-/// apart, and on Linux a difference in case alone shouldn't let a terminal by.
-fn listed(names: &[&str], name: &str) -> bool {
-    names.iter().any(|listed| name.eq_ignore_ascii_case(listed))
-}
-
 /// Whether a Windows program with this file name, or original file name, is a
 /// terminal. Alacritty's portable edition is downloaded as
 /// `Alacritty-v0.15.1-portable.exe` and states no original name.
 fn windows_program(name: &str) -> bool {
-    let name = match name.rsplit_once('.') {
-        Some((stem, extension)) if extension.eq_ignore_ascii_case("exe") => stem,
-        _ => name,
-    };
     let lower = name.to_ascii_lowercase();
     WINDOWS.iter().any(|app| listed(app.programs, name))
         || lower
@@ -437,36 +409,26 @@ fn windows_program(name: &str) -> bool {
 /// Whether the app is a terminal. `identity` is what its approval is kept
 /// under. `program` is what [`AppCode::program_name`] says about a program whose
 /// identity doesn't name the app by itself.
-fn recognised(system: System, identity: &str, program: Option<&str>) -> bool {
-    match system {
-        System::MacOs => MACOS.iter().any(|app| listed(app, identity)),
-        System::Windows => match identity.parse::<Principal>() {
-            Ok(Principal::Packaged { family, .. }) => {
-                let name = family
-                    .rsplit_once('_')
-                    .map_or(family.as_str(), |(name, _publisher)| name);
-                WINDOWS.iter().any(|app| listed(app.packages, name))
-            }
-            Ok(principal) => principal
-                .executable()
-                .into_iter()
-                .chain(program)
-                .any(windows_program),
-            Err(_) => false,
-        },
-        System::Linux => {
-            let Some((scheme, name)) = identity.split_once(':') else {
-                return false;
+fn matches(kind: NameKind, name: &str) -> bool {
+    use NameKind::*;
+    match kind {
+        Bundle => MACOS.iter().any(|app| listed(app, name)),
+        WindowsPackage => WINDOWS.iter().any(|app| listed(app.packages, name)),
+        WindowsProgram => windows_program(name),
+        Dpkg | Rpm | Snap | LinuxProgram => LINUX.iter().any(|app| {
+            let names = match kind {
+                Dpkg => app.dpkg,
+                Rpm => app.rpm,
+                Snap => app.snap,
+                _ => app.programs,
             };
-            LINUX.iter().any(|app| match scheme {
-                "dpkg" => listed(app.dpkg, name),
-                "rpm" => listed(app.rpm, name),
-                "snap" => listed(app.snap, name),
-                "sha256" => program.is_some_and(|program| listed(app.programs, program)),
-                _ => false,
-            })
-        }
+            listed(names, name)
+        }),
     }
+}
+
+fn recognised(system: System, identity: &str, program: Option<&str>) -> bool {
+    app_names::recognised(system, identity, program, matches)
 }
 
 /// Whether an identity by itself names a terminal on this computer. That of a
@@ -480,20 +442,9 @@ pub(crate) fn names_terminal(identity: &str) -> bool {
 /// of Windows, as `ssh`, `wsl` and Git's `bash` do. One whose program can't be
 /// read counts as one, so that no lasting yes lets it through unrecognised.
 pub fn is_terminal(identity: &str, code: &dyn AppCode) -> bool {
-    if names_terminal(identity) || code.has_console_window() {
-        return true;
-    }
-    let named_by_program = match System::CURRENT {
-        System::MacOs => false,
-        System::Windows => identity.starts_with("win-unsigned:"),
-        System::Linux => identity.starts_with("sha256:"),
-    };
-    if !named_by_program {
-        return false;
-    }
-    code.program_name().map_or(true, |name| {
-        recognised(System::CURRENT, identity, name.as_deref())
-    })
+    names_terminal(identity)
+        || code.has_console_window()
+        || app_names::recognised_program(identity, code, matches).unwrap_or(true)
 }
 
 /// A terminal as this computer's system identifies it, for tests of the rules.

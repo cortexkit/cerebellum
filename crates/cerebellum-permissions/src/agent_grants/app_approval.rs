@@ -90,6 +90,9 @@ impl AgentGrants {
         let GrantSubject::App(app) = &candidate.subject else {
             return false;
         };
+        if crate::chat_services::named_app(app) {
+            return false;
+        }
         let agent = candidate.holder.agent_id();
         if self.has_ended(agent) || !lock(&self.app_approval_exceptions).may_grant(agent, app) {
             return false;
@@ -116,7 +119,7 @@ impl AgentGrants {
     /// Whether the setting lets this row count. It says nothing about a row that the
     /// person gave on a card.
     pub(super) fn setting_allows(&self, row: &AgentGrant) -> bool {
-        !row.setting_issued() || self.signed_apps_need_no_card()
+        !row.setting_issued() || (self.signed_apps_need_no_card() && !names_chat_app(row))
     }
 
     /// Whether the row is one of this computer that the setting has ended. An older
@@ -124,6 +127,10 @@ impl AgentGrants {
     pub(super) fn ended_by_setting(&self, row: &AgentGrant) -> bool {
         row.setting_issued()
             && self.machine_uuid.as_deref() == Some(row.machine_uuid.as_str())
-            && self.app_approval.is(AppApproval::EachApp)
+            && (self.app_approval.is(AppApproval::EachApp) || names_chat_app(row))
     }
+}
+
+fn names_chat_app(row: &AgentGrant) -> bool {
+    matches!(&row.subject, GrantSubject::App(app) if crate::chat_services::named_app(app))
 }

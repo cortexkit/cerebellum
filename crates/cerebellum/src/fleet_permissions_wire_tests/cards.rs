@@ -204,8 +204,8 @@ async fn without_a_group_the_card_is_todays() {
         "options": [
             {"id": "allow_30m", "label": "Allow for 30 minutes", "effect": "grant"},
             {"id": ALWAYS, "label": "Always allow", "effect": "grant", "detail": "Also on example.com and its subdomains."},
-            {"id": "allow_all_sites_30m", "label": "Allow on all public websites for 30 minutes", "effect": "grant", "group": "danger"},
-            {"id": PUBLIC, "label": "Always allow on all public websites", "effect": "grant", "group": "danger"},
+            {"id": "allow_all_sites_30m", "label": "Allow on all public websites for 30 minutes", "effect": "grant", "group": "danger", "detail": "Slack, Discord and Telegram still ask before it types."},
+            {"id": PUBLIC, "label": "Always allow on all public websites", "effect": "grant", "group": "danger", "detail": "Slack, Discord and Telegram still ask before it types."},
             {"id": "deny", "label": "Don't allow", "effect": "decline"},
         ],
         "default": "deny",
