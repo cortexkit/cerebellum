@@ -131,6 +131,7 @@ mod tests {
         DurableLaunchJournal::open(
             JournalConfig {
                 journal_retention_bytes: 64 * 1024,
+                journal_finished_history_bytes: 64 * 1024,
                 journal_max_entry_bytes: 32 * 1024,
             },
             storage,

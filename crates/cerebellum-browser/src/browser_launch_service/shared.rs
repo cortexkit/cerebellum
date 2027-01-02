@@ -49,19 +49,19 @@ pub fn browser_launch_arguments(
     ]
 }
 
-/// Default capacity for durable browser-launch audit records.
-///
-/// Sized from a 1,000-launch audit horizon, against entries measured on a real
-/// journal rather than a fixture. Twenty-six field-written v2 entries run 8,782
-/// to 10,963 bytes with a median of 9,018 -- about 44% larger than the 6,266-byte
-/// test fixture, because a real launch carries longer paths and fuller
-/// attestations. 64 MiB therefore buys roughly 7,400 launches at the median and
-/// 6,100 at the largest entry seen, both comfortably past the horizon.
-///
-/// Quote the field numbers when re-sizing this. The fixture is representative of
-/// shape and not of size, and sizing against it would overstate capacity by that
-/// 44% in the direction that runs out sooner than the comment promises.
+/// Total room for launch reservations and finished records. Active launches
+/// count against this limit, but keep their evidence until they settle.
 const LAUNCH_JOURNAL_RETENTION_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Keep about 60 finished launches at the measured median of 9,018 bytes;
+/// the activity log holds the longer history. On Windows, keep the full
+/// budget because a gap prevents recovery from proving that a stranded
+/// holder never committed a launch intent.
+const LAUNCH_JOURNAL_FINISHED_HISTORY_BYTES: u64 = if cfg!(windows) {
+    LAUNCH_JOURNAL_RETENTION_BYTES
+} else {
+    512 * 1024
+};
 
 /// Public for the restore drill, for the same reason as
 /// `production_profile_lifecycle`: the drill opens the launch journal with the
@@ -71,6 +71,7 @@ pub fn launch_journal_config() -> cerebellum_core::journal::JournalConfig {
     cerebellum_core::journal::JournalConfig {
         journal_retention_bytes: LAUNCH_JOURNAL_RETENTION_BYTES,
         journal_max_entry_bytes: 1024 * 1024,
+        journal_finished_history_bytes: LAUNCH_JOURNAL_FINISHED_HISTORY_BYTES,
     }
 }
 

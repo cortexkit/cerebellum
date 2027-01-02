@@ -80,7 +80,7 @@ impl CallRecordWorkers {
         self: &Arc<Self>,
         ticket: &journal::call_records::CallTicket,
     ) -> CallRecordSettlement {
-        let key = ticket.identity().clone();
+        let key = ticket.identity();
         let (ready, receiver) = tokio::sync::watch::channel(false);
         self.settlements
             .lock()

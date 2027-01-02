@@ -73,7 +73,11 @@ impl Accounting {
 
     /// Everything the retention budget counts.
     pub(super) fn retained(&self) -> u64 {
-        self.entries + self.reserved + self.transitions
+        self.finished() + self.reserved
+    }
+
+    pub(super) fn finished(&self) -> u64 {
+        self.entries + self.transitions
     }
 
     /// Bytes held by active reservations, which eviction cannot remove.
@@ -116,6 +120,7 @@ pub(super) fn make_room(
 pub(super) fn trim(state: &DurableState, sums: &Accounting, config: JournalConfig) -> Eviction {
     evict_oldest_while(state, sums, |retained| {
         retained > config.journal_retention_bytes
+            || retained.saturating_sub(sums.reserved()) > config.journal_finished_history_bytes
     })
     .0
 }

@@ -95,6 +95,7 @@ fn windows_custody_pre_intent_stale_break_requires_readable_journal_and_records_
         DurableLaunchJournal::open(
             JournalConfig {
                 journal_retention_bytes: 1024 * 1024,
+                journal_finished_history_bytes: 1024 * 1024,
                 journal_max_entry_bytes: 64 * 1024,
             },
             InMemoryJournalStorage::new(),

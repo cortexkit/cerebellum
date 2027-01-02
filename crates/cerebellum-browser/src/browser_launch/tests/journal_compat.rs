@@ -15,6 +15,7 @@ fn browser_launch_file_round_trips_byte_for_byte_across_restart() {
     let storage = FilesystemJournalStorage::new(&path);
     let config = JournalConfig {
         journal_retention_bytes: 64 * 1024,
+        journal_finished_history_bytes: 64 * 1024,
         journal_max_entry_bytes: 32 * 1024,
     };
     let mut journal = DurableLaunchJournal::open(config, storage.clone()).unwrap();

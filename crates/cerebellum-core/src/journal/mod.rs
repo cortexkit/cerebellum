@@ -63,6 +63,8 @@ pub struct JournalIdentity {
 pub struct JournalConfig {
     pub journal_retention_bytes: u64,
     pub journal_max_entry_bytes: u64,
+    /// Finished records and transitions only; active reservations use the total budget.
+    pub journal_finished_history_bytes: u64,
 }
 
 impl JournalConfig {
@@ -70,6 +72,8 @@ impl JournalConfig {
         if self.journal_retention_bytes == 0
             || self.journal_max_entry_bytes == 0
             || self.journal_max_entry_bytes > self.journal_retention_bytes
+            || self.journal_finished_history_bytes == 0
+            || self.journal_finished_history_bytes > self.journal_retention_bytes
         {
             return Err(BindingError::InvalidConfiguration);
         }
@@ -1004,9 +1008,27 @@ where
     /// Make one step durable. The step is taken back when it can't be saved,
     /// so the state in memory never says more than the disk.
     fn commit(&mut self, change: Change) -> Result<(), JournalError> {
+        let finished = change.transition.is_some();
         let undo = step::apply(&mut self.state, &mut self.sums, change);
+        let history_undo =
+            if finished && self.sums.finished() > self.config.journal_finished_history_bytes {
+                let eviction = step::trim(&self.state, &self.sums, self.config);
+                Some(step::apply(
+                    &mut self.state,
+                    &mut self.sums,
+                    Change {
+                        eviction,
+                        ..Change::default()
+                    },
+                ))
+            } else {
+                None
+            };
         if let Err(error) = self.save() {
             let next_sequence = self.state.next_sequence;
+            if let Some(history_undo) = history_undo {
+                history_undo.restore(&mut self.state);
+            }
             undo.restore(&mut self.state);
             self.sums = Accounting::of(&self.state);
             if matches!(
@@ -1138,6 +1160,7 @@ mod tests {
             FixtureCodec,
             JournalConfig {
                 journal_retention_bytes: 1000,
+                journal_finished_history_bytes: 1000,
                 journal_max_entry_bytes: 100,
             },
             InMemoryJournalStorage::new(),
@@ -1244,6 +1267,7 @@ mod tests {
             .with_format_floor(crate::format_floor::FormatFloor::at(&floor_path));
         let config = JournalConfig {
             journal_retention_bytes: 1000,
+            journal_finished_history_bytes: 1000,
             journal_max_entry_bytes: 100,
         };
         let mut journal = JournalBinding::new(DecodedEntryCodec, config, storage.clone()).unwrap();
@@ -1310,6 +1334,7 @@ mod tests {
             FixtureCodec,
             JournalConfig {
                 journal_retention_bytes: 1000,
+                journal_finished_history_bytes: 1000,
                 journal_max_entry_bytes: 100,
             },
             storage.clone(),
@@ -1341,6 +1366,7 @@ mod tests {
             FixtureCodec,
             JournalConfig {
                 journal_retention_bytes: 1000,
+                journal_finished_history_bytes: 1000,
                 journal_max_entry_bytes: 100,
             },
             storage.clone(),
@@ -1394,6 +1420,7 @@ mod tests {
             FixtureCodec,
             JournalConfig {
                 journal_retention_bytes: 4096,
+                journal_finished_history_bytes: 4096,
                 journal_max_entry_bytes: 1024,
             },
             storage.clone(),

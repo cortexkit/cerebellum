@@ -79,6 +79,7 @@ pub(in crate::journal) fn journal(storage: &RecordingStorage, budget: u64) -> Re
 fn config(budget: u64) -> JournalConfig {
     JournalConfig {
         journal_retention_bytes: budget,
+        journal_finished_history_bytes: budget,
         journal_max_entry_bytes: 100,
     }
 }
